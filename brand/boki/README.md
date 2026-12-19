@@ -1,4 +1,4 @@
-# Boki 波奇 · 柯基 Motion Kit 02
+# Boki 波奇 · 柯基动效草稿
 
 先打开 Preview.gif 看四个动作。合览每 4 秒重播一轮，方便对比。产品只让待机与执行循环，另外两个动作播完停住。
 
@@ -24,8 +24,8 @@
 
 1. 循环动作加载 loop.webp。单次动作加载 frames/ 中的小尺寸 PNG。若客户端无法按时解码，可直接回退至同目录下的 static.png。
 2. 用单调时钟计算 floor(已过毫秒数 / 50)。跳过已过期的帧，达到帧数后切换到 static.png 并停止计时。会话刷新时不要从头播放。
-3. 当前 NSH 0.9.0 的 macOS 图像层对无 tint 的动画设置无限循环。单次动作请勿直接依赖 WebP 或 GIF 中的播放次数。本轮只核对源码与文件，尚未在实际客户端测量解码、功耗或无障碍行为。
-4. 预览和导出的单独 GIF 使用白底，透明背景请使用 WebP 或 PNG。编码器会合并重复帧，needs-you 的 22 个源帧总长为 1100 ms。
+3. 单次动作由客户端控制停止时间，避免图片组件自动循环播放。尚未在实际客户端测量解码、功耗或无障碍行为。
+4. 透明背景请使用 WebP 或 PNG。编码器会合并重复帧，needs-you 的 22 个源帧总长为 1100 ms。
 
 ## 文件索引
 
@@ -33,18 +33,27 @@
 | --- | --- |
 | product/ | 128 px 运行素材，两个循环 WebP、两个 PNG 序列、四个静态姿势 |
 | manifest.json | 路径、持续时间、循环方式与静态帧索引 |
-| gif/ · webp/ | 256 px 单独动画 |
-| frames-512/ · vector/ | 512 px 透明 PNG 母版与分层 SVG 逐帧源图 |
+| artwork/ | 角色设定、动作和表情稿，以及绘图提示词 |
 | sprites/ | 128 px 单格的 PNG 精灵图与 JSON 坐标，按行排列，跳过尾部空格 |
-| poster/ | 512 px 静态 PNG 及 SVG |
 | source/ | 可编辑的动作函数、共享脸部、导出脚本 |
 
 ## 调整动作
 
-在 source/ 中运行 node motion.cjs working 5 > frame.svg 可导出单帧，不需要额外依赖。用 Node.js 24 和 sharp 0.35.5 运行 node export.cjs，可在运行目录下重新生成 Boki-Motion/ 的基础素材，再运行 node preview.cjs 可生成合览。rig.cjs 控制耳朵、五官、报告与头部姿势。idle.cjs、working.cjs、seated.cjs 负责四种动作。金耳为 Boki 自己的右耳，不要镜像。
+从仓库根目录使用 Node.js 24 运行以下命令。单帧导出只需前两行。
+
+```sh
+cd brand/boki/source
+node motion.cjs working 5 > /tmp/boki-working-005.svg
+npm install --no-save --package-lock=false sharp@0.35.5
+node export.cjs
+node preview.cjs
+```
+
+导出结果写入 `source/Boki-Motion/`，包含 512 px PNG、SVG 逐帧图、静态海报及 256 px GIF 和 WebP。核对后同步其中的 `product/`、`sprites/`、`manifest.json` 和 `Preview.gif` 至本目录。
+
+`rig.cjs` 控制耳朵、五官、报告与头部姿势。`idle.cjs`、`working.cjs`、`seated.cjs` 负责四种动作。金耳为 Boki 自己的右耳，避免镜像。
 
 ## 核对依据
 
 - byok-sdk 的 docs/spec.md 中 Status and lifecycle 与 packages/bot-collaboration/src/rules/threads.ts。
 - examples/desktop-bot-app/src/host/threads/project.ts 中 ThreadSummary 的状态与 reviewSeq。
-- examples/desktop-bot-app/scripts/nsh-pin.json 与 nsh-platform-macos 0.9.0 的 src/decor.rs 中 set_image。
