@@ -1,0 +1,1053 @@
+#![allow(clippy::unwrap_used)]
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use boki_remote::{
+    ClientError, FenceError, HostKeys, InMemoryPhoneStore, ListenerConfig, ListenerError,
+    MOBILE_REMOTE_PAIR_PATH, MOBILE_REMOTE_WS_PATH, MethodRefusal, MobileAdmissionLimiterOptions,
+    MobileRemoteService, P256PrivateKey, PHONE_REMOTE_METHODS, PairedPhoneStore, PhoneClient,
+    PhoneCommitCoordinator, PhoneId, PhoneInbound, PhoneKeys, PhoneRemoteMethod, PhoneRevokedError,
+    QrPayload, RawHttpRequest, RemoteBridgeHandler, RemoteEndpoint, RemoteRpcError,
+    RemoteRpcResult, RevocationStore, SessionRevokeHook, TokenBucketConfig, check_http_framing,
+    now_unix_ms, pair_with_host, revocations_path, sanitize_bridge_event, sanitize_call_result,
+    validate_bind_addr, validate_phone_call, validate_ws_upgrade_headers,
+};
+use byok_wire::direct_channel::PhoneStatus;
+use p256::elliptic_curve::rand_core::{TryCryptoRng, TryRng};
+use parking_lot::Mutex;
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::Barrier;
+
+struct TestRng;
+
+impl TryRng for TestRng {
+    type Error = core::convert::Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        let mut b = [0u8; 4];
+        self.try_fill_bytes(&mut b)?;
+        Ok(u32::from_le_bytes(b))
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        let mut b = [0u8; 8];
+        self.try_fill_bytes(&mut b)?;
+        Ok(u64::from_le_bytes(b))
+    }
+
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
+        getrandom::fill(dest).unwrap();
+        Ok(())
+    }
+}
+
+impl TryCryptoRng for TestRng {}
+
+fn new_host_keys() -> Arc<HostKeys> {
+    let mut rng = TestRng;
+    let sign = P256PrivateKey::generate(&mut rng);
+    let kem = P256PrivateKey::generate(&mut rng);
+    Arc::new(HostKeys::new(sign, kem).unwrap())
+}
+
+fn new_phone_keys() -> Arc<PhoneKeys> {
+    let mut rng = TestRng;
+    Arc::new(PhoneKeys::new(P256PrivateKey::generate(&mut rng)))
+}
+
+struct MockBridge {
+    calls: Mutex<Vec<(PhoneRemoteMethod, Value)>>,
+    write_count: AtomicUsize,
+}
+
+impl MockBridge {
+    fn new() -> Self {
+        Self {
+            calls: Mutex::new(Vec::new()),
+            write_count: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl RemoteBridgeHandler for MockBridge {
+    fn call<'a>(
+        &'a self,
+        _phone_id: &'a PhoneId,
+        method: PhoneRemoteMethod,
+        params: Value,
+    ) -> Pin<Box<dyn Future<Output = RemoteRpcResult> + Send + 'a>> {
+        self.calls.lock().push((method, params));
+        if method.requires_commit_fence() {
+            self.write_count.fetch_add(1, Ordering::SeqCst);
+        }
+        Box::pin(async move {
+            match method {
+                PhoneRemoteMethod::Status => Ok(json!({
+                    "state": "running",
+                    "pid": 4242,
+                    "activeWork": 1,
+                    "secretField": "sk-proj-SHOULDNOTLEAK1234567890"
+                })),
+                PhoneRemoteMethod::ThreadReport => Ok(json!({
+                    "rev": 3,
+                    "summary": {
+                        "blockCount": 2,
+                        "readyBlockCount": 2,
+                        "degradedBlockCount": 0,
+                        "asOf": "2026-12-25T00:00:00Z"
+                    },
+                    "items": [{ "ref": "b1" }],
+                    "surface": { "tree": { "secret": "/Users/alice/.ssh/id_rsa" } }
+                })),
+                PhoneRemoteMethod::ThreadOpen => Ok(json!({ "threadId": "t-1" })),
+                PhoneRemoteMethod::ThreadSend => Ok(json!({ "turnId": "turn-1" })),
+                PhoneRemoteMethod::ThreadCancel => {
+                    Ok(json!({ "turnId": "turn-1", "result": "cancelled" }))
+                }
+                PhoneRemoteMethod::ThreadDecideCard
+                | PhoneRemoteMethod::ActivityApprove
+                | PhoneRemoteMethod::ActivityReject
+                | PhoneRemoteMethod::ThreadMarkViewed => Ok(Value::Null),
+                PhoneRemoteMethod::ThreadAct => Ok(json!({ "turnId": "turn-2" })),
+                PhoneRemoteMethod::ActivityCards => Ok(json!([])),
+                PhoneRemoteMethod::ActivityCard => Err(RemoteRpcError::new("internal_boom")),
+                PhoneRemoteMethod::BoardView => Ok(json!({
+                    "bots": [],
+                    "roles": [],
+                    "models": [],
+                    "providerLabels": [{ "key": "p1", "label": "Primary", "apiKey": "sk-1234567890123456" }],
+                    "groups": [],
+                    "needsYou": 0,
+                    "busy": false,
+                    "deviceName": "Laptop at /Users/alice/work Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig1234567890"
+                })),
+            }
+        })
+    }
+}
+
+struct RecordingHook {
+    wiped: AtomicBool,
+    revoked_at: AtomicU64,
+}
+
+impl RecordingHook {
+    fn new() -> Self {
+        Self {
+            wiped: AtomicBool::new(false),
+            revoked_at: AtomicU64::new(0),
+        }
+    }
+}
+
+impl SessionRevokeHook for RecordingHook {
+    fn on_revoked(&self, revoked_at_ms: u64) {
+        self.wiped.store(true, Ordering::SeqCst);
+        self.revoked_at.store(revoked_at_ms, Ordering::SeqCst);
+    }
+}
+
+async fn raw_http_send(port: u16, request: &str) -> String {
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+        .await
+        .unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+    let mut buf = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut buf)).await;
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+#[test]
+fn contract_allows_exact_13_methods_and_classifies_mutating_writes() {
+    assert_eq!(PHONE_REMOTE_METHODS.len(), 13);
+    let mut mutating = Vec::new();
+    let mut readonly = Vec::new();
+
+    for &name in PHONE_REMOTE_METHODS {
+        let method = PhoneRemoteMethod::parse(name).unwrap();
+        assert_eq!(method.as_str(), name);
+        if method.requires_commit_fence() {
+            mutating.push(name);
+        } else {
+            readonly.push(name);
+        }
+    }
+
+    assert_eq!(
+        mutating,
+        vec![
+            "thread.open",
+            "thread.send",
+            "thread.cancel",
+            "thread.decideCard",
+            "activity.approve",
+            "activity.reject",
+            "thread.act",
+        ]
+    );
+    assert_eq!(
+        readonly,
+        vec![
+            "status",
+            "board.view",
+            "thread.report",
+            "thread.markViewed",
+            "activity.cards",
+            "activity.card",
+        ]
+    );
+
+    // Excluded and desktop-only methods must return remote_method_forbidden.
+    for forbidden in [
+        "thread.cancelCard",
+        "bot.save",
+        "bot.setAutonomy",
+        "bot.archive",
+        "routine.setLifecycle",
+        "group.save",
+        "watch.view",
+        "watch.setState",
+        "keys.submit",
+        "settings.get",
+        "permissions.setToolDecision",
+        "agents.signInStart",
+        "shell.startFresh",
+        "usage.view",
+        "product.call",
+    ] {
+        let err = PhoneRemoteMethod::parse(forbidden).unwrap_err();
+        assert_eq!(err.code(), "remote_method_forbidden", "method={forbidden}");
+        assert!(err.setup_hint().is_some(), "method={forbidden}");
+    }
+
+    let unknown = PhoneRemoteMethod::parse("evil.exec").unwrap_err();
+    assert_eq!(
+        unknown,
+        MethodRefusal::Unknown {
+            method: "evil.exec".to_owned()
+        }
+    );
+    assert_eq!(unknown.code(), "unknown_method");
+}
+
+#[test]
+fn contract_thread_act_permits_ask_answer_only() {
+    // Allowed Ask answer.
+    let valid = json!({
+        "botId": "b1",
+        "itemKey": "q42",
+        "action": "answer",
+        "actionKey": "ak-1",
+        "values": { "answer": "yes" }
+    });
+    assert_eq!(
+        validate_phone_call("thread.act", &valid).unwrap(),
+        PhoneRemoteMethod::ThreadAct
+    );
+
+    // Widget actions, non-answer actions, AlwaysAllow, keys/persona/autonomy/archive/settings refused.
+    for bad in [
+        json!({ "itemKey": "w1", "action": "answer" }),
+        json!({ "itemKey": "q42", "action": "submit" }),
+        json!({ "itemKey": "q", "action": "answer" }),
+        json!({ "itemKey": "q42", "action": "AlwaysAllow" }),
+        json!({ "itemKey": "q42", "action": "answer", "alwaysAllow": true }),
+        json!({ "itemKey": "q42", "action": "answer", "values": { "always_allow": true } }),
+        json!({ "itemKey": "q42", "action": "answer", "values": { "grant": "AlwaysAllow" } }),
+        json!({ "itemKey": "q42", "action": "answer", "values": { "apiKey": "sk-123" } }),
+        json!({ "itemKey": "q42", "action": "answer", "values": { "modelKey": "m1" } }),
+        json!({ "itemKey": "q42", "action": "answer", "values": { "persona": "evil" } }),
+        json!({ "itemKey": "q42", "action": "answer", "values": { "autonomy": "auto" } }),
+        json!({ "itemKey": "q42", "action": "answer", "values": { "archive": true } }),
+        json!({ "itemKey": "q42", "action": "answer", "values": { "systemSettings": {} } }),
+    ] {
+        let err = validate_phone_call("thread.act", &bad).unwrap_err();
+        assert_eq!(err.code(), "remote_method_forbidden", "params={bad}");
+    }
+
+    // AlwaysAllow must also be refused on activity.approve / thread.decideCard.
+    for method in ["activity.approve", "thread.decideCard"] {
+        let err = validate_phone_call(method, &json!({ "decision": "AlwaysAllow" })).unwrap_err();
+        assert_eq!(err.code(), "remote_method_forbidden");
+    }
+}
+
+#[tokio::test]
+async fn fence_linearizes_write_before_revoke_and_rejects_after() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = RevocationStore::open(dir.path()).unwrap();
+    let coord = PhoneCommitCoordinator::new();
+    let phone = new_phone_keys();
+    let phone_id = phone.id().to_string();
+    let hook = Arc::new(RecordingHook::new());
+    let _reg = coord
+        .register_session(&phone_id, Arc::clone(&hook) as Arc<dyn SessionRevokeHook>)
+        .unwrap();
+
+    // Case A: write enters critical section before revocation -> revoke drains write first.
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let write_finished = Arc::new(AtomicBool::new(false));
+    let revoke_finished = Arc::new(AtomicBool::new(false));
+
+    let c1 = coord.clone();
+    let pid1 = phone_id.clone();
+    let entered1 = Arc::clone(&entered);
+    let release1 = Arc::clone(&release);
+    let wf1 = Arc::clone(&write_finished);
+    let write_task = tokio::spawn(async move {
+        c1.run_write(&pid1, || async move {
+            entered1.wait().await;
+            release1.wait().await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            wf1.store(true, Ordering::SeqCst);
+            "committed"
+        })
+        .await
+    });
+
+    entered.wait().await;
+    let c2 = coord.clone();
+    let s2 = store.clone();
+    let pid2 = phone_id.clone();
+    let rf2 = Arc::clone(&revoke_finished);
+    let wf2 = Arc::clone(&write_finished);
+    let revoke_task = tokio::spawn(async move {
+        let rec = c2
+            .begin_revocation(&s2, &pid2, 1_700_000_000_000, None, || {})
+            .await
+            .unwrap();
+        // When begin_revocation returns, the in-flight write MUST already be finished!
+        assert!(wf2.load(Ordering::SeqCst));
+        rf2.store(true, Ordering::SeqCst);
+        rec
+    });
+
+    // Give revoke task time to set the memory fence and block on critical mutex.
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    assert!(coord.is_fenced(&phone_id));
+    assert!(!revoke_finished.load(Ordering::SeqCst));
+
+    // A second write arriving after fence is set MUST fail closed immediately.
+    let late_ran = Arc::new(AtomicBool::new(false));
+    let late_flag = Arc::clone(&late_ran);
+    let late_res = coord
+        .run_write_sync(&phone_id, || {
+            late_flag.store(true, Ordering::SeqCst);
+        })
+        .await;
+    assert_eq!(late_res, Err(PhoneRevokedError));
+    assert!(!late_ran.load(Ordering::SeqCst));
+
+    release.wait().await;
+    assert_eq!(write_task.await.unwrap(), Ok("committed"));
+    let rec = revoke_task.await.unwrap();
+    assert_eq!(rec.phone_id, phone_id);
+    assert!(hook.wiped.load(Ordering::SeqCst));
+    assert_eq!(hook.revoked_at.load(Ordering::SeqCst), 1_700_000_000_000);
+
+    // Deterministic stress loop across fresh phone IDs.
+    for _ in 0..40 {
+        let p = new_phone_keys().id().to_string();
+        let barrier = Arc::new(Barrier::new(2));
+        let wrote = Arc::new(AtomicBool::new(false));
+        let revoked_done = Arc::new(AtomicBool::new(false));
+
+        let cw = coord.clone();
+        let pw = p.clone();
+        let bw = Arc::clone(&barrier);
+        let ww = Arc::clone(&wrote);
+        let rd_w = Arc::clone(&revoked_done);
+        let tw = tokio::spawn(async move {
+            bw.wait().await;
+            cw.run_write_sync(&pw, || {
+                assert!(
+                    !rd_w.load(Ordering::SeqCst),
+                    "write ran after revoke returned"
+                );
+                ww.store(true, Ordering::SeqCst);
+            })
+            .await
+        });
+
+        let cr = coord.clone();
+        let sr = store.clone();
+        let pr = p.clone();
+        let br = Arc::clone(&barrier);
+        let rd_r = Arc::clone(&revoked_done);
+        let tr = tokio::spawn(async move {
+            br.wait().await;
+            cr.begin_revocation(&sr, &pr, 1_700_000_000_001, None, || {})
+                .await
+                .unwrap();
+            rd_r.store(true, Ordering::SeqCst);
+        });
+
+        let (wr, rr) = tokio::join!(tw, tr);
+        rr.unwrap();
+        match wr.unwrap() {
+            Ok(()) => assert!(wrote.load(Ordering::SeqCst)),
+            Err(PhoneRevokedError) => assert!(!wrote.load(Ordering::SeqCst)),
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn revocation_ledger_permissions_0600_and_damaged_fails_closed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = RevocationStore::open(dir.path()).unwrap();
+    let phone = new_phone_keys();
+    let pid = phone.id().to_string();
+    let pub_key = P256PrivateKey::generate(&mut TestRng).public_key();
+
+    store.record_revocation(&pid, 1234, Some(&pub_key)).unwrap();
+    let path = revocations_path(dir.path());
+    assert!(path.starts_with(dir.path().join("remote")));
+    assert!(!path.starts_with(dir.path().join("host")));
+
+    let file_mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        file_mode, 0o600,
+        "revocations.json must be 0600, got {file_mode:o}"
+    );
+    let dir_mode = std::fs::metadata(path.parent().unwrap())
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        dir_mode, 0o700,
+        "remote/ dir must be 0700, got {dir_mode:o}"
+    );
+
+    // Damaged JSON must fail closed.
+    std::fs::write(&path, "{corrupt json").unwrap();
+    assert!(matches!(
+        RevocationStore::open(dir.path()),
+        Err(FenceError::LedgerDamaged { .. })
+    ));
+
+    // Symlink in place of revocations.json must fail closed.
+    let target = dir.path().join("other.json");
+    std::fs::write(
+        &target,
+        r#"{"schemaVersion":1,"generation":0,"revocations":[]}"#,
+    )
+    .unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(&target, &path).unwrap();
+    assert!(matches!(
+        RevocationStore::open(dir.path()),
+        Err(FenceError::LedgerDamaged { .. })
+    ));
+}
+
+#[tokio::test]
+async fn snapshot_restore_does_not_resurrect_revoked_phone() {
+    let root = tempfile::tempdir().unwrap();
+    let host_keys = new_host_keys();
+    let phone_keys = new_phone_keys();
+    let phone_id = phone_keys.id();
+    let phone_id_str = phone_id.to_string();
+
+    let store = Arc::new(InMemoryPhoneStore::new());
+    let svc = MobileRemoteService::new(
+        root.path(),
+        Arc::clone(&host_keys),
+        Arc::clone(&store) as Arc<dyn PairedPhoneStore>,
+        Arc::new(MockBridge::new()),
+        ListenerConfig::default(),
+    )
+    .unwrap();
+    let addr = svc.enable().await.unwrap();
+    let pairing = svc.start_pairing("https://example.ts.net").unwrap();
+    let qr = QrPayload::decode(&pairing.qr_uri).unwrap();
+    let endpoint = RemoteEndpoint::LoopbackWs { port: addr.port() };
+    let _paired = pair_with_host(&endpoint, &qr, &phone_keys, "Alice Phone", now_unix_ms())
+        .await
+        .unwrap();
+
+    // Snapshot the app's paired-phone store (simulating an S1 backup of `<root>/host/`).
+    let snapshot_records = store.list();
+    assert_eq!(snapshot_records.len(), 1);
+
+    // Revoke phone -> persisted under `<root>/remote/revocations.json` outside `<root>/host/`.
+    svc.revoke_phone(&phone_id_str).await.unwrap();
+    assert!(store.list().is_empty());
+    svc.disable().await;
+
+    // Simulate restoring the older backup snapshot that still contained the revoked phone.
+    let restored_store = Arc::new(InMemoryPhoneStore::new());
+    for rec in snapshot_records {
+        restored_store.insert(rec).unwrap();
+    }
+    assert_eq!(restored_store.list().len(), 1);
+
+    let restarted = MobileRemoteService::new(
+        root.path(),
+        host_keys,
+        Arc::clone(&restored_store) as Arc<dyn PairedPhoneStore>,
+        Arc::new(MockBridge::new()),
+        ListenerConfig::default(),
+    )
+    .unwrap();
+
+    // Startup MUST prune the resurrected row and fence the phone.
+    assert!(restored_store.list().is_empty());
+    assert!(restarted.coordinator().is_fenced(&phone_id_str));
+    let status = restarted.revocations().phone_status(
+        &phone_id,
+        Some(P256PrivateKey::generate(&mut TestRng).public_key()),
+    );
+    assert!(matches!(status, PhoneStatus::Revoked { .. }));
+}
+
+#[tokio::test]
+async fn listener_is_default_off_and_rejects_non_loopback_bind() {
+    for bad_ip in [
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)),
+        IpAddr::V6(Ipv6Addr::LOCALHOST),
+        IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+    ] {
+        assert!(matches!(
+            validate_bind_addr(bad_ip),
+            Err(ListenerError::NonLoopbackBind(_))
+        ));
+    }
+    assert!(validate_bind_addr(IpAddr::V4(Ipv4Addr::LOCALHOST)).is_ok());
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = ListenerConfig {
+        bind_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        ..ListenerConfig::default()
+    };
+    let svc = MobileRemoteService::new(
+        dir.path(),
+        new_host_keys(),
+        Arc::new(InMemoryPhoneStore::new()),
+        Arc::new(MockBridge::new()),
+        cfg,
+    )
+    .unwrap();
+    // Default-off: no port bound before enable().
+    assert!(!svc.view().enabled);
+    assert!(!svc.view().listening);
+    assert!(svc.view().port.is_none());
+    assert!(matches!(
+        svc.enable().await,
+        Err(ListenerError::NonLoopbackBind(_))
+    ));
+}
+
+#[tokio::test]
+async fn pairing_qr_survives_429_flood_and_inactive_returns_404() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(1_700_000_000_000));
+    let clock_clone = Arc::clone(&clock);
+    let cfg = ListenerConfig {
+        limiters: MobileAdmissionLimiterOptions {
+            now: Some(Arc::new(move || clock_clone.load(Ordering::SeqCst))),
+            pairing: Some(TokenBucketConfig {
+                messages_per_second: 1.0,
+                burst: 2.0,
+                max_tracked_keys: 1,
+            }),
+            ..MobileAdmissionLimiterOptions::default()
+        },
+        now: Arc::new(move || clock.load(Ordering::SeqCst)),
+        ..ListenerConfig::default()
+    };
+    let svc = MobileRemoteService::new(
+        dir.path(),
+        new_host_keys(),
+        Arc::new(InMemoryPhoneStore::new()),
+        Arc::new(MockBridge::new()),
+        cfg,
+    )
+    .unwrap();
+    let addr = svc.enable().await.unwrap();
+
+    // No active QR -> 404.
+    let resp = raw_http_send(
+        addr.port(),
+        &format!(
+            "POST {MOBILE_REMOTE_PAIR_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+            addr.port()
+        ),
+    )
+    .await;
+    assert!(resp.starts_with("HTTP/1.1 404"), "resp={resp}");
+
+    // Start pairing QR, exhaust burst with junk attempts, verify 429 + Retry-After, QR stays active!
+    let pairing = svc.start_pairing("https://boki.ts.net").unwrap();
+    let mut saw_429 = false;
+    for _ in 0..5 {
+        let r = raw_http_send(
+            addr.port(),
+            &format!(
+                "POST {MOBILE_REMOTE_PAIR_PATH} HTTP/1.1\r\nHost: boki.ts.net\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            ),
+        )
+        .await;
+        if r.starts_with("HTTP/1.1 429") {
+            assert!(r.contains("Retry-After:"));
+            saw_429 = true;
+        }
+    }
+    assert!(saw_429, "expected 429 under pairing flood");
+    assert!(svc.has_active_pairing(), "QR must survive 429 flood");
+
+    // Advance injected clock by 2 seconds so bucket refills, then pair with the ORIGINAL QR.
+    let current = svc.view().active_pairing.unwrap();
+    assert_eq!(current.pairing_id, pairing.pairing_id);
+    // Advance clock directly via a helper: here we sleep 0ms because clock is shared? Grab from pairing:
+    // Re-create with direct clock reference for refill test.
+    svc.disable().await;
+
+    let clock2 = Arc::new(AtomicU64::new(1_700_000_000_000));
+    let c_lim = Arc::clone(&clock2);
+    let c_svc = Arc::clone(&clock2);
+    let svc2 = MobileRemoteService::new(
+        dir.path(),
+        new_host_keys(),
+        Arc::new(InMemoryPhoneStore::new()),
+        Arc::new(MockBridge::new()),
+        ListenerConfig {
+            limiters: MobileAdmissionLimiterOptions {
+                now: Some(Arc::new(move || c_lim.load(Ordering::SeqCst))),
+                pairing: Some(TokenBucketConfig {
+                    messages_per_second: 1.0,
+                    burst: 2.0,
+                    max_tracked_keys: 1,
+                }),
+                ..MobileAdmissionLimiterOptions::default()
+            },
+            now: Arc::new(move || c_svc.load(Ordering::SeqCst)),
+            ..ListenerConfig::default()
+        },
+    )
+    .unwrap();
+    let addr2 = svc2.enable().await.unwrap();
+    let pairing2 = svc2.start_pairing("https://boki.ts.net").unwrap();
+    for _ in 0..4 {
+        let _ = raw_http_send(
+            addr2.port(),
+            &format!(
+                "POST {MOBILE_REMOTE_PAIR_PATH} HTTP/1.1\r\nHost: boki.ts.net\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            ),
+        )
+        .await;
+    }
+    clock2.fetch_add(2_000, Ordering::SeqCst);
+    let qr2 = QrPayload::decode(&pairing2.qr_uri).unwrap();
+    let phone = new_phone_keys();
+    let paired = pair_with_host(
+        &RemoteEndpoint::LoopbackWs { port: addr2.port() },
+        &qr2,
+        &phone,
+        "Surviving Phone",
+        clock2.load(Ordering::SeqCst),
+    )
+    .await
+    .unwrap();
+    assert_eq!(paired.phone_id(), phone.id());
+}
+
+#[tokio::test]
+async fn http_framing_smuggling_and_bad_upgrades_rejected() {
+    // Unit checks on check_http_framing & validate_ws_upgrade_headers.
+    let cl_plus_te = RawHttpRequest {
+        method: "POST".to_owned(),
+        target: MOBILE_REMOTE_PAIR_PATH.to_owned(),
+        version: "HTTP/1.1".to_owned(),
+        headers: vec![
+            ("host".to_owned(), "example.ts.net".to_owned()),
+            ("content-length".to_owned(), "2".to_owned()),
+            ("transfer-encoding".to_owned(), "chunked".to_owned()),
+        ],
+    };
+    assert_eq!(check_http_framing(&cl_plus_te, 1024, false), Err(400));
+
+    let dup_cl = RawHttpRequest {
+        method: "POST".to_owned(),
+        target: MOBILE_REMOTE_PAIR_PATH.to_owned(),
+        version: "HTTP/1.1".to_owned(),
+        headers: vec![
+            ("host".to_owned(), "example.ts.net".to_owned()),
+            ("content-length".to_owned(), "2".to_owned()),
+            ("content-length".to_owned(), "4".to_owned()),
+        ],
+    };
+    assert_eq!(check_http_framing(&dup_cl, 1024, false), Err(400));
+
+    let bad_upgrade = vec![
+        ("upgrade".to_owned(), "h2c".to_owned()),
+        ("connection".to_owned(), "upgrade".to_owned()),
+        ("sec-websocket-version".to_owned(), "13".to_owned()),
+        (
+            "sec-websocket-key".to_owned(),
+            "dGhlIHNhbXBsZSBub25jZQ==".to_owned(),
+        ),
+    ];
+    assert!(validate_ws_upgrade_headers(&bad_upgrade).is_none());
+
+    // End-to-end raw TCP checks against real listener.
+    let dir = tempfile::tempdir().unwrap();
+    let svc = MobileRemoteService::new(
+        dir.path(),
+        new_host_keys(),
+        Arc::new(InMemoryPhoneStore::new()),
+        Arc::new(MockBridge::new()),
+        ListenerConfig::default(),
+    )
+    .unwrap();
+    let addr = svc.enable().await.unwrap();
+
+    for (label, req, expected_prefix) in [
+        (
+            "cl+te",
+            format!(
+                "POST {MOBILE_REMOTE_PAIR_PATH} HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n{{}}"
+            ),
+            "HTTP/1.1 400",
+        ),
+        (
+            "dup_cl",
+            format!(
+                "POST {MOBILE_REMOTE_PAIR_PATH} HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{{}}"
+            ),
+            "HTTP/1.1 400",
+        ),
+        (
+            "dup_host",
+            format!(
+                "POST {MOBILE_REMOTE_PAIR_PATH} HTTP/1.1\r\nHost: a\r\nHost: b\r\nContent-Length: 0\r\n\r\n"
+            ),
+            "HTTP/1.1 400",
+        ),
+        (
+            "cookie_forbidden",
+            format!(
+                "POST {MOBILE_REMOTE_PAIR_PATH} HTTP/1.1\r\nHost: x\r\nCookie: sid=abc\r\nContent-Length: 0\r\n\r\n"
+            ),
+            "HTTP/1.1 403",
+        ),
+        (
+            "origin_forbidden",
+            format!(
+                "POST {MOBILE_REMOTE_PAIR_PATH} HTTP/1.1\r\nHost: x\r\nOrigin: https://evil.example\r\nContent-Length: 0\r\n\r\n"
+            ),
+            "HTTP/1.1 403",
+        ),
+        (
+            "dot_segment",
+            "POST /remote/v1/../v1/pair HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n"
+                .to_owned(),
+            "HTTP/1.1 404",
+        ),
+        (
+            "query_string",
+            format!(
+                "POST {MOBILE_REMOTE_PAIR_PATH}?foo=1 HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n"
+            ),
+            "HTTP/1.1 404",
+        ),
+        (
+            "bad_ws_upgrade",
+            format!(
+                "GET {MOBILE_REMOTE_WS_PATH} HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 12\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+            ),
+            "HTTP/1.1 400",
+        ),
+    ] {
+        let resp = raw_http_send(addr.port(), &req).await;
+        assert!(
+            resp.starts_with(expected_prefix),
+            "{label}: expected {expected_prefix}, got {resp}"
+        );
+    }
+}
+
+#[test]
+fn phone_sanitize_strips_paths_oauth_tokens_and_raw_trees() {
+    let report = sanitize_call_result(
+        PhoneRemoteMethod::ThreadReport,
+        Ok(json!({
+            "rev": 5,
+            "summary": {
+                "blockCount": 1,
+                "readyBlockCount": 1,
+                "degradedBlockCount": 0,
+                "asOf": "2026-12-25"
+            },
+            "items": [{ "ref": "r1", "rawData": "secret" }],
+            "surface": { "root": { "nodes": ["secret-tree"] } },
+            "tree": { "secret": true }
+        })),
+    );
+    assert_eq!(report["ok"], true);
+    let r = &report["result"];
+    assert_eq!(r["rev"], 5);
+    assert!(r.get("surface").is_none());
+    assert!(r.get("tree").is_none());
+    assert!(r["items"][0].get("rawData").is_none());
+    assert_eq!(r["items"][0]["ref"], "r1");
+
+    let board = sanitize_call_result(
+        PhoneRemoteMethod::BoardView,
+        Ok(json!({
+            "bots": [],
+            "roles": [],
+            "models": [],
+            "providerLabels": [{ "key": "p", "label": "Model", "secret": "sk-proj-ABCDEFGHIJKLMNOP" }],
+            "groups": [],
+            "needsYou": 1,
+            "busy": false,
+            "deviceName": "Dev",
+            "thread": {
+                "botId": "b1",
+                "threadId": "t1",
+                "thread": {
+                    "id": "t1",
+                    "botId": "b1",
+                    "origin": "owner",
+                    "title": "Check /Users/alice/secrets and /home/bob/key and C:\\Users\\eve\\a.txt and https://accounts.google.com/o/oauth2/v2/auth?client_id=x&redirect_uri=y and Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig1234567890 and sk-ant-api03-1234567890abcdef and api_key=supersecret",
+                    "state": "open",
+                    "status": "needs_you",
+                    "at": 100,
+                    "approvals": [],
+                    "memoryWarning": { "turnId": "u1", "paths": ["/Users/alice/MEMORY.md"] }
+                },
+                "items": [
+                    {
+                        "kind": "reply",
+                        "key": "m1",
+                        "text": "Docs at https://example.com/docs and verify at https://github.com/login/device?user_code=ABCD-1234",
+                        "at": 100,
+                        "folded": false,
+                        "forwardable": true
+                    },
+                    {
+                        "kind": "widget",
+                        "key": "w1",
+                        "rev": 1,
+                        "component": "chart",
+                        "folded": false,
+                        "surface": { "raw": true },
+                        "actions": { "dangerous": {} }
+                    },
+                    {
+                        "kind": "report",
+                        "key": "rp1",
+                        "rev": 1,
+                        "title": "Q4",
+                        "layout": "report",
+                        "subjects": [],
+                        "envelope": null,
+                        "folded": false,
+                        "gathering": { "secret": true },
+                        "tree": { "raw": true }
+                    },
+                    { "kind": "page", "key": "p1", "html": "<script/>" }
+                ],
+                "artifacts": ["w1", "rp1", "p1"],
+                "cancellable": [],
+                "forwardTargets": []
+            }
+        })),
+    );
+    let dumped = board.to_string();
+    for forbidden in [
+        "/Users/alice",
+        "/home/bob",
+        "C:\\Users\\eve",
+        "accounts.google.com/o/oauth2",
+        "github.com/login/device",
+        "user_code",
+        "eyJhbGciOiJIUzI1NiJ9",
+        "sk-ant-api03",
+        "supersecret",
+        "sk-proj-",
+        "MEMORY.md",
+        "secret-tree",
+        "dangerous",
+        "<script/>",
+    ] {
+        assert!(
+            !dumped.contains(forbidden),
+            "leaked {forbidden} in {dumped}"
+        );
+    }
+    // Allowed benign values survive.
+    assert!(dumped.contains("https://example.com/docs"));
+    assert_eq!(board["result"]["providerLabels"][0]["label"], "Model");
+    assert_eq!(
+        board["result"]["thread"]["thread"]["memoryWarning"]["paths"],
+        json!([])
+    );
+
+    // Events: `watch.auth` / unknown rejected, `changed` preserved, `draft.error` normalized.
+    assert!(sanitize_bridge_event(&json!({ "event": "watch.auth", "url": "https://x" })).is_none());
+    assert_eq!(
+        sanitize_bridge_event(&json!({ "kind": "changed", "seq": 7, "extra": "drop" })),
+        Some(json!({ "kind": "changed", "seq": 7 }))
+    );
+    let draft = sanitize_bridge_event(&json!({
+        "kind": "draft",
+        "botId": "b1",
+        "threadId": "t1",
+        "turnId": "u1",
+        "revision": 2,
+        "draft": { "text": "See ~/secret.pem", "state": "failed", "error": "boom /Users/alice" }
+    }))
+    .unwrap();
+    assert_eq!(draft["draft"]["error"], "Draft failed");
+    assert!(!draft.to_string().contains("secret.pem"));
+    assert!(!draft.to_string().contains("/Users/alice"));
+}
+
+#[tokio::test]
+async fn encrypted_ws_round_trip_push_and_revocation_notice() {
+    // Reject cleartext schemes on RemoteEndpoint::from_wss_url.
+    assert!(RemoteEndpoint::from_wss_url("ws://example.ts.net").is_err());
+    assert!(RemoteEndpoint::from_wss_url("http://example.ts.net").is_err());
+    assert!(RemoteEndpoint::from_wss_url("https://user:pass@example.ts.net").is_err());
+    assert!(RemoteEndpoint::from_wss_url("wss://example.ts.net").is_ok());
+
+    let dir = tempfile::tempdir().unwrap();
+    let bridge = Arc::new(MockBridge::new());
+    let store = Arc::new(InMemoryPhoneStore::new());
+    let svc = MobileRemoteService::new(
+        dir.path(),
+        new_host_keys(),
+        Arc::clone(&store) as Arc<dyn PairedPhoneStore>,
+        Arc::clone(&bridge) as Arc<dyn RemoteBridgeHandler>,
+        ListenerConfig::default(),
+    )
+    .unwrap();
+    let addr = svc.enable().await.unwrap();
+    let endpoint = RemoteEndpoint::LoopbackWs { port: addr.port() };
+
+    let pairing = svc.start_pairing("https://boki.ts.net").unwrap();
+    let qr = QrPayload::decode(&pairing.qr_uri).unwrap();
+    let phone_keys = new_phone_keys();
+    let paired = pair_with_host(&endpoint, &qr, &phone_keys, "iPhone 16", now_unix_ms())
+        .await
+        .unwrap();
+
+    // QR is single-use: second redemption fails closed.
+    let second = pair_with_host(&endpoint, &qr, &new_phone_keys(), "Attacker", now_unix_ms()).await;
+    assert!(second.is_err());
+
+    let mut client = PhoneClient::connect(&endpoint, &paired, Arc::clone(&phone_keys), false)
+        .await
+        .unwrap();
+    assert!(client.is_active());
+
+    // Read RPC + sanitization check.
+    let status = client.call("status", json!({})).await.unwrap();
+    assert_eq!(status["ok"], true);
+    assert_eq!(status["result"]["state"], "running");
+    assert!(status["result"].get("secretField").is_none());
+
+    // Sanitized report drops raw surface tree.
+    let report = client.call("thread.report", json!({})).await.unwrap();
+    assert_eq!(report["ok"], true);
+    assert!(report["result"].get("surface").is_none());
+
+    // Board view strips secret tokens & host path.
+    let board = client.call("board.view", json!({})).await.unwrap();
+    assert!(!board.to_string().contains("/Users/alice"));
+    assert!(!board.to_string().contains("eyJhbGciOiJIUzI1NiJ9"));
+    assert!(!board.to_string().contains("sk-1234567890123456"));
+
+    // Internal error maps to generic label.
+    let card_err = client.call("activity.card", json!({})).await.unwrap();
+    assert_eq!(card_err["ok"], false);
+    assert_eq!(card_err["message"], "Request failed");
+
+    // Valid Ask answer via thread.act succeeds.
+    let ask_ok = client
+        .call(
+            "thread.act",
+            json!({
+                "botId": "b1",
+                "itemKey": "q7",
+                "action": "answer",
+                "actionKey": "ak-7",
+                "values": { "answer": "approve" }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ask_ok["ok"], true);
+
+    // Forbidden method and widget thread.act refused without reaching bridge handler.
+    let before = bridge.calls.lock().len();
+    let forbid_bot = client.call("bot.save", json!({})).await.unwrap();
+    assert_eq!(forbid_bot["code"], "remote_method_forbidden");
+    let forbid_widget = client
+        .call("thread.act", json!({ "itemKey": "w1", "action": "answer" }))
+        .await
+        .unwrap();
+    assert_eq!(forbid_widget["code"], "remote_method_forbidden");
+    assert_eq!(bridge.calls.lock().len(), before);
+
+    // Push event stream: unauthorized `watch.auth` is dropped, `changed` arrives encrypted.
+    let tx = svc.event_sender();
+    tx.send(json!({ "event": "watch.auth", "verificationUrl": "https://login.example" }));
+    tx.send(json!({ "kind": "changed", "seq": 9 }));
+    let inbound = tokio::time::timeout(Duration::from_secs(2), client.next_inbound())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        inbound,
+        PhoneInbound::Event(json!({ "kind": "changed", "seq": 9 }))
+    );
+
+    // Desktop revocation pushes a Host-authenticated signed RevocationNotice mid-session.
+    let phone_id_str = phone_keys.id().to_string();
+    svc.revoke_phone(&phone_id_str).await.unwrap();
+    let revoked = tokio::time::timeout(Duration::from_secs(2), client.next_inbound())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(revoked, PhoneInbound::Revoked { .. }),
+        "got {revoked:?}"
+    );
+
+    // Reconnecting with the revoked phone gets a Host-authenticated RevocationNotice.
+    let reconnect = PhoneClient::connect(&endpoint, &paired, Arc::clone(&phone_keys), true).await;
+    assert!(matches!(reconnect, Err(ClientError::Revoked { .. })));
+
+    // Unknown phone gets generic rejection (never learns revocation status).
+    let unknown_keys = new_phone_keys();
+    let mut forged_paired_json: HashMap<String, Value> =
+        serde_json::from_str(&serde_json::to_string(&paired).unwrap()).unwrap();
+    forged_paired_json.insert(
+        "phoneId".to_owned(),
+        Value::String(unknown_keys.id().to_string()),
+    );
+    let forged_paired =
+        serde_json::from_value(Value::Object(forged_paired_json.into_iter().collect())).unwrap();
+    let unknown_conn = PhoneClient::connect(&endpoint, &forged_paired, unknown_keys, false).await;
+    assert!(!matches!(unknown_conn, Err(ClientError::Revoked { .. })));
+    assert!(unknown_conn.is_err());
+
+    svc.disable().await;
+}

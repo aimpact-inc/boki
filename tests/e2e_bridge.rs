@@ -1,0 +1,682 @@
+//! End-to-end integration test proving all five real-backend requirements against
+//! `byok-rust` (`feat/boki-sdk-p1-p3`) and `boki-remote`:
+//!
+//! 1. Desktop in-process Personal Host (`0` TCP listener ports when Mobile Remote is off).
+//! 2. 2-message coalesced `Reply::Turn` keeping both owner bubbles stable.
+//! 3. `Live` progress replay on reconnect without duplicate `seq`.
+//! 4. `ToolGate` head approval (`PendingApproval` -> `decide_approval` -> device `task.approve`).
+//! 5. Mobile `PhoneSession` over `boki-remote` pairing, approving, refusing `AlwaysAllow` /
+//!    non-Ask `thread.act`, and getting blocked mid-flight by Desktop `PhoneCommitCoordinator`
+//!    revocation (`0600` snapshot-external `revocations.json`).
+
+use std::convert::Infallible;
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+
+use boki_app::bridge::{MemorySecrets, PersonalHostBridge, PersonalHostConfig, decide_send_once};
+use boki_app::store::{BokiState, HostReceipt, MessageAuthor, ReceiptReply, TurnId};
+use boki_remote::{
+    HostKeys, PhoneClient, PhoneKeys, QrPayload, RemoteEndpoint, pair_with_host, revocations_path,
+};
+use byok_bot_collaboration::rules::{
+    Coalesce, Command as BotCommand, Decision as BotDecision, Reply as BotReply, Row as BotRow,
+    Title, decide as bot_decide,
+};
+use byok_bot_collaboration::{BotId, ThreadId, TurnId as BotTurnId};
+use byok_device::http::IN_PROCESS_ORIGIN;
+use byok_host::http::{Owner, Seen};
+use byok_host::runs::{ApprovalVerdict, Work};
+use byok_kernel::run::{Home, Retry};
+use byok_kernel::{AttemptId, InstallationId, RunId, TenantId};
+use byok_store::Applied;
+use byok_wire::hpke::P256PrivateKey;
+use byok_wire::v9::{MessageType, Payload};
+use bytes::Bytes;
+use http::{Method, Request, StatusCode, header};
+use http_body_util::{BodyExt as _, Full};
+use p256::elliptic_curve::rand_core::{TryCryptoRng, TryRng};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::sync::Notify;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct TestOsRng;
+
+impl TryRng for TestOsRng {
+    type Error = Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        let mut bytes = [0u8; 4];
+        self.try_fill_bytes(&mut bytes)?;
+        Ok(u32::from_le_bytes(bytes))
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        let mut bytes = [0u8; 8];
+        self.try_fill_bytes(&mut bytes)?;
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
+        getrandom::fill(dest).expect("OS CSPRNG");
+        Ok(())
+    }
+}
+
+impl TryCryptoRng for TestOsRng {}
+
+fn generate_host_keys() -> Arc<HostKeys> {
+    let mut rng = TestOsRng;
+    let sign = P256PrivateKey::generate(&mut rng);
+    let kem = P256PrivateKey::generate(&mut rng);
+    Arc::new(HostKeys::new(sign, kem).expect("host keys"))
+}
+
+fn generate_phone_keys() -> Arc<PhoneKeys> {
+    let mut rng = TestOsRng;
+    Arc::new(PhoneKeys::new(P256PrivateKey::generate(&mut rng)))
+}
+
+async fn post_inproc(
+    bridge: &PersonalHostBridge,
+    path: &str,
+    bearer: Option<&str>,
+    body: Value,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder()
+        .method(Method::POST)
+        .uri(format!("{IN_PROCESS_ORIGIN}{path}"))
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(tok) = bearer {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+    }
+    let req = builder
+        .body(Full::new(Bytes::from(body.to_string())))
+        .expect("request");
+    let resp = bridge.app().handle(req).await;
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+    let json: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, json)
+}
+
+async fn poll_events_inproc(bridge: &PersonalHostBridge, bearer: &str, after: u64) -> Value {
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(format!(
+            "{IN_PROCESS_ORIGIN}/byok/events?after={after}&wait=0"
+        ))
+        .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+        .body(Full::new(Bytes::new()))
+        .expect("poll req");
+    let resp = bridge.app().handle(req).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("poll body")
+        .to_bytes();
+    serde_json::from_slice(&bytes).expect("poll json")
+}
+
+fn env_msg(num: u8, kind: &str, task_id: &str, payload: Value) -> Value {
+    json!({
+        "v": 9,
+        "type": kind,
+        "id": format!("00000000-0000-4000-8000-{num:012}"),
+        "ts": "2027-01-15T08:00:00.000Z",
+        "task_id": task_id,
+        "payload": payload,
+    })
+}
+
+async fn post_messages(bridge: &PersonalHostBridge, token: &str, messages: Vec<Value>) -> Value {
+    let (status, resp) = post_inproc(
+        bridge,
+        "/byok/messages",
+        Some(token),
+        json!({ "messages": messages }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "messages failed: {resp}");
+    resp
+}
+
+async fn pair_test_device(bridge: &PersonalHostBridge) -> (String, String) {
+    let issued = bridge
+        .app()
+        .issue_pairing_code(Owner {
+            tenant: bridge.tenant_id().clone(),
+            product: "boki-desktop".into(),
+        })
+        .await
+        .expect("issue code");
+    let installation = bridge
+        .identity()
+        .pair(&issued.code)
+        .await
+        .expect("in-process identity pair");
+    let token = bridge
+        .identity()
+        .access_token()
+        .await
+        .expect("access token")
+        .expose()
+        .to_owned();
+    (installation.device_id.as_str().to_owned(), token)
+}
+
+fn step_seq(step: &byok_host::http::Step) -> u64 {
+    let encoded = Payload::from(step.progress.clone()).encode();
+    let parsed: Value = serde_json::from_str(&encoded).expect("step json");
+    parsed["seq"].as_u64().expect("step seq")
+}
+
+async fn offer_and_start_run(
+    bridge: &PersonalHostBridge,
+    run_name: &str,
+    device_id: &str,
+    token: &str,
+) -> (RunId, AttemptId) {
+    let run = RunId::new(run_name).expect("run id");
+    let attempt = AttemptId::new(format!("{run_name}.1")).expect("attempt id");
+    let offer_json = json!({
+        "instruction": "do work",
+        "agentRef": { "agentId": "boki-main", "profileRevision": "1" },
+        "session": { "mode": "fresh" },
+        "target": { "lane": "harness", "harnessId": "pi", "selection": { "mode": "device-default" } },
+        "egressPolicy": {
+            "policyRevision": "default-v1",
+            "activity": {
+                "delivery": "latest-value",
+                "maxCoalesceMs": 250,
+                "maxEventBytes": 262_144,
+            },
+            "reliable": {
+                "maxPendingEventsPerAgent": 256,
+                "maxPendingBytesPerAgent": 4_194_304,
+                "maxPendingBytesPerTenant": 16_777_216,
+            },
+            "transfers": {
+                "workspace": "disabled",
+                "transcript": "disabled",
+                "artifact": "disabled",
+            },
+        },
+    });
+    let Payload::TaskOffer(offer) =
+        Payload::decode(MessageType::TaskOffer, &offer_json.to_string()).expect("decode offer")
+    else {
+        unreachable!()
+    };
+    let now_ms = bridge.app().environment.now();
+    let applied = bridge
+        .app()
+        .runs
+        .submit(
+            bridge.tenant_id(),
+            Work {
+                run: run.clone(),
+                installation: InstallationId::new(device_id).expect("inst"),
+                offer: *offer,
+                home: Home::Writer,
+                wait: 60_000,
+                retry: Retry::default(),
+            },
+            now_ms,
+        )
+        .await
+        .expect("submit");
+    assert_eq!(applied, Applied::Committed);
+
+    let resp = post_messages(
+        bridge,
+        token,
+        vec![
+            env_msg(
+                1,
+                "task.claim",
+                attempt.as_str(),
+                json!({
+                    "deviceId": device_id,
+                    "agentRef": { "agentId": "boki-main", "profileRevision": "1" },
+                    "executor": { "id": "pi" },
+                }),
+            ),
+            env_msg(2, "task.started", attempt.as_str(), json!({})),
+        ],
+    )
+    .await;
+    for outcome in resp["outcomes"].as_array().expect("outcomes") {
+        assert_eq!(outcome["outcome"], "accepted", "unexpected outcome: {resp}");
+    }
+    (run, attempt)
+}
+
+fn process_listening_tcp_ports() -> usize {
+    let pid = std::process::id().to_string();
+    let output = Command::new("lsof")
+        .args(["-nP", "-a", "-p", &pid, "-iTCP", "-sTCP:LISTEN"])
+        .output();
+    match output {
+        Ok(out) => String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .skip(1)
+            .filter(|l| !l.trim().is_empty())
+            .count(),
+        Err(_) => 0,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn end_to_end_inproc_live_approval_coalesce_and_remote_revocation() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path().canonicalize().expect("canonicalize tempdir");
+    let tenant = TenantId::new("tenant-boki").expect("tenant");
+    let config = PersonalHostConfig::new(root, "boki-desktop", tenant);
+    let bridge = Arc::new(
+        PersonalHostBridge::open(
+            config,
+            generate_host_keys(),
+            Box::new(MemorySecrets::default()),
+        )
+        .expect("open bridge"),
+    );
+
+    // 1. Desktop in-process Personal Host opens ZERO TCP listener ports while Mobile Remote is off.
+    assert_eq!(bridge.identity_origin(), IN_PROCESS_ORIGIN);
+    assert_eq!(bridge.listening_port_count(), 0);
+    #[cfg(target_os = "macos")]
+    assert_eq!(
+        process_listening_tcp_ports(),
+        0,
+        "Personal Host must bind zero TCP sockets while Mobile Remote is off"
+    );
+
+    let (device_id, token) = pair_test_device(&bridge).await;
+    let (run, attempt) = offer_and_start_run(&bridge, "e2e-run", &device_id, &token).await;
+    bridge.remote_handler().set_active_run(Some(run.clone()));
+
+    // 2. Two distinct client RequestKeys coalesced by real `byok_bot_collaboration::rules::decide_once`
+    //    settle to the SAME `Reply::Turn(TurnId)` and keep BOTH `MessageKey` bubbles visible.
+    let now_bot = 1_000_u64;
+    let create = BotCommand::CreateBot {
+        bot: BotId::new("boki").expect("bot"),
+        main: ThreadId::new("main").expect("thread"),
+        title: Title::new("Boki").expect("title"),
+    };
+    let BotDecision::Commit {
+        rows: created_rows, ..
+    } = bot_decide(create, now_bot).expect("create bot")
+    else {
+        panic!("expected commit")
+    };
+    let (BotRow::Bot(bot), BotRow::Thread(main_thread)) = (&created_rows[0], &created_rows[1])
+    else {
+        panic!("unexpected rows")
+    };
+    let coalesce = Coalesce::new(10_000, 2, 1024, 32_768).expect("coalesce");
+    // Start an initial turn so the thread is busy; subsequent queued messages open a coalesce window.
+    let (d0, r0) = decide_send_once(
+        bot,
+        main_thread,
+        None,
+        BotTurnId::new("turn-busy-0").expect("turn0"),
+        "req-0",
+        "dig-0",
+        None,
+        "m0",
+        "Busy turn",
+        Some(&coalesce),
+        now_bot + 1,
+    )
+    .expect("send 0");
+    assert!(matches!(r0, BotReply::Turn(_)));
+    let BotDecision::Commit { rows: rows0, .. } = d0 else {
+        panic!("expected commit")
+    };
+    let busy_thread = rows0
+        .iter()
+        .find_map(|r| match r {
+            BotRow::Thread(t) => Some(t.clone()),
+            _ => None,
+        })
+        .expect("busy thread");
+
+    let (d1, r1) = decide_send_once(
+        bot,
+        &busy_thread,
+        None,
+        BotTurnId::new("turn-shared-1").expect("turn"),
+        "req-1",
+        "dig-1",
+        None,
+        "m1",
+        "First message",
+        Some(&coalesce),
+        now_bot + 10,
+    )
+    .expect("send 1");
+    let BotReply::Turn(turn1) = r1 else {
+        panic!("expected Reply::Turn");
+    };
+    let BotDecision::Commit { rows: rows1, .. } = d1 else {
+        panic!("expected commit");
+    };
+    let thread_after_1 = rows1
+        .iter()
+        .find_map(|r| match r {
+            BotRow::Thread(t) => Some(t.clone()),
+            _ => None,
+        })
+        .expect("thread1");
+    let turn_after_1 = rows1
+        .iter()
+        .find_map(|r| match r {
+            BotRow::Turn(t) => Some(t.clone()),
+            _ => None,
+        })
+        .expect("turn1");
+    let (_d2, r2) = decide_send_once(
+        bot,
+        &thread_after_1,
+        Some(&turn_after_1),
+        BotTurnId::new("turn-candidate-2").expect("turn2"),
+        "req-2",
+        "dig-2",
+        None,
+        "m2",
+        "Second message",
+        Some(&coalesce),
+        now_bot + 20,
+    )
+    .expect("send 2");
+    let BotReply::Turn(turn2) = r2 else {
+        panic!("expected Reply::Turn");
+    };
+    assert_eq!(
+        turn1, turn2,
+        "second message must coalesce into first TurnId"
+    );
+
+    let mut ui_state = BokiState::default();
+    let (uk1, um1) = ui_state
+        .send_owner_message("thread-main", "First message", now_bot + 10, false)
+        .expect("ui send 1");
+    let (uk2, um2) = ui_state
+        .send_owner_message("thread-main", "Second message", now_bot + 20, false)
+        .expect("ui send 2");
+    let shared_turn = TurnId::new(turn1.as_str().to_owned());
+    assert!(ui_state.apply_receipt(HostReceipt {
+        request_key: uk1,
+        reply: ReceiptReply::Turn(shared_turn.clone()),
+    }));
+    assert!(ui_state.apply_receipt(HostReceipt {
+        request_key: uk2,
+        reply: ReceiptReply::Turn(shared_turn.clone()),
+    }));
+    let b1 = ui_state.messages.iter().find(|m| m.key == um1).expect("b1");
+    let b2 = ui_state.messages.iter().find(|m| m.key == um2).expect("b2");
+    assert_eq!(b1.author, MessageAuthor::Owner);
+    assert_eq!(b2.author, MessageAuthor::Owner);
+    assert_eq!(b1.turn_id.as_ref(), Some(&shared_turn));
+    assert_eq!(b2.turn_id.as_ref(), Some(&shared_turn));
+    assert!(b2.coalesced);
+
+    // 3. `Live` progress replay on reconnect (no duplicate `seq`).
+    let mut watch1 = bridge.watch_run(&run).await.expect("watch").expect("some");
+    assert!(matches!(
+        watch1.next().await.expect("seen"),
+        Some(Seen::Run(_))
+    ));
+    let resp = post_messages(
+        &bridge,
+        &token,
+        vec![env_msg(
+            3,
+            "task.progress",
+            attempt.as_str(),
+            json!({ "seq": 1, "events": [{ "type": "progress", "text": "step-one" }] }),
+        )],
+    )
+    .await;
+    assert_eq!(resp["outcomes"][0]["outcome"], "accepted", "{resp}");
+    assert!(matches!(
+        watch1.next().await.expect("s1"),
+        Some(Seen::Step(_))
+    ));
+    drop(watch1);
+
+    let mut watch2 = bridge.watch_run(&run).await.expect("watch2").expect("some");
+    assert!(matches!(
+        watch2.next().await.expect("run"),
+        Some(Seen::Run(_))
+    ));
+    let replayed = watch2.next().await.expect("replayed");
+    assert!(matches!(replayed, Some(Seen::Step(step)) if step_seq(&step) == 1));
+    let resp = post_messages(
+        &bridge,
+        &token,
+        vec![env_msg(
+            4,
+            "task.progress",
+            attempt.as_str(),
+            json!({ "seq": 2, "events": [{ "type": "progress", "text": "step-two" }] }),
+        )],
+    )
+    .await;
+    assert_eq!(resp["outcomes"][0]["outcome"], "accepted", "{resp}");
+    let live_next = watch2.next().await.expect("live_next");
+    assert!(matches!(live_next, Some(Seen::Step(step)) if step_seq(&step) == 2));
+
+    // 4. Desktop `ToolGate` head approval (`PendingApproval` -> `decide_approval` -> `task.approve`).
+    let resp = post_messages(
+        &bridge,
+        &token,
+        vec![env_msg(
+            5,
+            "task.await_approval",
+            attempt.as_str(),
+            json!({ "approvalId": "appr-gate-1", "summary": "calendar.create_event" }),
+        )],
+    )
+    .await;
+    assert_eq!(resp["outcomes"][0]["outcome"], "accepted", "{resp}");
+    let pending = bridge
+        .pending_approval(&run)
+        .await
+        .expect("pending")
+        .expect("some pending");
+    assert_eq!(pending.approval_id.as_str(), "appr-gate-1");
+    let decided = bridge
+        .decide_approval(
+            &attempt,
+            "appr-gate-1",
+            ApprovalVerdict::Approve,
+            bridge.app().environment.now(),
+        )
+        .await
+        .expect("decide");
+    assert_eq!(decided, Applied::Committed);
+    let events = poll_events_inproc(&bridge, &token, 0).await;
+    assert!(
+        events.to_string().contains("\"task.approve\""),
+        "expected task.approve event, got {events}"
+    );
+
+    // 5. Mobile `PhoneSession` over `boki-remote` pairing, approving, and mid-flight revocation.
+    let addr = bridge.enable_remote().await.expect("enable remote");
+    assert_eq!(bridge.listening_port_count(), 1);
+    let endpoint = RemoteEndpoint::LoopbackWs { port: addr.port() };
+    let pairing = bridge
+        .start_pairing("https://boki-tunnel.example")
+        .expect("start pairing");
+    let qr = QrPayload::decode(&pairing.qr_uri).expect("decode qr");
+    let phone_keys = generate_phone_keys();
+    let paired = pair_with_host(
+        &endpoint,
+        &qr,
+        &phone_keys,
+        "Owner iPhone",
+        bridge.app().environment.now(),
+    )
+    .await
+    .expect("pair phone");
+    let phone_id = phone_keys.id().to_string();
+    let mut phone = PhoneClient::connect(&endpoint, &paired, Arc::clone(&phone_keys), false)
+        .await
+        .expect("connect phone");
+
+    // Submit a second ToolGate head approval and approve it from the paired phone.
+    let resp = post_messages(
+        &bridge,
+        &token,
+        vec![env_msg(
+            6,
+            "task.await_approval",
+            attempt.as_str(),
+            json!({ "approvalId": "appr-mob-1", "summary": "gateway.read" }),
+        )],
+    )
+    .await;
+    assert_eq!(resp["outcomes"][0]["outcome"], "accepted", "{resp}");
+
+    let approve_res = phone
+        .call(
+            "activity.approve",
+            json!({ "attemptId": attempt.as_str(), "approvalId": "appr-mob-1" }),
+        )
+        .await
+        .expect("phone approve");
+    assert_eq!(approve_res["ok"], true, "{approve_res}");
+    assert!(approve_res["result"].is_null(), "{approve_res}");
+    assert!(bridge.pending_approval(&run).await.expect("p").is_none());
+
+    // Mobile `thread.act` refusing non-Ask / AlwaysAllow payloads.
+    let forbidden = phone
+        .call(
+            "thread.act",
+            json!({ "itemKey": "w1", "action": "alwaysAllow" }),
+        )
+        .await;
+    assert!(
+        forbidden.is_err() || forbidden.as_ref().is_ok_and(|v| v["ok"] == false),
+        "AlwaysAllow from mobile must be rejected: {forbidden:?}"
+    );
+
+    // Submit a third head approval and race an in-flight phone write against Desktop revocation.
+    let resp = post_messages(
+        &bridge,
+        &token,
+        vec![env_msg(
+            7,
+            "task.await_approval",
+            attempt.as_str(),
+            json!({ "approvalId": "appr-race-2", "summary": "gateway.write" }),
+        )],
+    )
+    .await;
+    assert_eq!(resp["outcomes"][0]["outcome"], "accepted", "{resp}");
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let entered_hook = Arc::clone(&entered);
+    let release_hook = Arc::clone(&release);
+    bridge
+        .remote_handler()
+        .set_approval_hook(Some(Arc::new(move || {
+            let entered = Arc::clone(&entered_hook);
+            let release = Arc::clone(&release_hook);
+            Box::pin(async move {
+                entered.notify_one();
+                release.notified().await;
+            })
+        })));
+
+    let revoke_bridge = Arc::clone(&bridge);
+    let revoke_phone_id = phone_id.clone();
+    let release_for_revoke = Arc::clone(&release);
+    let revoke_task = tokio::spawn(async move {
+        entered.notified().await;
+        // Start revocation while the in-flight approval write is held inside the coordinator fence.
+        let releaser = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            release_for_revoke.notify_one();
+        });
+        let rec = revoke_bridge
+            .revoke_phone(&revoke_phone_id)
+            .await
+            .expect("revoke phone");
+        releaser.await.expect("releaser join");
+        rec
+    });
+
+    // Trigger in-flight write while Desktop revokes; either the held write finishes before revoke
+    // returns or is rejected after revoke — either way, subsequent calls MUST be blocked.
+    let _in_flight = tokio::time::timeout(
+        Duration::from_secs(5),
+        phone.call(
+            "activity.approve",
+            json!({ "attemptId": attempt.as_str(), "approvalId": "appr-race-2" }),
+        ),
+    )
+    .await
+    .expect("in-flight timeout");
+    bridge.remote_handler().set_approval_hook(None);
+    let revoked_rec = tokio::time::timeout(Duration::from_secs(5), revoke_task)
+        .await
+        .expect("revoke timeout")
+        .expect("revoke join");
+    assert_eq!(revoked_rec.phone_id, phone_id);
+    assert!(revocations_path(bridge.storage_root()).exists());
+
+    // Submit a fourth head approval if appr-race-2 committed, or leave appr-race-2 waiting.
+    let (next_approval_id, next_seq) = if bridge.pending_approval(&run).await.expect("p").is_none()
+    {
+        ("appr-after-revoke", 8u8)
+    } else {
+        ("appr-race-2", 0u8)
+    };
+    if next_seq > 0 {
+        let resp = post_messages(
+            &bridge,
+            &token,
+            vec![env_msg(
+                next_seq,
+                "task.await_approval",
+                attempt.as_str(),
+                json!({ "approvalId": next_approval_id, "summary": "blocked" }),
+            )],
+        )
+        .await;
+        assert_eq!(resp["outcomes"][0]["outcome"], "accepted", "{resp}");
+    }
+    let blocked = tokio::time::timeout(
+        Duration::from_secs(5),
+        phone.call(
+            "activity.approve",
+            json!({ "attemptId": attempt.as_str(), "approvalId": next_approval_id }),
+        ),
+    )
+    .await
+    .expect("blocked call timeout");
+    assert!(
+        blocked.is_err() || blocked.as_ref().is_ok_and(|v| v["ok"] == false),
+        "revoked phone must never commit approvals after revocation: {blocked:?}"
+    );
+    assert_eq!(
+        bridge
+            .pending_approval(&run)
+            .await
+            .expect("pending")
+            .expect("still waiting")
+            .approval_id
+            .as_str(),
+        next_approval_id
+    );
+
+    bridge.disable_remote().await;
+    assert_eq!(bridge.listening_port_count(), 0);
+}
