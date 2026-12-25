@@ -33,8 +33,8 @@ use tokio_tungstenite::{
 };
 use url::Url;
 
+use crate::contract::{MOBILE_REMOTE_PAIR_PATH, MOBILE_REMOTE_WS_PATH};
 use crate::framing::{DEFAULT_MAX_HEAD_BYTES, DEFAULT_MAX_PAIR_BODY_BYTES, read_bounded_body};
-use crate::listener::{MOBILE_REMOTE_PAIR_PATH, MOBILE_REMOTE_WS_PATH};
 use crate::rng::OsRng;
 
 /// Target endpoint for a paired Host.

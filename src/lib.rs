@@ -1,5 +1,6 @@
 //! Pure Rust NSH `0.11.0` Boki client (`nsh.json` `"root"` names [`App`]).
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod bridge;
 pub mod corgi;
 pub mod desktop;

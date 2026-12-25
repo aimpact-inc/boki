@@ -9,8 +9,10 @@ description = "Boki personal AI agent desktop and mobile client built with pure 
 nsh-core = "0.11"
 nsh-base = { version = "0.11", default-features = false }
 nsh-design = { git = "https://github.com/aimpact-inc/nsh-design", rev = "22dcaf0445b73869fd0e636e1b1347ce28493636" }
-async-trait = "0.1"
 boki-remote = { path = "crates/boki-remote" }
+
+[target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
+async-trait = "0.1"
 byok-bot-collaboration = { git = "https://github.com/aimpact-inc/byok-rust", rev = "675cdb200b41bcc01792b495271033d0196288b6" }
 byok-device = { git = "https://github.com/aimpact-inc/byok-rust", rev = "675cdb200b41bcc01792b495271033d0196288b6" }
 byok-host = { git = "https://github.com/aimpact-inc/byok-rust", rev = "675cdb200b41bcc01792b495271033d0196288b6" }

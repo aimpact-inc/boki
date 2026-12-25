@@ -7,7 +7,6 @@ publish = false
 
 [dependencies]
 base64 = { version = "0.23", default-features = false, features = ["alloc"] }
-byok-platform = { git = "https://github.com/aimpact-inc/byok-rust", rev = "675cdb200b41bcc01792b495271033d0196288b6" }
 byok-wire = { git = "https://github.com/aimpact-inc/byok-rust", rev = "675cdb200b41bcc01792b495271033d0196288b6" }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 getrandom = "0.4"
@@ -26,6 +25,9 @@ url = "2"
 uuid = { version = "1", features = ["v4"] }
 webpki-roots = "1"
 zeroize = "1"
+
+[target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
+byok-platform = { git = "https://github.com/aimpact-inc/byok-rust", rev = "675cdb200b41bcc01792b495271033d0196288b6" }
 
 [dev-dependencies]
 tempfile = "3"

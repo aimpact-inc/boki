@@ -212,6 +212,7 @@ pub fn validate_ws_upgrade_headers(headers: &[(String, String)]) -> Option<Strin
 }
 
 /// Helper checking whether a header list requests a WebSocket upgrade.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(crate) fn is_upgrade_request(headers: &[(String, String)]) -> bool {
     headers
         .iter()
@@ -220,6 +221,7 @@ pub(crate) fn is_upgrade_request(headers: &[(String, String)]) -> bool {
 
 /// Reads an HTTP/1.1 request head from `reader` with strict byte limit.
 /// Returns `Ok(None)` on clean EOF before any bytes are read.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(crate) async fn read_http_head<R: AsyncBufReadExt + Unpin>(
     reader: &mut R,
     max_head_bytes: usize,

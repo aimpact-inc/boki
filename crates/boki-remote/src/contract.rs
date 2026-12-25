@@ -18,6 +18,10 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Shared HTTP/WebSocket paths for the loopback mobile remote listener and phone client.
+pub const MOBILE_REMOTE_PAIR_PATH: &str = "/remote/v1/pair";
+pub const MOBILE_REMOTE_WS_PATH: &str = "/remote/v1/ws";
+
 /// Verbatim 13-method allowlist matching `PHONE_REMOTE_METHODS` in `remote-bridge.ts:25-33`.
 pub const PHONE_REMOTE_METHODS: &[&str; 13] = &[
     "status",
