@@ -117,6 +117,23 @@ fn mobile_header(store: BokiStore) -> impl IntoElement {
                 .child(when(
                     move || {
                         store.read(|s| {
+                            s.mobile_route_label.is_some()
+                                && s.mobile_connection == MobileConnectionState::Ready
+                        })
+                    },
+                    move || {
+                        status_chip(
+                            "mobile-route-badge",
+                            move || {
+                                store.read(|s| s.mobile_route_label.clone().unwrap_or_default())
+                            },
+                            BadgeVariant::Outline,
+                        )
+                    },
+                ))
+                .child(when(
+                    move || {
+                        store.read(|s| {
                             s.has_saved_mobile_pairing
                                 || matches!(s.mobile_connection, MobileConnectionState::Revoked)
                         })
@@ -183,7 +200,7 @@ fn mobile_pairing(store: BokiStore) -> impl IntoElement {
             .child(card_section(
                 "mobile-pairing-card",
                 "Pair with Desktop Boki",
-                Some("Enter your user-owned HTTPS/WSS tunnel URL and QR pairing code.".into()),
+                Some("Enter your QR pairing code. Tunnel URL is optional when the QR embeds a Relay or HTTPS URL.".into()),
                 CardVariant::Default,
                 CardSize::Sm,
                 view()
@@ -191,7 +208,7 @@ fn mobile_pairing(store: BokiStore) -> impl IntoElement {
                     .child(field_group_input(
                         "mobile-tunnel-input",
                         "Tunnel URL",
-                        "https://your-tunnel.example",
+                        "Optional if embedded in QR",
                         None,
                         true,
                         move || Some(store.read(|s| s.mobile_tunnel_url.clone())),

@@ -217,6 +217,7 @@ name = "boki-app"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "boki-relay",
  "boki-remote",
  "byok-bot-collaboration",
  "byok-device",
@@ -226,6 +227,7 @@ dependencies = [
  "byok-store",
  "byok-wire",
  "bytes",
+ "futures-util",
  "getrandom 0.4.4",
  "http",
  "http-body-util",
@@ -240,6 +242,30 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-tungstenite 0.29.0",
+]
+
+[[package]]
+name = "boki-relay"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "futures-util",
+ "getrandom 0.4.4",
+ "p256",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite 0.29.0",
+ "url",
+ "uuid",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]
@@ -247,10 +273,12 @@ name = "boki-remote"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "boki-relay",
  "byok-platform",
  "byok-wire",
  "futures-util",
  "getrandom 0.4.4",
+ "if-addrs",
  "p256",
  "parking_lot",
  "regex",
@@ -1596,6 +1624,16 @@ checksum = "cb68373c0d6620ef8105e855e7745e18b0d00d3bdb07fb532e434244cdb9a714"
 dependencies = [
  "icu_normalizer",
  "icu_properties",
+]
+
+[[package]]
+name = "if-addrs"
+version = "0.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "66e27d2dfde140aa27f47efd755d684f7149e8144084b1ccca0c09870b1fca05"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3349,7 +3387,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

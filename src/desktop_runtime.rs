@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use boki_remote::{HostKeys, P256PrivateKey};
+use boki_remote::{HostKeys, LanDirectConfig, P256PrivateKey, RelayConnectionState, RouteKind};
 use byok_kernel::TenantId;
 use nsh_core::prelude::*;
 use tokio::sync::mpsc;
@@ -16,8 +16,8 @@ use crate::bridge::{HostUiSnapshot, MemorySecrets, PersonalHostBridge, PersonalH
 use crate::store::{
     ApprovalChoice, ApprovalTier, BokiState, BokiStore, HostReceipt, LiveStep, MessageAuthor,
     MessageItem, MessageKey, NeedsYouReason, PairedPhone, PendingApproval, PendingRequestStatus,
-    ReceiptReply, RequestKey, StoreBackend, ThreadKind, ThreadStatus, ThreadSummary, TodoItem,
-    TurnId,
+    ReceiptReply, RelayUiState, RequestKey, StoreBackend, ThreadKind, ThreadStatus, ThreadSummary,
+    TodoItem, TurnId,
 };
 
 struct TempRootGuard(PathBuf);
@@ -31,6 +31,11 @@ impl Drop for TempRootGuard {
 enum DesktopCmd {
     SetRemoteEnabled(bool),
     SetTunnelUrl(String),
+    SetRelayUrl(String),
+    SetRelayEnabled(bool),
+    ResumeRelay,
+    SetLanDirectEnabled(bool),
+    SetManualTailnetAddr(String),
     MintPairingQr,
     RevokePhone(String),
     SendMessage {
@@ -50,22 +55,23 @@ enum DesktopCmd {
 }
 
 enum DesktopUpdate {
-    Snapshot(HostUiSnapshot),
+    Snapshot(Box<HostUiSnapshot>),
     Receipt(HostReceipt),
     Notice(Option<String>),
     AlwaysAllowEnabled,
 }
 
-fn generate_host_keys() -> Result<Arc<HostKeys>, String> {
+fn generate_host_keys() -> Result<(P256PrivateKey, Arc<HostKeys>), String> {
     let mut sign_bytes = [0u8; 32];
     let mut kem_bytes = [0u8; 32];
     getrandom::fill(&mut sign_bytes).map_err(|e| e.to_string())?;
     getrandom::fill(&mut kem_bytes).map_err(|e| e.to_string())?;
     let sign = P256PrivateKey::from_bytes(&sign_bytes).map_err(|e| e.to_string())?;
     let kem = P256PrivateKey::from_bytes(&kem_bytes).map_err(|e| e.to_string())?;
-    HostKeys::new(sign, kem)
+    let keys = HostKeys::new(sign.clone(), kem)
         .map(Arc::new)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    Ok((sign, keys))
 }
 
 fn allocate_storage_root() -> (PathBuf, Option<TempRootGuard>) {
@@ -249,6 +255,32 @@ fn apply_host_snapshot_to_state(state: &mut BokiState, snap: HostUiSnapshot) {
     state.pairing.bind_addr = SharedString::from(snap.pairing.bind_addr);
     state.pairing.pairing_uri = snap.pairing.pairing_uri.map(SharedString::from);
     state.pairing.qr_expires_in_secs = snap.pairing.qr_expires_in_secs;
+    state.relay_enabled = snap.pairing.relay_enabled;
+    state.relay_state = match snap.pairing.relay_state {
+        RelayConnectionState::Disabled => RelayUiState::Disabled,
+        RelayConnectionState::Connecting => RelayUiState::Connecting,
+        RelayConnectionState::Connected { room_url } => RelayUiState::Connected {
+            room_url: SharedString::from(room_url),
+        },
+        RelayConnectionState::Superseded => RelayUiState::Superseded,
+        RelayConnectionState::Offline { reason } => RelayUiState::Offline {
+            reason: SharedString::from(reason),
+        },
+    };
+    state.lan_direct_enabled = snap.pairing.lan_direct_enabled;
+    state.discovered_routes = snap
+        .pairing
+        .discovered_routes
+        .into_iter()
+        .map(|r| {
+            let kind = match r.kind {
+                RouteKind::Tailnet => "Tailnet",
+                RouteKind::Lan => "LAN",
+                RouteKind::Ipv6 => "IPv6",
+            };
+            SharedString::from(format!("{} ({kind})", r.addr))
+        })
+        .collect();
     state.paired_phones = snap
         .paired_phones
         .into_iter()
@@ -339,6 +371,28 @@ impl StoreBackend for DesktopHostBackend {
         let _ = self.tx.send(DesktopCmd::SetTunnelUrl(url.to_string()));
     }
 
+    fn set_relay_url(&self, url: SharedString) {
+        let _ = self.tx.send(DesktopCmd::SetRelayUrl(url.to_string()));
+    }
+
+    fn set_relay_enabled(&self, enabled: bool) {
+        let _ = self.tx.send(DesktopCmd::SetRelayEnabled(enabled));
+    }
+
+    fn resume_relay(&self) {
+        let _ = self.tx.send(DesktopCmd::ResumeRelay);
+    }
+
+    fn set_lan_direct_enabled(&self, enabled: bool) {
+        let _ = self.tx.send(DesktopCmd::SetLanDirectEnabled(enabled));
+    }
+
+    fn set_manual_tailnet_addr(&self, addr: SharedString) {
+        let _ = self
+            .tx
+            .send(DesktopCmd::SetManualTailnetAddr(addr.to_string()));
+    }
+
     fn mint_new_pairing_qr(&self) -> Result<(), SharedString> {
         self.tx
             .send(DesktopCmd::MintPairingQr)
@@ -365,8 +419,8 @@ pub fn attach_desktop_backend(store: BokiStore) {
         let worker_upd = upd_tx.clone();
         let _worker = background(async move {
             let _temp_guard = temp_guard;
-            let host_keys = match generate_host_keys() {
-                Ok(k) => k,
+            let (sign_key, host_keys) = match generate_host_keys() {
+                Ok(pair) => pair,
                 Err(err) => {
                     log::error!("Failed to generate host keys: {err}");
                     let _ = worker_upd.send(DesktopUpdate::Notice(Some(format!(
@@ -386,6 +440,7 @@ pub fn attach_desktop_backend(store: BokiStore) {
             let bridge = match PersonalHostBridge::open(
                 config,
                 host_keys,
+                sign_key,
                 Box::new(MemorySecrets::default()),
             ) {
                 Ok(b) => b,
@@ -405,12 +460,27 @@ pub fn attach_desktop_backend(store: BokiStore) {
                 return;
             }
             if let Ok(snap) = bridge.snapshot().await {
-                let _ = worker_upd.send(DesktopUpdate::Snapshot(snap));
+                let _ = worker_upd.send(DesktopUpdate::Snapshot(Box::new(snap)));
             }
 
             let mut ws_rx = bridge.remote_handler().subscribe_changes();
             let mut remote_rx = bridge.remote_service().subscribe_changes();
+            let mut relay_rx = bridge.subscribe_relay_state();
             let mut tunnel_url = String::new();
+            let mut relay_url = String::new();
+            let mut lan_direct_enabled = false;
+            let mut manual_tailnet_addr = String::new();
+            let mut auto_pair_on_relay_connect = false;
+            let allow_loopback_relay = cfg!(debug_assertions);
+
+            let build_lan_cfg = |enabled: bool, tailnet: &str| {
+                let trimmed = tailnet.trim();
+                LanDirectConfig {
+                    enabled,
+                    preferred_port: 0,
+                    manual_tailnet_addr: (!trimmed.is_empty()).then(|| trimmed.to_owned()),
+                }
+            };
 
             loop {
                 tokio::select! {
@@ -435,12 +505,12 @@ pub fn attach_desktop_backend(store: BokiStore) {
                                 }
                             }
                             DesktopCmd::SetRemoteEnabled(false) => {
-                                bridge.disable_remote().await;
+                                bridge.disable_loopback().await;
                                 let _ = worker_upd.send(DesktopUpdate::Notice(None));
                             }
                             DesktopCmd::SetTunnelUrl(url) => {
                                 tunnel_url = url;
-                                if bridge.listening_port_count() > 0 && !tunnel_url.trim().is_empty() {
+                                if bridge.remote_service().view().enabled && !tunnel_url.trim().is_empty() {
                                     match bridge.start_pairing(tunnel_url.trim()) {
                                         Ok(_) => {
                                             let _ = worker_upd.send(DesktopUpdate::Notice(None));
@@ -451,17 +521,110 @@ pub fn attach_desktop_backend(store: BokiStore) {
                                     }
                                 }
                             }
-                            DesktopCmd::MintPairingQr => {
-                                if bridge.listening_port_count() == 0 {
+                            DesktopCmd::SetRelayUrl(url) => {
+                                relay_url = url;
+                            }
+                            DesktopCmd::SetRelayEnabled(true) => {
+                                let trimmed = relay_url.trim();
+                                if trimmed.is_empty() {
                                     let _ = worker_upd.send(DesktopUpdate::Notice(Some(
-                                        "Enable the loopback listener first.".to_owned(),
-                                    )));
-                                } else if tunnel_url.trim().is_empty() {
-                                    let _ = worker_upd.send(DesktopUpdate::Notice(Some(
-                                        "Enter an HTTPS tunnel URL to mint a pairing QR.".to_owned(),
+                                        "Enter a Relay URL (https://...) first.".to_owned(),
                                     )));
                                 } else {
-                                    match bridge.start_pairing(tunnel_url.trim()) {
+                                    match bridge.enable_relay(trimmed, allow_loopback_relay).await {
+                                        Ok(rx) => {
+                                            relay_rx = rx;
+                                            auto_pair_on_relay_connect = true;
+                                            if let RelayConnectionState::Connected { room_url } =
+                                                relay_rx.borrow().clone()
+                                                && tunnel_url.trim().is_empty()
+                                            {
+                                                auto_pair_on_relay_connect = false;
+                                                if room_url.starts_with("https://") {
+                                                    if let Err(err) = bridge.start_pairing(&room_url) {
+                                                        let _ = worker_upd.send(DesktopUpdate::Notice(Some(err.to_string())));
+                                                    }
+                                                } else {
+                                                    let _ = worker_upd.send(DesktopUpdate::Notice(Some(
+                                                        "Loopback HTTP relay connected; enter an HTTPS room URL above to mint a pairing QR.".to_owned(),
+                                                    )));
+                                                }
+                                            }
+                                            let _ = worker_upd.send(DesktopUpdate::Notice(None));
+                                        }
+                                        Err(err) => {
+                                            auto_pair_on_relay_connect = false;
+                                            let _ = worker_upd.send(DesktopUpdate::Notice(Some(err.to_string())));
+                                        }
+                                    }
+                                }
+                            }
+                            DesktopCmd::SetRelayEnabled(false) => {
+                                auto_pair_on_relay_connect = false;
+                                bridge.disable_relay().await;
+                                relay_rx = bridge.subscribe_relay_state();
+                                let _ = worker_upd.send(DesktopUpdate::Notice(None));
+                            }
+                            DesktopCmd::ResumeRelay => {
+                                if let Err(err) = bridge.resume_relay() {
+                                    let _ = worker_upd.send(DesktopUpdate::Notice(Some(err.to_string())));
+                                } else {
+                                    let _ = worker_upd.send(DesktopUpdate::Notice(None));
+                                }
+                            }
+                            DesktopCmd::SetLanDirectEnabled(enabled) => {
+                                lan_direct_enabled = enabled;
+                                if enabled {
+                                    match bridge
+                                        .enable_lan_direct(build_lan_cfg(true, &manual_tailnet_addr))
+                                        .await
+                                    {
+                                        Ok(_) => {
+                                            let _ = worker_upd.send(DesktopUpdate::Notice(None));
+                                        }
+                                        Err(err) => {
+                                            lan_direct_enabled = false;
+                                            let _ = worker_upd.send(DesktopUpdate::Notice(Some(err.to_string())));
+                                        }
+                                    }
+                                } else {
+                                    bridge.disable_lan_direct().await;
+                                    let _ = worker_upd.send(DesktopUpdate::Notice(None));
+                                }
+                            }
+                            DesktopCmd::SetManualTailnetAddr(addr) => {
+                                manual_tailnet_addr = addr;
+                                if lan_direct_enabled
+                                    && let Err(err) = bridge
+                                        .enable_lan_direct(build_lan_cfg(true, &manual_tailnet_addr))
+                                        .await
+                                {
+                                    let _ = worker_upd.send(DesktopUpdate::Notice(Some(err.to_string())));
+                                }
+                            }
+                            DesktopCmd::MintPairingQr => {
+                                let loopback_on = bridge.remote_service().view().enabled;
+                                let relay_room = match bridge.relay_state() {
+                                    RelayConnectionState::Connected { room_url }
+                                        if room_url.starts_with("https://") =>
+                                    {
+                                        Some(room_url)
+                                    }
+                                    _ => None,
+                                };
+                                let pair_target = if !tunnel_url.trim().is_empty()
+                                    && (loopback_on
+                                        || matches!(
+                                            bridge.relay_state(),
+                                            RelayConnectionState::Connected { .. }
+                                        ))
+                                {
+                                    Some(tunnel_url.trim().to_owned())
+                                } else {
+                                    relay_room
+                                };
+                                if let Some(target) = pair_target {
+                                    match bridge.start_pairing(&target) {
                                         Ok(_) => {
                                             let _ = worker_upd.send(DesktopUpdate::Notice(None));
                                         }
@@ -469,6 +632,15 @@ pub fn attach_desktop_backend(store: BokiStore) {
                                             let _ = worker_upd.send(DesktopUpdate::Notice(Some(err.to_string())));
                                         }
                                     }
+                                } else if !loopback_on {
+                                    let _ = worker_upd.send(DesktopUpdate::Notice(Some(
+                                        "Enable the loopback listener or connect a Relay first."
+                                            .to_owned(),
+                                    )));
+                                } else {
+                                    let _ = worker_upd.send(DesktopUpdate::Notice(Some(
+                                        "Enter an HTTPS tunnel URL to mint a pairing QR.".to_owned(),
+                                    )));
                                 }
                             }
                             DesktopCmd::RevokePhone(phone_id) => {
@@ -523,7 +695,7 @@ pub fn attach_desktop_backend(store: BokiStore) {
                             }
                         }
                         if let Ok(snap) = bridge.snapshot().await {
-                            let _ = worker_upd.send(DesktopUpdate::Snapshot(snap));
+                            let _ = worker_upd.send(DesktopUpdate::Snapshot(Box::new(snap)));
                         }
                     }
                     changed = ws_rx.changed() => {
@@ -531,7 +703,7 @@ pub fn attach_desktop_backend(store: BokiStore) {
                             continue;
                         }
                         if let Ok(snap) = bridge.snapshot().await {
-                            let _ = worker_upd.send(DesktopUpdate::Snapshot(snap));
+                            let _ = worker_upd.send(DesktopUpdate::Snapshot(Box::new(snap)));
                         }
                     }
                     changed = remote_rx.changed() => {
@@ -539,7 +711,33 @@ pub fn attach_desktop_backend(store: BokiStore) {
                             continue;
                         }
                         if let Ok(snap) = bridge.snapshot().await {
-                            let _ = worker_upd.send(DesktopUpdate::Snapshot(snap));
+                            let _ = worker_upd.send(DesktopUpdate::Snapshot(Box::new(snap)));
+                        }
+                    }
+                    changed = relay_rx.changed() => {
+                        if changed.is_err() {
+                            relay_rx = bridge.subscribe_relay_state();
+                            continue;
+                        }
+                        if auto_pair_on_relay_connect
+                            && let RelayConnectionState::Connected { room_url } =
+                                relay_rx.borrow().clone()
+                        {
+                            auto_pair_on_relay_connect = false;
+                            if tunnel_url.trim().is_empty() {
+                                if room_url.starts_with("https://") {
+                                    if let Err(err) = bridge.start_pairing(&room_url) {
+                                        let _ = worker_upd.send(DesktopUpdate::Notice(Some(err.to_string())));
+                                    }
+                                } else {
+                                    let _ = worker_upd.send(DesktopUpdate::Notice(Some(
+                                        "Loopback HTTP relay connected; enter an HTTPS room URL above to mint a pairing QR.".to_owned(),
+                                    )));
+                                }
+                            }
+                        }
+                        if let Ok(snap) = bridge.snapshot().await {
+                            let _ = worker_upd.send(DesktopUpdate::Snapshot(Box::new(snap)));
                         }
                     }
                 }
@@ -558,7 +756,7 @@ pub fn attach_desktop_backend(store: BokiStore) {
             upd_rx = next_rx;
             match update {
                 DesktopUpdate::Snapshot(snap) => {
-                    store.update(|s| apply_host_snapshot_to_state(s, snap));
+                    store.update(|s| apply_host_snapshot_to_state(s, *snap));
                 }
                 DesktopUpdate::Receipt(receipt) => {
                     store.apply_receipt(receipt);

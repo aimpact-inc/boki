@@ -107,8 +107,8 @@
 
 ### D9. P4 与 P5 演进门禁
 
-- **P4（当前路线）**：优先交付用户自有隧道直连（Cloudflare Tunnel + Access WARP / `tailscale serve` / 自建 HTTPS 反代）以及上述完整安全边界。
-- **P5（`byok-relay` 可选厂商中继 — 明确延期，非已批准范围）**：厂商中继、STUN/TURN 或 APNs/FCM 推送服务均**未获批准**，严禁在 P0–P4 中预埋代码、端点或默认依赖。只有在 P4 实测完成后若用户确有无法自建隧道的刚需，方可在 P4 之后另立独立 ADR，经 owner 审查零知识/元数据暴露、运维成本与滥用防护后单独决策。
+- **P4（隧道直连基线）**：优先交付用户自有隧道直连（Cloudflare Tunnel + Access WARP / `tailscale serve` / 自建 HTTPS 反代）以及上述完整安全边界。
+- **P5（`boki-relay` 零知识中继与可选 `LAN / Tailnet Direct` — 已批准）**：详见 [ADR-0004](0004-p5-encrypted-relay-and-lan-direct.md)。P5 在 `boki` workspace 内新增纯 Rust `crates/boki-relay`（零解密密钥、不链接 `direct_channel` 加解密代码、支持 `HostHello` P-256 自认证房间、`4000` 抢占待机与无密钥 `PushWakeAdapter`），并允许默认关闭的 `LAN / Tailnet Direct`（`100.64.0.0/10`）E2EE 热切换与 `8 KiB` 双优先级成帧；上述 P0–P4 安全边界、`byok_wire::direct_channel` 零修改约束与 13 方法闭集保持不变。
 
 ---
 

@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_rustls::TlsConnector;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::{
@@ -41,7 +41,12 @@ use zeroize::Zeroizing;
 
 use crate::contract::{MOBILE_REMOTE_PAIR_PATH, MOBILE_REMOTE_WS_PATH};
 use crate::framing::{DEFAULT_MAX_HEAD_BYTES, DEFAULT_MAX_PAIR_BODY_BYTES, read_bounded_body};
+use crate::lan_direct::{DirectRoute, RouteKind, parse_routes_frame};
 use crate::rng::OsRng;
+use crate::scheduler::{
+    ChunkReassembler, DualPriorityScheduler, HEARTBEAT_INTERVAL, HEARTBEAT_TIMEOUT,
+    HeartbeatTracker, Reassembled, make_pong_frame, parse_ping_frame, parse_pong_frame,
+};
 
 /// Target endpoint for a paired Host.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,6 +55,8 @@ pub enum RemoteEndpoint {
     Wss(Url),
     /// Explicit loopback `127.0.0.1` endpoint behind a local tunnel terminator or integration test.
     LoopbackWs { port: u16 },
+    /// Explicit loopback Relay room (`http://127.0.0.1:<port>/relay/v1/room/<host_key_id>`) for tests.
+    LoopbackRelay { port: u16, room_path: String },
 }
 
 impl RemoteEndpoint {
@@ -84,6 +91,9 @@ impl RemoteEndpoint {
                 format!("{base}{MOBILE_REMOTE_WS_PATH}")
             }
             Self::LoopbackWs { port } => format!("ws://127.0.0.1:{port}{MOBILE_REMOTE_WS_PATH}"),
+            Self::LoopbackRelay { port, room_path } => {
+                format!("ws://127.0.0.1:{port}{room_path}{MOBILE_REMOTE_WS_PATH}")
+            }
         }
     }
 
@@ -102,6 +112,10 @@ impl RemoteEndpoint {
             Self::LoopbackWs { port } => PairTarget::LoopbackHttp {
                 port: *port,
                 path: MOBILE_REMOTE_PAIR_PATH.to_owned(),
+            },
+            Self::LoopbackRelay { port, room_path } => PairTarget::LoopbackHttp {
+                port: *port,
+                path: format!("{room_path}{MOBILE_REMOTE_PAIR_PATH}"),
             },
         }
     }
@@ -185,6 +199,7 @@ pub struct PhoneClient {
     sink: futures_util::stream::SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, WsMessage>,
     stream: futures_util::stream::SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>,
     session: PhoneSession,
+    reassembler: ChunkReassembler,
     next_id: u64,
     pending_events: VecDeque<PhoneInbound>,
 }
@@ -209,14 +224,31 @@ impl PhoneClient {
         phone_keys: Arc<PhoneKeys>,
         include_signing_key: bool,
     ) -> Result<Self, ClientError> {
-        let mut session = PhoneSession::new(paired_host, phone_keys)?;
         let ws_url = endpoint.ws_url();
-        let (ws, _resp) = match endpoint {
-            RemoteEndpoint::Wss(_) => {
-                let connector = Connector::Rustls(webpki_tls_config(&ws_url)?);
-                connect_async_tls_with_config(&ws_url, None, false, Some(connector)).await?
-            }
-            RemoteEndpoint::LoopbackWs { .. } => connect_async(&ws_url).await?,
+        let use_tls = matches!(endpoint, RemoteEndpoint::Wss(_));
+        Self::connect_ws_url(
+            &ws_url,
+            use_tls,
+            paired_host,
+            phone_keys,
+            include_signing_key,
+        )
+        .await
+    }
+
+    pub(crate) async fn connect_ws_url(
+        ws_url: &str,
+        use_tls: bool,
+        paired_host: &PairedHost,
+        phone_keys: Arc<PhoneKeys>,
+        include_signing_key: bool,
+    ) -> Result<Self, ClientError> {
+        let mut session = PhoneSession::new(paired_host, phone_keys)?;
+        let (ws, _resp) = if use_tls {
+            let connector = Connector::Rustls(webpki_tls_config(ws_url)?);
+            connect_async_tls_with_config(ws_url, None, false, Some(connector)).await?
+        } else {
+            connect_async(ws_url).await?
         };
         let (mut sink, mut stream) = ws.split();
 
@@ -264,6 +296,7 @@ impl PhoneClient {
             sink,
             stream,
             session,
+            reassembler: ChunkReassembler::default(),
             next_id: 1,
             pending_events: VecDeque::new(),
         })
@@ -295,7 +328,23 @@ impl PhoneClient {
             match self.stream.next().await {
                 Some(Ok(WsMessage::Binary(data))) => {
                     let pt = self.session.open_frame(&data)?;
-                    let value: Value = serde_json::from_slice(&pt)?;
+                    let value = match self
+                        .reassembler
+                        .feed_bytes(&pt)
+                        .map_err(|_| ClientError::UnexpectedMessage)?
+                    {
+                        Reassembled::Pending => continue,
+                        Reassembled::Complete(v) => v,
+                    };
+                    if let Some(ts) = parse_ping_frame(&value) {
+                        let pong = serde_json::to_vec(&make_pong_frame(ts))?;
+                        let sealed = self.session.seal_frame(&pong)?;
+                        self.sink.send(WsMessage::Binary(sealed.into())).await?;
+                        continue;
+                    }
+                    if parse_pong_frame(&value).is_some() || parse_routes_frame(&value).is_some() {
+                        continue;
+                    }
                     match value.get("kind").and_then(Value::as_str) {
                         Some("rpc_result")
                             if value.get("id").and_then(Value::as_u64) == Some(id) =>
@@ -340,7 +389,23 @@ impl PhoneClient {
             match self.stream.next().await {
                 Some(Ok(WsMessage::Binary(data))) => {
                     let pt = self.session.open_frame(&data)?;
-                    let value: Value = serde_json::from_slice(&pt)?;
+                    let value = match self
+                        .reassembler
+                        .feed_bytes(&pt)
+                        .map_err(|_| ClientError::UnexpectedMessage)?
+                    {
+                        Reassembled::Pending => continue,
+                        Reassembled::Complete(v) => v,
+                    };
+                    if let Some(ts) = parse_ping_frame(&value) {
+                        let pong = serde_json::to_vec(&make_pong_frame(ts))?;
+                        let sealed = self.session.seal_frame(&pong)?;
+                        self.sink.send(WsMessage::Binary(sealed.into())).await?;
+                        continue;
+                    }
+                    if parse_pong_frame(&value).is_some() || parse_routes_frame(&value).is_some() {
+                        continue;
+                    }
                     if value.get("kind").and_then(Value::as_str) == Some("event") {
                         return Ok(PhoneInbound::Event(
                             value.get("event").cloned().unwrap_or(Value::Null),
@@ -406,7 +471,7 @@ fn canonical_https_url(raw: &str) -> Result<String, ClientError> {
     Ok(format!("https://{authority}{path}"))
 }
 
-fn parse_loopback_override(raw: &str) -> Option<u16> {
+fn parse_loopback_override(raw: &str, expected_host_key_id: &str) -> Option<RemoteEndpoint> {
     let parsed = Url::parse(raw).ok()?;
     if !matches!(parsed.scheme(), "http" | "ws")
         || parsed.host_str()? != "127.0.0.1"
@@ -414,25 +479,37 @@ fn parse_loopback_override(raw: &str) -> Option<u16> {
         || parsed.password().is_some()
         || parsed.query().is_some()
         || parsed.fragment().is_some()
-        || !matches!(parsed.path(), "" | "/")
     {
         return None;
     }
-    parsed.port().filter(|p| *p > 0)
+    let port = parsed.port().filter(|p| *p > 0)?;
+    let path = parsed.path().trim_end_matches('/');
+    if path.is_empty() {
+        return Some(RemoteEndpoint::LoopbackWs { port });
+    }
+    let expected_room = format!("/relay/v1/room/{expected_host_key_id}");
+    if path == expected_room {
+        return Some(RemoteEndpoint::LoopbackRelay {
+            port,
+            room_path: expected_room,
+        });
+    }
+    None
 }
 
 fn resolve_endpoint_against_pinned(
     tunnel_input: Option<&str>,
     pinned_host_url: &str,
+    pinned_host_key_id: &str,
     allow_loopback_override: bool,
 ) -> Result<RemoteEndpoint, ClientError> {
     let trimmed = tunnel_input.map(str::trim).filter(|s| !s.is_empty());
     let Some(raw) = trimmed else {
         return RemoteEndpoint::from_wss_url(pinned_host_url);
     };
-    if let Some(port) = parse_loopback_override(raw) {
+    if let Some(loopback) = parse_loopback_override(raw, pinned_host_key_id) {
         if allow_loopback_override {
-            return Ok(RemoteEndpoint::LoopbackWs { port });
+            return Ok(loopback);
         }
         return Err(ClientError::InvalidEndpoint(raw.to_owned()));
     }
@@ -446,14 +523,21 @@ fn resolve_endpoint_against_pinned(
 
 /// Validates a user-entered tunnel URL against the pinned [`QrPayload`] origin before pairing.
 ///
-/// Empty input uses `qr.host_url()`. A literal `http://127.0.0.1:<port>` or `ws://127.0.0.1:<port>`
-/// override is accepted only when `allow_loopback_override` is `true` (debug / test builds).
+/// Empty input uses `qr.host_url()`. A literal `http://127.0.0.1:<port>` / `ws://127.0.0.1:<port>`
+/// or matching `http://127.0.0.1:<port>/relay/v1/room/<host_key_id>` override is accepted only when
+/// `allow_loopback_override` is `true` (debug / test builds).
 pub fn resolve_pairing_endpoint(
     tunnel_input: &str,
     qr: &QrPayload,
     allow_loopback_override: bool,
 ) -> Result<RemoteEndpoint, ClientError> {
-    resolve_endpoint_against_pinned(Some(tunnel_input), qr.host_url(), allow_loopback_override)
+    let host_key_id = qr.host().id().to_string();
+    resolve_endpoint_against_pinned(
+        Some(tunnel_input),
+        qr.host_url(),
+        &host_key_id,
+        allow_loopback_override,
+    )
 }
 
 /// Validates an optional transport override against an already paired [`PairedHost`] origin.
@@ -462,7 +546,13 @@ pub fn resolve_paired_endpoint(
     paired: &PairedHost,
     allow_loopback_override: bool,
 ) -> Result<RemoteEndpoint, ClientError> {
-    resolve_endpoint_against_pinned(tunnel_override, paired.host_url(), allow_loopback_override)
+    let host_key_id = paired.host().id().to_string();
+    resolve_endpoint_against_pinned(
+        tunnel_override,
+        paired.host_url(),
+        &host_key_id,
+        allow_loopback_override,
+    )
 }
 
 /// Persisted mobile pairing record containing the phone's P-256 signing scalar, pinned host
@@ -536,6 +626,36 @@ impl StoredPhonePairing {
     }
 }
 
+/// Active encrypted transport currently carrying phone RPC traffic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActiveTransportRoute {
+    TunnelOrRelay,
+    LanDirect(SocketAddr),
+    TailnetDirect(SocketAddr),
+}
+
+/// Optional tuning knobs for [`connect_managed_with_options`].
+#[derive(Clone, Debug)]
+pub struct PhoneConnectionOptions {
+    pub heartbeat_interval: std::time::Duration,
+    pub heartbeat_timeout: std::time::Duration,
+    pub direct_probe_timeout: std::time::Duration,
+    pub enable_direct_upgrade: bool,
+    pub allow_loopback_direct: bool,
+}
+
+impl Default for PhoneConnectionOptions {
+    fn default() -> Self {
+        Self {
+            heartbeat_interval: HEARTBEAT_INTERVAL,
+            heartbeat_timeout: HEARTBEAT_TIMEOUT,
+            direct_probe_timeout: std::time::Duration::from_secs(2),
+            enable_direct_upgrade: true,
+            allow_loopback_direct: false,
+        }
+    }
+}
+
 enum ActorCommand {
     Call {
         method: String,
@@ -545,13 +665,12 @@ enum ActorCommand {
     Close,
 }
 
-/// Deadlock-free concurrent handle to a live [`PhoneSession`] actor loop.
-///
-/// Outbound [`Self::call`] invocations multiplex cleanly alongside background inbound push events
-/// and Host-authenticated `RevocationNotice` frames via a single `tokio::select!` task.
+/// Deadlock-free concurrent handle to a live [`PhoneSession`] actor loop with `8 KiB`
+/// dual-priority framing, `20s` heartbeat, and opt-in `LAN / Tailnet Direct` hot-swap + fallback.
 #[derive(Clone, Debug)]
 pub struct PhoneConnection {
     tx: mpsc::UnboundedSender<ActorCommand>,
+    route_rx: watch::Receiver<ActiveTransportRoute>,
 }
 
 impl PhoneConnection {
@@ -568,9 +687,281 @@ impl PhoneConnection {
         reply_rx.await.map_err(|_| ClientError::Closed)?
     }
 
-    /// Signals the actor to wipe session keys and close the WebSocket transport.
+    /// Current active transport carrying outbound RPCs.
+    pub fn active_route(&self) -> ActiveTransportRoute {
+        *self.route_rx.borrow()
+    }
+
+    /// Subscribes to live transport route swaps (`TunnelOrRelay` <-> `TailnetDirect`/`LanDirect`).
+    pub fn subscribe_route(&self) -> watch::Receiver<ActiveTransportRoute> {
+        self.route_rx.clone()
+    }
+
+    /// Signals the actor to wipe session keys and close all transports.
     pub fn close(&self) {
         let _ = self.tx.send(ActorCommand::Close);
+    }
+}
+
+type WsSink =
+    futures_util::stream::SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, WsMessage>;
+type WsStream = futures_util::stream::SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>;
+type WsSendFuture = std::pin::Pin<Box<dyn std::future::Future<Output = (WsSink, bool)> + Send>>;
+
+enum WsSinkSlot {
+    Idle(WsSink),
+    Sending(WsSendFuture),
+    Closed,
+}
+
+impl WsSinkSlot {
+    fn is_idle(&self) -> bool {
+        matches!(self, Self::Idle(_))
+    }
+
+    fn start_binary(&mut self, bytes: Vec<u8>) {
+        if let Self::Idle(mut sink) = std::mem::replace(self, Self::Closed) {
+            *self = Self::Sending(Box::pin(async move {
+                let ok = sink.send(WsMessage::Binary(bytes.into())).await.is_ok();
+                (sink, ok)
+            }));
+        }
+    }
+
+    fn start_pong(&mut self, bytes: Vec<u8>) {
+        if let Self::Idle(mut sink) = std::mem::replace(self, Self::Closed) {
+            *self = Self::Sending(Box::pin(async move {
+                let ok = sink.send(WsMessage::Pong(bytes.into())).await.is_ok();
+                (sink, ok)
+            }));
+        }
+    }
+
+    async fn close_gracefully(&mut self) {
+        let prev = std::mem::replace(self, Self::Closed);
+        match prev {
+            Self::Idle(mut sink) => {
+                let _ = sink.close().await;
+            }
+            Self::Sending(fut) => {
+                let (mut sink, _ok) = fut.await;
+                let _ = sink.close().await;
+            }
+            Self::Closed => {}
+        }
+    }
+}
+
+struct ManagedTransport {
+    sink_slot: WsSinkSlot,
+    stream: WsStream,
+    session: PhoneSession,
+    scheduler: DualPriorityScheduler,
+    reassembler: ChunkReassembler,
+    heartbeat: HeartbeatTracker,
+    pending_ws_pong: Option<Vec<u8>>,
+}
+
+impl ManagedTransport {
+    fn from_client(
+        client: PhoneClient,
+        options: &PhoneConnectionOptions,
+    ) -> (Self, VecDeque<PhoneInbound>) {
+        let PhoneClient {
+            sink,
+            stream,
+            session,
+            reassembler,
+            next_id: _,
+            pending_events,
+        } = client;
+        (
+            Self {
+                sink_slot: WsSinkSlot::Idle(sink),
+                stream,
+                session,
+                scheduler: DualPriorityScheduler::default(),
+                reassembler,
+                heartbeat: HeartbeatTracker::new(
+                    options.heartbeat_interval,
+                    options.heartbeat_timeout,
+                ),
+                pending_ws_pong: None,
+            },
+            pending_events,
+        )
+    }
+
+    fn flush_next(&mut self) -> Result<(), ClientError> {
+        if !self.sink_slot.is_idle() {
+            return Ok(());
+        }
+        if let Some(pong_payload) = self.pending_ws_pong.take() {
+            self.sink_slot.start_pong(pong_payload);
+            return Ok(());
+        }
+        if let Some((_prio, bytes)) = self.scheduler.pop_next(0) {
+            let sealed = self.session.seal_frame(&bytes)?;
+            self.sink_slot.start_binary(sealed);
+        }
+        Ok(())
+    }
+
+    async fn close(&mut self) {
+        self.scheduler.clear();
+        self.session.close();
+        self.sink_slot.close_gracefully().await;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TransportId {
+    Primary,
+    Direct,
+}
+
+enum TransportOutcome {
+    KeepGoing,
+    Routes(Vec<DirectRoute>),
+    Revoked(u64),
+    Drop,
+}
+
+type InflightMap = HashMap<u64, (TransportId, oneshot::Sender<Result<Value, ClientError>>)>;
+
+fn handle_transport_msg(
+    transport: &mut ManagedTransport,
+    msg: Option<Result<WsMessage, tokio_tungstenite::tungstenite::Error>>,
+    deliver_events: bool,
+    transport_id: TransportId,
+    inflight: &mut InflightMap,
+    inbound_tx: &mpsc::UnboundedSender<PhoneInbound>,
+) -> TransportOutcome {
+    match msg {
+        Some(Ok(WsMessage::Binary(data))) => {
+            let opened = transport
+                .session
+                .open_frame(&data)
+                .map_err(ClientError::Protocol)
+                .and_then(|pt| {
+                    transport
+                        .reassembler
+                        .feed_bytes(&pt)
+                        .map_err(|_| ClientError::UnexpectedMessage)
+                });
+            let value = match opened {
+                Ok(Reassembled::Pending) => return TransportOutcome::KeepGoing,
+                Ok(Reassembled::Complete(v)) => v,
+                Err(_) => return TransportOutcome::Drop,
+            };
+            if let Some(ts) = parse_ping_frame(&value) {
+                let _ = transport.scheduler.enqueue_control(&make_pong_frame(ts));
+                return TransportOutcome::KeepGoing;
+            }
+            if let Some(ts) = parse_pong_frame(&value) {
+                transport.heartbeat.on_pong(ts, std::time::Instant::now());
+                return TransportOutcome::KeepGoing;
+            }
+            if let Some(routes) = parse_routes_frame(&value) {
+                return TransportOutcome::Routes(routes);
+            }
+            match value.get("kind").and_then(Value::as_str) {
+                Some("rpc_result") => {
+                    if let Some(id) = value.get("id").and_then(Value::as_u64)
+                        && let Some((owner, _)) = inflight.get(&id)
+                        && *owner == transport_id
+                        && let Some((_, tx)) = inflight.remove(&id)
+                    {
+                        let res = value.get("result").cloned().unwrap_or(Value::Null);
+                        let _ = tx.send(Ok(res));
+                    }
+                    TransportOutcome::KeepGoing
+                }
+                Some("event") => {
+                    if deliver_events {
+                        let event = value.get("event").cloned().unwrap_or(Value::Null);
+                        let _ = inbound_tx.send(PhoneInbound::Event(event));
+                    }
+                    TransportOutcome::KeepGoing
+                }
+                _ => TransportOutcome::Drop,
+            }
+        }
+        Some(Ok(WsMessage::Text(text))) => {
+            match transport.session.receive_revocation(text.as_str()) {
+                Ok(revoked_at_ms) => TransportOutcome::Revoked(revoked_at_ms),
+                Err(_) => TransportOutcome::Drop,
+            }
+        }
+        Some(Ok(WsMessage::Ping(p))) => {
+            transport.pending_ws_pong = Some(p.to_vec());
+            TransportOutcome::KeepGoing
+        }
+        Some(Ok(WsMessage::Pong(_))) => TransportOutcome::KeepGoing,
+        Some(Ok(WsMessage::Close(_))) | Some(Ok(WsMessage::Frame(_))) | Some(Err(_)) | None => {
+            TransportOutcome::Drop
+        }
+    }
+}
+
+async fn probe_direct_candidates(
+    routes: Vec<DirectRoute>,
+    paired_host: PairedHost,
+    phone_keys: Arc<PhoneKeys>,
+    include_signing_key: bool,
+    probe_timeout: std::time::Duration,
+    allow_loopback_direct: bool,
+) -> Option<(ActiveTransportRoute, PhoneClient)> {
+    for route in routes {
+        let Ok(sock) = route.addr.parse::<SocketAddr>() else {
+            continue;
+        };
+        if sock.port() == 0
+            || sock.ip().is_unspecified()
+            || sock.ip().is_multicast()
+            || (sock.ip().is_loopback() && !allow_loopback_direct)
+        {
+            continue;
+        }
+        let ws_url = format!("ws://{sock}{MOBILE_REMOTE_WS_PATH}");
+        let res = tokio::time::timeout(
+            probe_timeout,
+            PhoneClient::connect_ws_url(
+                &ws_url,
+                false,
+                &paired_host,
+                Arc::clone(&phone_keys),
+                include_signing_key,
+            ),
+        )
+        .await;
+        if let Ok(Ok(client)) = res {
+            let active = match route.kind {
+                RouteKind::Tailnet => ActiveTransportRoute::TailnetDirect(sock),
+                RouteKind::Lan | RouteKind::Ipv6 => ActiveTransportRoute::LanDirect(sock),
+            };
+            return Some((active, client));
+        }
+    }
+    None
+}
+
+enum TransportEvent {
+    SendDone((WsSink, bool)),
+    Incoming(Option<Result<WsMessage, tokio_tungstenite::tungstenite::Error>>),
+}
+
+async fn next_transport_event(transport: &mut ManagedTransport) -> TransportEvent {
+    let sink_slot = &mut transport.sink_slot;
+    let stream = &mut transport.stream;
+    tokio::select! {
+        done = async {
+            match sink_slot {
+                WsSinkSlot::Sending(fut) => fut.await,
+                WsSinkSlot::Idle(_) | WsSinkSlot::Closed => std::future::pending().await,
+            }
+        } => TransportEvent::SendDone(done),
+        msg = stream.next() => TransportEvent::Incoming(msg),
     }
 }
 
@@ -582,35 +973,148 @@ pub async fn connect_managed(
     phone_keys: Arc<PhoneKeys>,
     include_signing_key: bool,
 ) -> Result<(PhoneConnection, mpsc::UnboundedReceiver<PhoneInbound>), ClientError> {
-    let client =
-        PhoneClient::connect(endpoint, paired_host, phone_keys, include_signing_key).await?;
+    connect_managed_with_options(
+        endpoint,
+        paired_host,
+        phone_keys,
+        include_signing_key,
+        PhoneConnectionOptions::default(),
+    )
+    .await
+}
+
+/// Connects a [`PhoneClient`] with configurable heartbeat intervals and opt-in direct-route
+/// upgrade policy.
+pub async fn connect_managed_with_options(
+    endpoint: &RemoteEndpoint,
+    paired_host: &PairedHost,
+    phone_keys: Arc<PhoneKeys>,
+    include_signing_key: bool,
+    options: PhoneConnectionOptions,
+) -> Result<(PhoneConnection, mpsc::UnboundedReceiver<PhoneInbound>), ClientError> {
+    let client = PhoneClient::connect(
+        endpoint,
+        paired_host,
+        Arc::clone(&phone_keys),
+        include_signing_key,
+    )
+    .await?;
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<ActorCommand>();
     let (inbound_tx, inbound_rx) = mpsc::unbounded_channel::<PhoneInbound>();
+    let (route_tx, route_rx) = watch::channel(ActiveTransportRoute::TunnelOrRelay);
 
-    let PhoneClient {
-        mut sink,
-        mut stream,
-        mut session,
-        mut next_id,
-        mut pending_events,
-    } = client;
-
+    let (primary_init, mut pending_events) = ManagedTransport::from_client(client, &options);
     while let Some(ev) = pending_events.pop_front() {
         let _ = inbound_tx.send(ev);
     }
+    let paired_host_owned = paired_host.clone();
 
     tokio::spawn(async move {
-        let mut inflight: HashMap<u64, oneshot::Sender<Result<Value, ClientError>>> =
-            HashMap::new();
-        let fail_all =
-            |inflight: &mut HashMap<u64, oneshot::Sender<Result<Value, ClientError>>>,
-             make_err: &dyn Fn() -> ClientError| {
-                for (_, tx) in inflight.drain() {
-                    let _ = tx.send(Err(make_err()));
+        let mut primary = Some(primary_init);
+        let mut direct: Option<(ActiveTransportRoute, ManagedTransport)> = None;
+        let mut next_id = 1u64;
+        let mut inflight: InflightMap = HashMap::new();
+        let mut pending_routes: Option<Vec<DirectRoute>> = None;
+        let mut probed_routes_snapshot: Option<Vec<DirectRoute>> = None;
+        let mut probe_task: Option<
+            tokio::task::JoinHandle<Option<(ActiveTransportRoute, PhoneClient)>>,
+        > = None;
+        let mut ready_direct: Option<(ActiveTransportRoute, ManagedTransport)> = None;
+
+        let fail_all = |inflight: &mut InflightMap, make_err: &dyn Fn() -> ClientError| {
+            for (_, (_, tx)) in inflight.drain() {
+                let _ = tx.send(Err(make_err()));
+            }
+        };
+        let fail_transport = |inflight: &mut InflightMap, target: TransportId| {
+            let ids: Vec<u64> = inflight
+                .iter()
+                .filter_map(|(id, (owner, _))| (*owner == target).then_some(*id))
+                .collect();
+            for id in ids {
+                if let Some((_, tx)) = inflight.remove(&id) {
+                    let _ = tx.send(Err(ClientError::Closed));
                 }
-            };
+            }
+        };
 
         loop {
+            // Perform atomic idle-window hot-swap whenever a probed Direct session is ready.
+            if inflight.is_empty()
+                && direct.is_none()
+                && let Some((route, conn)) = ready_direct.take()
+            {
+                direct = Some((route, conn));
+                route_tx.send_replace(route);
+            }
+
+            // Launch Direct probe only during an idle RPC window (`in_flight_rpcs == 0`).
+            if options.enable_direct_upgrade
+                && inflight.is_empty()
+                && direct.is_none()
+                && ready_direct.is_none()
+                && probe_task.is_none()
+                && let Some(routes) = pending_routes.as_ref()
+                && !routes.is_empty()
+                && probed_routes_snapshot.as_ref() != Some(routes)
+            {
+                let snapshot = routes.clone();
+                probed_routes_snapshot = Some(snapshot.clone());
+                let host_clone = paired_host_owned.clone();
+                let keys_clone = Arc::clone(&phone_keys);
+                let probe_timeout = options.direct_probe_timeout;
+                let allow_loopback = options.allow_loopback_direct;
+                probe_task = Some(tokio::spawn(async move {
+                    probe_direct_candidates(
+                        snapshot,
+                        host_clone,
+                        keys_clone,
+                        include_signing_key,
+                        probe_timeout,
+                        allow_loopback,
+                    )
+                    .await
+                }));
+            }
+
+            if let Some(p) = primary.as_mut()
+                && p.flush_next().is_err()
+            {
+                p.close().await;
+                primary = None;
+                fail_transport(&mut inflight, TransportId::Primary);
+                if direct.is_none() {
+                    let _ = inbound_tx.send(PhoneInbound::Closed);
+                    break;
+                }
+            }
+            if let Some((_, d)) = direct.as_mut()
+                && d.flush_next().is_err()
+            {
+                d.close().await;
+                direct = None;
+                fail_transport(&mut inflight, TransportId::Direct);
+                route_tx.send_replace(ActiveTransportRoute::TunnelOrRelay);
+                if primary.is_none() {
+                    let _ = inbound_tx.send(PhoneInbound::Closed);
+                    break;
+                }
+            }
+
+            let next_deadline = match (primary.as_ref(), direct.as_ref()) {
+                (Some(p), Some((_, d))) => {
+                    p.heartbeat.next_deadline().min(d.heartbeat.next_deadline())
+                }
+                (Some(p), None) => p.heartbeat.next_deadline(),
+                (None, Some((_, d))) => d.heartbeat.next_deadline(),
+                (None, None) => {
+                    fail_all(&mut inflight, &|| ClientError::Closed);
+                    let _ = inbound_tx.send(PhoneInbound::Closed);
+                    break;
+                }
+            };
+            let hb_instant = tokio::time::Instant::from_std(next_deadline);
+
             tokio::select! {
                 cmd = cmd_rx.recv() => {
                     match cmd {
@@ -623,108 +1127,243 @@ pub async fn connect_managed(
                                 "method": method,
                                 "params": params,
                             });
-                            let sealed = match serde_json::to_vec(&req)
-                                .map_err(ClientError::Json)
-                                .and_then(|pt| session.seal_frame(&pt).map_err(ClientError::Protocol))
-                            {
-                                Ok(bytes) => bytes,
+                            let bytes = match serde_json::to_vec(&req) {
+                                Ok(b) => b,
                                 Err(err) => {
-                                    let _ = reply.send(Err(err));
+                                    let _ = reply.send(Err(ClientError::Json(err)));
                                     continue;
                                 }
                             };
-                            inflight.insert(id, reply);
-                            if let Err(err) = sink.send(WsMessage::Binary(sealed.into())).await {
-                                session.close();
-                                if let Some(tx) = inflight.remove(&id) {
-                                    let _ = tx.send(Err(ClientError::WebSocket(err)));
-                                }
-                                fail_all(&mut inflight, &|| ClientError::Closed);
-                                let _ = inbound_tx.send(PhoneInbound::Closed);
-                                break;
+                            let (owner, target) = if let Some((_, d)) = direct.as_mut() {
+                                (TransportId::Direct, d)
+                            } else if let Some(p) = primary.as_mut() {
+                                (TransportId::Primary, p)
+                            } else {
+                                let _ = reply.send(Err(ClientError::Closed));
+                                continue;
+                            };
+                            if target.scheduler.enqueue_auto(bytes).is_err() {
+                                let _ = reply.send(Err(ClientError::UnexpectedMessage));
+                                continue;
                             }
+                            inflight.insert(id, (owner, reply));
                         }
                         Some(ActorCommand::Close) | None => {
-                            session.close();
+                            if let Some(handle) = probe_task.take() {
+                                handle.abort();
+                            }
+                            if let Some((_, mut rd)) = ready_direct.take() {
+                                rd.close().await;
+                            }
+                            if let Some((_, mut d)) = direct.take() {
+                                d.close().await;
+                            }
+                            if let Some(mut p) = primary.take() {
+                                p.close().await;
+                            }
                             fail_all(&mut inflight, &|| ClientError::Closed);
-                            let _ = sink.close().await;
+                            route_tx.send_replace(ActiveTransportRoute::TunnelOrRelay);
                             let _ = inbound_tx.send(PhoneInbound::Closed);
                             break;
                         }
                     }
                 }
-                msg = stream.next() => {
-                    match msg {
-                        Some(Ok(WsMessage::Binary(data))) => {
-                            let opened = session
-                                .open_frame(&data)
-                                .map_err(ClientError::Protocol)
-                                .and_then(|pt| serde_json::from_slice::<Value>(&pt).map_err(ClientError::Json));
-                            match opened {
-                                Ok(value) => match value.get("kind").and_then(Value::as_str) {
-                                    Some("rpc_result") => {
-                                        if let Some(id) = value.get("id").and_then(Value::as_u64)
-                                            && let Some(tx) = inflight.remove(&id)
-                                        {
-                                            let res = value.get("result").cloned().unwrap_or(Value::Null);
-                                            let _ = tx.send(Ok(res));
-                                        }
-                                    }
-                                    Some("event") => {
-                                        let event = value.get("event").cloned().unwrap_or(Value::Null);
-                                        let _ = inbound_tx.send(PhoneInbound::Event(event));
-                                    }
-                                    _ => {
-                                        session.close();
-                                        fail_all(&mut inflight, &|| ClientError::UnexpectedMessage);
+                _ = tokio::time::sleep_until(hb_instant) => {
+                    let now = std::time::Instant::now();
+                    let now_ms = crate::now_unix_ms();
+                    if let Some((_, d)) = direct.as_mut() {
+                        if d.heartbeat.is_timed_out(now) {
+                            d.close().await;
+                            direct = None;
+                            fail_transport(&mut inflight, TransportId::Direct);
+                            route_tx.send_replace(ActiveTransportRoute::TunnelOrRelay);
+                        } else if let Some(ping) = d.heartbeat.poll_ping(now, now_ms) {
+                            let _ = d.scheduler.enqueue_control(&ping);
+                        }
+                    }
+                    if let Some(p) = primary.as_mut() {
+                        if p.heartbeat.is_timed_out(now) {
+                            p.close().await;
+                            primary = None;
+                            fail_transport(&mut inflight, TransportId::Primary);
+                        } else if let Some(ping) = p.heartbeat.poll_ping(now, now_ms) {
+                            let _ = p.scheduler.enqueue_control(&ping);
+                        }
+                    }
+                    if primary.is_none() && direct.is_none() {
+                        fail_all(&mut inflight, &|| ClientError::Closed);
+                        let _ = inbound_tx.send(PhoneInbound::Closed);
+                        break;
+                    }
+                }
+                probe_res = async {
+                    match probe_task.as_mut() {
+                        Some(handle) => handle.await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    probe_task = None;
+                    if let Ok(Some((route, client))) = probe_res {
+                        let (mut conn, mut extra_events) = ManagedTransport::from_client(client, &options);
+                        while let Some(ev) = extra_events.pop_front() {
+                            let _ = inbound_tx.send(ev);
+                        }
+                        if inflight.is_empty() && direct.is_none() {
+                            direct = Some((route, conn));
+                            route_tx.send_replace(route);
+                        } else if direct.is_none() {
+                            ready_direct = Some((route, conn));
+                        } else {
+                            conn.close().await;
+                        }
+                    }
+                }
+                ev = async {
+                    match primary.as_mut() {
+                        Some(p) => next_transport_event(p).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    match ev {
+                        TransportEvent::SendDone((sink, ok)) => {
+                            if let Some(p) = primary.as_mut() {
+                                p.sink_slot = WsSinkSlot::Idle(sink);
+                                if !ok {
+                                    p.close().await;
+                                    primary = None;
+                                    fail_transport(&mut inflight, TransportId::Primary);
+                                    if direct.is_none() {
                                         let _ = inbound_tx.send(PhoneInbound::Closed);
                                         break;
                                     }
-                                },
-                                Err(_) => {
-                                    session.close();
-                                    fail_all(&mut inflight, &|| ClientError::UnexpectedMessage);
-                                    let _ = inbound_tx.send(PhoneInbound::Closed);
+                                }
+                            }
+                        }
+                        TransportEvent::Incoming(msg) => {
+                            let deliver_events = direct.is_none();
+                            let outcome = if let Some(p) = primary.as_mut() {
+                                handle_transport_msg(
+                                    p,
+                                    msg,
+                                    deliver_events,
+                                    TransportId::Primary,
+                                    &mut inflight,
+                                    &inbound_tx,
+                                )
+                            } else {
+                                TransportOutcome::KeepGoing
+                            };
+                            match outcome {
+                                TransportOutcome::KeepGoing => {}
+                                TransportOutcome::Routes(routes) => {
+                                    if pending_routes.as_ref() != Some(&routes) {
+                                        probed_routes_snapshot = None;
+                                    }
+                                    pending_routes = Some(routes);
+                                }
+                                TransportOutcome::Revoked(revoked_at_ms) => {
+                                    if let Some(handle) = probe_task.take() {
+                                        handle.abort();
+                                    }
+                                    if let Some((_, mut rd)) = ready_direct.take() {
+                                        rd.close().await;
+                                    }
+                                    if let Some((_, mut d)) = direct.take() {
+                                        d.close().await;
+                                    }
+                                    if let Some(mut p) = primary.take() {
+                                        p.close().await;
+                                    }
+                                    fail_all(&mut inflight, &|| ClientError::Revoked { revoked_at_ms });
+                                    route_tx.send_replace(ActiveTransportRoute::TunnelOrRelay);
+                                    let _ = inbound_tx.send(PhoneInbound::Revoked { revoked_at_ms });
                                     break;
                                 }
+                                TransportOutcome::Drop => {
+                                    if let Some(mut p) = primary.take() {
+                                        p.close().await;
+                                    }
+                                    fail_transport(&mut inflight, TransportId::Primary);
+                                    if direct.is_none() {
+                                        let _ = inbound_tx.send(PhoneInbound::Closed);
+                                        break;
+                                    }
+                                }
                             }
                         }
-                        Some(Ok(WsMessage::Text(text))) => {
-                            match session.receive_revocation(text.as_str()) {
-                                Ok(revoked_at_ms) => {
-                                    session.close();
+                    }
+                }
+                ev = async {
+                    match direct.as_mut() {
+                        Some((_, d)) => next_transport_event(d).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    match ev {
+                        TransportEvent::SendDone((sink, ok)) => {
+                            if let Some((_, mut d)) = direct.take() {
+                                d.sink_slot = WsSinkSlot::Idle(sink);
+                                if ok {
+                                    direct = Some((*route_tx.borrow(), d));
+                                } else {
+                                    d.close().await;
+                                    fail_transport(&mut inflight, TransportId::Direct);
+                                    route_tx.send_replace(ActiveTransportRoute::TunnelOrRelay);
+                                    if primary.is_none() {
+                                        let _ = inbound_tx.send(PhoneInbound::Closed);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        TransportEvent::Incoming(msg) => {
+                            let outcome = if let Some((_, d)) = direct.as_mut() {
+                                handle_transport_msg(
+                                    d,
+                                    msg,
+                                    true,
+                                    TransportId::Direct,
+                                    &mut inflight,
+                                    &inbound_tx,
+                                )
+                            } else {
+                                TransportOutcome::KeepGoing
+                            };
+                            match outcome {
+                                TransportOutcome::KeepGoing => {}
+                                TransportOutcome::Routes(routes) => {
+                                    pending_routes = Some(routes);
+                                }
+                                TransportOutcome::Revoked(revoked_at_ms) => {
+                                    if let Some(handle) = probe_task.take() {
+                                        handle.abort();
+                                    }
+                                    if let Some((_, mut rd)) = ready_direct.take() {
+                                        rd.close().await;
+                                    }
+                                    if let Some((_, mut d)) = direct.take() {
+                                        d.close().await;
+                                    }
+                                    if let Some(mut p) = primary.take() {
+                                        p.close().await;
+                                    }
                                     fail_all(&mut inflight, &|| ClientError::Revoked { revoked_at_ms });
+                                    route_tx.send_replace(ActiveTransportRoute::TunnelOrRelay);
                                     let _ = inbound_tx.send(PhoneInbound::Revoked { revoked_at_ms });
+                                    break;
                                 }
-                                Err(_) => {
-                                    session.close();
-                                    fail_all(&mut inflight, &|| ClientError::UnexpectedMessage);
-                                    let _ = inbound_tx.send(PhoneInbound::Closed);
+                                TransportOutcome::Drop => {
+                                    if let Some((_, mut d)) = direct.take() {
+                                        d.close().await;
+                                    }
+                                    fail_transport(&mut inflight, TransportId::Direct);
+                                    route_tx.send_replace(ActiveTransportRoute::TunnelOrRelay);
+                                    if primary.is_none() {
+                                        let _ = inbound_tx.send(PhoneInbound::Closed);
+                                        break;
+                                    }
                                 }
                             }
-                            break;
-                        }
-                        Some(Ok(WsMessage::Ping(p))) => {
-                            let _ = sink.send(WsMessage::Pong(p)).await;
-                        }
-                        Some(Ok(WsMessage::Pong(_))) => {}
-                        Some(Ok(WsMessage::Close(_))) | None => {
-                            session.close();
-                            fail_all(&mut inflight, &|| ClientError::Closed);
-                            let _ = inbound_tx.send(PhoneInbound::Closed);
-                            break;
-                        }
-                        Some(Ok(WsMessage::Frame(_))) => {
-                            session.close();
-                            fail_all(&mut inflight, &|| ClientError::UnexpectedMessage);
-                            let _ = inbound_tx.send(PhoneInbound::Closed);
-                            break;
-                        }
-                        Some(Err(_)) => {
-                            session.close();
-                            fail_all(&mut inflight, &|| ClientError::Closed);
-                            let _ = inbound_tx.send(PhoneInbound::Closed);
-                            break;
                         }
                     }
                 }
@@ -732,10 +1371,16 @@ pub async fn connect_managed(
         }
     });
 
-    Ok((PhoneConnection { tx: cmd_tx }, inbound_rx))
+    Ok((
+        PhoneConnection {
+            tx: cmd_tx,
+            route_rx,
+        },
+        inbound_rx,
+    ))
 }
 
-fn webpki_tls_config(label: &str) -> Result<Arc<ClientConfig>, ClientError> {
+pub(crate) fn webpki_tls_config(label: &str) -> Result<Arc<ClientConfig>, ClientError> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     // Reuse `ring` (same TLS provider as `byok-rust`'s `reqwest`) so mixed CryptoProviders never panic.

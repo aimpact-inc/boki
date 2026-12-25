@@ -36,6 +36,11 @@ nsh-testing = { version = "0.11", default-features = false }
 p256 = { version = "0.14", default-features = false, features = ["ecdh", "ecdsa"] }
 tempfile = "3"
 
+[target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dev-dependencies]
+boki-relay = { path = "crates/boki-relay" }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "handshake"] }
+
 [workspace]
 resolver = "3"
-members = [".", "crates/boki-remote"]
+members = [".", "crates/boki-remote", "crates/boki-relay"]

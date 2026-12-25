@@ -49,12 +49,22 @@ use crate::fence::{
     is_valid_phone_id,
 };
 use crate::framing::{
-    DEFAULT_MAX_HEAD_BYTES, DEFAULT_MAX_PAIR_BODY_BYTES, check_http_framing, is_upgrade_request,
-    read_bounded_body, read_http_head, validate_ws_upgrade_headers,
+    DEFAULT_MAX_HEAD_BYTES, DEFAULT_MAX_PAIR_BODY_BYTES, RawHttpRequest, check_http_framing,
+    is_upgrade_request, read_bounded_body, read_http_head, validate_ws_upgrade_headers,
+};
+use crate::lan_direct::{
+    DirectRoute, LanDirectConfig, LanDirectHandle, make_routes_frame, start_lan_direct_listener,
 };
 use crate::rate_limit::{MobileAdmissionLimiterOptions, MobileAdmissionLimiters, RateLimitResult};
+use crate::relay_host::{
+    RelayCmd, RelayConfig, RelayConnectionState, RelayHandle, spawn_relay_supervisor,
+};
 use crate::rng::OsRng;
 use crate::sanitize::{sanitize_bridge_event, sanitize_call_result};
+use crate::scheduler::{
+    ChunkReassembler, DualPriorityScheduler, HEARTBEAT_INTERVAL, HEARTBEAT_TIMEOUT,
+    HeartbeatTracker, Reassembled, make_pong_frame, parse_ping_frame, parse_pong_frame,
+};
 
 const DEFAULT_PAIRING_TTL_MS: u64 = 10 * 60 * 1000;
 const DEFAULT_HANDSHAKE_WS_BYTES: usize = 64 * 1024;
@@ -375,19 +385,21 @@ struct RunningListener {
     accept_task: tokio::task::JoinHandle<()>,
 }
 
-struct SharedState {
-    host_keys: Arc<HostKeys>,
+pub(crate) struct SharedState {
+    pub(crate) host_keys: Arc<HostKeys>,
     revocations: RevocationStore,
     coordinator: PhoneCommitCoordinator,
     phone_store: Arc<dyn PairedPhoneStore>,
     handler: Arc<dyn RemoteBridgeHandler>,
-    limiters: Arc<MobileAdmissionLimiters>,
+    pub(crate) limiters: Arc<MobileAdmissionLimiters>,
     events_tx: broadcast::Sender<Value>,
+    routes_tx: watch::Sender<Vec<DirectRoute>>,
     changes_tx: watch::Sender<u64>,
-    config: ListenerConfig,
+    pub(crate) config: ListenerConfig,
     active_pairing: Mutex<Option<ActivePairing>>,
     ws_counts: Mutex<WsCounts>,
     enabled: Mutex<bool>,
+    relay_enabled: Mutex<bool>,
 }
 
 #[derive(Default)]
@@ -401,6 +413,9 @@ pub struct MobileRemoteService {
     port_store: RemotePortStore,
     shared: Arc<SharedState>,
     running: tokio::sync::Mutex<Option<RunningListener>>,
+    relay: tokio::sync::Mutex<Option<RelayHandle>>,
+    relay_state_tx: watch::Sender<RelayConnectionState>,
+    lan_direct: tokio::sync::Mutex<Option<LanDirectHandle>>,
 }
 
 impl std::fmt::Debug for MobileRemoteService {
@@ -439,7 +454,9 @@ impl MobileRemoteService {
         }
         let limiters = Arc::new(MobileAdmissionLimiters::new(limiter_opts));
         let (events_tx, _) = broadcast::channel(256);
+        let (routes_tx, _) = watch::channel(Vec::new());
         let (changes_tx, _) = watch::channel(0u64);
+        let (relay_state_tx, _) = watch::channel(RelayConnectionState::Disabled);
 
         Ok(Self {
             port_store: RemotePortStore::new(root),
@@ -451,13 +468,18 @@ impl MobileRemoteService {
                 handler,
                 limiters,
                 events_tx,
+                routes_tx,
                 changes_tx,
                 config,
                 active_pairing: Mutex::new(None),
                 ws_counts: Mutex::new(WsCounts::default()),
                 enabled: Mutex::new(false),
+                relay_enabled: Mutex::new(false),
             }),
             running: tokio::sync::Mutex::new(None),
+            relay: tokio::sync::Mutex::new(None),
+            relay_state_tx,
+            lan_direct: tokio::sync::Mutex::new(None),
         })
     }
 
@@ -517,17 +539,147 @@ impl MobileRemoteService {
         Ok(local_addr)
     }
 
-    /// Immediately stops accepting connections, clears any active QR, and tears down all live
-    /// phone sessions (wiping their session keys).
+    /// Immediately stops accepting connections, disconnects Relay & LAN Direct, clears any active
+    /// QR, and tears down all live phone sessions (wiping their session keys).
     pub async fn disable(&self) {
         *self.shared.enabled.lock() = false;
         self.clear_active_pairing();
+        self.disable_lan_direct().await;
+        self.disable_relay().await;
+        self.stop_loopback_listener().await;
+    }
+
+    /// Stops only the `127.0.0.1` loopback listener while keeping an active Relay or LAN Direct
+    /// transport running. Clears active pairing only if Relay is also disabled.
+    pub async fn disable_loopback(&self) {
+        *self.shared.enabled.lock() = false;
+        if !*self.shared.relay_enabled.lock() {
+            self.clear_active_pairing();
+        }
+        self.stop_loopback_listener().await;
+        self.shared
+            .changes_tx
+            .send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    async fn stop_loopback_listener(&self) {
         let running = self.running.lock().await.take();
         if let Some(running) = running {
             let _ = running.shutdown_tx.send(true);
             running.accept_task.abort();
             let _ = running.accept_task.await;
         }
+    }
+
+    /// Connects this Host outbound to a P5 Relay room and returns a state observer.
+    pub async fn enable_relay(
+        &self,
+        config: RelayConfig,
+    ) -> Result<watch::Receiver<RelayConnectionState>, ListenerError> {
+        self.disable_relay().await;
+        let handle = spawn_relay_supervisor(Arc::clone(&self.shared), config)?;
+        let rx = handle.state_rx.clone();
+        *self.shared.relay_enabled.lock() = true;
+        *self.relay.lock().await = Some(handle);
+        self.shared
+            .changes_tx
+            .send_modify(|v| *v = v.wrapping_add(1));
+        Ok(rx)
+    }
+
+    /// Disconnects the outbound Host Relay connector and transitions state to `Disabled`.
+    pub async fn disable_relay(&self) {
+        *self.shared.relay_enabled.lock() = false;
+        let existing = self.relay.lock().await.take();
+        if let Some(handle) = existing {
+            let _ = handle.cmd_tx.send(RelayCmd::Stop);
+            let _ = tokio::time::timeout(Duration::from_secs(2), handle.task).await;
+        }
+        self.relay_state_tx
+            .send_replace(RelayConnectionState::Disabled);
+        self.shared
+            .changes_tx
+            .send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    /// Explicitly leaves `Superseded` standby (or `Offline`) and reconnects to the Relay room.
+    pub fn resume_relay(&self) -> Result<(), ListenerError> {
+        let guard = self.relay.try_lock().map_err(|_| ListenerError::Disabled)?;
+        let Some(handle) = guard.as_ref() else {
+            return Err(ListenerError::Disabled);
+        };
+        handle
+            .cmd_tx
+            .send(RelayCmd::Resume)
+            .map_err(|_| ListenerError::Closed)
+    }
+
+    /// Current snapshot of the Host Relay connection state.
+    pub fn relay_state(&self) -> RelayConnectionState {
+        if let Ok(guard) = self.relay.try_lock()
+            && let Some(handle) = guard.as_ref()
+        {
+            return handle.state_rx.borrow().clone();
+        }
+        self.relay_state_tx.borrow().clone()
+    }
+
+    /// Subscribes to live Host Relay state transitions (returns the active relay receiver when
+    /// enabled).
+    pub fn subscribe_relay_state(&self) -> watch::Receiver<RelayConnectionState> {
+        if let Ok(guard) = self.relay.try_lock()
+            && let Some(handle) = guard.as_ref()
+        {
+            return handle.state_rx.clone();
+        }
+        self.relay_state_tx.subscribe()
+    }
+
+    /// Opt-in `LAN / Tailnet Direct` `/remote/v1/ws`-only listener (default **OFF**).
+    ///
+    /// Returns `Ok(None)` when `config.enabled` is `false` (and stops any active Direct listener).
+    pub async fn enable_lan_direct(
+        &self,
+        config: LanDirectConfig,
+    ) -> Result<Option<SocketAddr>, ListenerError> {
+        self.disable_lan_direct().await;
+        if !config.enabled {
+            return Ok(None);
+        }
+        let (handle, routes) = start_lan_direct_listener(Arc::clone(&self.shared), &config).await?;
+        let local_addr = handle.local_addr;
+        *self.lan_direct.lock().await = Some(handle);
+        self.shared.routes_tx.send_replace(routes);
+        self.shared
+            .changes_tx
+            .send_modify(|v| *v = v.wrapping_add(1));
+        Ok(Some(local_addr))
+    }
+
+    /// Stops the `LAN / Tailnet Direct` listener and broadcasts an empty route update.
+    pub async fn disable_lan_direct(&self) {
+        let existing = self.lan_direct.lock().await.take();
+        if let Some(handle) = existing {
+            let _ = handle.shutdown_tx.send(true);
+            for task in handle.tasks {
+                task.abort();
+                let _ = task.await;
+            }
+        }
+        if !self.shared.routes_tx.borrow().is_empty() {
+            self.shared.routes_tx.send_replace(Vec::new());
+        }
+    }
+
+    /// Currently advertised direct-connect route candidates.
+    pub fn lan_direct_routes(&self) -> Vec<DirectRoute> {
+        self.shared.routes_tx.borrow().clone()
+    }
+
+    /// Replaces the advertised direct-connect route candidates pushed to active encrypted sessions.
+    pub fn push_direct_routes(&self, mut routes: Vec<DirectRoute>) {
+        routes.sort_by_key(|r| r.kind.priority_rank());
+        self.shared.routes_tx.send_replace(routes);
     }
 
     pub fn view(&self) -> MobileRemoteView {
@@ -549,9 +701,9 @@ impl MobileRemoteService {
         }
     }
 
-    /// Opens a fresh single-use pairing QR window while remote control is enabled.
+    /// Opens a fresh single-use pairing QR window while remote control (loopback or relay) is enabled.
     pub fn start_pairing(&self, host_url: &str) -> Result<ActivePairingView, ListenerError> {
-        if !*self.shared.enabled.lock() {
+        if !*self.shared.enabled.lock() && !*self.shared.relay_enabled.lock() {
             return Err(ListenerError::Disabled);
         }
         let mut rng = OsRng;
@@ -711,54 +863,7 @@ async fn handle_connection(
         if pathname != MOBILE_REMOTE_WS_PATH {
             return write_empty(reader.get_mut(), 404, &[]).await;
         }
-        let Some(ws_key) = validate_ws_upgrade_headers(&head.headers) else {
-            return write_empty(reader.get_mut(), 400, &[]).await;
-        };
-        if let RateLimitResult::Limited {
-            retry_after_seconds,
-            ..
-        } = shared.limiters.consume_handshake_upgrade()
-        {
-            let retry = retry_after_seconds.to_string();
-            return write_empty(reader.get_mut(), 429, &[("Retry-After", retry.as_str())]).await;
-        }
-        let admitted = {
-            let mut counts = shared.ws_counts.lock();
-            if counts.total >= shared.config.max_total_ws
-                || counts.pending >= shared.config.max_pending_ws
-            {
-                false
-            } else {
-                counts.total += 1;
-                counts.pending += 1;
-                true
-            }
-        };
-        if !admitted {
-            return write_empty(reader.get_mut(), 429, &[("Retry-After", "1")]).await;
-        }
-        let _guard = WsCountGuard {
-            shared: Arc::clone(&shared),
-            pending_released: false,
-        };
-        let accept = derive_accept_key(ws_key.as_bytes());
-        let mut stream = reader.into_inner();
-        let response = format!(
-            "HTTP/1.1 101 Switching Protocols\r\n\
-             Upgrade: websocket\r\n\
-             Connection: Upgrade\r\n\
-             Sec-WebSocket-Accept: {accept}\r\n\
-             Cache-Control: no-store\r\n\r\n"
-        );
-        stream.write_all(response.as_bytes()).await?;
-        stream.flush().await?;
-
-        let mut ws_cfg = WebSocketConfig::default();
-        ws_cfg.max_message_size = Some(shared.config.max_handshake_ws_bytes);
-        ws_cfg.max_frame_size = Some(shared.config.max_handshake_ws_bytes);
-        let ws = WebSocketStream::from_raw_socket(stream, Role::Server, Some(ws_cfg)).await;
-        handle_ws_session(ws, shared, _guard, shutdown_rx).await;
-        return Ok(());
+        return handle_ws_upgrade(reader, &head, shared, shutdown_rx).await;
     }
 
     if pathname == MOBILE_REMOTE_WS_PATH {
@@ -828,6 +933,82 @@ async fn handle_connection(
 
     let (status, resp_body) = handle_pair_request(&shared, raw_text);
     write_raw_json(reader.get_mut(), status, &resp_body, &[]).await
+}
+
+/// Shared WebSocket upgrade validation and admission gate used by both the loopback listener and
+/// the opt-in `LAN / Tailnet Direct` listener.
+pub(crate) async fn handle_ws_upgrade(
+    mut reader: BufReader<TcpStream>,
+    head: &RawHttpRequest,
+    shared: Arc<SharedState>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> io::Result<()> {
+    let Some(ws_key) = validate_ws_upgrade_headers(&head.headers) else {
+        return write_empty(reader.get_mut(), 400, &[]).await;
+    };
+    if let RateLimitResult::Limited {
+        retry_after_seconds,
+        ..
+    } = shared.limiters.consume_handshake_upgrade()
+    {
+        let retry = retry_after_seconds.to_string();
+        return write_empty(reader.get_mut(), 429, &[("Retry-After", retry.as_str())]).await;
+    }
+    let Some(count_guard) = WsCountGuard::try_acquire(&shared) else {
+        return write_empty(reader.get_mut(), 429, &[("Retry-After", "1")]).await;
+    };
+    let accept = derive_accept_key(ws_key.as_bytes());
+    let mut stream = reader.into_inner();
+    let response = format!(
+        "HTTP/1.1 101 Switching Protocols\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Accept: {accept}\r\n\
+         Cache-Control: no-store\r\n\r\n"
+    );
+    stream.write_all(response.as_bytes()).await?;
+    stream.flush().await?;
+
+    let mut ws_cfg = WebSocketConfig::default();
+    ws_cfg.max_message_size = Some(shared.config.max_handshake_ws_bytes);
+    ws_cfg.max_frame_size = Some(shared.config.max_handshake_ws_bytes);
+    let ws = WebSocketStream::from_raw_socket(stream, Role::Server, Some(ws_cfg)).await;
+    let (sink, stream) = ws.split();
+    run_host_session_with_io(
+        WsSessionSink { sink },
+        WsSessionSource { stream },
+        shared,
+        count_guard,
+        shutdown_rx,
+        HEARTBEAT_INTERVAL,
+        HEARTBEAT_TIMEOUT,
+    )
+    .await;
+    Ok(())
+}
+
+/// Shared active-QR + `429` admission + `redeem` pipeline reused by the Host Relay connector.
+pub(crate) fn process_pair_request(
+    shared: &SharedState,
+    raw_text: &str,
+) -> (u16, Option<u64>, String) {
+    if !has_live_pairing(shared) {
+        return (404, None, r#"{"error":"pairing_inactive"}"#.to_owned());
+    }
+    if let RateLimitResult::Limited {
+        retry_after_ms,
+        retry_after_seconds,
+    } = shared.limiters.consume_pairing_attempt()
+    {
+        let body = json!({
+            "error": "rate_limit_exceeded",
+            "retryAfterMs": retry_after_ms,
+        })
+        .to_string();
+        return (429, Some(retry_after_seconds), body);
+    }
+    let (status, body) = handle_pair_request(shared, raw_text);
+    (status, None, body)
 }
 
 fn has_live_pairing(shared: &SharedState) -> bool {
@@ -923,12 +1104,27 @@ fn handle_pair_request(shared: &SharedState, raw_request_json: &str) -> (u16, St
     }
 }
 
-struct WsCountGuard {
+pub(crate) struct WsCountGuard {
     shared: Arc<SharedState>,
     pending_released: bool,
 }
 
 impl WsCountGuard {
+    pub(crate) fn try_acquire(shared: &Arc<SharedState>) -> Option<Self> {
+        let mut counts = shared.ws_counts.lock();
+        if counts.total >= shared.config.max_total_ws
+            || counts.pending >= shared.config.max_pending_ws
+        {
+            return None;
+        }
+        counts.total += 1;
+        counts.pending += 1;
+        Some(Self {
+            shared: Arc::clone(shared),
+            pending_released: false,
+        })
+    }
+
     fn release_pending(&mut self) {
         if !self.pending_released {
             self.pending_released = true;
@@ -948,6 +1144,155 @@ impl Drop for WsCountGuard {
     }
 }
 
+pub(crate) enum SessionInbound {
+    Text(String),
+    Binary(Vec<u8>),
+    Ping(Vec<u8>),
+    Pong,
+    Unexpected,
+}
+
+pub(crate) trait SessionSource: Send {
+    fn next_msg<'a>(
+        &'a mut self,
+    ) -> Pin<Box<dyn Future<Output = Option<SessionInbound>> + Send + 'a>>;
+}
+
+pub(crate) trait SessionSink: Send {
+    fn send_text<'a>(&'a mut self, text: String)
+    -> Pin<Box<dyn Future<Output = bool> + Send + 'a>>;
+    fn send_binary<'a>(
+        &'a mut self,
+        bytes: Vec<u8>,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>>;
+    fn send_pong<'a>(
+        &'a mut self,
+        bytes: Vec<u8>,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+        let _ = bytes;
+        Box::pin(async { true })
+    }
+    fn close<'a>(
+        &'a mut self,
+        code: u16,
+        reason: &'static str,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+}
+
+struct WsSessionSource {
+    stream: futures_util::stream::SplitStream<WebSocketStream<TcpStream>>,
+}
+
+impl SessionSource for WsSessionSource {
+    fn next_msg<'a>(
+        &'a mut self,
+    ) -> Pin<Box<dyn Future<Output = Option<SessionInbound>> + Send + 'a>> {
+        Box::pin(async move {
+            match self.stream.next().await {
+                Some(Ok(WsMessage::Text(t))) => Some(SessionInbound::Text(t.to_string())),
+                Some(Ok(WsMessage::Binary(b))) => Some(SessionInbound::Binary(b.to_vec())),
+                Some(Ok(WsMessage::Ping(p))) => Some(SessionInbound::Ping(p.to_vec())),
+                Some(Ok(WsMessage::Pong(_))) => Some(SessionInbound::Pong),
+                Some(Ok(WsMessage::Frame(_))) => Some(SessionInbound::Unexpected),
+                Some(Ok(WsMessage::Close(_))) | Some(Err(_)) | None => None,
+            }
+        })
+    }
+}
+
+struct WsSessionSink {
+    sink: futures_util::stream::SplitSink<WebSocketStream<TcpStream>, WsMessage>,
+}
+
+impl SessionSink for WsSessionSink {
+    fn send_text<'a>(
+        &'a mut self,
+        text: String,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+        Box::pin(async move { self.sink.send(WsMessage::Text(text.into())).await.is_ok() })
+    }
+
+    fn send_binary<'a>(
+        &'a mut self,
+        bytes: Vec<u8>,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+        Box::pin(async move {
+            self.sink
+                .send(WsMessage::Binary(bytes.into()))
+                .await
+                .is_ok()
+        })
+    }
+
+    fn send_pong<'a>(
+        &'a mut self,
+        bytes: Vec<u8>,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+        Box::pin(async move { self.sink.send(WsMessage::Pong(bytes.into())).await.is_ok() })
+    }
+
+    fn close<'a>(
+        &'a mut self,
+        code: u16,
+        reason: &'static str,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            let _ = self
+                .sink
+                .send(WsMessage::Close(Some(CloseFrame {
+                    code: CloseCode::from(code),
+                    reason: reason.to_owned().into(),
+                })))
+                .await;
+            let _ = self.sink.close().await;
+        })
+    }
+}
+
+type SendFuture<S> = Pin<Box<dyn Future<Output = (S, bool)> + Send>>;
+
+enum SinkSlot<S> {
+    Idle(S),
+    Sending(SendFuture<S>),
+    Closed,
+}
+
+impl<S: SessionSink + 'static> SinkSlot<S> {
+    async fn take_idle(&mut self) -> Option<S> {
+        let prev = std::mem::replace(self, Self::Closed);
+        match prev {
+            Self::Idle(sink) => Some(sink),
+            Self::Sending(fut) => {
+                let (sink, _ok) = fut.await;
+                Some(sink)
+            }
+            Self::Closed => None,
+        }
+    }
+
+    fn start_binary(&mut self, bytes: Vec<u8>) {
+        if let Self::Idle(mut sink) = std::mem::replace(self, Self::Closed) {
+            *self = Self::Sending(Box::pin(async move {
+                let ok = sink.send_binary(bytes).await;
+                (sink, ok)
+            }));
+        }
+    }
+
+    fn start_pong(&mut self, bytes: Vec<u8>) {
+        if let Self::Idle(mut sink) = std::mem::replace(self, Self::Closed) {
+            *self = Self::Sending(Box::pin(async move {
+                let ok = sink.send_pong(bytes).await;
+                (sink, ok)
+            }));
+        }
+    }
+
+    fn is_idle(&self) -> bool {
+        matches!(self, Self::Idle(_))
+    }
+}
+
 struct CloseSignalHook {
     tx: watch::Sender<Option<u64>>,
 }
@@ -958,13 +1303,19 @@ impl SessionRevokeHook for CloseSignalHook {
     }
 }
 
-async fn handle_ws_session(
-    ws: WebSocketStream<TcpStream>,
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_host_session_with_io<
+    S: SessionSink + 'static,
+    R: SessionSource + 'static,
+>(
+    mut sink: S,
+    mut stream: R,
     shared: Arc<SharedState>,
     mut count_guard: WsCountGuard,
     mut shutdown_rx: watch::Receiver<bool>,
+    heartbeat_interval: Duration,
+    heartbeat_timeout: Duration,
 ) {
-    let (mut sink, mut stream) = ws.split();
     let mut rng = OsRng;
     let (mut host_session, challenge) = match HostSession::new(
         Arc::clone(&shared.host_keys),
@@ -975,17 +1326,17 @@ async fn handle_ws_session(
         Err(_) => return,
     };
 
-    if sink.send(WsMessage::Text(challenge.into())).await.is_err() {
+    if !sink.send_text(challenge).await {
         return;
     }
 
     // Step 1: Receive ClientHello within handshake timeout.
     let hello_text =
-        match tokio::time::timeout(shared.config.handshake_timeout, stream.next()).await {
-            Ok(Some(Ok(WsMessage::Text(t)))) => t.to_string(),
+        match tokio::time::timeout(shared.config.handshake_timeout, stream.next_msg()).await {
+            Ok(Some(SessionInbound::Text(t))) => t,
             _ => {
                 host_session.close();
-                let _ = close_ws(&mut sink, 1008, "handshake_rejected").await;
+                sink.close(1008, "handshake_rejected").await;
                 return;
             }
         };
@@ -993,14 +1344,14 @@ async fn handle_ws_session(
     // Pre-crypto & pre-store claimed phoneId extraction + rate limit.
     let Some(claimed_phone_id) = extract_claimed_phone_id(&hello_text) else {
         host_session.close();
-        let _ = close_ws(&mut sink, 1008, "handshake_rejected").await;
+        sink.close(1008, "handshake_rejected").await;
         return;
     };
     if let RateLimitResult::Limited { .. } =
         shared.limiters.consume_handshake_phone(&claimed_phone_id)
     {
         host_session.close();
-        let _ = close_ws(&mut sink, 4429, "rate_limit_exceeded").await;
+        sink.close(4429, "rate_limit_exceeded").await;
         return;
     }
 
@@ -1008,7 +1359,7 @@ async fn handle_ws_session(
         Ok(id) => id,
         Err(_) => {
             host_session.close();
-            let _ = close_ws(&mut sink, 1008, "handshake_rejected").await;
+            sink.close(1008, "handshake_rejected").await;
             return;
         }
     };
@@ -1025,19 +1376,19 @@ async fn handle_ws_session(
         Ok(a) => a,
         Err(_) => {
             host_session.close();
-            let _ = close_ws(&mut sink, 1008, "handshake_rejected").await;
+            sink.close(1008, "handshake_rejected").await;
             return;
         }
     };
     match answer {
         HelloAnswer::RevocationNotice(notice) => {
-            let _ = sink.send(WsMessage::Text(notice.into())).await;
-            let _ = close_ws(&mut sink, 4403, "revoked").await;
+            let _ = sink.send_text(notice).await;
+            sink.close(4403, "revoked").await;
             host_session.close();
             return;
         }
         HelloAnswer::ServerHello(msg) => {
-            if sink.send(WsMessage::Text(msg.into())).await.is_err() {
+            if !sink.send_text(msg).await {
                 host_session.close();
                 return;
             }
@@ -1046,25 +1397,26 @@ async fn handle_ws_session(
 
     // Step 2: Receive ClientConfirm.
     let confirm_text =
-        match tokio::time::timeout(shared.config.handshake_timeout, stream.next()).await {
-            Ok(Some(Ok(WsMessage::Text(t)))) => t.to_string(),
+        match tokio::time::timeout(shared.config.handshake_timeout, stream.next_msg()).await {
+            Ok(Some(SessionInbound::Text(t))) => t,
             _ => {
                 host_session.close();
-                let _ = close_ws(&mut sink, 1008, "handshake_rejected").await;
+                sink.close(1008, "handshake_rejected").await;
                 return;
             }
         };
     if host_session.receive_confirm(&confirm_text).is_err() {
         host_session.close();
-        let _ = close_ws(&mut sink, 1008, "handshake_rejected").await;
+        sink.close(1008, "handshake_rejected").await;
         return;
     }
 
     // Step 3: Atomic session registration + revocation fence check.
     let (hook_tx, mut hook_rx) = watch::channel(None);
+    let service_active = *shared.enabled.lock() || *shared.relay_enabled.lock();
     let registration = if shared.revocations.is_revoked(&phone_id_str)
         || shared.phone_store.get(&phone_id_str).is_none()
-        || !*shared.enabled.lock()
+        || !service_active
     {
         None
     } else {
@@ -1092,13 +1444,13 @@ async fn handle_ws_session(
     let activate_msg = match host_session.activate(fence_result) {
         Ok(ConfirmAnswer::ServerActivate(msg)) => msg,
         Ok(ConfirmAnswer::RevocationNotice(notice)) => {
-            let _ = sink.send(WsMessage::Text(notice.into())).await;
-            let _ = close_ws(&mut sink, 4403, "revoked").await;
+            let _ = sink.send_text(notice).await;
+            sink.close(4403, "revoked").await;
             host_session.close();
             return;
         }
         Err(_) => {
-            let _ = close_ws(&mut sink, 1008, "handshake_rejected").await;
+            sink.close(1008, "handshake_rejected").await;
             host_session.close();
             return;
         }
@@ -1114,56 +1466,42 @@ async fn handle_ws_session(
         .touch_seen(&phone_id_str, (shared.config.now)());
 
     // Activation message MUST precede any encrypted application frame.
-    if sink
-        .send(WsMessage::Text(activate_msg.into()))
-        .await
-        .is_err()
-    {
+    if !sink.send_text(activate_msg).await {
         host_session.close();
         return;
     }
 
     let mut events_rx = shared.events_tx.subscribe();
+    let mut routes_rx = shared.routes_tx.subscribe();
     let (reply_tx, mut reply_rx) = mpsc::channel::<Value>(64);
     let mut reg_abort = _reg.abort_receiver();
+    let mut scheduler = DualPriorityScheduler::default();
+    let mut reassembler = ChunkReassembler::default();
+    let mut heartbeat = HeartbeatTracker::new(heartbeat_interval, heartbeat_timeout);
+    let mut sink_slot = SinkSlot::Idle(sink);
+    let mut pending_ws_pong: Option<Vec<u8>> = None;
+
+    let initial_routes = routes_rx.borrow_and_update().clone();
+    if !initial_routes.is_empty() {
+        let _ = scheduler.enqueue_control(&make_routes_frame(&initial_routes));
+    }
 
     loop {
-        tokio::select! {
-            biased;
-            _ = shutdown_rx.changed() => {
-                let is_shutdown = *shutdown_rx.borrow();
-                if is_shutdown {
-                    host_session.close();
-                    let _ = close_ws(&mut sink, 1001, "remote_disabled").await;
-                    break;
-                }
-            }
-            _ = reg_abort.changed() => {
-                let revoked_at = *reg_abort.borrow();
-                if let Some(revoked_at_ms) = revoked_at {
-                    send_revocation_and_close(&mut host_session, &mut sink, revoked_at_ms).await;
-                    break;
-                }
-            }
-            _ = hook_rx.changed() => {
-                let revoked_at = *hook_rx.borrow();
-                if let Some(revoked_at_ms) = revoked_at {
-                    send_revocation_and_close(&mut host_session, &mut sink, revoked_at_ms).await;
-                    break;
-                }
-            }
-            maybe_reply = reply_rx.recv() => {
-                let Some(frame_json) = maybe_reply else {
-                    continue;
-                };
-                if _reg.is_revoked() || shared.revocations.is_revoked(&phone_id_str) || shared.coordinator.is_fenced(&phone_id_str) {
+        if sink_slot.is_idle() {
+            if let Some(pong_payload) = pending_ws_pong.take() {
+                sink_slot.start_pong(pong_payload);
+            } else if let Some((_prio, bytes)) = scheduler.pop_next(0) {
+                if _reg.is_revoked()
+                    || shared.revocations.is_revoked(&phone_id_str)
+                    || shared.coordinator.is_fenced(&phone_id_str)
+                {
+                    scheduler.clear();
                     let ts = (*reg_abort.borrow()).unwrap_or_else(|| (shared.config.now)());
-                    send_revocation_and_close(&mut host_session, &mut sink, ts).await;
+                    if let Some(mut s) = sink_slot.take_idle().await {
+                        send_revocation_and_close(&mut host_session, &mut s, ts).await;
+                    }
                     break;
                 }
-                let Ok(bytes) = serde_json::to_vec(&frame_json) else {
-                    continue;
-                };
                 if bytes.len() > MAX_WIRE_FRAME_BYTES {
                     continue;
                 }
@@ -1172,12 +1510,96 @@ async fn handle_ws_session(
                     break;
                 };
                 if _reg.is_revoked() || shared.coordinator.is_fenced(&phone_id_str) {
+                    scheduler.clear();
                     let ts = (*reg_abort.borrow()).unwrap_or_else(|| (shared.config.now)());
-                    send_revocation_and_close(&mut host_session, &mut sink, ts).await;
+                    if let Some(mut s) = sink_slot.take_idle().await {
+                        send_revocation_and_close(&mut host_session, &mut s, ts).await;
+                    }
                     break;
                 }
-                if sink.send(WsMessage::Binary(sealed.into())).await.is_err() {
+                sink_slot.start_binary(sealed);
+            }
+        }
+
+        let hb_deadline = tokio::time::Instant::from_std(heartbeat.next_deadline());
+        tokio::select! {
+            biased;
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    scheduler.clear();
+                    host_session.close();
+                    if let Some(mut s) = sink_slot.take_idle().await {
+                        s.close(1001, "remote_disabled").await;
+                    }
                     break;
+                }
+            }
+            _ = reg_abort.changed() => {
+                let revoked_at = *reg_abort.borrow();
+                if let Some(revoked_at_ms) = revoked_at {
+                    scheduler.clear();
+                    if let Some(mut s) = sink_slot.take_idle().await {
+                        send_revocation_and_close(&mut host_session, &mut s, revoked_at_ms).await;
+                    }
+                    break;
+                }
+            }
+            _ = hook_rx.changed() => {
+                let revoked_at = *hook_rx.borrow();
+                if let Some(revoked_at_ms) = revoked_at {
+                    scheduler.clear();
+                    if let Some(mut s) = sink_slot.take_idle().await {
+                        send_revocation_and_close(&mut host_session, &mut s, revoked_at_ms).await;
+                    }
+                    break;
+                }
+            }
+            _ = tokio::time::sleep_until(hb_deadline) => {
+                let now = std::time::Instant::now();
+                if heartbeat.is_timed_out(now) {
+                    scheduler.clear();
+                    host_session.close();
+                    if let Some(mut s) = sink_slot.take_idle().await {
+                        s.close(1001, "heartbeat_timeout").await;
+                    }
+                    break;
+                }
+                if let Some(ping) = heartbeat.poll_ping(now, (shared.config.now)()) {
+                    let _ = scheduler.enqueue_control(&ping);
+                }
+            }
+            send_done = async {
+                match &mut sink_slot {
+                    SinkSlot::Sending(fut) => fut.await,
+                    SinkSlot::Idle(_) | SinkSlot::Closed => std::future::pending().await,
+                }
+            } => {
+                sink_slot = SinkSlot::Idle(send_done.0);
+                if !send_done.1 {
+                    break;
+                }
+            }
+            Ok(()) = routes_rx.changed() => {
+                let routes = routes_rx.borrow_and_update().clone();
+                let _ = scheduler.enqueue_control(&make_routes_frame(&routes));
+            }
+            maybe_reply = reply_rx.recv() => {
+                let Some(frame_json) = maybe_reply else {
+                    continue;
+                };
+                if _reg.is_revoked()
+                    || shared.revocations.is_revoked(&phone_id_str)
+                    || shared.coordinator.is_fenced(&phone_id_str)
+                {
+                    scheduler.clear();
+                    let ts = (*reg_abort.borrow()).unwrap_or_else(|| (shared.config.now)());
+                    if let Some(mut s) = sink_slot.take_idle().await {
+                        send_revocation_and_close(&mut host_session, &mut s, ts).await;
+                    }
+                    break;
+                }
+                if let Ok(bytes) = serde_json::to_vec(&frame_json) {
+                    let _ = scheduler.enqueue_auto(bytes);
                 }
             }
             evt = events_rx.recv() => {
@@ -1189,65 +1611,90 @@ async fn handle_ws_session(
                 let Some(sanitized) = sanitize_bridge_event(&raw_event) else {
                     continue;
                 };
-                if _reg.is_revoked() || shared.revocations.is_revoked(&phone_id_str) || shared.coordinator.is_fenced(&phone_id_str) {
+                if _reg.is_revoked()
+                    || shared.revocations.is_revoked(&phone_id_str)
+                    || shared.coordinator.is_fenced(&phone_id_str)
+                {
                     break;
                 }
                 let frame = json!({ "kind": "event", "event": sanitized });
-                let Ok(bytes) = serde_json::to_vec(&frame) else {
-                    continue;
-                };
-                let Ok(sealed) = host_session.seal_frame(&bytes) else {
-                    host_session.close();
-                    break;
-                };
-                if sink.send(WsMessage::Binary(sealed.into())).await.is_err() {
-                    break;
+                if let Ok(bytes) = serde_json::to_vec(&frame) {
+                    let _ = scheduler.enqueue_auto(bytes);
                 }
             }
-            incoming = stream.next() => {
-                let Some(Ok(msg)) = incoming else {
+            incoming = stream.next_msg() => {
+                let Some(msg) = incoming else {
                     break;
                 };
                 let ciphertext = match msg {
-                    WsMessage::Binary(b) => b,
-                    WsMessage::Ping(p) => {
-                        let _ = sink.send(WsMessage::Pong(p)).await;
+                    SessionInbound::Binary(b) => b,
+                    SessionInbound::Ping(p) => {
+                        pending_ws_pong = Some(p);
                         continue;
                     }
-                    WsMessage::Pong(_) => continue,
-                    WsMessage::Close(_) => break,
-                    WsMessage::Text(_) | WsMessage::Frame(_) => {
-                        let _ = close_ws(&mut sink, 1002, "expected_binary").await;
+                    SessionInbound::Pong => continue,
+                    SessionInbound::Text(_) | SessionInbound::Unexpected => {
+                        scheduler.clear();
+                        if let Some(mut s) = sink_slot.take_idle().await {
+                            s.close(1002, "expected_binary").await;
+                        }
                         break;
                     }
                 };
-                if _reg.is_revoked() || shared.revocations.is_revoked(&phone_id_str) || shared.coordinator.is_fenced(&phone_id_str) {
+                if _reg.is_revoked()
+                    || shared.revocations.is_revoked(&phone_id_str)
+                    || shared.coordinator.is_fenced(&phone_id_str)
+                {
+                    scheduler.clear();
                     let ts = (*reg_abort.borrow()).unwrap_or_else(|| (shared.config.now)());
-                    send_revocation_and_close(&mut host_session, &mut sink, ts).await;
+                    if let Some(mut s) = sink_slot.take_idle().await {
+                        send_revocation_and_close(&mut host_session, &mut s, ts).await;
+                    }
                     break;
                 }
                 if let RateLimitResult::Limited { .. } =
                     shared.limiters.consume_authenticated_frame(&phone_id_str)
                 {
-                    let _ = close_ws(&mut sink, 4429, "rate_limit_exceeded").await;
+                    scheduler.clear();
+                    if let Some(mut s) = sink_slot.take_idle().await {
+                        s.close(4429, "rate_limit_exceeded").await;
+                    }
                     break;
                 }
                 let plaintext = match host_session.open_frame(&ciphertext) {
                     Ok(pt) => pt,
                     Err(_) => {
-                        let _ = close_ws(&mut sink, 1008, "invalid_frame").await;
+                        scheduler.clear();
+                        if let Some(mut s) = sink_slot.take_idle().await {
+                            s.close(1008, "invalid_frame").await;
+                        }
                         break;
                     }
                 };
-                let parsed: Value = match serde_json::from_slice(&plaintext) {
-                    Ok(v) => v,
+                let parsed = match reassembler.feed_bytes(&plaintext) {
+                    Ok(Reassembled::Pending) => continue,
+                    Ok(Reassembled::Complete(v)) => v,
                     Err(_) => {
-                        let _ = close_ws(&mut sink, 1008, "invalid_rpc").await;
+                        scheduler.clear();
+                        if let Some(mut s) = sink_slot.take_idle().await {
+                            s.close(1008, "invalid_rpc").await;
+                        }
                         break;
                     }
                 };
+                if let Some(ts) = parse_ping_frame(&parsed) {
+                    let _ = scheduler.enqueue_control(&make_pong_frame(ts));
+                    continue;
+                }
+                if let Some(ts) = parse_pong_frame(&parsed) {
+                    heartbeat.on_pong(ts, std::time::Instant::now());
+                    continue;
+                }
                 let Some((req_id, method_name, params)) = parse_rpc_request(&parsed) else {
-                    let _ = close_ws(&mut sink, 1008, "invalid_rpc").await;
+                    scheduler.clear();
+                    if let Some(mut s) = sink_slot.take_idle().await {
+                        s.close(1008, "invalid_rpc").await;
+                    }
                     break;
                 };
 
@@ -1272,7 +1719,9 @@ async fn handle_ws_session(
                                 }),
                             }
                         });
-                        let _ = reply_tx.send(result).await;
+                        if let Ok(bytes) = serde_json::to_vec(&result) {
+                            let _ = scheduler.enqueue_auto(bytes);
+                        }
                         continue;
                     }
                 };
@@ -1351,32 +1800,17 @@ async fn dispatch_rpc(
     Some(projected)
 }
 
-async fn send_revocation_and_close(
+async fn send_revocation_and_close<S: SessionSink>(
     host_session: &mut HostSession,
-    sink: &mut futures_util::stream::SplitSink<WebSocketStream<TcpStream>, WsMessage>,
+    sink: &mut S,
     revoked_at_ms: u64,
 ) {
     if let Ok(notice) = host_session.revoke(revoked_at_ms) {
-        let _ = sink.send(WsMessage::Text(notice.into())).await;
+        let _ = sink.send_text(notice).await;
     } else {
         host_session.close();
     }
-    let _ = close_ws(sink, 4403, "revoked").await;
-}
-
-async fn close_ws(
-    sink: &mut futures_util::stream::SplitSink<WebSocketStream<TcpStream>, WsMessage>,
-    code: u16,
-    reason: &str,
-) -> io::Result<()> {
-    let _ = sink
-        .send(WsMessage::Close(Some(CloseFrame {
-            code: CloseCode::from(code),
-            reason: reason.to_owned().into(),
-        })))
-        .await;
-    let _ = sink.close().await;
-    Ok(())
+    sink.close(4403, "revoked").await;
 }
 
 fn parse_rpc_request(value: &Value) -> Option<(Value, String, Value)> {
@@ -1420,7 +1854,7 @@ fn extract_claimed_phone_id(text: &str) -> Option<String> {
     }
 }
 
-async fn write_empty(
+pub(crate) async fn write_empty(
     stream: &mut TcpStream,
     status: u16,
     extra: &[(&str, &str)],

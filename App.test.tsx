@@ -96,3 +96,40 @@ test("desktop and mobile live pair, approve, message, and revoke end to end", as
   await desktop.press("id:nav-tab-chat");
   await desktop.waitFor("Live mobile note");
 });
+
+test("desktop relay and LAN direct controls default off and blank URL pairing fails closed on bad QR", async () => {
+  const desktop = await open(".", {
+    width: 1280,
+    height: 820,
+    colorScheme: "light",
+    platform: "macos",
+  });
+  await desktop.waitFor("id:desktop-shell");
+  await desktop.press("id:nav-tab-remote");
+  await desktop.waitFor("id:desktop-relay-card");
+  await desktop.waitFor("id:desktop-lan-direct-card");
+  await desktop.waitFor("id:desktop-relay-status-badge");
+  expect(desktop.texts()).toContain("Disabled");
+  expect(desktop.texts()).toContain("Host · 0 TCP ports");
+  expect(desktop.texts()).toContain("No direct routes advertised.");
+
+  await desktop.type("id:desktop-remote-relay-input", "https://relay.example");
+  await desktop.type("id:desktop-tailnet-addr-input", "100.101.7.3");
+
+  const mobile = await open(".", {
+    width: 390,
+    height: 844,
+    colorScheme: "light",
+    reducedMotion: true,
+    platform: "ios",
+  });
+  await mobile.waitFor("id:mobile-shell");
+  await mobile.waitFor("Optional if embedded in QR");
+  await mobile.type("id:mobile-pairing-code-input", "not-a-valid-qr");
+  await mobile.press("id:mobile-pair-connect-btn");
+  await mobile.waitFor("id:mobile-pairing-screen");
+  expect(mobile.texts()).toContain("Not paired");
+  expect(mobile.texts()).not.toContain("Relay");
+  expect(mobile.texts()).not.toContain("LAN Direct");
+  expect(mobile.texts()).not.toContain("Tailnet");
+});

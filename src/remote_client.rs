@@ -13,9 +13,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use boki_remote::{
-    ClientError, PairedHost, PhoneConnection, PhoneInbound, PhoneKeys, QrPayload, RemoteEndpoint,
-    StoredPhonePairing, connect_managed, generate_phone_keypair, now_unix_ms, pair_with_host,
-    resolve_paired_endpoint, resolve_pairing_endpoint,
+    ActiveTransportRoute, ClientError, PairedHost, PhoneConnection, PhoneInbound, PhoneKeys,
+    QrPayload, RemoteEndpoint, StoredPhonePairing, connect_managed, generate_phone_keypair,
+    now_unix_ms, pair_with_host, resolve_paired_endpoint, resolve_pairing_endpoint,
 };
 use nsh_core::platform::Lifecycle;
 use nsh_core::prelude::*;
@@ -332,6 +332,10 @@ enum MobileUpdate {
         gen_id: u64,
         storage_json: String,
     },
+    RouteChanged {
+        gen_id: u64,
+        label: Option<String>,
+    },
     Reconciled {
         gen_id: u64,
         status: Value,
@@ -444,8 +448,16 @@ impl StoreBackend for MobileRemoteBackend {
             .map_err(|_| SharedString::from("Invalid pairing QR payload"))?;
         let endpoint = resolve_pairing_endpoint(tunnel_url, &qr, self.allow_loopback_override)
             .map_err(|e| SharedString::from(e.to_string()))?;
-        let loopback_override = match endpoint {
+        let loopback_override = match &endpoint {
             RemoteEndpoint::LoopbackWs { .. } => Some(tunnel_url.trim().to_owned()),
+            RemoteEndpoint::LoopbackRelay { port, room_path } => {
+                let trimmed = tunnel_url.trim();
+                if trimmed.is_empty() {
+                    Some(format!("http://127.0.0.1:{port}{room_path}"))
+                } else {
+                    Some(trimmed.to_owned())
+                }
+            }
             RemoteEndpoint::Wss(_) => None,
         };
 
@@ -503,6 +515,45 @@ async fn run_reconcile(
         board.get("result").cloned().unwrap_or(Value::Null),
         cards.get("result").cloned().unwrap_or(Value::Null),
     ))
+}
+
+fn endpoint_is_relay(endpoint: &RemoteEndpoint) -> bool {
+    match endpoint {
+        RemoteEndpoint::LoopbackRelay { .. } => true,
+        RemoteEndpoint::LoopbackWs { .. } => false,
+        RemoteEndpoint::Wss(url) => url.path().contains("/relay/v1/room/"),
+    }
+}
+
+fn route_display_label(route: ActiveTransportRoute, is_relay: bool) -> &'static str {
+    match route {
+        ActiveTransportRoute::TunnelOrRelay if is_relay => "Relay",
+        ActiveTransportRoute::TunnelOrRelay => "Tunnel",
+        ActiveTransportRoute::LanDirect(_) => "LAN Direct",
+        ActiveTransportRoute::TailnetDirect(_) => "Tailnet",
+    }
+}
+
+fn spawn_route_forwarder(
+    mut route_rx: tokio::sync::watch::Receiver<ActiveTransportRoute>,
+    gen_id: u64,
+    is_relay: bool,
+    upd_tx: mpsc::UnboundedSender<MobileUpdate>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let initial = route_display_label(*route_rx.borrow(), is_relay).to_owned();
+        let _ = upd_tx.send(MobileUpdate::RouteChanged {
+            gen_id,
+            label: Some(initial),
+        });
+        while route_rx.changed().await.is_ok() {
+            let label = route_display_label(*route_rx.borrow(), is_relay).to_owned();
+            let _ = upd_tx.send(MobileUpdate::RouteChanged {
+                gen_id,
+                label: Some(label),
+            });
+        }
+    })
 }
 
 fn spawn_inbound_forwarder(
@@ -565,11 +616,16 @@ pub fn attach_mobile_backend(store: BokiStore) {
             let mut active_conn: Option<PhoneConnection> = None;
             let mut active_pairing: Option<SavedPairing> = saved;
             let mut inbound_handle: Option<tokio::task::JoinHandle<()>> = None;
+            let mut route_handle: Option<tokio::task::JoinHandle<()>> = None;
             let mut last_thread = String::new();
 
             let teardown =
                 |conn: &mut Option<PhoneConnection>,
-                 handle: &mut Option<tokio::task::JoinHandle<()>>| {
+                 handle: &mut Option<tokio::task::JoinHandle<()>>,
+                 route_h: &mut Option<tokio::task::JoinHandle<()>>| {
+                    if let Some(h) = route_h.take() {
+                        h.abort();
+                    }
                     if let Some(h) = handle.take() {
                         h.abort();
                     }
@@ -587,7 +643,8 @@ pub fn attach_mobile_backend(store: BokiStore) {
                     } => {
                         gen_id = gen_id.saturating_add(1);
                         let my_gen = gen_id;
-                        teardown(&mut active_conn, &mut inbound_handle);
+                        teardown(&mut active_conn, &mut inbound_handle, &mut route_handle);
+                        let is_relay = endpoint_is_relay(&endpoint);
                         let pair_res = async {
                             let (signing_key, keys) = generate_phone_keypair();
                             let paired =
@@ -625,6 +682,12 @@ pub fn attach_mobile_backend(store: BokiStore) {
                                     upd_tx.clone(),
                                     worker_cmd_tx.clone(),
                                 ));
+                                route_handle = Some(spawn_route_forwarder(
+                                    conn.subscribe_route(),
+                                    my_gen,
+                                    is_relay,
+                                    upd_tx.clone(),
+                                ));
                                 match run_reconcile(&conn, &last_thread).await {
                                     Ok((status, board, cards)) => {
                                         if let Some(tid) = board
@@ -642,7 +705,11 @@ pub fn attach_mobile_backend(store: BokiStore) {
                                         });
                                     }
                                     Err(Err(ClientError::Revoked { .. })) => {
-                                        teardown(&mut active_conn, &mut inbound_handle);
+                                        teardown(
+                                            &mut active_conn,
+                                            &mut inbound_handle,
+                                            &mut route_handle,
+                                        );
                                         active_pairing = None;
                                         let _ = upd_tx.send(MobileUpdate::Revoked {
                                             gen_id: my_gen,
@@ -651,7 +718,11 @@ pub fn attach_mobile_backend(store: BokiStore) {
                                         });
                                     }
                                     Err(Err(err)) => {
-                                        teardown(&mut active_conn, &mut inbound_handle);
+                                        teardown(
+                                            &mut active_conn,
+                                            &mut inbound_handle,
+                                            &mut route_handle,
+                                        );
                                         let _ = upd_tx.send(MobileUpdate::Offline {
                                             gen_id: my_gen,
                                             reason: err.to_string(),
@@ -659,7 +730,11 @@ pub fn attach_mobile_backend(store: BokiStore) {
                                         });
                                     }
                                     Err(Ok(reason)) => {
-                                        teardown(&mut active_conn, &mut inbound_handle);
+                                        teardown(
+                                            &mut active_conn,
+                                            &mut inbound_handle,
+                                            &mut route_handle,
+                                        );
                                         let _ = upd_tx.send(MobileUpdate::Offline {
                                             gen_id: my_gen,
                                             reason,
@@ -693,7 +768,7 @@ pub fn attach_mobile_backend(store: BokiStore) {
                         if !active_thread.is_empty() {
                             last_thread = active_thread;
                         }
-                        teardown(&mut active_conn, &mut inbound_handle);
+                        teardown(&mut active_conn, &mut inbound_handle, &mut route_handle);
                         let endpoint = match resolve_paired_endpoint(
                             loopback_override.as_deref(),
                             &paired,
@@ -709,6 +784,7 @@ pub fn attach_mobile_backend(store: BokiStore) {
                                 continue;
                             }
                         };
+                        let is_relay = endpoint_is_relay(&endpoint);
                         match connect_managed(&endpoint, &paired, keys, true).await {
                             Ok((conn, rx)) => {
                                 active_conn = Some(conn.clone());
@@ -718,6 +794,12 @@ pub fn attach_mobile_backend(store: BokiStore) {
                                     last_thread.clone(),
                                     upd_tx.clone(),
                                     worker_cmd_tx.clone(),
+                                ));
+                                route_handle = Some(spawn_route_forwarder(
+                                    conn.subscribe_route(),
+                                    my_gen,
+                                    is_relay,
+                                    upd_tx.clone(),
                                 ));
                                 match run_reconcile(&conn, &last_thread).await {
                                     Ok((status, board, cards)) => {
@@ -729,7 +811,11 @@ pub fn attach_mobile_backend(store: BokiStore) {
                                         });
                                     }
                                     Err(Err(ClientError::Revoked { .. })) => {
-                                        teardown(&mut active_conn, &mut inbound_handle);
+                                        teardown(
+                                            &mut active_conn,
+                                            &mut inbound_handle,
+                                            &mut route_handle,
+                                        );
                                         active_pairing = None;
                                         let _ = upd_tx.send(MobileUpdate::Revoked {
                                             gen_id: my_gen,
@@ -738,7 +824,11 @@ pub fn attach_mobile_backend(store: BokiStore) {
                                         });
                                     }
                                     Err(Err(err)) => {
-                                        teardown(&mut active_conn, &mut inbound_handle);
+                                        teardown(
+                                            &mut active_conn,
+                                            &mut inbound_handle,
+                                            &mut route_handle,
+                                        );
                                         let _ = upd_tx.send(MobileUpdate::Offline {
                                             gen_id: my_gen,
                                             reason: err.to_string(),
@@ -746,7 +836,11 @@ pub fn attach_mobile_backend(store: BokiStore) {
                                         });
                                     }
                                     Err(Ok(reason)) => {
-                                        teardown(&mut active_conn, &mut inbound_handle);
+                                        teardown(
+                                            &mut active_conn,
+                                            &mut inbound_handle,
+                                            &mut route_handle,
+                                        );
                                         let _ = upd_tx.send(MobileUpdate::Offline {
                                             gen_id: my_gen,
                                             reason,
@@ -792,7 +886,7 @@ pub fn attach_mobile_backend(store: BokiStore) {
                                 });
                             }
                             Err(Err(ClientError::Revoked { .. })) => {
-                                teardown(&mut active_conn, &mut inbound_handle);
+                                teardown(&mut active_conn, &mut inbound_handle, &mut route_handle);
                                 active_pairing = None;
                                 let _ = upd_tx.send(MobileUpdate::Revoked {
                                     gen_id: my_gen,
@@ -800,7 +894,7 @@ pub fn attach_mobile_backend(store: BokiStore) {
                                 });
                             }
                             Err(Err(err)) => {
-                                teardown(&mut active_conn, &mut inbound_handle);
+                                teardown(&mut active_conn, &mut inbound_handle, &mut route_handle);
                                 let _ = upd_tx.send(MobileUpdate::Offline {
                                     gen_id: my_gen,
                                     reason: err.to_string(),
@@ -808,7 +902,7 @@ pub fn attach_mobile_backend(store: BokiStore) {
                                 });
                             }
                             Err(Ok(reason)) => {
-                                teardown(&mut active_conn, &mut inbound_handle);
+                                teardown(&mut active_conn, &mut inbound_handle, &mut route_handle);
                                 let _ = upd_tx.send(MobileUpdate::Offline {
                                     gen_id: my_gen,
                                     reason,
@@ -863,7 +957,7 @@ pub fn attach_mobile_backend(store: BokiStore) {
                                 }
                             }
                             Err(ClientError::Revoked { .. }) => {
-                                teardown(&mut active_conn, &mut inbound_handle);
+                                teardown(&mut active_conn, &mut inbound_handle, &mut route_handle);
                                 active_pairing = None;
                                 let _ = upd_tx.send(MobileUpdate::Revoked {
                                     gen_id: my_gen,
@@ -871,7 +965,7 @@ pub fn attach_mobile_backend(store: BokiStore) {
                                 });
                             }
                             Err(err) => {
-                                teardown(&mut active_conn, &mut inbound_handle);
+                                teardown(&mut active_conn, &mut inbound_handle, &mut route_handle);
                                 let _ = upd_tx.send(MobileUpdate::Offline {
                                     gen_id: my_gen,
                                     reason: err.to_string(),
@@ -920,7 +1014,7 @@ pub fn attach_mobile_backend(store: BokiStore) {
                                 });
                             }
                             Err(ClientError::Revoked { .. }) => {
-                                teardown(&mut active_conn, &mut inbound_handle);
+                                teardown(&mut active_conn, &mut inbound_handle, &mut route_handle);
                                 active_pairing = None;
                                 let _ = upd_tx.send(MobileUpdate::Revoked {
                                     gen_id: my_gen,
@@ -929,7 +1023,7 @@ pub fn attach_mobile_backend(store: BokiStore) {
                             }
                             Err(err) => {
                                 // Non-optimistic: do NOT auto-resend; mark offline until explicit Sync / foreground.
-                                teardown(&mut active_conn, &mut inbound_handle);
+                                teardown(&mut active_conn, &mut inbound_handle, &mut route_handle);
                                 let _ = upd_tx.send(MobileUpdate::Offline {
                                     gen_id: my_gen,
                                     reason: err.to_string(),
@@ -940,13 +1034,13 @@ pub fn attach_mobile_backend(store: BokiStore) {
                     }
                     MobileCmd::Unpair => {
                         gen_id = gen_id.saturating_add(1);
-                        teardown(&mut active_conn, &mut inbound_handle);
+                        teardown(&mut active_conn, &mut inbound_handle, &mut route_handle);
                         active_pairing = None;
                         last_thread.clear();
                     }
                 }
             }
-            teardown(&mut active_conn, &mut inbound_handle);
+            teardown(&mut active_conn, &mut inbound_handle, &mut route_handle);
         });
 
         let mut applied_gen = 0u64;
@@ -970,9 +1064,18 @@ pub fn attach_mobile_backend(store: BokiStore) {
                     }
                     applied_gen = gen_id;
                     let _ = Storage::set_item(MOBILE_PAIRING_STORAGE_KEY, &storage_json);
+                    nsh_design::toast_clear();
                     store.update(|s| {
                         s.has_saved_mobile_pairing = true;
                         s.mobile_pairing_code = SharedString::default();
+                    });
+                }
+                MobileUpdate::RouteChanged { gen_id, label } => {
+                    if gen_id < applied_gen {
+                        continue;
+                    }
+                    store.update(|s| {
+                        s.mobile_route_label = label.map(SharedString::from);
                     });
                 }
                 MobileUpdate::Reconciled {
@@ -1028,6 +1131,7 @@ pub fn attach_mobile_backend(store: BokiStore) {
                         s.pending_approvals.clear();
                         s.approval_in_flight = None;
                         s.mobile_connection = MobileConnectionState::Revoked;
+                        s.mobile_route_label = None;
                         s.last_notice = Some(SharedString::from(message));
                     });
                 }
@@ -1045,6 +1149,7 @@ pub fn attach_mobile_backend(store: BokiStore) {
                         s.mobile_connection = MobileConnectionState::Offline {
                             reason: SharedString::from(reason),
                         };
+                        s.mobile_route_label = None;
                         if return_to_pairing {
                             s.mobile_screen = MobileScreen::Pairing;
                         }

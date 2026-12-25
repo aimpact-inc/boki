@@ -244,6 +244,28 @@ pub struct PairingInfo {
     pub rate_limited_count: u64,
 }
 
+/// Observable lifecycle state of the desktop outbound P5 Host Relay connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RelayUiState {
+    Disabled,
+    Connecting,
+    Connected { room_url: SharedString },
+    Superseded,
+    Offline { reason: SharedString },
+}
+
+impl RelayUiState {
+    pub fn label(&self) -> SharedString {
+        match self {
+            Self::Disabled => SharedString::from("Disabled"),
+            Self::Connecting => SharedString::from("Connecting"),
+            Self::Connected { .. } => SharedString::from("Connected"),
+            Self::Superseded => SharedString::from("Superseded"),
+            Self::Offline { reason } => SharedString::from(format!("Offline: {reason}")),
+        }
+    }
+}
+
 /// Mobile client connection and foreground reconciliation state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MobileConnectionState {

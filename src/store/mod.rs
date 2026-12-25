@@ -25,7 +25,7 @@ pub use types::{
     AccountRecord, ApprovalChoice, ApprovalTier, DesktopTab, LiveStep, MaintenanceLockState,
     McpServerRecord, MessageAuthor, MessageItem, MobileConnectionState, MobileScreen,
     NeedsYouReason, PairedPhone, PairingInfo, PendingApproval, PluginRecord, ProviderRecord,
-    SkillRecord, ThreadKind, ThreadStatus, ThreadSummary, TodoItem,
+    RelayUiState, SkillRecord, ThreadKind, ThreadStatus, ThreadSummary, TodoItem,
 };
 
 /// Engine-thread backend trait decoupling [`BokiStore`] from desktop Host IPC and mobile remote
@@ -56,6 +56,16 @@ pub trait StoreBackend: 'static {
     fn set_remote_listener_enabled(&self, _enabled: bool) {}
 
     fn set_remote_tunnel_url(&self, _url: SharedString) {}
+
+    fn set_relay_url(&self, _url: SharedString) {}
+
+    fn set_relay_enabled(&self, _enabled: bool) {}
+
+    fn resume_relay(&self) {}
+
+    fn set_lan_direct_enabled(&self, _enabled: bool) {}
+
+    fn set_manual_tailnet_addr(&self, _addr: SharedString) {}
 
     fn mint_new_pairing_qr(&self) -> Result<(), SharedString> {
         Err("Remote listener unavailable".into())
@@ -94,8 +104,15 @@ pub struct BokiState {
     pub plugins: Vec<PluginRecord>,
     pub mcp_servers: Vec<McpServerRecord>,
     pub pairing: PairingInfo,
+    pub relay_url: SharedString,
+    pub relay_enabled: bool,
+    pub relay_state: RelayUiState,
+    pub lan_direct_enabled: bool,
+    pub manual_tailnet_addr: SharedString,
+    pub discovered_routes: Vec<SharedString>,
     pub paired_phones: Vec<PairedPhone>,
     pub mobile_connection: MobileConnectionState,
+    pub mobile_route_label: Option<SharedString>,
     pub has_saved_mobile_pairing: bool,
     pub mobile_tunnel_url: SharedString,
     pub mobile_pairing_code: SharedString,
@@ -304,8 +321,15 @@ impl Default for BokiState {
                 qr_expires_in_secs: 0,
                 rate_limited_count: 0,
             },
+            relay_url: "".into(),
+            relay_enabled: false,
+            relay_state: RelayUiState::Disabled,
+            lan_direct_enabled: false,
+            manual_tailnet_addr: "".into(),
+            discovered_routes: Vec::new(),
             paired_phones: Vec::new(),
             mobile_connection: MobileConnectionState::Unpaired,
+            mobile_route_label: None,
             has_saved_mobile_pairing: false,
             mobile_tunnel_url: "".into(),
             mobile_pairing_code: "".into(),
@@ -563,15 +587,20 @@ impl BokiState {
     /// Toggles desktop opt-in Mobile Remote loopback listener (default OFF = 0 TCP ports).
     pub fn set_remote_listener_enabled(&mut self, enabled: bool) {
         self.pairing.listener_enabled = enabled;
+        self.host_port_count = u16::from(enabled) + u16::from(self.lan_direct_enabled);
         if enabled {
-            self.host_port_count = 1;
             self.last_notice = Some("Starting loopback listener on 127.0.0.1".into());
         } else {
             self.pairing.bind_addr = "127.0.0.1:0".into();
-            self.pairing.pairing_uri = None;
-            self.pairing.qr_expires_in_secs = 0;
-            self.host_port_count = 0;
-            self.last_notice = Some("Mobile Remote disabled (0 TCP ports)".into());
+            if !self.relay_enabled {
+                self.pairing.pairing_uri = None;
+                self.pairing.qr_expires_in_secs = 0;
+            }
+            self.last_notice = Some(if self.host_port_count == 0 {
+                "Mobile Remote disabled (0 TCP ports)".into()
+            } else {
+                "Loopback listener disabled".into()
+            });
         }
     }
 
@@ -768,6 +797,57 @@ impl BokiStore {
         }
         self.state
             .update(|s| s.set_remote_listener_enabled(enabled));
+    }
+
+    pub fn set_relay_url(&self, url: SharedString) {
+        self.state.update(|s| s.relay_url = url.clone());
+        if let Some(backend) = self.backend.with(|b| b.clone()) {
+            backend.set_relay_url(url);
+        }
+    }
+
+    pub fn set_relay_enabled(&self, enabled: bool) {
+        if let Some(backend) = self.backend.with(|b| b.clone()) {
+            self.state.update(|s| s.relay_enabled = enabled);
+            backend.set_relay_enabled(enabled);
+            return;
+        }
+        self.state.update(|s| {
+            s.relay_enabled = enabled;
+            s.relay_state = if enabled {
+                RelayUiState::Connecting
+            } else {
+                RelayUiState::Disabled
+            };
+        });
+    }
+
+    pub fn resume_relay(&self) {
+        if let Some(backend) = self.backend.with(|b| b.clone()) {
+            backend.resume_relay();
+        }
+    }
+
+    pub fn set_lan_direct_enabled(&self, enabled: bool) {
+        if let Some(backend) = self.backend.with(|b| b.clone()) {
+            self.state.update(|s| s.lan_direct_enabled = enabled);
+            backend.set_lan_direct_enabled(enabled);
+            return;
+        }
+        self.state.update(|s| {
+            s.lan_direct_enabled = enabled;
+            s.host_port_count = u16::from(s.pairing.listener_enabled) + u16::from(enabled);
+            if !enabled {
+                s.discovered_routes.clear();
+            }
+        });
+    }
+
+    pub fn set_manual_tailnet_addr(&self, addr: SharedString) {
+        self.state.update(|s| s.manual_tailnet_addr = addr.clone());
+        if let Some(backend) = self.backend.with(|b| b.clone()) {
+            backend.set_manual_tailnet_addr(addr);
+        }
     }
 
     pub fn mint_new_pairing_qr(&self) -> Result<(), SharedString> {
