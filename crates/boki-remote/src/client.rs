@@ -951,6 +951,24 @@ enum TransportEvent {
     Incoming(Option<Result<WsMessage, tokio_tungstenite::tungstenite::Error>>),
 }
 
+async fn drain_revocation(transport: &mut ManagedTransport) -> Option<u64> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(100);
+    loop {
+        let Ok(msg) = tokio::time::timeout_at(deadline, transport.stream.next()).await else {
+            return None;
+        };
+        match msg {
+            Some(Ok(WsMessage::Text(text))) => {
+                return transport.session.receive_revocation(text.as_str()).ok();
+            }
+            Some(Ok(WsMessage::Binary(_) | WsMessage::Ping(_) | WsMessage::Pong(_))) => continue,
+            Some(Ok(WsMessage::Close(_) | WsMessage::Frame(_))) | Some(Err(_)) | None => {
+                return None;
+            }
+        }
+    }
+}
+
 async fn next_transport_event(transport: &mut ManagedTransport) -> TransportEvent {
     let sink_slot = &mut transport.sink_slot;
     let stream = &mut transport.stream;
@@ -1229,6 +1247,27 @@ pub async fn connect_managed_with_options(
                             if let Some(p) = primary.as_mut() {
                                 p.sink_slot = WsSinkSlot::Idle(sink);
                                 if !ok {
+                                    if let Some(revoked_at_ms) = drain_revocation(p).await {
+                                        if let Some(handle) = probe_task.take() {
+                                            handle.abort();
+                                        }
+                                        if let Some((_, mut rd)) = ready_direct.take() {
+                                            rd.close().await;
+                                        }
+                                        if let Some((_, mut d)) = direct.take() {
+                                            d.close().await;
+                                        }
+                                        if let Some(mut p) = primary.take() {
+                                            p.close().await;
+                                        }
+                                        fail_all(&mut inflight, &|| ClientError::Revoked {
+                                            revoked_at_ms,
+                                        });
+                                        route_tx.send_replace(ActiveTransportRoute::TunnelOrRelay);
+                                        let _ = inbound_tx
+                                            .send(PhoneInbound::Revoked { revoked_at_ms });
+                                        break;
+                                    }
                                     p.close().await;
                                     primary = None;
                                     fail_transport(&mut inflight, TransportId::Primary);
@@ -1305,6 +1344,24 @@ pub async fn connect_managed_with_options(
                                 d.sink_slot = WsSinkSlot::Idle(sink);
                                 if ok {
                                     direct = Some((*route_tx.borrow(), d));
+                                } else if let Some(revoked_at_ms) = drain_revocation(&mut d).await {
+                                    if let Some(handle) = probe_task.take() {
+                                        handle.abort();
+                                    }
+                                    if let Some((_, mut rd)) = ready_direct.take() {
+                                        rd.close().await;
+                                    }
+                                    d.close().await;
+                                    if let Some(mut p) = primary.take() {
+                                        p.close().await;
+                                    }
+                                    fail_all(&mut inflight, &|| ClientError::Revoked {
+                                        revoked_at_ms,
+                                    });
+                                    route_tx.send_replace(ActiveTransportRoute::TunnelOrRelay);
+                                    let _ =
+                                        inbound_tx.send(PhoneInbound::Revoked { revoked_at_ms });
+                                    break;
                                 } else {
                                     d.close().await;
                                     fail_transport(&mut inflight, TransportId::Direct);

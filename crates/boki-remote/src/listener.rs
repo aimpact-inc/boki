@@ -1498,7 +1498,7 @@ pub(crate) async fn run_host_session_with_io<
                     scheduler.clear();
                     let ts = (*reg_abort.borrow()).unwrap_or_else(|| (shared.config.now)());
                     if let Some(mut s) = sink_slot.take_idle().await {
-                        send_revocation_and_close(&mut host_session, &mut s, ts).await;
+                        send_revocation_and_close(&mut host_session, &mut s, &mut stream, ts).await;
                     }
                     break;
                 }
@@ -1513,7 +1513,7 @@ pub(crate) async fn run_host_session_with_io<
                     scheduler.clear();
                     let ts = (*reg_abort.borrow()).unwrap_or_else(|| (shared.config.now)());
                     if let Some(mut s) = sink_slot.take_idle().await {
-                        send_revocation_and_close(&mut host_session, &mut s, ts).await;
+                        send_revocation_and_close(&mut host_session, &mut s, &mut stream, ts).await;
                     }
                     break;
                 }
@@ -1539,7 +1539,7 @@ pub(crate) async fn run_host_session_with_io<
                 if let Some(revoked_at_ms) = revoked_at {
                     scheduler.clear();
                     if let Some(mut s) = sink_slot.take_idle().await {
-                        send_revocation_and_close(&mut host_session, &mut s, revoked_at_ms).await;
+                        send_revocation_and_close(&mut host_session, &mut s, &mut stream, revoked_at_ms).await;
                     }
                     break;
                 }
@@ -1549,7 +1549,7 @@ pub(crate) async fn run_host_session_with_io<
                 if let Some(revoked_at_ms) = revoked_at {
                     scheduler.clear();
                     if let Some(mut s) = sink_slot.take_idle().await {
-                        send_revocation_and_close(&mut host_session, &mut s, revoked_at_ms).await;
+                        send_revocation_and_close(&mut host_session, &mut s, &mut stream, revoked_at_ms).await;
                     }
                     break;
                 }
@@ -1594,7 +1594,7 @@ pub(crate) async fn run_host_session_with_io<
                     scheduler.clear();
                     let ts = (*reg_abort.borrow()).unwrap_or_else(|| (shared.config.now)());
                     if let Some(mut s) = sink_slot.take_idle().await {
-                        send_revocation_and_close(&mut host_session, &mut s, ts).await;
+                        send_revocation_and_close(&mut host_session, &mut s, &mut stream, ts).await;
                     }
                     break;
                 }
@@ -1618,7 +1618,7 @@ pub(crate) async fn run_host_session_with_io<
                     scheduler.clear();
                     let ts = (*reg_abort.borrow()).unwrap_or_else(|| (shared.config.now)());
                     if let Some(mut s) = sink_slot.take_idle().await {
-                        send_revocation_and_close(&mut host_session, &mut s, ts).await;
+                        send_revocation_and_close(&mut host_session, &mut s, &mut stream, ts).await;
                     }
                     break;
                 }
@@ -1653,7 +1653,7 @@ pub(crate) async fn run_host_session_with_io<
                     scheduler.clear();
                     let ts = (*reg_abort.borrow()).unwrap_or_else(|| (shared.config.now)());
                     if let Some(mut s) = sink_slot.take_idle().await {
-                        send_revocation_and_close(&mut host_session, &mut s, ts).await;
+                        send_revocation_and_close(&mut host_session, &mut s, &mut stream, ts).await;
                     }
                     break;
                 }
@@ -1805,9 +1805,10 @@ async fn dispatch_rpc(
     Some(projected)
 }
 
-async fn send_revocation_and_close<S: SessionSink>(
+async fn send_revocation_and_close<S: SessionSink, R: SessionSource>(
     host_session: &mut HostSession,
     sink: &mut S,
+    stream: &mut R,
     revoked_at_ms: u64,
 ) {
     if let Ok(notice) = host_session.revoke(revoked_at_ms) {
@@ -1816,6 +1817,15 @@ async fn send_revocation_and_close<S: SessionSink>(
         host_session.close();
     }
     sink.close(4403, "revoked").await;
+    // Drain unread peer frames briefly before dropping the socket so OS close() does not
+    // emit TCP RST and wipe the queued RevocationNotice on loopback.
+    let _ = tokio::time::timeout(Duration::from_millis(250), async {
+        let mut drained = 0usize;
+        while drained < 64 && stream.next_msg().await.is_some() {
+            drained += 1;
+        }
+    })
+    .await;
 }
 
 fn parse_rpc_request(value: &Value) -> Option<(Value, String, Value)> {
