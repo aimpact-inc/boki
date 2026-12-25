@@ -45,4 +45,4 @@ tokio-tungstenite = { version = "0.29", default-features = false, features = ["c
 
 [workspace]
 resolver = "3"
-members = [".", "crates/boki-remote", "crates/boki-relay"]
+members = [".", "crates/boki-remote", "crates/boki-relay", "crates/boki-worker"]

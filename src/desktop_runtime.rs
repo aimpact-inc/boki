@@ -673,10 +673,10 @@ pub fn attach_desktop_backend(store: BokiStore) {
                     return;
                 }
             };
-            if let Err(err) = bridge.bootstrap_default_workspace().await {
-                log::error!("Failed to bootstrap workspace: {err}");
+            if let Err(err) = bridge.bootstrap_host().await {
+                log::error!("Failed to bootstrap Personal Host: {err}");
                 let _ = worker_upd.send(DesktopUpdate::Notice(Some(format!(
-                    "Failed to bootstrap workspace: {err}"
+                    "Failed to bootstrap Personal Host: {err}"
                 ))));
                 return;
             }
@@ -707,7 +707,7 @@ pub fn attach_desktop_backend(store: BokiStore) {
                 tokio::select! {
                     cmd = cmd_rx.recv() => {
                         let Some(cmd) = cmd else {
-                            bridge.disable_remote().await;
+                            bridge.shutdown().await;
                             break;
                         };
                         match cmd {
@@ -1012,16 +1012,19 @@ pub fn attach_desktop_backend(store: BokiStore) {
                                 text,
                                 now_ms,
                             } => {
-                                let reply = match bridge.submit_owner_message(
-                                    &thread_id,
-                                    request_key.as_str(),
-                                    Some(message_key.as_str()),
-                                    &text,
-                                    now_ms,
-                                ) {
+                                let reply = match bridge
+                                    .submit_owner_message(
+                                        &thread_id,
+                                        request_key.as_str(),
+                                        Some(message_key.as_str()),
+                                        &text,
+                                        now_ms,
+                                    )
+                                    .await
+                                {
                                     Ok(turn_id) => ReceiptReply::Turn(TurnId::new(turn_id)),
-                                    Err(reason) => ReceiptReply::Rejected {
-                                        reason: SharedString::from(reason),
+                                    Err(err) => ReceiptReply::Rejected {
+                                        reason: SharedString::from(err.to_string()),
                                     },
                                 };
                                 let _ = worker_upd.send(DesktopUpdate::Receipt(HostReceipt {
@@ -1042,6 +1045,7 @@ pub fn attach_desktop_backend(store: BokiStore) {
                                 {
                                     Ok(()) => {
                                         if desktop_always_allow {
+                                            bridge.set_unattended_consent(true);
                                             let _ = worker_upd.send(DesktopUpdate::AlwaysAllowEnabled);
                                         }
                                     }

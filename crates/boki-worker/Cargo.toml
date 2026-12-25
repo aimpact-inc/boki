@@ -1,0 +1,19 @@
+[package]
+name = "boki-worker"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Subprocess agent runtime worker for Boki Personal Host"
+
+[[bin]]
+name = "boki-worker"
+path = "src/main.rs"
+
+[target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
+byok-worker = { git = "https://github.com/aimpact-inc/byok-rust", rev = "126ab8d1fadaae61d3259545cf4e010b2f2415d0" }
+
+[target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dev-dependencies]
+byok-device = { git = "https://github.com/aimpact-inc/byok-rust", rev = "126ab8d1fadaae61d3259545cf4e010b2f2415d0" }
+byok-runtime = { git = "https://github.com/aimpact-inc/byok-rust", rev = "126ab8d1fadaae61d3259545cf4e010b2f2415d0" }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
