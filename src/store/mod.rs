@@ -78,7 +78,15 @@ pub trait StoreBackend: 'static {
 
     fn delete_account(&self, _runtime: &str, _id: &str) {}
 
-    fn save_provider(&self, _name: &str, _base_url: &str, _model: &str, _api_key: &str) {}
+    fn save_provider(
+        &self,
+        _name: &str,
+        _protocol: &str,
+        _base_url: &str,
+        _model: &str,
+        _api_key: &str,
+    ) {
+    }
 
     fn remove_provider(&self, _name: &str) {}
 
@@ -105,6 +113,8 @@ pub trait StoreBackend: 'static {
     fn request_mobile_sync(&self) {}
 
     fn unpair_mobile(&self) {}
+
+    fn cancel_turn(&self, _thread_id: &str, _turn_id: &str) {}
 }
 
 /// Plain Rust state snapshot driving both the reactive UI store and headless unit tests.
@@ -148,217 +158,25 @@ pub struct BokiState {
 
 impl Default for BokiState {
     fn default() -> Self {
-        let main_id = SharedString::from("thread-main");
-        let task_review_id = SharedString::from("thread-review-1");
-        let task_wait_id = SharedString::from("thread-wait-1");
-        let active_turn = TurnId::new("turn-101");
-
-        let mut todos_by_turn = HashMap::new();
-        todos_by_turn.insert(
-            active_turn.clone(),
-            vec![
-                TodoItem {
-                    id: "todo-1".into(),
-                    label: "Inspect workspace status".into(),
-                    done: true,
-                },
-                TodoItem {
-                    id: "todo-2".into(),
-                    label: "Await ToolGate approval".into(),
-                    done: false,
-                },
-            ],
-        );
-
-        let mut pending_approvals = HashMap::new();
-        pending_approvals.insert(
-            main_id.clone(),
-            PendingApproval {
-                approval_id: "appr-1".into(),
-                attempt_id: "att-101".into(),
-                turn_id: active_turn.clone(),
-                tier: ApprovalTier::ToolGate,
-                reason: NeedsYouReason::ToolApproval,
-                actor: "Boki Main".into(),
-                target: "Gateway MCP · calendar.create_event".into(),
-                impact: "Creates one calendar event for tomorrow at 09:00.".into(),
-                tool_name: Some("calendar.create_event".into()),
-                choices: vec![
-                    ApprovalChoice {
-                        id: "approve-once".into(),
-                        label: "Approve once".into(),
-                        approve: true,
-                        desktop_only: false,
-                    },
-                    ApprovalChoice {
-                        id: "reject".into(),
-                        label: "Reject".into(),
-                        approve: false,
-                        desktop_only: false,
-                    },
-                    ApprovalChoice {
-                        id: "always-allow".into(),
-                        label: "Always allow (Desktop)".into(),
-                        approve: true,
-                        desktop_only: true,
-                    },
-                ],
-                allow_always_on_desktop: true,
-            },
-        );
-
         Self {
             desktop_tab: DesktopTab::Chat,
             mobile_screen: MobileScreen::Pairing,
-            active_thread_id: main_id.clone(),
-            threads: vec![
-                ThreadSummary {
-                    id: main_id.clone(),
-                    title: "Main".into(),
-                    subtitle: "Tool approval required".into(),
-                    kind: ThreadKind::Main,
-                    status: ThreadStatus::NeedsYou,
-                    needs_you_reason: Some(NeedsYouReason::ToolApproval),
-                    review_seq: 0,
-                    unread: false,
-                    active_turn_id: Some(active_turn.clone()),
-                    runtime_label: "pi".into(),
-                    tool_gate_supported: true,
-                },
-                ThreadSummary {
-                    id: task_review_id.clone(),
-                    title: "Release notes draft".into(),
-                    subtitle: "Draft ready to inspect".into(),
-                    kind: ThreadKind::Task,
-                    status: ThreadStatus::ReadyForReview,
-                    needs_you_reason: None,
-                    review_seq: 3,
-                    unread: true,
-                    active_turn_id: None,
-                    runtime_label: "pi".into(),
-                    tool_gate_supported: true,
-                },
-                ThreadSummary {
-                    id: task_wait_id,
-                    title: "CI monitor".into(),
-                    subtitle: "Queued behind delegated task".into(),
-                    kind: ThreadKind::Task,
-                    status: ThreadStatus::Waiting,
-                    needs_you_reason: None,
-                    review_seq: 0,
-                    unread: false,
-                    active_turn_id: None,
-                    runtime_label: "codex".into(),
-                    tool_gate_supported: false,
-                },
-            ],
-            messages: vec![
-                MessageItem {
-                    key: MessageKey::new("msg-seed-1"),
-                    thread_id: main_id.clone(),
-                    request_key: Some(RequestKey::new("req-seed-1")),
-                    turn_id: Some(active_turn.clone()),
-                    author: MessageAuthor::Owner,
-                    text: "Schedule tomorrow's standup review at 09:00.".into(),
-                    delivery_note: None,
-                    entry_animated: true,
-                    coalesced: false,
-                },
-                MessageItem {
-                    key: MessageKey::new("msg-seed-2"),
-                    thread_id: main_id.clone(),
-                    request_key: None,
-                    turn_id: Some(active_turn.clone()),
-                    author: MessageAuthor::Assistant,
-                    text: "I prepared the calendar request and paused at ToolGate for your decision.".into(),
-                    delivery_note: None,
-                    entry_animated: true,
-                    coalesced: false,
-                },
-                MessageItem {
-                    key: MessageKey::new("msg-review-1"),
-                    thread_id: task_review_id,
-                    request_key: None,
-                    turn_id: None,
-                    author: MessageAuthor::Assistant,
-                    text: "Drafted release notes summary. Review when ready; nothing is auto-accepted.".into(),
-                    delivery_note: None,
-                    entry_animated: true,
-                    coalesced: false,
-                },
-            ],
+            active_thread_id: SharedString::default(),
+            threads: Vec::new(),
+            messages: Vec::new(),
             pending_requests: Vec::new(),
-            live_steps: vec![LiveStep {
-                seq: 1,
-                turn_id: active_turn,
-                summary: "Paused at ToolGate".into(),
-                detail: Some("Waiting for explicit single-shot decision.".into()),
-            }],
-            todos_by_turn,
-            pending_approvals,
+            live_steps: Vec::new(),
+            todos_by_turn: HashMap::new(),
+            pending_approvals: HashMap::new(),
             approval_in_flight: None,
             maintenance_lock: MaintenanceLockState::Unlocked,
             host_port_count: 0,
-            tray_ready: true,
-            accounts: vec![AccountRecord {
-                id: "acct-personal".into(),
-                runtime: "personal-host".into(),
-                display_name: "Personal Host".into(),
-                active: true,
-                paused: false,
-                is_default: true,
-                host_state: "In-process · 0 TCP ports".into(),
-            }],
-            providers: vec![
-                ProviderRecord {
-                    id: "prov-primary".into(),
-                    name: "Primary Provider".into(),
-                    protocol: "openai-chat".into(),
-                    base_url: "https://api.openai.com/v1".into(),
-                    model: "default".into(),
-                    key_state: ProviderKeyState::Stored,
-                    enabled: true,
-                    model_hint: "Configured in Personal Host".into(),
-                },
-                ProviderRecord {
-                    id: "prov-backup".into(),
-                    name: "Backup Provider".into(),
-                    protocol: "openai-chat".into(),
-                    base_url: "https://api.openai.com/v1".into(),
-                    model: "backup".into(),
-                    key_state: ProviderKeyState::Missing,
-                    enabled: false,
-                    model_hint: "Disabled".into(),
-                },
-            ],
-            skills: vec![SkillRecord {
-                id: "skill-summary".into(),
-                name: "Daily Summary".into(),
-                description: "Local summary skill".into(),
-                files: 1,
-                digest: "".into(),
-                enabled: true,
-                scope: "Local workspace".into(),
-            }],
-            plugins: vec![PluginRecord {
-                id: "plugin-calendar".into(),
-                name: "Calendar Connector".into(),
-                enabled: true,
-                version: "0.1.0".into(),
-                skill_count: 1,
-                mcp_count: 1,
-                diagnostics: Vec::new(),
-            }],
-            mcp_servers: vec![McpServerRecord {
-                id: "mcp-gateway".into(),
-                name: "Gateway MCP".into(),
-                url: "https://gateway.example/mcp".into(),
-                auth_summary: "none".into(),
-                has_secret: false,
-                enabled: true,
-                always_allow_desktop_only: false,
-                transport_note: "ToolGate enforced".into(),
-            }],
+            tray_ready: false,
+            accounts: Vec::new(),
+            providers: Vec::new(),
+            skills: Vec::new(),
+            plugins: Vec::new(),
+            mcp_servers: Vec::new(),
             mcp_allowlist: Vec::new(),
             pairing: PairingInfo {
                 listener_enabled: false,
@@ -390,49 +208,12 @@ impl BokiState {
     /// Empty initial state for Desktop while `PersonalHostBridge` opens and hydrates from SQLite
     /// and `DeviceRoot`.
     pub fn new_desktop_initializing() -> Self {
-        Self {
-            threads: Vec::new(),
-            messages: Vec::new(),
-            live_steps: Vec::new(),
-            todos_by_turn: HashMap::new(),
-            pending_approvals: HashMap::new(),
-            approval_in_flight: None,
-            accounts: Vec::new(),
-            providers: Vec::new(),
-            skills: Vec::new(),
-            plugins: Vec::new(),
-            mcp_servers: Vec::new(),
-            mcp_allowlist: Vec::new(),
-            tray_ready: false,
-            host_port_count: 0,
-            ..Self::default()
-        }
+        Self::default()
     }
 
     /// Empty initial state for an unpaired Mobile client before any Host pairing completes.
     pub fn new_mobile_unpaired() -> Self {
-        Self {
-            active_thread_id: SharedString::default(),
-            threads: Vec::new(),
-            messages: Vec::new(),
-            live_steps: Vec::new(),
-            todos_by_turn: HashMap::new(),
-            pending_approvals: HashMap::new(),
-            approval_in_flight: None,
-            accounts: Vec::new(),
-            providers: Vec::new(),
-            skills: Vec::new(),
-            plugins: Vec::new(),
-            mcp_servers: Vec::new(),
-            mcp_allowlist: Vec::new(),
-            paired_phones: Vec::new(),
-            mobile_screen: MobileScreen::Pairing,
-            mobile_connection: MobileConnectionState::Unpaired,
-            has_saved_mobile_pairing: false,
-            tray_ready: false,
-            host_port_count: 0,
-            ..Self::default()
-        }
+        Self::default()
     }
 
     fn alloc_id(&mut self, prefix: &str) -> SharedString {
@@ -818,9 +599,28 @@ impl BokiStore {
         }
     }
 
-    pub fn save_provider(&self, name: &str, base_url: &str, model: &str, api_key: &str) {
+    pub fn cancel_turn(&self, thread_id: &str, turn_id: &str) {
+        let blocked = self
+            .state
+            .with_untracked(|s| s.maintenance_lock.blocks_mutations());
+        if blocked {
+            return;
+        }
         if let Some(backend) = self.backend.with(|b| b.clone()) {
-            backend.save_provider(name, base_url, model, api_key);
+            backend.cancel_turn(thread_id, turn_id);
+        }
+    }
+
+    pub fn save_provider(
+        &self,
+        name: &str,
+        protocol: &str,
+        base_url: &str,
+        model: &str,
+        api_key: &str,
+    ) {
+        if let Some(backend) = self.backend.with(|b| b.clone()) {
+            backend.save_provider(name, protocol, base_url, model, api_key);
         }
     }
 

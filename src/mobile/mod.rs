@@ -18,7 +18,7 @@ use nsh_design::{
 use crate::corgi::{corgi_indicator, needs_you_reason_slug, thread_status_slug};
 use crate::store::{
     BokiStore, MessageAuthor, MobileConnectionState, MobileScreen, PendingApproval, ThreadKind,
-    boki_store,
+    ThreadStatus, boki_store,
 };
 use crate::ui::{
     MOBILE_TOUCH_MIN_PT, action_button, body_text, caption_text, card_section, divider,
@@ -376,6 +376,22 @@ fn mobile_chat(store: BokiStore, actions_ready: Memo<bool>) -> impl IntoElement 
     });
     let active_approval =
         computed(move || store.read(|s| s.pending_approvals.get(&s.active_thread_id).cloned()));
+    let cancellable_turn = computed(move || {
+        active_thread.with(|opt| {
+            opt.as_ref().and_then(|t| {
+                if matches!(
+                    t.status,
+                    ThreadStatus::Working | ThreadStatus::Waiting | ThreadStatus::NeedsYou
+                ) {
+                    t.active_turn_id
+                        .as_ref()
+                        .map(|tid| (t.id.clone(), tid.0.clone()))
+                } else {
+                    None
+                }
+            })
+        })
+    });
 
     view()
         .test_id("mobile-chat-screen")
@@ -397,15 +413,41 @@ fn mobile_chat(store: BokiStore, actions_ready: Memo<bool>) -> impl IntoElement 
                         .review_seq(review_seq_prop)
                         .status_text(status_text),
                 )
-                .child(action_button(
-                    "mobile-refresh-btn",
-                    "Sync",
-                    ButtonVariant::Outline,
-                    ButtonSize::Sm,
-                    Some("refresh-cw"),
-                    false,
-                    move || store.request_mobile_sync(),
-                )),
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(dynamic(move || {
+                            let target = cancellable_turn.get();
+                            untracked(move || match target {
+                                Some((thread_id, turn_id)) => action_button(
+                                    "mobile-cancel-turn-btn",
+                                    "Cancel",
+                                    ButtonVariant::Outline,
+                                    ButtonSize::Sm,
+                                    None,
+                                    move || !actions_ready.get(),
+                                    move || {
+                                        if actions_ready.get_untracked() {
+                                            store.cancel_turn(&thread_id, &turn_id);
+                                        }
+                                    },
+                                )
+                                .into_element(),
+                                None => view().into_element(),
+                            })
+                        }))
+                        .child(action_button(
+                            "mobile-refresh-btn",
+                            "Sync",
+                            ButtonVariant::Outline,
+                            ButtonSize::Sm,
+                            Some("refresh-cw"),
+                            false,
+                            move || store.request_mobile_sync(),
+                        )),
+                ),
         )
         .child(
             list(
@@ -432,7 +474,7 @@ fn mobile_chat(store: BokiStore, actions_ready: Memo<bool>) -> impl IntoElement 
                             msg.with(|m| match m.as_ref().map(|x| x.author) {
                                 Some(MessageAuthor::Owner) => SharedString::from("You"),
                                 Some(MessageAuthor::Assistant) => SharedString::from("Boki"),
-                                Some(MessageAuthor::System) => SharedString::from("Decision"),
+                                Some(MessageAuthor::System) => SharedString::from("System"),
                                 None => SharedString::default(),
                             })
                         }))
