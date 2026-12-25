@@ -103,6 +103,16 @@ pub fn apply_remote_snapshot_to_state(
         }
     }
 
+    let viewed_cancellable: Option<(String, TurnId)> = board.get("thread").and_then(|thread_obj| {
+        let tid = thread_obj.get("threadId").and_then(Value::as_str)?;
+        let turn_id = thread_obj
+            .get("cancellable")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.iter().find_map(Value::as_str))
+            .filter(|id| !id.is_empty())?;
+        Some((tid.to_owned(), TurnId::new(turn_id.to_owned())))
+    });
+
     let mut threads = Vec::new();
     let mut pending_approvals = HashMap::new();
 
@@ -145,7 +155,13 @@ pub fn apply_remote_snapshot_to_state(
                 let active_turn_id = first_approval
                     .and_then(|a| a.get("approvalId").and_then(Value::as_str))
                     .and_then(|aid| approval_cards.get(aid))
-                    .map(|(_, turn_id, _)| TurnId::new(turn_id.clone()));
+                    .map(|(_, turn_id, _)| TurnId::new(turn_id.clone()))
+                    .or_else(|| {
+                        viewed_cancellable
+                            .as_ref()
+                            .filter(|(tid, _)| tid == id)
+                            .map(|(_, turn_id)| turn_id.clone())
+                    });
 
                 if let Some(a) = first_approval
                     && let Some(aid) = a.get("approvalId").and_then(Value::as_str)
@@ -301,6 +317,17 @@ pub fn apply_remote_snapshot_to_state(
     state.mobile_connection = MobileConnectionState::Ready;
 }
 
+/// Bounded exponential reconnect backoff delay (1s, 2s, 4s, 8s, capped at 15s).
+pub fn mobile_reconnect_backoff_delay(attempt: u32) -> Duration {
+    match attempt {
+        0 | 1 => Duration::from_secs(1),
+        2 => Duration::from_secs(2),
+        3 => Duration::from_secs(4),
+        4 => Duration::from_secs(8),
+        _ => Duration::from_secs(15),
+    }
+}
+
 enum MobileCmd {
     Pair {
         endpoint: RemoteEndpoint,
@@ -309,6 +336,13 @@ enum MobileCmd {
     },
     Reconnect {
         active_thread: String,
+    },
+    ConnectionClosed {
+        gen_id: u64,
+    },
+    AutoReconnect {
+        gen_id: u64,
+        attempt: u32,
     },
     Reconcile {
         active_thread: String,
@@ -475,13 +509,22 @@ impl StoreBackend for MobileRemoteBackend {
     }
 
     fn request_mobile_sync(&self) {
-        let active_thread = self
-            .store
-            .read_untracked(|s| s.active_thread_id.to_string());
-        if self.store.read_untracked(|s| s.has_saved_mobile_pairing) {
+        let (has_pairing, active_thread, ready) = self.store.read_untracked(|s| {
+            (
+                s.has_saved_mobile_pairing,
+                s.active_thread_id.to_string(),
+                s.mobile_connection.actions_enabled(),
+            )
+        });
+        if has_pairing {
             self.store
                 .update(|s| s.mobile_connection = MobileConnectionState::Reconciling);
-            let _ = self.cmd_tx.send(MobileCmd::Reconcile { active_thread });
+            let cmd = if ready {
+                MobileCmd::Reconcile { active_thread }
+            } else {
+                MobileCmd::Reconnect { active_thread }
+            };
+            let _ = self.cmd_tx.send(cmd);
         }
     }
 
@@ -515,6 +558,73 @@ async fn run_reconcile(
         board.get("result").cloned().unwrap_or(Value::Null),
         cards.get("result").cloned().unwrap_or(Value::Null),
     ))
+}
+
+fn update_last_thread(last_thread: &mut String, board: &Value) {
+    if let Some(tid) = board
+        .get("thread")
+        .and_then(|t| t.get("threadId"))
+        .and_then(Value::as_str)
+    {
+        *last_thread = tid.to_owned();
+    }
+}
+
+fn schedule_auto_reconnect(cmd_tx: mpsc::UnboundedSender<MobileCmd>, gen_id: u64, attempt: u32) {
+    let delay = mobile_reconnect_backoff_delay(attempt);
+    tokio::spawn(async move {
+        tokio::time::sleep(delay).await;
+        let _ = cmd_tx.send(MobileCmd::AutoReconnect { gen_id, attempt });
+    });
+}
+
+enum ConnectReconcileOutcome {
+    Ready {
+        conn: PhoneConnection,
+        rx: mpsc::UnboundedReceiver<PhoneInbound>,
+        is_relay: bool,
+        status: Value,
+        board: Value,
+        cards: Value,
+    },
+    Revoked,
+    Failed(String),
+}
+
+async fn connect_and_reconcile(
+    endpoint: &RemoteEndpoint,
+    paired: &PairedHost,
+    keys: Arc<PhoneKeys>,
+    active_thread: &str,
+) -> ConnectReconcileOutcome {
+    let is_relay = endpoint_is_relay(endpoint);
+    let (conn, rx) = match connect_managed(endpoint, paired, keys, true).await {
+        Ok(pair) => pair,
+        Err(ClientError::Revoked { .. }) => return ConnectReconcileOutcome::Revoked,
+        Err(err) => return ConnectReconcileOutcome::Failed(err.to_string()),
+    };
+    match run_reconcile(&conn, active_thread).await {
+        Ok((status, board, cards)) => ConnectReconcileOutcome::Ready {
+            conn,
+            rx,
+            is_relay,
+            status,
+            board,
+            cards,
+        },
+        Err(Err(ClientError::Revoked { .. })) => {
+            conn.close();
+            ConnectReconcileOutcome::Revoked
+        }
+        Err(Err(err)) => {
+            conn.close();
+            ConnectReconcileOutcome::Failed(err.to_string())
+        }
+        Err(Ok(reason)) => {
+            conn.close();
+            ConnectReconcileOutcome::Failed(reason)
+        }
+    }
 }
 
 fn endpoint_is_relay(endpoint: &RemoteEndpoint) -> bool {
@@ -579,11 +689,7 @@ fn spawn_inbound_forwarder(
                     break;
                 }
                 PhoneInbound::Closed => {
-                    let _ = upd_tx.send(MobileUpdate::Offline {
-                        gen_id,
-                        reason: "Connection closed".to_owned(),
-                        return_to_pairing: false,
-                    });
+                    let _ = cmd_tx.send(MobileCmd::ConnectionClosed { gen_id });
                     break;
                 }
             }
@@ -670,33 +776,27 @@ pub fn attach_mobile_backend(store: BokiStore) {
                         match pair_res {
                             Ok((pairing_rec, storage_json, conn, rx)) => {
                                 active_pairing = Some(pairing_rec);
-                                active_conn = Some(conn.clone());
                                 let _ = upd_tx.send(MobileUpdate::Paired {
                                     gen_id: my_gen,
                                     storage_json,
                                 });
-                                inbound_handle = Some(spawn_inbound_forwarder(
-                                    rx,
-                                    my_gen,
-                                    last_thread.clone(),
-                                    upd_tx.clone(),
-                                    worker_cmd_tx.clone(),
-                                ));
-                                route_handle = Some(spawn_route_forwarder(
-                                    conn.subscribe_route(),
-                                    my_gen,
-                                    is_relay,
-                                    upd_tx.clone(),
-                                ));
                                 match run_reconcile(&conn, &last_thread).await {
                                     Ok((status, board, cards)) => {
-                                        if let Some(tid) = board
-                                            .get("thread")
-                                            .and_then(|t| t.get("threadId"))
-                                            .and_then(Value::as_str)
-                                        {
-                                            last_thread = tid.to_owned();
-                                        }
+                                        update_last_thread(&mut last_thread, &board);
+                                        active_conn = Some(conn.clone());
+                                        inbound_handle = Some(spawn_inbound_forwarder(
+                                            rx,
+                                            my_gen,
+                                            last_thread.clone(),
+                                            upd_tx.clone(),
+                                            worker_cmd_tx.clone(),
+                                        ));
+                                        route_handle = Some(spawn_route_forwarder(
+                                            conn.subscribe_route(),
+                                            my_gen,
+                                            is_relay,
+                                            upd_tx.clone(),
+                                        ));
                                         let _ = upd_tx.send(MobileUpdate::Reconciled {
                                             gen_id: my_gen,
                                             status,
@@ -705,11 +805,7 @@ pub fn attach_mobile_backend(store: BokiStore) {
                                         });
                                     }
                                     Err(Err(ClientError::Revoked { .. })) => {
-                                        teardown(
-                                            &mut active_conn,
-                                            &mut inbound_handle,
-                                            &mut route_handle,
-                                        );
+                                        conn.close();
                                         active_pairing = None;
                                         let _ = upd_tx.send(MobileUpdate::Revoked {
                                             gen_id: my_gen,
@@ -718,28 +814,34 @@ pub fn attach_mobile_backend(store: BokiStore) {
                                         });
                                     }
                                     Err(Err(err)) => {
-                                        teardown(
-                                            &mut active_conn,
-                                            &mut inbound_handle,
-                                            &mut route_handle,
-                                        );
+                                        conn.close();
                                         let _ = upd_tx.send(MobileUpdate::Offline {
                                             gen_id: my_gen,
                                             reason: err.to_string(),
                                             return_to_pairing: false,
                                         });
+                                        if active_pairing.is_some() {
+                                            schedule_auto_reconnect(
+                                                worker_cmd_tx.clone(),
+                                                my_gen,
+                                                1,
+                                            );
+                                        }
                                     }
                                     Err(Ok(reason)) => {
-                                        teardown(
-                                            &mut active_conn,
-                                            &mut inbound_handle,
-                                            &mut route_handle,
-                                        );
+                                        conn.close();
                                         let _ = upd_tx.send(MobileUpdate::Offline {
                                             gen_id: my_gen,
                                             reason,
                                             return_to_pairing: false,
                                         });
+                                        if active_pairing.is_some() {
+                                            schedule_auto_reconnect(
+                                                worker_cmd_tx.clone(),
+                                                my_gen,
+                                                1,
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -784,9 +886,16 @@ pub fn attach_mobile_backend(store: BokiStore) {
                                 continue;
                             }
                         };
-                        let is_relay = endpoint_is_relay(&endpoint);
-                        match connect_managed(&endpoint, &paired, keys, true).await {
-                            Ok((conn, rx)) => {
+                        match connect_and_reconcile(&endpoint, &paired, keys, &last_thread).await {
+                            ConnectReconcileOutcome::Ready {
+                                conn,
+                                rx,
+                                is_relay,
+                                status,
+                                board,
+                                cards,
+                            } => {
+                                update_last_thread(&mut last_thread, &board);
                                 active_conn = Some(conn.clone());
                                 inbound_handle = Some(spawn_inbound_forwarder(
                                     rx,
@@ -801,67 +910,125 @@ pub fn attach_mobile_backend(store: BokiStore) {
                                     is_relay,
                                     upd_tx.clone(),
                                 ));
-                                match run_reconcile(&conn, &last_thread).await {
-                                    Ok((status, board, cards)) => {
-                                        let _ = upd_tx.send(MobileUpdate::Reconciled {
-                                            gen_id: my_gen,
-                                            status,
-                                            board,
-                                            cards,
-                                        });
-                                    }
-                                    Err(Err(ClientError::Revoked { .. })) => {
-                                        teardown(
-                                            &mut active_conn,
-                                            &mut inbound_handle,
-                                            &mut route_handle,
-                                        );
-                                        active_pairing = None;
-                                        let _ = upd_tx.send(MobileUpdate::Revoked {
-                                            gen_id: my_gen,
-                                            message: "Device pairing was revoked by Desktop."
-                                                .to_owned(),
-                                        });
-                                    }
-                                    Err(Err(err)) => {
-                                        teardown(
-                                            &mut active_conn,
-                                            &mut inbound_handle,
-                                            &mut route_handle,
-                                        );
-                                        let _ = upd_tx.send(MobileUpdate::Offline {
-                                            gen_id: my_gen,
-                                            reason: err.to_string(),
-                                            return_to_pairing: false,
-                                        });
-                                    }
-                                    Err(Ok(reason)) => {
-                                        teardown(
-                                            &mut active_conn,
-                                            &mut inbound_handle,
-                                            &mut route_handle,
-                                        );
-                                        let _ = upd_tx.send(MobileUpdate::Offline {
-                                            gen_id: my_gen,
-                                            reason,
-                                            return_to_pairing: false,
-                                        });
-                                    }
-                                }
+                                let _ = upd_tx.send(MobileUpdate::Reconciled {
+                                    gen_id: my_gen,
+                                    status,
+                                    board,
+                                    cards,
+                                });
                             }
-                            Err(ClientError::Revoked { .. }) => {
+                            ConnectReconcileOutcome::Revoked => {
+                                teardown(&mut active_conn, &mut inbound_handle, &mut route_handle);
                                 active_pairing = None;
                                 let _ = upd_tx.send(MobileUpdate::Revoked {
                                     gen_id: my_gen,
                                     message: "Device pairing was revoked by Desktop.".to_owned(),
                                 });
                             }
-                            Err(err) => {
+                            ConnectReconcileOutcome::Failed(reason) => {
+                                teardown(&mut active_conn, &mut inbound_handle, &mut route_handle);
                                 let _ = upd_tx.send(MobileUpdate::Offline {
                                     gen_id: my_gen,
+                                    reason,
+                                    return_to_pairing: false,
+                                });
+                                if active_pairing.is_some() {
+                                    schedule_auto_reconnect(worker_cmd_tx.clone(), my_gen, 1);
+                                }
+                            }
+                        }
+                    }
+                    MobileCmd::ConnectionClosed { gen_id: closed_gen } => {
+                        if closed_gen != gen_id || active_conn.is_none() {
+                            continue;
+                        }
+                        teardown(&mut active_conn, &mut inbound_handle, &mut route_handle);
+                        let _ = upd_tx.send(MobileUpdate::Offline {
+                            gen_id: closed_gen,
+                            reason: "Connection closed".to_owned(),
+                            return_to_pairing: false,
+                        });
+                        if active_pairing.is_some() {
+                            schedule_auto_reconnect(worker_cmd_tx.clone(), closed_gen, 1);
+                        }
+                    }
+                    MobileCmd::AutoReconnect {
+                        gen_id: timer_gen,
+                        attempt,
+                    } => {
+                        if timer_gen != gen_id || active_pairing.is_none() || active_conn.is_some()
+                        {
+                            continue;
+                        }
+                        let Some((keys, paired, loopback_override)) = active_pairing.clone() else {
+                            continue;
+                        };
+                        let endpoint = match resolve_paired_endpoint(
+                            loopback_override.as_deref(),
+                            &paired,
+                            allow_loopback_override,
+                        ) {
+                            Ok(ep) => ep,
+                            Err(err) => {
+                                let _ = upd_tx.send(MobileUpdate::Offline {
+                                    gen_id: timer_gen,
                                     reason: err.to_string(),
                                     return_to_pairing: false,
                                 });
+                                continue;
+                            }
+                        };
+                        match connect_and_reconcile(&endpoint, &paired, keys, &last_thread).await {
+                            ConnectReconcileOutcome::Ready {
+                                conn,
+                                rx,
+                                is_relay,
+                                status,
+                                board,
+                                cards,
+                            } => {
+                                update_last_thread(&mut last_thread, &board);
+                                active_conn = Some(conn.clone());
+                                inbound_handle = Some(spawn_inbound_forwarder(
+                                    rx,
+                                    timer_gen,
+                                    last_thread.clone(),
+                                    upd_tx.clone(),
+                                    worker_cmd_tx.clone(),
+                                ));
+                                route_handle = Some(spawn_route_forwarder(
+                                    conn.subscribe_route(),
+                                    timer_gen,
+                                    is_relay,
+                                    upd_tx.clone(),
+                                ));
+                                let _ = upd_tx.send(MobileUpdate::Reconciled {
+                                    gen_id: timer_gen,
+                                    status,
+                                    board,
+                                    cards,
+                                });
+                            }
+                            ConnectReconcileOutcome::Revoked => {
+                                teardown(&mut active_conn, &mut inbound_handle, &mut route_handle);
+                                active_pairing = None;
+                                let _ = upd_tx.send(MobileUpdate::Revoked {
+                                    gen_id: timer_gen,
+                                    message: "Device pairing was revoked by Desktop.".to_owned(),
+                                });
+                            }
+                            ConnectReconcileOutcome::Failed(reason) => {
+                                teardown(&mut active_conn, &mut inbound_handle, &mut route_handle);
+                                let _ = upd_tx.send(MobileUpdate::Offline {
+                                    gen_id: timer_gen,
+                                    reason,
+                                    return_to_pairing: false,
+                                });
+                                schedule_auto_reconnect(
+                                    worker_cmd_tx.clone(),
+                                    timer_gen,
+                                    attempt.saturating_add(1),
+                                );
                             }
                         }
                     }
@@ -878,6 +1045,7 @@ pub fn attach_mobile_backend(store: BokiStore) {
                         let my_gen = gen_id;
                         match run_reconcile(&conn, &last_thread).await {
                             Ok((status, board, cards)) => {
+                                update_last_thread(&mut last_thread, &board);
                                 let _ = upd_tx.send(MobileUpdate::Reconciled {
                                     gen_id: my_gen,
                                     status,
@@ -900,6 +1068,9 @@ pub fn attach_mobile_backend(store: BokiStore) {
                                     reason: err.to_string(),
                                     return_to_pairing: false,
                                 });
+                                if active_pairing.is_some() {
+                                    schedule_auto_reconnect(worker_cmd_tx.clone(), my_gen, 1);
+                                }
                             }
                             Err(Ok(reason)) => {
                                 teardown(&mut active_conn, &mut inbound_handle, &mut route_handle);
@@ -908,6 +1079,9 @@ pub fn attach_mobile_backend(store: BokiStore) {
                                     reason,
                                     return_to_pairing: false,
                                 });
+                                if active_pairing.is_some() {
+                                    schedule_auto_reconnect(worker_cmd_tx.clone(), my_gen, 1);
+                                }
                             }
                         }
                     }
@@ -971,6 +1145,9 @@ pub fn attach_mobile_backend(store: BokiStore) {
                                     reason: err.to_string(),
                                     return_to_pairing: false,
                                 });
+                                if active_pairing.is_some() {
+                                    schedule_auto_reconnect(worker_cmd_tx.clone(), my_gen, 1);
+                                }
                             }
                         }
                     }
@@ -1022,13 +1199,17 @@ pub fn attach_mobile_backend(store: BokiStore) {
                                 });
                             }
                             Err(err) => {
-                                // Non-optimistic: do NOT auto-resend; mark offline until explicit Sync / foreground.
+                                // Non-optimistic: do NOT auto-resend the approval RPC; only
+                                // reconnect and reconcile.
                                 teardown(&mut active_conn, &mut inbound_handle, &mut route_handle);
                                 let _ = upd_tx.send(MobileUpdate::Offline {
                                     gen_id: my_gen,
                                     reason: err.to_string(),
                                     return_to_pairing: false,
                                 });
+                                if active_pairing.is_some() {
+                                    schedule_auto_reconnect(worker_cmd_tx.clone(), my_gen, 1);
+                                }
                             }
                         }
                     }
@@ -1211,4 +1392,113 @@ pub fn attach_mobile_backend(store: BokiStore) {
         drop(cmd_tx);
         task.cancel();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mobile_reconnect_backoff_is_bounded_exponential() {
+        assert_eq!(mobile_reconnect_backoff_delay(0), Duration::from_secs(1));
+        assert_eq!(mobile_reconnect_backoff_delay(1), Duration::from_secs(1));
+        assert_eq!(mobile_reconnect_backoff_delay(2), Duration::from_secs(2));
+        assert_eq!(mobile_reconnect_backoff_delay(3), Duration::from_secs(4));
+        assert_eq!(mobile_reconnect_backoff_delay(4), Duration::from_secs(8));
+        assert_eq!(mobile_reconnect_backoff_delay(5), Duration::from_secs(15));
+        assert_eq!(mobile_reconnect_backoff_delay(99), Duration::from_secs(15));
+    }
+
+    #[test]
+    fn apply_snapshot_projects_cancellable_and_prefers_approval_card_turn() {
+        let mut state = BokiState::new_mobile_unpaired();
+        let board = json!({
+            "groups": [{
+                "status": "working",
+                "threads": [
+                    {
+                        "id": "thread-main",
+                        "origin": "main",
+                        "title": "Main",
+                        "status": "working",
+                        "approvals": []
+                    },
+                    {
+                        "id": "thread-gated",
+                        "origin": "owner",
+                        "title": "Gated",
+                        "status": "needs_you",
+                        "approvals": [{
+                            "approvalId": "appr-1",
+                            "taskId": "attempt-1",
+                            "summary": "tool"
+                        }]
+                    }
+                ]
+            }],
+            "thread": {
+                "threadId": "thread-main",
+                "items": [],
+                "cancellable": ["turn-live-1"]
+            }
+        });
+        let cards = json!([{
+            "taskId": "attempt-1",
+            "turnId": "turn-card-9",
+            "approvals": {
+                "items": [{
+                    "approvalId": "appr-1",
+                    "status": "pending",
+                    "summary": "tool"
+                }]
+            }
+        }]);
+
+        apply_remote_snapshot_to_state(&mut state, &json!({}), &board, &cards);
+        let main_t = state
+            .threads
+            .iter()
+            .find(|t| t.id.as_ref() == "thread-main")
+            .expect("thread-main");
+        assert_eq!(
+            main_t.active_turn_id.as_ref().map(TurnId::as_str),
+            Some("turn-live-1")
+        );
+        let gated_t = state
+            .threads
+            .iter()
+            .find(|t| t.id.as_ref() == "thread-gated")
+            .expect("thread-gated");
+        assert_eq!(
+            gated_t.active_turn_id.as_ref().map(TurnId::as_str),
+            Some("turn-card-9")
+        );
+
+        let board_gated_viewed = json!({
+            "groups": [{
+                "status": "needs_you",
+                "threads": [{
+                    "id": "thread-gated",
+                    "origin": "owner",
+                    "title": "Gated",
+                    "status": "needs_you",
+                    "approvals": [{
+                        "approvalId": "appr-1",
+                        "taskId": "attempt-1",
+                        "summary": "tool"
+                    }]
+                }]
+            }],
+            "thread": {
+                "threadId": "thread-gated",
+                "items": [],
+                "cancellable": ["turn-fallback"]
+            }
+        });
+        apply_remote_snapshot_to_state(&mut state, &json!({}), &board_gated_viewed, &cards);
+        assert_eq!(
+            state.threads[0].active_turn_id.as_ref().map(TurnId::as_str),
+            Some("turn-card-9")
+        );
+    }
 }
