@@ -1366,3 +1366,233 @@ fn desktop_workbench_device_panels_end_to_end() -> Result<(), String> {
 
     Ok(())
 }
+
+#[test]
+fn desktop_accounts_interactive_login_and_quota_ui_flow() -> Result<(), String> {
+    use boki_app::store::{AccountLoginUiState, AccountRecord, DesktopTab, StoreBackend};
+    use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct RecordedAccountEvents {
+        starts: Vec<(String, Option<String>, Option<String>)>,
+        codes: Vec<String>,
+        cancels: usize,
+        quotas: Vec<(String, Option<String>)>,
+    }
+
+    struct RecordingAccountBackend {
+        store: BokiStore,
+        events: Arc<Mutex<RecordedAccountEvents>>,
+    }
+
+    impl StoreBackend for RecordingAccountBackend {
+        fn start_account_login(
+            &self,
+            runtime: &str,
+            account_id: Option<&str>,
+            label: Option<&str>,
+        ) {
+            self.events.lock().expect("events lock").starts.push((
+                runtime.to_owned(),
+                account_id.map(str::to_owned),
+                label.map(str::to_owned),
+            ));
+            self.store.update(|s| {
+                s.account_login = AccountLoginUiState::Running {
+                    runtime: SharedString::from(runtime.to_owned()),
+                    account_id: account_id.map(|id| SharedString::from(id.to_owned())),
+                    url: Some("https://auth.demo.example/oauth/authorize?state=ui".into()),
+                    user_code: Some("WXYZ-1234".into()),
+                    needs_code: true,
+                    code_submitted: false,
+                };
+            });
+        }
+
+        fn submit_account_login_code(&self, code: &str) {
+            self.events
+                .lock()
+                .expect("events lock")
+                .codes
+                .push(code.to_owned());
+            self.store.update(|s| {
+                s.account_login = AccountLoginUiState::Completed {
+                    runtime: "demo-rt".into(),
+                    account_id: "acct-1".into(),
+                    summary: "Signed in work@demo.example".into(),
+                };
+            });
+        }
+
+        fn cancel_account_login(&self) {
+            self.events.lock().expect("events lock").cancels += 1;
+            self.store
+                .update(|s| s.account_login = AccountLoginUiState::Idle);
+        }
+
+        fn refresh_account_quota(&self, runtime: &str, account_id: Option<&str>) {
+            self.events
+                .lock()
+                .expect("events lock")
+                .quotas
+                .push((runtime.to_owned(), account_id.map(str::to_owned)));
+            let target_id = account_id.unwrap_or("default");
+            self.store.update(|s| {
+                if let Some(acct) = s
+                    .accounts
+                    .iter_mut()
+                    .find(|a| a.runtime == runtime && a.id == target_id)
+                {
+                    acct.quota_summary =
+                        Some("Subscription active · Plan: Pro · 5h window: 42% used".into());
+                }
+            });
+        }
+    }
+
+    static TEST_EVENTS: Mutex<Option<Arc<Mutex<RecordedAccountEvents>>>> = Mutex::new(None);
+    let events = Arc::new(Mutex::new(RecordedAccountEvents::default()));
+    *TEST_EVENTS.lock().expect("events slot") = Some(Arc::clone(&events));
+
+    #[component]
+    fn AccountsHarness() -> impl IntoElement {
+        ensure_boki_theme();
+        let initial = BokiState {
+            desktop_tab: DesktopTab::Accounts,
+            supported_account_runtimes: vec!["demo-rt".into()],
+            accounts: vec![
+                AccountRecord {
+                    id: "default".into(),
+                    runtime: "demo-rt".into(),
+                    display_name: "demo-rt · System default".into(),
+                    active: true,
+                    paused: false,
+                    verification_required: false,
+                    is_default: true,
+                    host_state: "demo-rt · system default profile".into(),
+                    supports_login: true,
+                    supports_quota_probe: true,
+                    quota_summary: None,
+                },
+                AccountRecord {
+                    id: "acct-1".into(),
+                    runtime: "demo-rt".into(),
+                    display_name: "Work Team".into(),
+                    active: false,
+                    paused: false,
+                    verification_required: true,
+                    is_default: false,
+                    host_state: "demo-rt · work@demo.example".into(),
+                    supports_login: true,
+                    supports_quota_probe: true,
+                    quota_summary: None,
+                },
+            ],
+            ..BokiState::default()
+        };
+        let store = BokiStore::new_with_state(initial);
+        if let Some(ev) = TEST_EVENTS.lock().expect("events slot").clone() {
+            store.attach_backend(Rc::new(RecordingAccountBackend { store, events: ev }));
+        }
+        provide_context(store);
+        nsh_core::element::desktop::window()
+            .id("main")
+            .content(move || {
+                view()
+                    .flex_1()
+                    .bg(move || nsh_base::theme().background)
+                    .child(boki_app::desktop::desktop_shell())
+                    .child(
+                        nsh_base::button()
+                            .test_id("test-lock-drain")
+                            .accessibility_label("Drain lock")
+                            .on_press(move || {
+                                store.set_maintenance_lock(MaintenanceLockState::Draining {
+                                    reason: "updating".into(),
+                                });
+                            })
+                            .child(text("Drain lock")),
+                    )
+            })
+    }
+
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(Points(1280.0), Points(820.0)),
+        environment: Environment {
+            os: Os::MacOs,
+            color_scheme: ColorScheme::Light,
+            ..Environment::default()
+        },
+        clock: Clock::manual(SystemTime::UNIX_EPOCH),
+        ..EngineConfig::new(Root::of::<AccountsHarness>())
+    })
+    .expect("start accounts harness");
+
+    app.wait_for("id:desktop-account-add-card")?;
+    app.wait_for("Multi-account runtimes: demo-rt")?;
+
+    // Check quota on managed account.
+    app.press("id:desktop-account-quota-btn")?;
+    app.wait_for("Subscription active · Plan: Pro · 5h window: 42% used")?;
+
+    // Start new login with label -> challenge URL + code rendered -> submit masked code without leaking.
+    app.type_text("id:desktop-account-new-label-input", "Second Team")?;
+    app.press("id:desktop-account-start-login-btn")?;
+    app.wait_for("id:desktop-account-login-active-card")?;
+    app.wait_for("text:https://auth.demo.example/oauth/authorize?state=ui")?;
+    app.wait_for("text:Verification code: WXYZ-1234")?;
+
+    app.type_text("id:desktop-account-login-code-input", "SECRET-UI-CODE-999")?;
+    app.press("id:desktop-account-login-submit-code-btn")?;
+    app.wait_for("id:desktop-account-login-completed")?;
+    app.wait_for("Signed in work@demo.example")?;
+    assert!(
+        !app.screen()
+            .texts()
+            .iter()
+            .any(|t| t.contains("SECRET-UI-CODE-999")),
+        "authorization code leaked into UI text"
+    );
+
+    // Dismiss completion banner.
+    assert!(app.screen().id("desktop-account-login-completed").is_ok());
+    app.press("id:desktop-account-login-dismiss-btn")?;
+    assert!(app.screen().id("desktop-account-login-completed").is_err());
+
+    // Re-authenticate opens active login card; Cancel sign-in resets it.
+    app.press("id:desktop-account-reauth-btn")?;
+    app.wait_for("id:desktop-account-login-active-card")?;
+    assert!(app.screen().id("desktop-account-login-active-card").is_ok());
+    app.press("id:desktop-account-login-cancel-btn")?;
+    assert!(
+        app.screen()
+            .id("desktop-account-login-active-card")
+            .is_err()
+    );
+
+    // MaintenanceLock::Draining blocks starting a new login.
+    app.press("id:test-lock-drain")?;
+    let starts_before = events.lock().expect("events lock").starts.len();
+    let _ = app.press("id:desktop-account-start-login-btn");
+    assert_eq!(
+        events.lock().expect("events lock").starts.len(),
+        starts_before
+    );
+
+    let recorded = events.lock().expect("events lock");
+    assert_eq!(
+        recorded.starts,
+        vec![
+            ("demo-rt".to_owned(), None, Some("Second Team".to_owned())),
+            ("demo-rt".to_owned(), Some("acct-1".to_owned()), None),
+        ]
+    );
+    assert_eq!(recorded.codes, vec!["SECRET-UI-CODE-999".to_owned()]);
+    assert_eq!(
+        recorded.quotas,
+        vec![("demo-rt".to_owned(), Some("acct-1".to_owned()))]
+    );
+    assert!(recorded.cancels >= 2);
+    Ok(())
+}

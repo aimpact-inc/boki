@@ -195,6 +195,30 @@ impl ProviderKeyState {
     }
 }
 
+/// Interactive desktop sign-in lifecycle state (desktop-only; never projected to mobile).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum AccountLoginUiState {
+    #[default]
+    Idle,
+    Running {
+        runtime: SharedString,
+        account_id: Option<SharedString>,
+        url: Option<SharedString>,
+        user_code: Option<SharedString>,
+        needs_code: bool,
+        code_submitted: bool,
+    },
+    Completed {
+        runtime: SharedString,
+        account_id: SharedString,
+        summary: SharedString,
+    },
+    Failed {
+        runtime: SharedString,
+        message: SharedString,
+    },
+}
+
 /// Desktop multi-account entry (M4-13).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountRecord {
@@ -206,6 +230,9 @@ pub struct AccountRecord {
     pub verification_required: bool,
     pub is_default: bool,
     pub host_state: SharedString,
+    pub supports_login: bool,
+    pub supports_quota_probe: bool,
+    pub quota_summary: Option<SharedString>,
 }
 
 /// Desktop model provider entry (never holds raw API keys).

@@ -5,13 +5,15 @@
 use nsh_core::prelude::*;
 use nsh_design::{
     AlertVariant, BadgeVariant, ButtonSize, ButtonVariant, CardSize, CardVariant, InputType, field,
-    field_label, input,
+    field_label, input, toast_info,
 };
 
-use crate::store::{BokiStore, DesktopTab, MaintenanceLockState, ProviderKeyState};
+use crate::store::{
+    AccountLoginUiState, BokiStore, DesktopTab, MaintenanceLockState, ProviderKeyState,
+};
 use crate::ui::{
     action_button, body_text, caption_text, card_section, field_group_input, inline_notice,
-    mono_text, section_heading, status_chip,
+    loading_spinner, mono_text, section_heading, status_chip,
 };
 
 /// Renders the active non-chat desktop workbench section.
@@ -70,6 +72,15 @@ fn secret_field_input(
 fn accounts_panel(store: BokiStore) -> impl IntoElement {
     let accounts = computed(move || store.read(|s| s.accounts.clone()));
     let supported = computed(move || store.read(|s| s.supported_account_runtimes.clone()));
+    let login_state = computed(move || store.read(|s| s.account_login.clone()));
+    let login_busy = computed(move || {
+        store.read(|s| matches!(s.account_login, AccountLoginUiState::Running { .. }))
+    });
+    let lock_blocked = computed(move || store.read(|s| s.maintenance_lock.blocks_mutations()));
+    let selected_runtime = signal(SharedString::default());
+    let new_label_val = signal(SharedString::default());
+    let auth_code_val = signal(SharedString::default());
+
     view()
         .test_id("desktop-accounts-panel")
         .gap_3()
@@ -97,6 +108,288 @@ fn accounts_panel(store: BokiStore) -> impl IntoElement {
             })
         }))
         .child(dynamic(move || {
+            let state = login_state.get();
+            untracked(move || match state {
+                AccountLoginUiState::Idle => view().into_element(),
+                AccountLoginUiState::Running {
+                    runtime,
+                    account_id,
+                    url,
+                    user_code,
+                    needs_code: _,
+                    code_submitted,
+                } => {
+                    let title = match account_id {
+                        Some(id) if id.as_ref() == "default" => {
+                            format!("Signing in system default ({runtime})")
+                        }
+                        Some(_) => format!("Re-authenticating account ({runtime})"),
+                        None => format!("Signing in new account ({runtime})"),
+                    };
+                    let status_copy = if code_submitted {
+                        "Authorization code submitted; verifying account identity…"
+                    } else if url.is_some() {
+                        "Open the verified HTTPS sign-in link in your browser to continue."
+                    } else {
+                        "Waiting for sign-in link from runtime…"
+                    };
+                    let has_url = url.is_some();
+                    let body = view()
+                        .gap_3()
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(loading_spinner(
+                                    "desktop-account-login-spinner",
+                                    "Sign-in in progress",
+                                ))
+                                .child(caption_text(status_copy)),
+                        )
+                        .when_some(url, |v, login_url| {
+                            let url_copy = login_url.to_string();
+                            v.child(
+                                view()
+                                    .gap_2()
+                                    .child(mono_text(login_url))
+                                    .child(view().flex_row().child(action_button(
+                                        "desktop-account-login-copy-url-btn",
+                                        "Copy sign-in URL",
+                                        ButtonVariant::Outline,
+                                        ButtonSize::Sm,
+                                        Some("copy"),
+                                        false,
+                                        move || {
+                                            let url_owned = url_copy.clone();
+                                            spawn(async move {
+                                                let _ = set_clipboard_text(url_owned).await;
+                                                toast_info("Sign-in URL copied");
+                                            });
+                                        },
+                                    ))),
+                            )
+                        })
+                        .when_some(user_code, |v, code_str| {
+                            let code_copy = code_str.to_string();
+                            v.child(
+                                view()
+                                    .gap_2()
+                                    .child(mono_text(format!("Verification code: {code_str}")))
+                                    .child(view().flex_row().child(action_button(
+                                        "desktop-account-login-copy-code-btn",
+                                        "Copy code",
+                                        ButtonVariant::Outline,
+                                        ButtonSize::Sm,
+                                        Some("copy"),
+                                        false,
+                                        move || {
+                                            let code_owned = code_copy.clone();
+                                            spawn(async move {
+                                                let _ = set_clipboard_text(code_owned).await;
+                                                toast_info("Verification code copied");
+                                            });
+                                        },
+                                    ))),
+                            )
+                        })
+                        .when(!code_submitted && has_url, |v| {
+                            v.child(
+                                view()
+                                    .gap_2()
+                                    .child(secret_field_input(
+                                        "desktop-account-login-code-input",
+                                        "Authorization code (if prompted)",
+                                        "Paste one-time authorization code",
+                                        auth_code_val,
+                                    ))
+                                    .child(view().flex_row().gap_2().child(action_button(
+                                        "desktop-account-login-submit-code-btn",
+                                        "Submit code",
+                                        ButtonVariant::Default,
+                                        ButtonSize::Sm,
+                                        Some("shield-check"),
+                                        move || auth_code_val.with(|c| c.trim().is_empty()),
+                                        move || {
+                                            let code = auth_code_val.get_untracked();
+                                            auth_code_val.set(SharedString::default());
+                                            store.submit_account_login_code(&code);
+                                        },
+                                    ))),
+                            )
+                        })
+                        .child(view().flex_row().child(action_button(
+                            "desktop-account-login-cancel-btn",
+                            "Cancel sign-in",
+                            ButtonVariant::Outline,
+                            ButtonSize::Sm,
+                            Some("x"),
+                            false,
+                            move || {
+                                auth_code_val.set(SharedString::default());
+                                store.cancel_account_login();
+                            },
+                        )));
+                    card_section(
+                        "desktop-account-login-active-card",
+                        title,
+                        Some(
+                            "Only HTTPS sign-in links matching the runtime descriptor's login origins are displayed."
+                                .into(),
+                        ),
+                        CardVariant::Default,
+                        CardSize::Sm,
+                        body,
+                    )
+                    .into_element()
+                }
+                AccountLoginUiState::Completed { summary, .. } => view()
+                    .gap_2()
+                    .child(inline_notice(
+                        "desktop-account-login-completed",
+                        AlertVariant::Default,
+                        "Account signed in",
+                        summary,
+                        true,
+                    ))
+                    .child(view().flex_row().child(action_button(
+                        "desktop-account-login-dismiss-btn",
+                        "Dismiss",
+                        ButtonVariant::Outline,
+                        ButtonSize::Sm,
+                        Some("x"),
+                        false,
+                        move || {
+                            auth_code_val.set(SharedString::default());
+                            store.cancel_account_login();
+                        },
+                    )))
+                    .into_element(),
+                AccountLoginUiState::Failed { runtime, message } => view()
+                    .gap_2()
+                    .child(inline_notice(
+                        "desktop-account-login-failed",
+                        AlertVariant::Destructive,
+                        format!("Sign-in failed ({runtime})"),
+                        message,
+                        true,
+                    ))
+                    .child(view().flex_row().child(action_button(
+                        "desktop-account-login-dismiss-btn",
+                        "Dismiss",
+                        ButtonVariant::Outline,
+                        ButtonSize::Sm,
+                        Some("x"),
+                        false,
+                        move || {
+                            auth_code_val.set(SharedString::default());
+                            store.cancel_account_login();
+                        },
+                    )))
+                    .into_element(),
+            })
+        }))
+        .child(dynamic(move || {
+            let runtimes = supported.get();
+            untracked(move || {
+                if runtimes.is_empty() {
+                    return view().into_element();
+                }
+                let runtimes_for_pills = runtimes.clone();
+                card_section(
+                    "desktop-account-add-card",
+                    "Add managed account",
+                    Some(
+                        "Each managed account uses an isolated 0700 home directory under DeviceRoot."
+                            .into(),
+                    ),
+                    CardVariant::Default,
+                    CardSize::Sm,
+                    view()
+                        .gap_3()
+                        .child(
+                            view()
+                                .gap_1()
+                                .child(caption_text("Runtime"))
+                                .child(dynamic(move || {
+                                    let current = selected_runtime.get();
+                                    let active = if !current.is_empty()
+                                        && runtimes_for_pills.iter().any(|r| r == &current)
+                                    {
+                                        current
+                                    } else {
+                                        runtimes_for_pills.first().cloned().unwrap_or_default()
+                                    };
+                                    let pills = runtimes_for_pills.clone();
+                                    untracked(move || {
+                                        view()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .gap_2()
+                                            .children(pills.into_iter().map(move |rt| {
+                                                let rt_set = rt.clone();
+                                                let variant = if active == rt {
+                                                    ButtonVariant::Default
+                                                } else {
+                                                    ButtonVariant::Outline
+                                                };
+                                                action_button(
+                                                    "desktop-account-runtime-pill",
+                                                    rt,
+                                                    variant,
+                                                    ButtonSize::Sm,
+                                                    None,
+                                                    false,
+                                                    move || selected_runtime.set(rt_set.clone()),
+                                                )
+                                            }))
+                                            .into_element()
+                                    })
+                                })),
+                        )
+                        .child(field_group_input(
+                            "desktop-account-new-label-input",
+                            "Optional display label",
+                            "Work Account",
+                            Some("Leave blank to use the account email reported after sign-in."),
+                            false,
+                            move || Some(new_label_val.get()),
+                            false,
+                            move |v: &SharedString| new_label_val.set(v.clone()),
+                        ))
+                        .child(view().flex_row().child(action_button(
+                            "desktop-account-start-login-btn",
+                            "Sign in new account",
+                            ButtonVariant::Default,
+                            ButtonSize::Sm,
+                            Some("shield-check"),
+                            move || login_busy.get() || lock_blocked.get(),
+                            move || {
+                                let chosen = {
+                                    let cur = selected_runtime.get_untracked();
+                                    let list = store
+                                        .read_untracked(|s| s.supported_account_runtimes.clone());
+                                    if !cur.is_empty() && list.iter().any(|r| r == &cur) {
+                                        cur
+                                    } else {
+                                        list.into_iter().next().unwrap_or_default()
+                                    }
+                                };
+                                if chosen.is_empty() {
+                                    return;
+                                }
+                                let label = new_label_val.get_untracked();
+                                new_label_val.set(SharedString::default());
+                                let label_opt =
+                                    (!label.trim().is_empty()).then_some(label.as_ref());
+                                store.start_account_login(&chosen, None, label_opt);
+                            },
+                        ))),
+                )
+                .into_element()
+            })
+        }))
+        .child(dynamic(move || {
             let items = accounts.get();
             untracked(move || {
                 if items.is_empty() {
@@ -111,6 +404,10 @@ fn accounts_panel(store: BokiStore) -> impl IntoElement {
                         let id_rename = acct.id.clone();
                         let runtime_del = acct.runtime.clone();
                         let id_del = acct.id.clone();
+                        let runtime_quota = acct.runtime.clone();
+                        let id_quota = acct.id.clone();
+                        let runtime_login = acct.runtime.clone();
+                        let id_login = acct.id.clone();
                         let next_paused = !acct.paused;
                         let draft_label = signal(acct.display_name.clone());
                         let (status_label, status_variant) = if acct.verification_required {
@@ -122,6 +419,7 @@ fn accounts_panel(store: BokiStore) -> impl IntoElement {
                         } else {
                             ("Inactive", BadgeVariant::Secondary)
                         };
+                        let quota_summary = acct.quota_summary.clone();
                         let body = view()
                             .gap_2()
                             .child(
@@ -137,16 +435,87 @@ fn accounts_panel(store: BokiStore) -> impl IntoElement {
                                         status_variant,
                                     ))
                                     .child(if acct.is_default {
-                                        status_chip(
-                                            "desktop-account-default-chip",
-                                            "System default",
-                                            BadgeVariant::Outline,
-                                        )
-                                        .into_element()
+                                        view()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(status_chip(
+                                                "desktop-account-default-chip",
+                                                "System default",
+                                                BadgeVariant::Outline,
+                                            ))
+                                            .when(acct.supports_quota_probe, |v| {
+                                                let rt_q = runtime_quota.clone();
+                                                v.child(action_button(
+                                                    "desktop-account-default-quota-btn",
+                                                    "Check quota",
+                                                    ButtonVariant::Outline,
+                                                    ButtonSize::Sm,
+                                                    Some("refresh-cw"),
+                                                    false,
+                                                    move || {
+                                                        store.refresh_account_quota(&rt_q, None);
+                                                    },
+                                                ))
+                                            })
+                                            .when(acct.supports_login, |v| {
+                                                let rt_l = runtime_login.clone();
+                                                v.child(action_button(
+                                                    "desktop-account-default-login-btn",
+                                                    "Sign in default",
+                                                    ButtonVariant::Outline,
+                                                    ButtonSize::Sm,
+                                                    Some("shield-check"),
+                                                    move || login_busy.get() || lock_blocked.get(),
+                                                    move || {
+                                                        store.start_account_login(
+                                                            &rt_l,
+                                                            Some("default"),
+                                                            None,
+                                                        );
+                                                    },
+                                                ))
+                                            })
+                                            .into_element()
                                     } else {
                                         view()
                                             .flex_row()
+                                            .flex_wrap()
                                             .gap_2()
+                                            .child(action_button(
+                                                "desktop-account-quota-btn",
+                                                "Check quota",
+                                                ButtonVariant::Outline,
+                                                ButtonSize::Sm,
+                                                Some("refresh-cw"),
+                                                false,
+                                                move || {
+                                                    store.refresh_account_quota(
+                                                        &runtime_quota,
+                                                        Some(&id_quota),
+                                                    );
+                                                },
+                                            ))
+                                            .child(action_button(
+                                                "desktop-account-reauth-btn",
+                                                "Re-authenticate",
+                                                if acct.verification_required {
+                                                    ButtonVariant::Default
+                                                } else {
+                                                    ButtonVariant::Outline
+                                                },
+                                                ButtonSize::Sm,
+                                                Some("shield-check"),
+                                                move || login_busy.get() || lock_blocked.get(),
+                                                move || {
+                                                    store.start_account_login(
+                                                        &runtime_login,
+                                                        Some(&id_login),
+                                                        None,
+                                                    );
+                                                },
+                                            ))
                                             .child(action_button(
                                                 "desktop-account-pause-btn",
                                                 if acct.paused { "Resume" } else { "Pause" },
@@ -174,6 +543,7 @@ fn accounts_panel(store: BokiStore) -> impl IntoElement {
                                             .into_element()
                                     }),
                             )
+                            .when_some(quota_summary, |v, quota| v.child(caption_text(quota)))
                             .when(!acct.is_default, |v| {
                                 v.child(
                                     view()

@@ -40,7 +40,9 @@ use byok_bot_collaboration::turns::{
 };
 use byok_bot_collaboration::views::{Listed, PAGE_MAX, ThreadView, TurnView, Views, Which};
 use byok_bot_collaboration::{BotId, CardId, PersonId, QuestionId, ThreadId, TurnId as BotTurnId};
-use byok_device::accounts::{AccountError, Accounts};
+use byok_device::accounts::{
+    AccountError, Accounts, LoginInteraction, LoginOutcome, LoginTarget, SignInChallenge,
+};
 use byok_device::admission::TaskAdmission;
 use byok_device::connection::{HttpTransport, Introduction};
 use byok_device::environment as device_env;
@@ -61,7 +63,7 @@ use byok_device::runtimes::{Candidate, Runtimes};
 use byok_device::skills::{SkillError, Skills};
 use byok_device::tasks::{TaskOutbox, Tasks};
 use byok_device::worker::Workers;
-use byok_device::workspaces::AgentWorkspaces;
+use byok_device::workspaces::{AgentWorkspaces, Place};
 use byok_host::extensions::Registry as ExtensionRegistry;
 use byok_host::http::{
     AddressKey, App, Environment, Failure, Live, Login, Owner, Results, Seen, Settings, Usage,
@@ -72,7 +74,9 @@ use byok_kernel::retention::Keep;
 use byok_kernel::{AttemptId, Digest, InstallationId, RunId, TenantId};
 use byok_platform::directory::{Directory, Kind};
 use byok_platform::key_store::{KeyStoreError, MAX_SECRET_BYTES};
-use byok_runtime::{Descriptor, Runtime as _};
+use byok_runtime::{
+    AccountStatus, AccountUsage, Descriptor, Launch, Runtime as _, probe as probe_runtime,
+};
 use byok_store::blobs::Limits as BlobLimits;
 use byok_store::runs::RunStore;
 use byok_store::{
@@ -88,7 +92,7 @@ use byok_wire::v9::offer::{EgressPolicy, ExecutionTarget, HarnessSelection, Harn
 use byok_wire::v9::{Checked, MessageType, Payload, UniqueList};
 use http::request::Parts;
 use serde_json::{Value, json};
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 use zeroize::Zeroizing;
@@ -122,6 +126,7 @@ const PUMP_MAX_WAIT: Duration = Duration::from_secs(5);
 const PUMP_MIN_WAIT: Duration = Duration::from_millis(10);
 const TURN_WAIT_MS: u64 = 60 * 60_000;
 const TURN_CONTEXT_BYTES: usize = 32_768;
+const ACCOUNT_LOGIN_DEADLINE: Duration = Duration::from_secs(300);
 
 /// System-clock `Environment` implementation backed by OS CSPRNG (`getrandom::fill`).
 #[derive(Debug, Default)]
@@ -843,6 +848,40 @@ pub struct HostPairingSnapshot {
     pub discovered_routes: Vec<DirectRoute>,
 }
 
+/// Interactive desktop account login lifecycle snapshot (desktop-only; never projected to mobile).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum HostAccountLoginSnapshot {
+    #[default]
+    Idle,
+    Running {
+        runtime: String,
+        account_id: Option<String>,
+        url: Option<String>,
+        user_code: Option<String>,
+        needs_code: bool,
+        code_submitted: bool,
+    },
+    Completed {
+        runtime: String,
+        account_id: String,
+        summary: String,
+    },
+    Failed {
+        runtime: String,
+        message: String,
+    },
+}
+
+/// Non-secret quota and status probe result cached per `(runtime, account_id)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostAccountQuotaSnapshot {
+    pub runtime: String,
+    pub account_id: String,
+    pub status_summary: String,
+    pub quota_summary: String,
+    pub verification_required: bool,
+}
+
 /// Plain account snapshot projected from `byok_device::accounts::Accounts`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostAccountSnapshot {
@@ -854,6 +893,9 @@ pub struct HostAccountSnapshot {
     pub verification_required: bool,
     pub is_default: bool,
     pub host_state: String,
+    pub supports_login: bool,
+    pub supports_quota_probe: bool,
+    pub quota_summary: Option<String>,
 }
 
 /// Plain model provider snapshot projected from `byok_device::providers::Providers` (no raw keys).
@@ -915,6 +957,7 @@ pub struct HostUiSnapshot {
     pub paired_phones: Vec<HostPairedPhoneSnapshot>,
     pub accounts: Vec<HostAccountSnapshot>,
     pub supported_account_runtimes: Vec<String>,
+    pub account_login: HostAccountLoginSnapshot,
     pub providers: Vec<HostProviderSnapshot>,
     pub skills: Vec<HostSkillSnapshot>,
     pub plugins: Vec<HostPluginSnapshot>,
@@ -2343,6 +2386,20 @@ impl RemoteBridgeHandler for HostRemoteHandler {
     }
 }
 
+struct InFlightAccountLogin {
+    generation: u64,
+    code_tx: Option<oneshot::Sender<String>>,
+    cancel_tx: Option<oneshot::Sender<()>>,
+    task: JoinHandle<()>,
+}
+
+#[derive(Default)]
+struct ActiveAccountLoginState {
+    next_generation: u64,
+    snapshot: HostAccountLoginSnapshot,
+    in_flight: Option<InFlightAccountLogin>,
+}
+
 struct DeviceHandles {
     exchange: JoinHandle<byok_device::mailbox::Halt>,
     executions: Executions,
@@ -2375,6 +2432,10 @@ pub struct PersonalHostBridge {
     device_root: Mutex<Option<DeviceRoot>>,
     accounts: Arc<Accounts>,
     supported_account_runtimes: Vec<String>,
+    account_candidates: Mutex<Vec<Candidate>>,
+    account_quotas: Arc<Mutex<BTreeMap<(String, String), HostAccountQuotaSnapshot>>>,
+    active_login: Arc<Mutex<ActiveAccountLoginState>>,
+    desktop_changes_tx: watch::Sender<u64>,
     providers: Arc<Providers>,
     skills: Skills,
     pinned_skills: PinnedSkillsStore,
@@ -2557,6 +2618,12 @@ impl PersonalHostBridge {
         )?;
         remote_handler.set_event_sender(remote.event_sender());
 
+        let initial_candidates = match &config.runtime_source {
+            RuntimeSource::Candidates(list) => list.clone(),
+            _ => Vec::new(),
+        };
+        let (desktop_changes_tx, _) = watch::channel(0_u64);
+
         Ok(Self {
             config,
             device_dir,
@@ -2573,6 +2640,10 @@ impl PersonalHostBridge {
             device_root: Mutex::new(Some(device_root)),
             accounts,
             supported_account_runtimes,
+            account_candidates: Mutex::new(initial_candidates),
+            account_quotas: Arc::new(Mutex::new(BTreeMap::new())),
+            active_login: Arc::new(Mutex::new(ActiveAccountLoginState::default())),
+            desktop_changes_tx,
             providers,
             skills,
             pinned_skills,
@@ -2739,6 +2810,9 @@ impl PersonalHostBridge {
             }
         };
 
+        if let Ok(mut guard) = self.account_candidates.lock() {
+            *guard = candidates.clone();
+        }
         let runtimes = Runtimes::new(candidates, Arc::clone(&self.providers))
             .with_accounts(Arc::clone(&self.accounts));
         let scan = runtimes
@@ -2927,6 +3001,20 @@ impl PersonalHostBridge {
     /// embedded `byok-device` runner, stops active executions (bounded to 10s), and briefly
     /// flushes the device mailbox (bounded to 1s).
     pub async fn shutdown(&self) {
+        let in_flight_login = self
+            .active_login
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.in_flight.take());
+        if let Some(mut login) = in_flight_login {
+            if let Some(cancel_tx) = login.cancel_tx.take() {
+                let _ = cancel_tx.send(());
+            }
+            if timeout(STOP_TIMEOUT, &mut login.task).await.is_err() {
+                login.task.abort();
+                let _ = login.task.await;
+            }
+        }
         let handles = self.runtime_handles.lock().ok().and_then(|mut g| g.take());
         self.disable_remote().await;
         if let Some(handles) = handles {
@@ -3035,7 +3123,478 @@ impl PersonalHostBridge {
     /// Deletes a device-managed account and its isolated directory.
     pub fn delete_account(&self, runtime: &str, id: &str) -> Result<(), BridgeError> {
         self.accounts.delete(runtime, id)?;
+        if let Ok(mut quotas) = self.account_quotas.lock() {
+            quotas.remove(&(runtime.to_owned(), id.to_owned()));
+        }
+        Self::bump_desktop_changes(&self.desktop_changes_tx);
         Ok(())
+    }
+
+    /// Subscribes to desktop-only bridge state changes (interactive login and quota probes).
+    pub fn subscribe_desktop_changes(&self) -> watch::Receiver<u64> {
+        self.desktop_changes_tx.subscribe()
+    }
+
+    fn bump_desktop_changes(tx: &watch::Sender<u64>) {
+        tx.send_modify(|v| *v = v.saturating_add(1));
+    }
+
+    async fn resolve_account_runtime(
+        &self,
+        runtime_id: &str,
+    ) -> Result<(Candidate, Launch, Vec<ProbeDirGuard>), BridgeError> {
+        let runtime_id = runtime_id.trim();
+        if !self.accounts.supports(runtime_id) {
+            return Err(BridgeError::Account(AccountError::Unsupported(
+                runtime_id.to_owned(),
+            )));
+        }
+        let mut guards = Vec::new();
+        let cached = self.account_candidates.lock().ok().and_then(|list| {
+            list.iter()
+                .find(|c| c.runtime.descriptor().id.as_str() == runtime_id)
+                .cloned()
+        });
+        let candidate = if let Some(found) = cached {
+            found
+        } else {
+            match &self.config.runtime_source {
+                RuntimeSource::Candidates(list) => list
+                    .iter()
+                    .find(|c| c.runtime.descriptor().id.as_str() == runtime_id)
+                    .cloned()
+                    .ok_or_else(|| {
+                        BridgeError::Bootstrap(format!(
+                            "runtime `{runtime_id}` is not available on this device"
+                        ))
+                    })?,
+                RuntimeSource::AutoWorker | RuntimeSource::WorkerBinary(_) => {
+                    let worker_bin = match &self.config.runtime_source {
+                        RuntimeSource::AutoWorker => {
+                            resolve_auto_worker_bin().ok_or_else(|| {
+                                BridgeError::Bootstrap(
+                                    "no boki-worker binary found for account operations".to_owned(),
+                                )
+                            })?
+                        }
+                        RuntimeSource::WorkerBinary(path) => {
+                            if !path.is_file() {
+                                return Err(BridgeError::Bootstrap(format!(
+                                    "worker binary does not exist: {}",
+                                    path.display()
+                                )));
+                            }
+                            path.canonicalize().map_err(|e| {
+                                BridgeError::Bootstrap(format!(
+                                    "failed to canonicalize worker binary {}: {e}",
+                                    path.display()
+                                ))
+                            })?
+                        }
+                        _ => unreachable!("matched worker runtime sources"),
+                    };
+                    let records_guard = create_probe_dir(&self.device_dir)?;
+                    let workers =
+                        Workers::open(worker_bin.clone(), &records_guard.0).map_err(|e| {
+                            BridgeError::Bootstrap(format!("worker probe setup failed: {e}"))
+                        })?;
+                    let env = device_env::of_agents(std::env::vars_os());
+                    let runtimes = workers
+                        .runtimes(env)
+                        .await
+                        .map_err(|e| BridgeError::Bootstrap(format!("worker probe failed: {e}")))?;
+                    let rt = runtimes
+                        .into_iter()
+                        .find(|r| r.descriptor().id.as_str() == runtime_id)
+                        .ok_or_else(|| {
+                            BridgeError::Bootstrap(format!(
+                                "runtime `{runtime_id}` is not available on this device"
+                            ))
+                        })?;
+                    let executable = resolve_runtime_bin(
+                        runtime_id,
+                        &self.config.runtime_executables,
+                        &worker_bin,
+                    );
+                    guards.push(records_guard);
+                    Candidate {
+                        runtime: Arc::new(rt),
+                        executable,
+                    }
+                }
+                RuntimeSource::Disabled => {
+                    return Err(BridgeError::Bootstrap(format!(
+                        "runtime `{runtime_id}` is not available on this device"
+                    )));
+                }
+            }
+        };
+        let scratch_guard = create_probe_dir(&self.device_dir)?;
+        let place = Place {
+            home: scratch_guard.0.clone(),
+            reads: None,
+            scratch: scratch_guard.0.clone(),
+            state: scratch_guard.0.clone(),
+        };
+        let mut launch = place.launch(device_env::of_agents(std::env::vars_os()));
+        launch.executable.clone_from(&candidate.executable);
+        guards.push(scratch_guard);
+        Ok((candidate, launch, guards))
+    }
+
+    /// Starts an interactive account sign-in using the default deadline via
+    /// `byok_device::accounts::Accounts::run_login_interactive`.
+    pub async fn start_account_login(
+        &self,
+        runtime: &str,
+        account_id: Option<&str>,
+        label: Option<&str>,
+    ) -> Result<(), BridgeError> {
+        self.start_account_login_with_deadline(runtime, account_id, label, ACCOUNT_LOGIN_DEADLINE)
+            .await
+    }
+
+    /// Starts an interactive account sign-in bounded by `deadline`.
+    pub async fn start_account_login_with_deadline(
+        &self,
+        runtime: &str,
+        account_id: Option<&str>,
+        label: Option<&str>,
+        deadline: Duration,
+    ) -> Result<(), BridgeError> {
+        let runtime = runtime.trim();
+        let (target, target_account_id) = match account_id.map(str::trim).filter(|s| !s.is_empty())
+        {
+            None => (LoginTarget::New, None),
+            Some("default") => (LoginTarget::Default, Some("default".to_owned())),
+            Some(id) => {
+                let exists = self
+                    .accounts
+                    .list_managed(Some(runtime))
+                    .into_iter()
+                    .any(|a| a.id == id);
+                if !exists {
+                    return Err(BridgeError::Account(AccountError::NotFound(
+                        runtime.to_owned(),
+                        id.to_owned(),
+                    )));
+                }
+                (LoginTarget::Account(id.to_owned()), Some(id.to_owned()))
+            }
+        };
+        let desired_label = label
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        {
+            let guard = self
+                .active_login
+                .lock()
+                .map_err(|_| BridgeError::Bootstrap("account login lock poisoned".to_owned()))?;
+            if guard.in_flight.is_some() {
+                return Err(BridgeError::Account(AccountError::LoginBusy));
+            }
+        }
+
+        let (candidate, mut base_launch, guards) = self.resolve_account_runtime(runtime).await?;
+        let executable = if let Some(exe) = candidate.executable.clone() {
+            exe
+        } else {
+            probe_runtime(&*candidate.runtime, base_launch.clone())
+                .await
+                .map_err(|e| {
+                    BridgeError::Bootstrap(format!(
+                        "runtime `{runtime}` executable probe failed: {e}"
+                    ))
+                })?
+                .executable
+        };
+        base_launch.executable = Some(executable.clone());
+
+        let mut guard = self
+            .active_login
+            .lock()
+            .map_err(|_| BridgeError::Bootstrap("account login lock poisoned".to_owned()))?;
+        if guard.in_flight.is_some() {
+            return Err(BridgeError::Account(AccountError::LoginBusy));
+        }
+
+        guard.next_generation = guard.next_generation.saturating_add(1);
+        let generation = guard.next_generation;
+        let runtime_owned = runtime.to_owned();
+        let (challenge_tx, mut challenge_rx) = watch::channel(SignInChallenge::default());
+        let (code_tx, code_rx) = oneshot::channel();
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+
+        guard.snapshot = HostAccountLoginSnapshot::Running {
+            runtime: runtime_owned.clone(),
+            account_id: target_account_id,
+            url: None,
+            user_code: None,
+            needs_code: false,
+            code_submitted: false,
+        };
+
+        let accounts = Arc::clone(&self.accounts);
+        let account_quotas = Arc::clone(&self.account_quotas);
+        let active_login = Arc::clone(&self.active_login);
+        let desktop_changes_tx = self.desktop_changes_tx.clone();
+        let wake_tx = Arc::clone(&self.wake_tx);
+        let retry_notify = Arc::clone(&self.retry_notify);
+        let needs_retry = Arc::clone(&self.needs_retry);
+
+        let task = tokio::spawn(async move {
+            let _guards = guards;
+            let login_fut = accounts.run_login_interactive(
+                &*candidate.runtime,
+                &executable,
+                target,
+                base_launch,
+                deadline,
+                LoginInteraction {
+                    challenge: challenge_tx,
+                    code: code_rx,
+                    cancel: cancel_rx,
+                },
+            );
+            tokio::pin!(login_fut);
+            let mut challenge_open = true;
+            let outcome = loop {
+                tokio::select! {
+                    res = &mut login_fut => break res,
+                    changed = challenge_rx.changed(), if challenge_open => {
+                        match changed {
+                            Ok(()) => {
+                                let ch = challenge_rx.borrow().clone();
+                                if let Ok(mut state) = active_login.lock()
+                                    && state
+                                        .in_flight
+                                        .as_ref()
+                                        .is_some_and(|s| s.generation == generation)
+                                    && let HostAccountLoginSnapshot::Running {
+                                        url,
+                                        user_code,
+                                        needs_code,
+                                        ..
+                                    } = &mut state.snapshot
+                                {
+                                    *url = ch.url;
+                                    *user_code = ch.user_code;
+                                    *needs_code = ch.needs_code;
+                                    Self::bump_desktop_changes(&desktop_changes_tx);
+                                }
+                            }
+                            Err(_) => {
+                                challenge_open = false;
+                            }
+                        }
+                    }
+                }
+            };
+
+            let next_snapshot = match outcome {
+                Ok(LoginOutcome::Registered(mut acct)) => {
+                    if let Some(lbl) = desired_label.as_deref()
+                        && let Ok(renamed) = accounts.rename(&runtime_owned, &acct.id, lbl)
+                    {
+                        acct = renamed;
+                    }
+                    needs_retry.store(true, Ordering::Release);
+                    retry_notify.notify_one();
+                    wake_tx.notify_one();
+                    let who = acct.identity.email.as_deref().unwrap_or(&acct.label);
+                    HostAccountLoginSnapshot::Completed {
+                        runtime: runtime_owned,
+                        account_id: acct.id.clone(),
+                        summary: format!("Signed in {who}"),
+                    }
+                }
+                Ok(LoginOutcome::Updated(acct)) => {
+                    if let Ok(mut quotas) = account_quotas.lock()
+                        && let Some(entry) =
+                            quotas.get_mut(&(runtime_owned.clone(), acct.id.clone()))
+                    {
+                        entry.verification_required = false;
+                    }
+                    needs_retry.store(true, Ordering::Release);
+                    retry_notify.notify_one();
+                    wake_tx.notify_one();
+                    let who = acct.identity.email.as_deref().unwrap_or(&acct.label);
+                    HostAccountLoginSnapshot::Completed {
+                        runtime: runtime_owned,
+                        account_id: acct.id.clone(),
+                        summary: format!("Re-authenticated {who}"),
+                    }
+                }
+                Ok(LoginOutcome::DefaultSignedIn(status)) => {
+                    if let Ok(mut quotas) = account_quotas.lock()
+                        && let Some(entry) =
+                            quotas.get_mut(&(runtime_owned.clone(), "default".to_owned()))
+                    {
+                        entry.verification_required = false;
+                    }
+                    needs_retry.store(true, Ordering::Release);
+                    retry_notify.notify_one();
+                    wake_tx.notify_one();
+                    HostAccountLoginSnapshot::Completed {
+                        runtime: runtime_owned,
+                        account_id: "default".to_owned(),
+                        summary: format!(
+                            "System default: {}",
+                            format_account_status_summary(&status)
+                        ),
+                    }
+                }
+                Ok(LoginOutcome::Cancelled { .. }) => HostAccountLoginSnapshot::Idle,
+                Ok(LoginOutcome::TimedOut { .. }) => HostAccountLoginSnapshot::Failed {
+                    runtime: runtime_owned,
+                    message: "Sign-in timed out before authentication completed.".to_owned(),
+                },
+                Ok(LoginOutcome::Failed { reason, .. }) => {
+                    let message = match reason {
+                        "no_link" => {
+                            "Sign-in exited before emitting a verified HTTPS sign-in link."
+                                .to_owned()
+                        }
+                        "duplicate" => {
+                            "That account is already registered for this runtime.".to_owned()
+                        }
+                        "no_identity" => {
+                            "The runtime did not report a signed-in account email after sign-in."
+                                .to_owned()
+                        }
+                        "exited" => "The sign-in command exited before completing authentication."
+                            .to_owned(),
+                        other => format!("Sign-in failed ({other})."),
+                    };
+                    HostAccountLoginSnapshot::Failed {
+                        runtime: runtime_owned,
+                        message,
+                    }
+                }
+                Err(err) => HostAccountLoginSnapshot::Failed {
+                    runtime: runtime_owned,
+                    message: err.to_string(),
+                },
+            };
+
+            if let Ok(mut state) = active_login.lock()
+                && state
+                    .in_flight
+                    .as_ref()
+                    .is_some_and(|s| s.generation == generation)
+            {
+                state.in_flight = None;
+                state.snapshot = next_snapshot;
+                Self::bump_desktop_changes(&desktop_changes_tx);
+            }
+        });
+
+        guard.in_flight = Some(InFlightAccountLogin {
+            generation,
+            code_tx: Some(code_tx),
+            cancel_tx: Some(cancel_tx),
+            task,
+        });
+        Self::bump_desktop_changes(&self.desktop_changes_tx);
+        Ok(())
+    }
+
+    /// Submits a one-time pasted authorization code to the active interactive login (never logged).
+    pub fn submit_account_login_code(&self, code: &str) -> Result<(), BridgeError> {
+        let mut code_buf = Zeroizing::new(code.trim().to_owned());
+        if code_buf.is_empty() {
+            return Err(BridgeError::InvalidInput(
+                "authorization code is required".to_owned(),
+            ));
+        }
+        let code_tx = {
+            let mut guard = self
+                .active_login
+                .lock()
+                .map_err(|_| BridgeError::Bootstrap("account login lock poisoned".to_owned()))?;
+            let Some(login) = guard.in_flight.as_mut() else {
+                return Err(BridgeError::InvalidInput(
+                    "no active sign-in is waiting for an authorization code".to_owned(),
+                ));
+            };
+            let Some(tx) = login.code_tx.take() else {
+                return Err(BridgeError::InvalidInput(
+                    "no active sign-in is waiting for an authorization code".to_owned(),
+                ));
+            };
+            if let HostAccountLoginSnapshot::Running { code_submitted, .. } = &mut guard.snapshot {
+                *code_submitted = true;
+            }
+            tx
+        };
+        let payload = std::mem::take(&mut *code_buf);
+        if code_tx.send(payload).is_err() {
+            return Err(BridgeError::InvalidInput(
+                "sign-in process is no longer accepting an authorization code".to_owned(),
+            ));
+        }
+        Self::bump_desktop_changes(&self.desktop_changes_tx);
+        Ok(())
+    }
+
+    /// Cancels an active interactive login, or clears a completed/failed banner.
+    pub fn cancel_account_login(&self) -> bool {
+        let Ok(mut guard) = self.active_login.lock() else {
+            return false;
+        };
+        if let Some(login) = guard.in_flight.as_mut() {
+            if let Some(cancel_tx) = login.cancel_tx.take() {
+                let _ = cancel_tx.send(());
+                return true;
+            }
+            return false;
+        }
+        if !matches!(guard.snapshot, HostAccountLoginSnapshot::Idle) {
+            guard.snapshot = HostAccountLoginSnapshot::Idle;
+            Self::bump_desktop_changes(&self.desktop_changes_tx);
+            return true;
+        }
+        false
+    }
+
+    /// Probes non-secret account status and quota usage through `byok_device::accounts::Accounts`.
+    pub async fn probe_account_quota(
+        &self,
+        runtime: &str,
+        account_id: Option<&str>,
+    ) -> Result<HostAccountQuotaSnapshot, BridgeError> {
+        let runtime = runtime.trim();
+        let account_opt = account_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty() && *id != "default");
+        let key_id = account_opt.unwrap_or("default").to_owned();
+        let (candidate, launch, _guards) = self.resolve_account_runtime(runtime).await?;
+        let status = self
+            .accounts
+            .probe_status(&*candidate.runtime, account_opt, launch.clone())
+            .await?;
+        let usage = self
+            .accounts
+            .probe_usage(&*candidate.runtime, account_opt, launch)
+            .await?;
+        let status_summary = format_account_status_summary(&status);
+        let usage_summary = format_account_usage_summary(&usage);
+        let verification_required = matches!(usage, AccountUsage::ReauthRequired { .. })
+            || matches!(status, AccountStatus::SignedOut { .. });
+        let quota = HostAccountQuotaSnapshot {
+            runtime: runtime.to_owned(),
+            account_id: key_id.clone(),
+            quota_summary: format!("{status_summary} · {usage_summary}"),
+            status_summary,
+            verification_required,
+        };
+        if let Ok(mut map) = self.account_quotas.lock() {
+            map.insert((runtime.to_owned(), key_id), quota.clone());
+        }
+        Self::bump_desktop_changes(&self.desktop_changes_tx);
+        Ok(quota)
     }
 
     /// Creates or updates a provider profile in `DeviceRoot` + shared `Secrets`.
@@ -3536,6 +4095,12 @@ impl PersonalHostBridge {
         }
 
         let accounts = self.project_accounts(pairing.host_port_count);
+        let account_login = self
+            .active_login
+            .lock()
+            .ok()
+            .map(|guard| guard.snapshot.clone())
+            .unwrap_or_default();
         let providers = self.project_providers();
         let skills = self.project_skills();
         let plugins = self.project_plugins();
@@ -3551,6 +4116,7 @@ impl PersonalHostBridge {
             paired_phones,
             accounts,
             supported_account_runtimes: self.supported_account_runtimes.clone(),
+            account_login,
             providers,
             skills,
             plugins,
@@ -3560,6 +4126,12 @@ impl PersonalHostBridge {
     }
 
     fn project_accounts(&self, host_port_count: u16) -> Vec<HostAccountSnapshot> {
+        let quotas = self
+            .account_quotas
+            .lock()
+            .ok()
+            .map(|g| g.clone())
+            .unwrap_or_default();
         let mut out = vec![HostAccountSnapshot {
             id: "default".to_owned(),
             runtime: "personal-host".to_owned(),
@@ -3569,18 +4141,44 @@ impl PersonalHostBridge {
             verification_required: false,
             is_default: true,
             host_state: format!("In-process · {host_port_count} TCP ports"),
+            supports_login: false,
+            supports_quota_probe: false,
+            quota_summary: None,
         }];
+        for rt in &self.supported_account_runtimes {
+            let cached = quotas.get(&(rt.clone(), "default".to_owned()));
+            let verification_required = cached.is_some_and(|q| q.verification_required);
+            out.push(HostAccountSnapshot {
+                id: "default".to_owned(),
+                runtime: rt.clone(),
+                display_name: format!("{rt} · System default"),
+                active: !verification_required,
+                paused: false,
+                verification_required,
+                is_default: true,
+                host_state: format!("{rt} · system default profile"),
+                supports_login: true,
+                supports_quota_probe: true,
+                quota_summary: cached.map(|q| q.quota_summary.clone()),
+            });
+        }
         for acct in self.accounts.list_managed(None) {
+            let cached = quotas.get(&(acct.runtime.clone(), acct.id.clone()));
+            let verification_required =
+                acct.verification_required || cached.is_some_and(|q| q.verification_required);
             let identity = acct.identity.email.as_deref().unwrap_or("managed account");
             out.push(HostAccountSnapshot {
                 id: acct.id,
                 runtime: acct.runtime.clone(),
                 display_name: acct.label,
-                active: !acct.paused && !acct.verification_required,
+                active: !acct.paused && !verification_required,
                 paused: acct.paused,
-                verification_required: acct.verification_required,
+                verification_required,
                 is_default: false,
                 host_state: format!("{} · {identity}", acct.runtime),
+                supports_login: true,
+                supports_quota_probe: true,
+                quota_summary: cached.map(|q| q.quota_summary.clone()),
             });
         }
         out
@@ -3835,6 +4433,83 @@ pub async fn discover_worker_descriptors(
         .into_iter()
         .map(|rt| rt.descriptor().clone())
         .collect())
+}
+
+fn format_account_status_summary(status: &AccountStatus) -> String {
+    match status {
+        AccountStatus::SignedIn {
+            subscription,
+            identity,
+        } => {
+            let tier = if *subscription {
+                "Subscription active"
+            } else {
+                "Signed in"
+            };
+            match identity.as_ref().and_then(|id| id.email.as_deref()) {
+                Some(email) if !email.is_empty() => format!("{tier} ({email})"),
+                _ => tier.to_owned(),
+            }
+        }
+        AccountStatus::SignedOut { reason } => match reason.as_deref().filter(|s| !s.is_empty()) {
+            Some(reason) => format!("Signed out ({reason})"),
+            None => "Signed out".to_owned(),
+        },
+        AccountStatus::Unknown { reason } => match reason.as_deref().filter(|s| !s.is_empty()) {
+            Some(reason) => format!("Status unknown ({reason})"),
+            None => "Status unknown".to_owned(),
+        },
+    }
+}
+
+fn format_account_usage_summary(usage: &AccountUsage) -> String {
+    match usage {
+        AccountUsage::Available {
+            plan,
+            rate_limited,
+            windows,
+            credits,
+            ..
+        } => {
+            let mut parts: Vec<String> = Vec::new();
+            if let Some(plan) = plan.as_deref().filter(|s| !s.is_empty()) {
+                parts.push(format!("Plan: {plan}"));
+            }
+            if *rate_limited {
+                parts.push("Rate limited".to_owned());
+            }
+            for w in windows {
+                let pct = (w.used_ratio.clamp(0.0, 1.0) * 100.0).round() as u32;
+                let mut item = format!("{}: {pct}% used", w.label);
+                if let Some(resets) = w.resets_at.as_deref().filter(|s| !s.is_empty()) {
+                    item.push_str(&format!(" (resets {resets})"));
+                }
+                parts.push(item);
+            }
+            if let Some(credits) = credits.as_ref()
+                && credits.available
+            {
+                if credits.unlimited == Some(true) {
+                    parts.push("Credits: unlimited".to_owned());
+                } else if let Some(bal) = credits.balance.as_deref().filter(|s| !s.is_empty()) {
+                    parts.push(format!("Credits: {bal}"));
+                }
+            }
+            if parts.is_empty() {
+                "Quota available".to_owned()
+            } else {
+                parts.join(" · ")
+            }
+        }
+        AccountUsage::ReauthRequired { reason } => {
+            match reason.as_deref().filter(|s| !s.is_empty()) {
+                Some(reason) => format!("Re-auth required ({reason})"),
+                None => "Re-auth required".to_owned(),
+            }
+        }
+        AccountUsage::Unavailable { reason } => format!("Quota unavailable ({reason})"),
+        AccountUsage::Unsupported { reason } => format!("Quota unsupported ({reason})"),
+    }
 }
 
 /// Parses a provider protocol slug into [`Protocol`], failing closed on unsupported values.

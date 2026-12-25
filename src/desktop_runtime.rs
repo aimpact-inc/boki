@@ -14,15 +14,15 @@ use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
 use crate::bridge::{
-    FileSecrets, HostUiSnapshot, PersonalHostBridge, PersonalHostConfig, SharedSecrets,
-    load_or_generate_host_keys,
+    FileSecrets, HostAccountLoginSnapshot, HostUiSnapshot, PersonalHostBridge, PersonalHostConfig,
+    SharedSecrets, load_or_generate_host_keys,
 };
 use crate::store::{
-    AccountRecord, ApprovalChoice, ApprovalTier, BokiState, BokiStore, HostReceipt, LiveStep,
-    McpAllowlistEntry, McpServerRecord, MessageAuthor, MessageItem, MessageKey, NeedsYouReason,
-    PairedPhone, PendingApproval, PendingRequestStatus, PluginRecord, ProviderRecord, ReceiptReply,
-    RelayUiState, RequestKey, SkillRecord, StoreBackend, ThreadKind, ThreadStatus, ThreadSummary,
-    TodoItem, TurnId,
+    AccountLoginUiState, AccountRecord, ApprovalChoice, ApprovalTier, BokiState, BokiStore,
+    HostReceipt, LiveStep, McpAllowlistEntry, McpServerRecord, MessageAuthor, MessageItem,
+    MessageKey, NeedsYouReason, PairedPhone, PendingApproval, PendingRequestStatus, PluginRecord,
+    ProviderRecord, ReceiptReply, RelayUiState, RequestKey, SkillRecord, StoreBackend, ThreadKind,
+    ThreadStatus, ThreadSummary, TodoItem, TurnId,
 };
 
 struct TempRootGuard(PathBuf);
@@ -56,6 +56,17 @@ enum DesktopCmd {
     DeleteAccount {
         runtime: String,
         id: String,
+    },
+    StartAccountLogin {
+        runtime: String,
+        account_id: Option<String>,
+        label: Option<String>,
+    },
+    SubmitAccountLoginCode(Zeroizing<String>),
+    CancelAccountLogin,
+    RefreshAccountQuota {
+        runtime: String,
+        account_id: Option<String>,
     },
     SaveProvider {
         name: String,
@@ -343,6 +354,9 @@ fn apply_host_snapshot_to_state(state: &mut BokiState, snap: HostUiSnapshot) {
             verification_required: a.verification_required,
             is_default: a.is_default,
             host_state: SharedString::from(a.host_state),
+            supports_login: a.supports_login,
+            supports_quota_probe: a.supports_quota_probe,
+            quota_summary: a.quota_summary.map(SharedString::from),
         })
         .collect();
     state.supported_account_runtimes = snap
@@ -350,6 +364,37 @@ fn apply_host_snapshot_to_state(state: &mut BokiState, snap: HostUiSnapshot) {
         .into_iter()
         .map(SharedString::from)
         .collect();
+    state.account_login = match snap.account_login {
+        HostAccountLoginSnapshot::Idle => AccountLoginUiState::Idle,
+        HostAccountLoginSnapshot::Running {
+            runtime,
+            account_id,
+            url,
+            user_code,
+            needs_code,
+            code_submitted,
+        } => AccountLoginUiState::Running {
+            runtime: SharedString::from(runtime),
+            account_id: account_id.map(SharedString::from),
+            url: url.map(SharedString::from),
+            user_code: user_code.map(SharedString::from),
+            needs_code,
+            code_submitted,
+        },
+        HostAccountLoginSnapshot::Completed {
+            runtime,
+            account_id,
+            summary,
+        } => AccountLoginUiState::Completed {
+            runtime: SharedString::from(runtime),
+            account_id: SharedString::from(account_id),
+            summary: SharedString::from(summary),
+        },
+        HostAccountLoginSnapshot::Failed { runtime, message } => AccountLoginUiState::Failed {
+            runtime: SharedString::from(runtime),
+            message: SharedString::from(message),
+        },
+    };
     state.providers = snap
         .providers
         .into_iter()
@@ -565,6 +610,33 @@ impl StoreBackend for DesktopHostBackend {
         });
     }
 
+    fn start_account_login(&self, runtime: &str, account_id: Option<&str>, label: Option<&str>) {
+        let _ = self.tx.send(DesktopCmd::StartAccountLogin {
+            runtime: runtime.to_owned(),
+            account_id: account_id.map(str::to_owned),
+            label: label.map(str::to_owned),
+        });
+    }
+
+    fn submit_account_login_code(&self, code: &str) {
+        let _ = self
+            .tx
+            .send(DesktopCmd::SubmitAccountLoginCode(Zeroizing::new(
+                code.to_owned(),
+            )));
+    }
+
+    fn cancel_account_login(&self) {
+        let _ = self.tx.send(DesktopCmd::CancelAccountLogin);
+    }
+
+    fn refresh_account_quota(&self, runtime: &str, account_id: Option<&str>) {
+        let _ = self.tx.send(DesktopCmd::RefreshAccountQuota {
+            runtime: runtime.to_owned(),
+            account_id: account_id.map(str::to_owned),
+        });
+    }
+
     fn cancel_turn(&self, thread_id: &str, turn_id: &str) {
         let _ = self.tx.send(DesktopCmd::CancelTurn {
             thread_id: thread_id.to_owned(),
@@ -713,7 +785,7 @@ pub fn attach_desktop_backend(store: BokiStore) {
                 sign_key,
                 Box::new(shared_secrets),
             ) {
-                Ok(b) => b,
+                Ok(b) => Arc::new(b),
                 Err(err) => {
                     log::error!("Failed to open Personal Host: {err}");
                     let _ = worker_upd.send(DesktopUpdate::Notice(Some(format!(
@@ -736,6 +808,7 @@ pub fn attach_desktop_backend(store: BokiStore) {
             let mut ws_rx = bridge.remote_handler().subscribe_changes();
             let mut remote_rx = bridge.remote_service().subscribe_changes();
             let mut relay_rx = bridge.subscribe_relay_state();
+            let mut desktop_rx = bridge.subscribe_desktop_changes();
             let mut tunnel_url = String::new();
             let mut relay_url = String::new();
             let mut lan_direct_enabled = false;
@@ -950,6 +1023,59 @@ pub fn attach_desktop_backend(store: BokiStore) {
                                     }
                                 }
                             }
+                            DesktopCmd::StartAccountLogin {
+                                runtime,
+                                account_id,
+                                label,
+                            } => match bridge
+                                .start_account_login(
+                                    &runtime,
+                                    account_id.as_deref(),
+                                    label.as_deref(),
+                                )
+                                .await
+                            {
+                                Ok(()) => {
+                                    let _ = worker_upd.send(DesktopUpdate::Notice(None));
+                                }
+                                Err(err) => {
+                                    let _ = worker_upd.send(DesktopUpdate::Notice(Some(err.to_string())));
+                                }
+                            },
+                            DesktopCmd::SubmitAccountLoginCode(code) => {
+                                match bridge.submit_account_login_code(&code) {
+                                    Ok(()) => {
+                                        let _ = worker_upd.send(DesktopUpdate::Notice(None));
+                                    }
+                                    Err(err) => {
+                                        let _ = worker_upd.send(DesktopUpdate::Notice(Some(err.to_string())));
+                                    }
+                                }
+                            }
+                            DesktopCmd::CancelAccountLogin => {
+                                let _ = bridge.cancel_account_login();
+                            }
+                            DesktopCmd::RefreshAccountQuota {
+                                runtime,
+                                account_id,
+                            } => {
+                                let bridge_bg = Arc::clone(&bridge);
+                                let upd_bg = worker_upd.clone();
+                                tokio::spawn(async move {
+                                    match bridge_bg
+                                        .probe_account_quota(&runtime, account_id.as_deref())
+                                        .await
+                                    {
+                                        Ok(_) => {
+                                            let _ = upd_bg.send(DesktopUpdate::Notice(None));
+                                        }
+                                        Err(err) => {
+                                            let _ = upd_bg
+                                                .send(DesktopUpdate::Notice(Some(err.to_string())));
+                                        }
+                                    }
+                                });
+                            }
                             DesktopCmd::SaveProvider {
                                 name,
                                 protocol,
@@ -1145,6 +1271,15 @@ pub fn attach_desktop_backend(store: BokiStore) {
                     }
                     changed = remote_rx.changed() => {
                         if changed.is_err() {
+                            continue;
+                        }
+                        if let Ok(snap) = bridge.snapshot().await {
+                            let _ = worker_upd.send(DesktopUpdate::Snapshot(Box::new(snap)));
+                        }
+                    }
+                    changed = desktop_rx.changed() => {
+                        if changed.is_err() {
+                            desktop_rx = bridge.subscribe_desktop_changes();
                             continue;
                         }
                         if let Ok(snap) = bridge.snapshot().await {
