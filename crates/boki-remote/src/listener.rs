@@ -383,6 +383,7 @@ struct SharedState {
     handler: Arc<dyn RemoteBridgeHandler>,
     limiters: Arc<MobileAdmissionLimiters>,
     events_tx: broadcast::Sender<Value>,
+    changes_tx: watch::Sender<u64>,
     config: ListenerConfig,
     active_pairing: Mutex<Option<ActivePairing>>,
     ws_counts: Mutex<WsCounts>,
@@ -438,6 +439,7 @@ impl MobileRemoteService {
         }
         let limiters = Arc::new(MobileAdmissionLimiters::new(limiter_opts));
         let (events_tx, _) = broadcast::channel(256);
+        let (changes_tx, _) = watch::channel(0u64);
 
         Ok(Self {
             port_store: RemotePortStore::new(root),
@@ -449,6 +451,7 @@ impl MobileRemoteService {
                 handler,
                 limiters,
                 events_tx,
+                changes_tx,
                 config,
                 active_pairing: Mutex::new(None),
                 ws_counts: Mutex::new(WsCounts::default()),
@@ -470,6 +473,12 @@ impl MobileRemoteService {
         RemoteEventSender {
             tx: self.shared.events_tx.clone(),
         }
+    }
+
+    /// Subscribes to monotonic change notifications emitted on enable/disable, pairing QR
+    /// mint/cancel/redemption, and phone revocation.
+    pub fn subscribe_changes(&self) -> watch::Receiver<u64> {
+        self.shared.changes_tx.subscribe()
     }
 
     pub fn host_keys(&self) -> &Arc<HostKeys> {
@@ -502,6 +511,9 @@ impl MobileRemoteService {
             shutdown_tx,
             accept_task,
         });
+        self.shared
+            .changes_tx
+            .send_modify(|v| *v = v.wrapping_add(1));
         Ok(local_addr)
     }
 
@@ -565,6 +577,9 @@ impl MobileRemoteService {
             expires_at_ms,
             redeemed: false,
         });
+        self.shared
+            .changes_tx
+            .send_modify(|v| *v = v.wrapping_add(1));
         Ok(view)
     }
 
@@ -598,11 +613,17 @@ impl MobileRemoteService {
                 move || store.delete(&phone_id_owned),
             )
             .await?;
+        self.shared
+            .changes_tx
+            .send_modify(|v| *v = v.wrapping_add(1));
         Ok(record)
     }
 
     fn clear_active_pairing(&self) {
         *self.shared.active_pairing.lock() = None;
+        self.shared
+            .changes_tx
+            .send_modify(|v| *v = v.wrapping_add(1));
     }
 
     fn current_active_pairing_view(&self) -> Option<ActivePairingView> {
@@ -892,6 +913,7 @@ fn handle_pair_request(shared: &SharedState, raw_request_json: &str) -> (u16, St
         active.redeemed = true;
         let ts = (shared.config.now)();
         *guard = None;
+        shared.changes_tx.send_modify(|v| *v = v.wrapping_add(1));
         ts
     };
 

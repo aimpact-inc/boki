@@ -24,7 +24,11 @@ pub use byok_wire::direct_channel::{
     MAX_WIRE_FRAME_BYTES, PairedHost, PairingSecret, PhoneId, PhoneKeys, QrPayload, SessionId,
 };
 pub use byok_wire::hpke::{P256PrivateKey, P256PublicKey};
-pub use client::{ClientError, PhoneClient, PhoneInbound, RemoteEndpoint, pair_with_host};
+pub use client::{
+    ClientError, PhoneClient, PhoneConnection, PhoneInbound, RemoteEndpoint, StoredPhonePairing,
+    connect_managed, generate_phone_keypair, pair_with_host, resolve_paired_endpoint,
+    resolve_pairing_endpoint,
+};
 pub use contract::{
     MOBILE_REMOTE_PAIR_PATH, MOBILE_REMOTE_WS_PATH, MethodRefusal, PHONE_REMOTE_METHODS,
     PhoneRemoteMethod, validate_phone_call,

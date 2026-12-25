@@ -1,6 +1,6 @@
 import { expect, open, test } from "nsh/test";
 
-test("desktop workbench renders Corgi header and ToolGate approval bar", async () => {
+test("desktop workbench renders Corgi header, ToolGate approval, and real pairing QR", async () => {
   const app = await open(".", {
     width: 1280,
     height: 820,
@@ -9,11 +9,22 @@ test("desktop workbench renders Corgi header and ToolGate approval bar", async (
   });
   await app.waitFor("id:desktop-shell");
   await app.waitFor("id:boki-corgi-header");
-  expect(app.texts()).toContain("Needs your decision");
+  await app.waitFor("Needs your decision");
   expect(app.texts()).toContain("Host · 0 TCP ports");
+
+  await app.press("id:nav-tab-remote");
+  await app.waitFor("id:desktop-remote-panel");
+  await app.type("id:desktop-remote-tunnel-input", "https://boki-tunnel.example");
+  await app.press("id:desktop-remote-enable-switch");
+  await app.waitFor("id:desktop-pairing-qr-card");
+  await app.waitFor("Host · 1 TCP ports");
+  await app.waitFor("QR Pairing Ready");
+  expect(
+    app.texts().some((t) => t.startsWith("byok-remote://v1/pair?")),
+  ).toBe(true);
 });
 
-test("mobile shell enforces reconciliation gate and omits AlwaysAllow", async () => {
+test("mobile shell fails closed on invalid QR and omits AlwaysAllow", async () => {
   const app = await open(".", {
     width: 390,
     height: 844,
@@ -24,7 +35,64 @@ test("mobile shell enforces reconciliation gate and omits AlwaysAllow", async ()
   await app.waitFor("id:mobile-shell");
   expect(app.texts()).not.toContain("Always allow (Desktop)");
   await app.type("id:mobile-tunnel-input", "https://my-boki.example");
+  await app.type("id:mobile-pairing-code-input", "code-123");
   await app.press("id:mobile-pair-connect-btn");
-  await app.waitFor("id:mobile-reconcile-banner");
-  expect(await app.enabled("id:mobile-approve-once")).toBe(false);
+  await app.waitFor("id:mobile-pairing-screen");
+  expect(app.texts()).toContain("Not paired");
+  expect(app.texts()).not.toContain("Connected");
+});
+
+test("desktop and mobile live pair, approve, message, and revoke end to end", async () => {
+  const desktop = await open(".", {
+    width: 1280,
+    height: 820,
+    colorScheme: "light",
+    platform: "macos",
+  });
+  await desktop.waitFor("id:desktop-shell");
+  await desktop.waitFor("Needs your decision");
+  await desktop.press("id:nav-tab-remote");
+  await desktop.waitFor("id:desktop-remote-panel");
+  await desktop.type(
+    "id:desktop-remote-tunnel-input",
+    "https://boki-e2e.example",
+  );
+  await desktop.press("id:desktop-remote-enable-switch");
+  await desktop.waitFor("QR Pairing Ready");
+
+  const texts = desktop.texts();
+  const qrUri = texts.find((t) => t.startsWith("byok-remote://v1/pair?"));
+  const bindLine = texts.find((t) => t.startsWith("Bind 127.0.0.1:"));
+  expect(qrUri).toBeDefined();
+  expect(bindLine).toBeDefined();
+  const portMatch = bindLine?.match(/127\.0\.0\.1:(\d+)/);
+  expect(portMatch).toBeTruthy();
+  const loopbackUrl = `http://127.0.0.1:${portMatch?.[1]}`;
+
+  const mobile = await open(".", {
+    width: 390,
+    height: 844,
+    colorScheme: "light",
+    reducedMotion: true,
+    platform: "ios",
+  });
+  await mobile.waitFor("id:mobile-shell");
+  await mobile.type("id:mobile-tunnel-input", loopbackUrl);
+  await mobile.type("id:mobile-pairing-code-input", qrUri ?? "");
+  await mobile.press("id:mobile-pair-connect-btn");
+  await mobile.waitFor("id:mobile-approve-once");
+  expect(mobile.texts()).not.toContain("Always allow (Desktop)");
+
+  await mobile.press("id:mobile-approve-once");
+  await mobile.waitFor("id:mobile-approval-bar", { state: "gone" });
+
+  await mobile.type("id:mobile-composer-input", "Live mobile note");
+  await mobile.press("id:mobile-send-btn");
+  await mobile.waitFor("Live mobile note");
+
+  await desktop.waitFor("id:desktop-revoke-phone-btn");
+  await desktop.press("id:desktop-revoke-phone-btn");
+  await mobile.waitFor("id:mobile-revoked-banner");
+  await desktop.press("id:nav-tab-chat");
+  await desktop.waitFor("Live mobile note");
 });

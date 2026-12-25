@@ -247,6 +247,18 @@ impl RevocationStore {
         self.state.lock().entries.keys().cloned().collect()
     }
 
+    /// Returns all persisted revocation records sorted by `(revoked_at_ms, phone_id)`.
+    pub fn list(&self) -> Vec<RevocationRecord> {
+        let mut records: Vec<RevocationRecord> =
+            self.state.lock().entries.values().cloned().collect();
+        records.sort_by(|a, b| {
+            a.revoked_at_ms
+                .cmp(&b.revoked_at_ms)
+                .then_with(|| a.phone_id.cmp(&b.phone_id))
+        });
+        records
+    }
+
     /// Resolves authoritative [`PhoneStatus`] for `HostSession::answer_hello`.
     ///
     /// A ledger entry ALWAYS overrides `active_key` so restoring an older backup snapshot outside
