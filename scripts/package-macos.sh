@@ -13,8 +13,9 @@ usage() {
 Usage: scripts/package-macos.sh [OPTIONS]
 
 Packages Boki.app via `nsh package --target macos`, bundles `boki-worker` and
-the SHA-256-pinned `pi-runtime` inside `Contents/MacOS/`, signs without `--deep`
-so `pi-runtime`'s `Pin::Release` digest stays intact, and verifies the bundle.
+the SHA-256-pinned `pi-runtime` inside `Contents/MacOS/`, signs sidecars and
+the outer app inside-out with Hardened Runtime (and `--timestamp` for non-`-`
+identities), and verifies the bundle.
 
 Options:
   --out <DIR>        Output directory (default: .nsh/out)
@@ -84,8 +85,8 @@ case "$arch" in
     ;;
 esac
 
-if [[ "$sign_id" != "-" ]]; then
-  echo "error: --sign '$sign_id' is refused: re-signing pi-runtime changes its Pin::Release SHA-256 unless scripts/pi-runtime-manifest.json and byok-worker pin a pre-signed release binary" >&2
+if [[ -z "$sign_id" ]]; then
+  echo "error: --sign requires a non-empty code signing identity" >&2
   exit 1
 fi
 
@@ -94,7 +95,9 @@ if [[ ! -f "$manifest" ]]; then
   exit 1
 fi
 
-for tool in jq shasum unzip curl codesign nsh cargo; do
+code_sha="$(jq -er --arg t "$rust_target" '.archives | to_entries[] | select(.value.target == $t) | .value.codeSha256' "$manifest")"
+
+for tool in jq shasum unzip curl codesign xattr nsh cargo; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "error: required tool not found in PATH: $tool" >&2
     exit 1
@@ -221,20 +224,23 @@ if [[ "$got_pi_sha" != "$exe_sha" ]]; then
   exit 1
 fi
 
-# Sign boki-worker and outer .app WITHOUT --deep so pi-runtime's embedded
-# linker-signed bytes stay untouched and satisfy byok-worker Pin::Release.
-codesign --force --sign "$sign_id" "${macos_dir}/boki-worker"
-codesign --force --sign "$sign_id" "$app_bundle"
-
-got_pi_sha_after="$(sha256_of "${macos_dir}/pi-runtime")"
-if [[ "$got_pi_sha_after" != "$exe_sha" ]]; then
-  echo "error: bundled pi-runtime SHA-256 changed after signing (expected $exe_sha, got $got_pi_sha_after)" >&2
-  exit 1
+# Sign sidecars and outer bundle inside-out with Hardened Runtime (and
+# --timestamp for non-ad-hoc identities). byok-worker verifies pi-runtime via
+# its signing-invariant `codeSha256` manifest digest.
+xattr -cr "$app_bundle"
+sign_flags=(--force --options runtime)
+if [[ "$sign_id" != "-" ]]; then
+  sign_flags+=(--timestamp)
 fi
+codesign "${sign_flags[@]}" --sign "$sign_id" "${macos_dir}/pi-runtime"
+codesign "${sign_flags[@]}" --sign "$sign_id" "${macos_dir}/boki-worker"
+codesign "${sign_flags[@]}" --sign "$sign_id" "$app_bundle"
 
+codesign --verify --strict --verbose=2 "${macos_dir}/pi-runtime"
+codesign --verify --strict --verbose=2 "${macos_dir}/boki-worker"
 codesign --verify --deep --strict --verbose=2 "$app_bundle"
 
 echo "Packaged: ${app_bundle}"
 echo "Executable: ${macos_dir}/${bundle_exe_name}"
 echo "Worker: ${macos_dir}/boki-worker"
-echo "Runtime: ${macos_dir}/pi-runtime (v${version}, sha256=${got_pi_sha_after})"
+echo "Runtime: ${macos_dir}/pi-runtime (v${version}, codeSha256=${code_sha})"

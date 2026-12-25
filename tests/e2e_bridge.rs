@@ -2635,10 +2635,20 @@ async fn macos_app_bundle_sidecars_discovered_by_auto_worker_without_env_or_cach
         std::fs::set_permissions(bin, perms).expect("chmod 0755");
     }
 
-    // Sign boki-worker and outer .app WITHOUT --deep to preserve pi-runtime Pin::Release SHA-256.
-    for target in [&bundle_worker, &app_bundle] {
-        let st = Command::new("codesign")
-            .args(["--force", "--sign", "-"])
+    // Sign pi-runtime, boki-worker, and outer .app inside-out with Hardened Runtime.
+    // Raw Mach-O bytes on disk change; byok-worker verifies pi-runtime via codeSha256.
+    for (target, id) in [
+        (&bundle_pi, Some("com.aimpact.boki.pi-runtime.test")),
+        (&bundle_worker, Some("com.aimpact.boki.worker.test")),
+        (&app_bundle, None),
+    ] {
+        let mut cmd = Command::new("codesign");
+        cmd.args(["--force", "--options", "runtime"]);
+        if let Some(identifier) = id {
+            cmd.args(["--identifier", identifier]);
+        }
+        let st = cmd
+            .args(["--sign", "-"])
             .arg(target)
             .status()
             .expect("run codesign");
@@ -2650,10 +2660,10 @@ async fn macos_app_bundle_sidecars_discovered_by_auto_worker_without_env_or_cach
         .status()
         .expect("verify codesign");
     assert!(verify.success(), "codesign --verify failed for bundle");
-    assert_eq!(
+    assert_ne!(
         sha256_file_hex(&bundle_pi),
         expected_pi_sha,
-        "bundled pi-runtime SHA-256 changed after codesign"
+        "expected Hardened Runtime codesign to mutate bundled pi-runtime Mach-O bytes"
     );
 
     let output = Command::new(&bundle_exe)
