@@ -11,13 +11,13 @@ nsh-base = { version = "0.11", default-features = false }
 nsh-design = { git = "https://github.com/aimpact-inc/nsh-design", rev = "2980cc07aa91d6987e32f3e00c4d4d6ed15ecf18" }
 async-trait = "0.1"
 boki-remote = { path = "crates/boki-remote" }
-byok-bot-collaboration = { path = "../byok-rust/crates/byok-bot-collaboration" }
-byok-device = { path = "../byok-rust/crates/byok-device" }
-byok-host = { path = "../byok-rust/crates/byok-host" }
-byok-kernel = { path = "../byok-rust/crates/byok-kernel" }
-byok-platform = { path = "../byok-rust/crates/byok-platform" }
-byok-store = { path = "../byok-rust/crates/byok-store", features = ["files", "sqlite"] }
-byok-wire = { path = "../byok-rust/crates/byok-wire" }
+byok-bot-collaboration = { git = "https://github.com/aimpact-inc/byok-rust", rev = "37ca338d1a86637fffde0f74acfd6cfc5d7f0e0d" }
+byok-device = { git = "https://github.com/aimpact-inc/byok-rust", rev = "37ca338d1a86637fffde0f74acfd6cfc5d7f0e0d" }
+byok-host = { git = "https://github.com/aimpact-inc/byok-rust", rev = "37ca338d1a86637fffde0f74acfd6cfc5d7f0e0d" }
+byok-kernel = { git = "https://github.com/aimpact-inc/byok-rust", rev = "37ca338d1a86637fffde0f74acfd6cfc5d7f0e0d" }
+byok-platform = { git = "https://github.com/aimpact-inc/byok-rust", rev = "37ca338d1a86637fffde0f74acfd6cfc5d7f0e0d" }
+byok-store = { git = "https://github.com/aimpact-inc/byok-rust", rev = "37ca338d1a86637fffde0f74acfd6cfc5d7f0e0d", features = ["files", "sqlite"] }
+byok-wire = { git = "https://github.com/aimpact-inc/byok-rust", rev = "37ca338d1a86637fffde0f74acfd6cfc5d7f0e0d" }
 getrandom = "0.4"
 http = "1"
 log = "0.4"

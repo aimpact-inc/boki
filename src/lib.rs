@@ -18,6 +18,7 @@ use crate::ui::ensure_boki_theme;
 #[native_module("boki/native")]
 fn native(registry: &mut Registry) {
     registry.register::<App>();
+    registry.assets(corgi::CORGI_ASSETS);
 }
 
 /// Boki root component mounted identically on desktop and mobile surfaces.

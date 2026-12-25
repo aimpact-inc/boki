@@ -7,8 +7,8 @@ publish = false
 
 [dependencies]
 base64 = { version = "0.23", default-features = false, features = ["alloc"] }
-byok-platform = { path = "/Users/chris/Projects/byok-rust/crates/byok-platform" }
-byok-wire = { path = "/Users/chris/Projects/byok-rust/crates/byok-wire" }
+byok-platform = { git = "https://github.com/aimpact-inc/byok-rust", rev = "37ca338d1a86637fffde0f74acfd6cfc5d7f0e0d" }
+byok-wire = { git = "https://github.com/aimpact-inc/byok-rust", rev = "37ca338d1a86637fffde0f74acfd6cfc5d7f0e0d" }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 getrandom = "0.4"
 p256 = { version = "0.14", default-features = false, features = ["ecdh", "ecdsa"] }

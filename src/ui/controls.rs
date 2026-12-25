@@ -235,8 +235,13 @@ pub fn loading_spinner(test_id: &'static str, label_text: &'static str) -> impl 
 }
 
 /// Keyboard shortcut hint chip.
+/// Wrapped in a row container because `nsh_design::KBD_BOX_CLASS` sets `self-start`, which
+/// otherwise overrides the parent button's vertical centering.
 pub fn key_hint(shortcut: &'static str) -> impl IntoElement {
-    kbd().child(shortcut)
+    view()
+        .flex_row()
+        .items_center()
+        .child(kbd().child(shortcut))
 }
 
 /// Semantic section heading (`role="heading"`).

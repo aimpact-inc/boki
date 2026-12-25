@@ -25,6 +25,8 @@ use nsh_core::time::{Instant, now};
 
 use crate::store::{NeedsYouReason, ThreadKind, ThreadStatus};
 
+include!(concat!(env!("OUT_DIR"), "/corgi_assets.rs"));
+
 /// Playback rate from `brand/boki/manifest.json`.
 pub const CORGI_FPS: u32 = 20;
 /// Frame duration in milliseconds (`1000 / 20 = 50ms`) from `brand/boki/manifest.json`.
@@ -511,7 +513,13 @@ pub fn CorgiIndicator(props: CorgiIndicatorProps) -> impl IntoElement {
                                     .map(|f| f.asset_path.clone())
                                     .unwrap_or_else(|| CorgiState::Idle.static_asset().to_owned())
                             });
-                            ImageSrc::from(SharedString::from(format!("asset:/boki/{path}")))
+                            corgi_image_asset(&path)
+                                .map(ImageSrc::from)
+                                .unwrap_or_else(|| {
+                                    ImageSrc::from(SharedString::from(format!(
+                                        "asset:/@boki-app/{path}"
+                                    )))
+                                })
                         })
                         .test_id("boki-corgi-image")
                         .w(px(CORGI_DISPLAY_PT))

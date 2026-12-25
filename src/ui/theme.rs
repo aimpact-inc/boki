@@ -20,10 +20,15 @@ pub const MOBILE_TOUCH_MIN_PT: f32 = 44.0;
 /// the host's `theme.json` semantic token palette.
 pub fn ensure_boki_theme() {
     ensure_fonts();
-    set_control_defaults(ControlDefaults {
+    let target = ControlDefaults {
         status_colors: Some(StatusColors::SeparateText),
         dark_selection: Some(DarkSelection::Input),
         ..ControlDefaults::default()
+    };
+    untracked(|| {
+        if nsh_design::control_defaults() != target {
+            set_control_defaults(target);
+        }
     });
 }
 

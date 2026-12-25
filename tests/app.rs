@@ -3,8 +3,9 @@
 use std::time::{Duration, SystemTime};
 
 use boki_app::corgi::{
-    CORGI_FPS, CORGI_FRAME_MS, CorgiFrameState, CorgiInput, CorgiPlaybackMode, CorgiState,
-    PlaybackKey, ReviewDedup, corgi_indicator, resolve_corgi_state, select_display_frame,
+    CORGI_ASSETS, CORGI_FPS, CORGI_FRAME_MS, CorgiFrameState, CorgiInput, CorgiPlaybackMode,
+    CorgiState, PlaybackKey, ReviewDedup, corgi_image_asset, corgi_indicator, resolve_corgi_state,
+    select_display_frame,
 };
 use boki_app::store::{
     BokiState, HostReceipt, MaintenanceLockState, MessageAuthor, MobileConnectionState,
@@ -492,4 +493,33 @@ fn corgi_ready_for_review_switch_away_and_back_holds_static_without_stale_frame(
     assert!(returned.holding_static);
     assert!(!returned.timer_active);
     Ok(())
+}
+
+#[test]
+fn corgi_assets_bundle_covers_every_manifest_entry() {
+    assert_eq!(CORGI_ASSETS.len(), 60);
+    for state in [
+        CorgiState::Idle,
+        CorgiState::Working,
+        CorgiState::NeedsYou,
+        CorgiState::ReadyForReview,
+    ] {
+        let static_asset = corgi_image_asset(state.static_asset())
+            .unwrap_or_else(|| panic!("missing static asset for {}", state.as_str()));
+        assert!(
+            static_asset
+                .url
+                .starts_with("asset:/@boki-app/brand/boki/product/")
+        );
+        if let Some(loop_path) = state.loop_asset() {
+            assert!(corgi_image_asset(loop_path).is_some());
+        }
+        for frame in 0..state.frame_count() {
+            let path = state.frame_asset(frame);
+            assert!(
+                corgi_image_asset(&path).is_some(),
+                "missing frame asset {path}"
+            );
+        }
+    }
 }
