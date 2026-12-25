@@ -54,6 +54,7 @@ enum DesktopCmd {
     },
     SaveProvider {
         name: String,
+        protocol: String,
         base_url: String,
         model: String,
         api_key: Zeroizing<String>,
@@ -93,6 +94,10 @@ enum DesktopCmd {
         approve: bool,
         choice_label: String,
         desktop_always_allow: bool,
+    },
+    CancelTurn {
+        thread_id: String,
+        turn_id: String,
     },
 }
 
@@ -541,9 +546,24 @@ impl StoreBackend for DesktopHostBackend {
         });
     }
 
-    fn save_provider(&self, name: &str, base_url: &str, model: &str, api_key: &str) {
+    fn cancel_turn(&self, thread_id: &str, turn_id: &str) {
+        let _ = self.tx.send(DesktopCmd::CancelTurn {
+            thread_id: thread_id.to_owned(),
+            turn_id: turn_id.to_owned(),
+        });
+    }
+
+    fn save_provider(
+        &self,
+        name: &str,
+        protocol: &str,
+        base_url: &str,
+        model: &str,
+        api_key: &str,
+    ) {
         let _ = self.tx.send(DesktopCmd::SaveProvider {
             name: name.to_owned(),
+            protocol: protocol.to_owned(),
             base_url: base_url.to_owned(),
             model: model.to_owned(),
             api_key: Zeroizing::new(api_key.to_owned()),
@@ -893,10 +913,17 @@ pub fn attach_desktop_backend(store: BokiStore) {
                             }
                             DesktopCmd::SaveProvider {
                                 name,
+                                protocol,
                                 base_url,
                                 model,
                                 api_key,
-                            } => match bridge.save_provider(&name, &base_url, &model, &api_key) {
+                            } => match bridge.save_provider(
+                                &name,
+                                &protocol,
+                                &base_url,
+                                &model,
+                                &api_key,
+                            ) {
                                 Ok(()) => {
                                     let _ = worker_upd.send(DesktopUpdate::Notice(None));
                                 }
@@ -1048,6 +1075,16 @@ pub fn attach_desktop_backend(store: BokiStore) {
                                             bridge.set_unattended_consent(true);
                                             let _ = worker_upd.send(DesktopUpdate::AlwaysAllowEnabled);
                                         }
+                                    }
+                                    Err(err) => {
+                                        let _ = worker_upd.send(DesktopUpdate::Notice(Some(err.to_string())));
+                                    }
+                                }
+                            }
+                            DesktopCmd::CancelTurn { thread_id, turn_id } => {
+                                match bridge.cancel_turn(&thread_id, &turn_id).await {
+                                    Ok(_) => {
+                                        let _ = worker_upd.send(DesktopUpdate::Notice(None));
                                     }
                                     Err(err) => {
                                         let _ = worker_upd.send(DesktopUpdate::Notice(Some(err.to_string())));
