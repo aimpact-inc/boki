@@ -1,5 +1,7 @@
 //! Headless integration and domain tests for Boki (`nsh_testing::Headless` + manual `Clock`).
 
+mod common;
+
 use std::time::{Duration, SystemTime};
 
 use boki_app::corgi::{
@@ -258,26 +260,33 @@ fn desktop_workbench_light_dark_and_maintenance_lock() -> Result<(), String> {
         let mut app = desktop_engine(scheme, false);
         app.wait_for("id:desktop-shell")?;
         app.wait_for("id:boki-corgi-header")?;
-        app.wait_for("Needs your decision")?;
-        app.wait_for("text:Impact: Creates one calendar event for tomorrow at 09:00.")?;
+        app.wait_for_within("Main", Duration::from_secs(5))?;
+        assert!(!app.screen().shows("calendar.create_event"));
+        assert!(
+            !app.screen()
+                .shows("Creates one calendar event for tomorrow at 09:00.")
+        );
 
         // Default-off loopback listener has 0 TCP ports.
         app.wait_for("Host · 0 TCP ports")?;
 
         // Toggle MaintenanceLock drain blocks mutating actions in chat.
+        app.type_text("id:desktop-composer-input", "Draft message")?;
+        assert!(app.screen().enabled("id:desktop-send-btn")?);
         app.press("id:nav-tab-updates")?;
         app.wait_for("id:desktop-updates-panel")?;
         app.press("id:desktop-lock-drain")?;
         app.wait_for("text:Draining: Preparing native package handover")?;
         app.press("id:nav-tab-chat")?;
         app.wait_for("id:desktop-maintenance-banner")?;
-        assert!(!app.screen().enabled("id:desktop-approve-once")?);
+        assert!(!app.screen().enabled("id:desktop-send-btn")?);
 
-        // Unlocking re-enables ToolGate approval actions.
+        // Unlocking re-enables composer send actions once a draft is present.
         app.press("id:nav-tab-updates")?;
         app.press("id:desktop-lock-unlock")?;
         app.press("id:nav-tab-chat")?;
-        assert!(app.screen().enabled("id:desktop-approve-once")?);
+        app.type_text("id:desktop-composer-input", "Draft message")?;
+        assert!(app.screen().enabled("id:desktop-send-btn")?);
 
         // Desktop-only RemoteApprover AlwaysAllow lives in MCP panel.
         app.press("id:nav-tab-mcp")?;
@@ -306,9 +315,9 @@ fn desktop_workbench_light_dark_and_maintenance_lock() -> Result<(), String> {
 
 #[test]
 fn mobile_shell_reconciliation_and_no_admin_controls() -> Result<(), String> {
-    use boki_app::bridge::{MemorySecrets, PersonalHostBridge, PersonalHostConfig};
+    use boki_app::bridge::{MemorySecrets, PersonalHostBridge, PersonalHostConfig, RuntimeSource};
     use boki_remote::{HostKeys, P256PrivateKey};
-    use byok_kernel::{RunId, TenantId};
+    use byok_kernel::TenantId;
 
     let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
     let tmp = tempfile::TempDir::new().map_err(|e| e.to_string())?;
@@ -322,20 +331,38 @@ fn mobile_shell_reconciliation_and_no_admin_controls() -> Result<(), String> {
     let host_keys =
         std::sync::Arc::new(HostKeys::new(sign.clone(), kem).map_err(|e| e.to_string())?);
     let tenant = TenantId::new("tenant-boki-mobile-ui").map_err(|e| e.to_string())?;
+    let cfg = PersonalHostConfig::new(root, "boki-desktop", tenant)
+        .with_runtime_source(RuntimeSource::Candidates(vec![common::gated_candidate(
+            "pi",
+        )]))
+        .with_fallback_selection(common::device_default_target("pi"));
     let bridge = std::sync::Arc::new(
-        PersonalHostBridge::open(
-            PersonalHostConfig::new(root, "boki-desktop", tenant),
-            host_keys,
-            sign,
-            Box::new(MemorySecrets::default()),
-        )
-        .map_err(|e| e.to_string())?,
+        PersonalHostBridge::open(cfg, host_keys, sign, Box::new(MemorySecrets::default()))
+            .map_err(|e| e.to_string())?,
     );
     let (addr, pairing) = rt.block_on(async {
+        bridge.bootstrap_host().await.map_err(|e| e.to_string())?;
         bridge
-            .bootstrap_default_workspace()
+            .submit_owner_message(
+                "thread-main",
+                "rk-mob-ui-1",
+                None,
+                "Approve [[gate]]",
+                boki_remote::now_unix_ms(),
+            )
             .await
             .map_err(|e| e.to_string())?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let snap = bridge.snapshot().await.map_err(|e| e.to_string())?;
+            if !snap.pending_approvals.is_empty() {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err("real ToolGate approval never arrived".to_owned());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         let addr = bridge.enable_remote().await.map_err(|e| e.to_string())?;
         let pairing = bridge
             .start_pairing("https://my-boki.example")
@@ -376,11 +403,11 @@ fn mobile_shell_reconciliation_and_no_admin_controls() -> Result<(), String> {
     // Single-shot approval commits straight into SQLite PersonalHostBridge.
     app.press("id:mobile-approve-once")?;
     app.wait_for_gone("id:mobile-approval-bar", Duration::from_secs(5))?;
-    let run = RunId::new("run-main-101").map_err(|e| e.to_string())?;
-    let pending = rt
-        .block_on(bridge.pending_approval(&run))
-        .map_err(|e| e.to_string())?;
-    assert!(pending.is_none(), "expected SQLite approval to be cleared");
+    let snap = rt.block_on(bridge.snapshot()).map_err(|e| e.to_string())?;
+    assert!(
+        snap.pending_approvals.is_empty(),
+        "expected SQLite approval to be cleared"
+    );
 
     // Sending a message settles through thread.send onto the Host workspace.
     app.type_text("id:mobile-composer-input", "Hello from mobile")?;
@@ -405,7 +432,7 @@ fn mobile_shell_reconciliation_and_no_admin_controls() -> Result<(), String> {
     rt.block_on(bridge.revoke_phone(&phone_ids[0]))
         .map_err(|e| e.to_string())?;
     app.wait_for_within("id:mobile-revoked-banner", Duration::from_secs(5))?;
-    rt.block_on(bridge.disable_remote());
+    rt.block_on(bridge.shutdown());
     Ok(())
 }
 

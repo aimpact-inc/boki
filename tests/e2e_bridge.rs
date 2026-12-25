@@ -14,7 +14,11 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-use boki_app::bridge::{MemorySecrets, PersonalHostBridge, PersonalHostConfig, decide_send_once};
+mod common;
+
+use boki_app::bridge::{
+    MemorySecrets, PersonalHostBridge, PersonalHostConfig, RuntimeSource, decide_send_once,
+};
 use boki_app::store::{BokiState, HostReceipt, MessageAuthor, ReceiptReply, TurnId};
 use boki_remote::{
     HostKeys, P256PrivateKey, PhoneClient, PhoneKeys, QrPayload, RemoteEndpoint, pair_with_host,
@@ -287,7 +291,8 @@ async fn end_to_end_inproc_live_approval_coalesce_and_remote_revocation() {
     let tmp = TempDir::new().expect("tempdir");
     let root = tmp.path().canonicalize().expect("canonicalize tempdir");
     let tenant = TenantId::new("tenant-boki").expect("tenant");
-    let config = PersonalHostConfig::new(root, "boki-desktop", tenant);
+    let config = PersonalHostConfig::new(root, "boki-desktop", tenant)
+        .with_runtime_source(RuntimeSource::Disabled);
     let (sign_key, host_keys) = generate_host_keys();
     let bridge = Arc::new(
         PersonalHostBridge::open(
@@ -691,7 +696,7 @@ async fn end_to_end_inproc_live_approval_coalesce_and_remote_revocation() {
         next_approval_id
     );
 
-    bridge.disable_remote().await;
+    bridge.shutdown().await;
     assert_eq!(bridge.listening_port_count(), 0);
 }
 
@@ -764,7 +769,8 @@ async fn live_tunnel_p4_round_trip_when_configured() {
     let tmp = TempDir::new().expect("tempdir");
     let root = tmp.path().canonicalize().expect("canonicalize tempdir");
     let tenant = TenantId::new("tenant-boki-tunnel").expect("tenant");
-    let config = PersonalHostConfig::new(root, "boki-desktop", tenant);
+    let config = PersonalHostConfig::new(root, "boki-desktop", tenant)
+        .with_runtime_source(RuntimeSource::Disabled);
     let (sign_key, host_keys) = generate_host_keys();
     let bridge = Arc::new(
         PersonalHostBridge::open(
@@ -889,7 +895,7 @@ async fn live_tunnel_p4_round_trip_when_configured() {
         "revocation push over WSS: {}ms",
         revoke_start.elapsed().as_millis()
     );
-    bridge.disable_remote().await;
+    bridge.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -900,7 +906,11 @@ async fn phone_connection_exercises_full_bootstrap_workspace_schemas() {
     let tmp = TempDir::new().expect("tempdir");
     let root = tmp.path().canonicalize().expect("canonicalize tempdir");
     let tenant = TenantId::new("tenant-boki-ws").expect("tenant");
-    let config = PersonalHostConfig::new(root, "boki-desktop", tenant);
+    let config = PersonalHostConfig::new(root, "boki-desktop", tenant)
+        .with_runtime_source(RuntimeSource::Candidates(vec![common::gated_candidate(
+            "pi",
+        )]))
+        .with_fallback_selection(common::device_default_target("pi"));
     let (sign_key, host_keys) = generate_host_keys();
     let bridge = Arc::new(
         PersonalHostBridge::open(
@@ -911,10 +921,7 @@ async fn phone_connection_exercises_full_bootstrap_workspace_schemas() {
         )
         .expect("open bridge"),
     );
-    bridge
-        .bootstrap_default_workspace()
-        .await
-        .expect("bootstrap workspace");
+    bridge.bootstrap_host().await.expect("bootstrap host");
 
     let addr = bridge.enable_remote().await.expect("enable remote");
     let pairing = bridge
@@ -947,23 +954,19 @@ async fn phone_connection_exercises_full_bootstrap_workspace_schemas() {
     assert_eq!(board["ok"], true, "{board}");
     assert_eq!(board["result"]["thread"]["threadId"], "thread-main");
 
-    let cards = conn
+    // Clean SQLite boot has zero fake demo approvals.
+    let empty_cards = conn
         .call("activity.cards", json!({}))
         .await
         .expect("activity.cards");
-    assert_eq!(cards["ok"], true, "{cards}");
-    let arr = cards["result"].as_array().expect("cards array");
-    assert_eq!(arr.len(), 1, "{cards}");
-    assert_eq!(
-        arr[0]["approvals"]["items"][0]["approvalId"], "appr-1",
-        "{cards}"
-    );
+    assert_eq!(empty_cards["ok"], true, "{empty_cards}");
+    assert_eq!(empty_cards["result"].as_array().expect("arr").len(), 0);
 
-    // Idempotent retry returns the exact same TurnId; once busy, queued messages coalesce.
+    // Send a gated turn through real SQLite `Turns` + `byok-device` ToolGate.
     let send1 = conn
         .call(
             "thread.send",
-            json!({ "threadId": "thread-main", "requestKey": "rk-1", "text": "First" }),
+            json!({ "threadId": "thread-main", "requestKey": "rk-1", "text": "First [[gate]]" }),
         )
         .await
         .expect("send1");
@@ -975,15 +978,36 @@ async fn phone_connection_exercises_full_bootstrap_workspace_schemas() {
     let retry1 = conn
         .call(
             "thread.send",
-            json!({ "threadId": "thread-main", "requestKey": "rk-1", "text": "First" }),
+            json!({ "threadId": "thread-main", "requestKey": "rk-1", "text": "First [[gate]]" }),
         )
         .await
         .expect("retry1");
     assert_eq!(retry1["result"]["turnId"].as_str(), Some(turn1.as_str()));
+
+    let (attempt_id, approval_id) = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let cards = conn
+                .call("activity.cards", json!({}))
+                .await
+                .expect("activity.cards");
+            if let Some(arr) = cards["result"].as_array()
+                && let Some(card) = arr.first()
+                && let Some(attempt) = card["taskId"].as_str()
+                && let Some(approval) = card["approvals"]["items"][0]["approvalId"].as_str()
+            {
+                return (attempt.to_owned(), approval.to_owned());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("real ToolGate approval card should arrive");
+
+    // Once busy at ToolGate, queued messages coalesce into one TurnId.
     let send2 = conn
         .call(
             "thread.send",
-            json!({ "threadId": "thread-main", "requestKey": "rk-2", "text": "Second" }),
+            json!({ "threadId": "thread-main", "requestKey": "rk-2", "text": "Second [[hold]]" }),
         )
         .await
         .expect("send2");
@@ -992,6 +1016,7 @@ async fn phone_connection_exercises_full_bootstrap_workspace_schemas() {
         .as_str()
         .expect("turn2")
         .to_owned();
+    assert_ne!(turn2, turn1);
     let send3 = conn
         .call(
             "thread.send",
@@ -1004,23 +1029,37 @@ async fn phone_connection_exercises_full_bootstrap_workspace_schemas() {
     let approve = conn
         .call(
             "activity.approve",
-            json!({ "attemptId": "run-main-101.1", "approvalId": "appr-1" }),
+            json!({ "attemptId": attempt_id, "approvalId": approval_id }),
         )
         .await
         .expect("approve");
     assert_eq!(approve["ok"], true, "{approve}");
     assert!(approve["result"].is_null(), "{approve}");
-    let run = RunId::new("run-main-101").expect("run");
-    assert!(bridge.pending_approval(&run).await.expect("p").is_none());
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let snap = bridge.snapshot().await.expect("snapshot");
+            if snap.pending_approvals.is_empty()
+                && snap.messages.iter().any(|m| {
+                    m.author_kind == "assistant" && m.text.contains("Gated turn completed.")
+                })
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("approved turn should finish with assistant answer");
 
     let cancel = conn
-        .call("thread.cancel", json!({ "turnId": turn1 }))
+        .call("thread.cancel", json!({ "turnId": turn2 }))
         .await
         .expect("cancel");
     assert_eq!(cancel["ok"], true, "{cancel}");
 
     conn.close();
-    bridge.disable_remote().await;
+    bridge.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1050,17 +1089,33 @@ async fn live_p5_relay_blank_url_direct_hot_swap_supersede_and_revocation() {
     let host_key_id = host_keys.identity().id().to_string();
     let bridge = Arc::new(
         PersonalHostBridge::open(
-            PersonalHostConfig::new(root, "boki-desktop", tenant),
+            PersonalHostConfig::new(root, "boki-desktop", tenant)
+                .with_runtime_source(RuntimeSource::Disabled),
             Arc::clone(&host_keys),
             sign_key.clone(),
             Box::new(MemorySecrets::default()),
         )
         .expect("open bridge"),
     );
-    bridge
-        .bootstrap_default_workspace()
-        .await
-        .expect("bootstrap workspace");
+    bridge.bootstrap_host().await.expect("bootstrap host");
+    let (device_id, token) = pair_test_device(&bridge).await;
+    let (p5_run, p5_attempt) = offer_and_start_run(&bridge, "run-p5-101", &device_id, &token).await;
+    bridge.remote_handler().set_active_run(Some(p5_run));
+    let await_resp = post_messages(
+        &bridge,
+        &token,
+        vec![env_msg(
+            5,
+            "task.await_approval",
+            p5_attempt.as_str(),
+            json!({ "approvalId": "appr-p5-1", "summary": "p5.tool" }),
+        )],
+    )
+    .await;
+    assert_eq!(
+        await_resp["outcomes"][0]["outcome"], "accepted",
+        "{await_resp}"
+    );
 
     // Outbound Relay opens ZERO listening TCP ports.
     let mut relay_rx = bridge
@@ -1134,7 +1189,7 @@ async fn live_p5_relay_blank_url_direct_hot_swap_supersede_and_revocation() {
     let approve = conn
         .call(
             "activity.approve",
-            json!({ "attemptId": "run-main-101.1", "approvalId": "appr-1" }),
+            json!({ "attemptId": p5_attempt.as_str(), "approvalId": "appr-p5-1" }),
         )
         .await
         .expect("approve over relay");
@@ -1247,7 +1302,7 @@ async fn live_p5_relay_blank_url_direct_hot_swap_supersede_and_revocation() {
     assert!(saw_revoked, "expected PhoneInbound::Revoked");
 
     conn.close();
-    bridge.disable_remote().await;
+    bridge.shutdown().await;
     assert_eq!(bridge.listening_port_count(), 0);
     relay.shutdown().await;
 }
@@ -1312,7 +1367,11 @@ async fn desktop_restart_preserves_host_identity_phones_revocation_and_device_st
         let host_key_id = host_keys.identity().id().to_string();
         let tenant = TenantId::new("tenant-boki-restart").expect("tenant");
         let bridge = PersonalHostBridge::open(
-            PersonalHostConfig::new(root.clone(), "boki-desktop", tenant),
+            PersonalHostConfig::new(root.clone(), "boki-desktop", tenant)
+                .with_runtime_source(RuntimeSource::Candidates(vec![common::gated_candidate(
+                    "pi",
+                )]))
+                .with_fallback_selection(common::device_default_target("pi")),
             host_keys,
             sign_key,
             Box::new(shared),
@@ -1322,10 +1381,48 @@ async fn desktop_restart_preserves_host_identity_phones_revocation_and_device_st
     };
 
     let (bridge, host_id_1) = open_bridge();
+    bridge.bootstrap_host().await.expect("bootstrap host");
+
     bridge
-        .bootstrap_default_workspace()
+        .submit_owner_message(
+            "thread-main",
+            "rk-restart-1",
+            None,
+            "Restart check [[gate]]",
+            now_unix_ms(),
+        )
         .await
-        .expect("bootstrap workspace");
+        .expect("submit restart message");
+    let restart_approval = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let snap = bridge.snapshot().await.expect("snapshot");
+            if let Some(pa) = snap.pending_approvals.first() {
+                return pa.approval_id.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("restart test ToolGate approval");
+    bridge
+        .decide_thread_approval("thread-main", &restart_approval, true, "Approve once")
+        .await
+        .expect("approve restart gate");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let snap = bridge.snapshot().await.expect("snapshot");
+            if snap
+                .messages
+                .iter()
+                .any(|m| m.author_kind == "assistant" && m.text.contains("Gated turn completed."))
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("restart test assistant answer");
 
     let provider_secret = "sk-boki-restart-never-expose-741";
     bridge
@@ -1389,7 +1486,7 @@ async fn desktop_restart_preserves_host_identity_phones_revocation_and_device_st
         .revoke_phone(&revoked_id)
         .await
         .expect("revoke second phone");
-    bridge.disable_remote().await;
+    bridge.shutdown().await;
     drop(bridge);
 
     // Simulate snapshot rollback by restoring the pre-revocation phones.json while leaving
@@ -1397,6 +1494,7 @@ async fn desktop_restart_preserves_host_identity_phones_revocation_and_device_st
     std::fs::write(&phones_file, &phones_before_revoke).expect("inject stale phones.json");
 
     let (reopened, host_id_2) = open_bridge();
+    reopened.bootstrap_host().await.expect("re-bootstrap host");
     assert_eq!(host_id_2, host_id_1);
 
     // Stale revoked phone row is purged from both memory and disk immediately on open.
@@ -1410,6 +1508,21 @@ async fn desktop_restart_preserves_host_identity_phones_revocation_and_device_st
     let snap_debug = format!("{snap:?}");
     assert!(!snap_debug.contains(provider_secret));
     assert!(!snap_debug.contains("mcp-secret-951"));
+    assert_eq!(
+        snap.threads.iter().filter(|t| t.is_main).count(),
+        1,
+        "expected exactly one Main thread after restart"
+    );
+    assert!(
+        snap.messages
+            .iter()
+            .any(|m| m.author_kind == "owner" && m.text.contains("Restart check [[gate]]"))
+    );
+    assert!(
+        snap.messages
+            .iter()
+            .any(|m| m.author_kind == "assistant" && m.text.contains("Gated turn completed."))
+    );
     assert!(snap.providers.iter().any(|p| {
         p.name == "openai-main" && p.model == "gpt-4.1" && p.key_state == ProviderKeyState::Stored
     }));
@@ -1444,6 +1557,13 @@ async fn desktop_restart_preserves_host_identity_phones_revocation_and_device_st
         .await
         .expect("status after restart");
     assert_eq!(status["ok"], true, "{status}");
+    let board = kept_client
+        .call("board.view", json!({ "threadId": "thread-main" }))
+        .await
+        .expect("board.view after restart");
+    let board_str = board.to_string();
+    assert!(board_str.contains("Restart check [[gate]]"), "{board}");
+    assert!(board_str.contains("Gated turn completed."), "{board}");
     kept_client.close().await;
 
     let revoked_err = PhoneClient::connect(&endpoint2, &revoked_paired, revoked_keys, true)
@@ -1454,5 +1574,718 @@ async fn desktop_restart_preserves_host_identity_phones_revocation_and_device_st
         "expected ClientError::Revoked, got {revoked_err:?}"
     );
 
-    reopened.disable_remote().await;
+    reopened.shutdown().await;
+}
+
+fn find_boki_worker_binary() -> std::path::PathBuf {
+    let exe_name = format!("boki-worker{}", std::env::consts::EXE_SUFFIX);
+    if let Some(raw) = std::env::var_os("BOKI_WORKER_BIN")
+        && !raw.is_empty()
+    {
+        let p = std::path::PathBuf::from(raw);
+        if p.is_file() {
+            return p.canonicalize().unwrap_or(p);
+        }
+    }
+    let current = std::env::current_exe()
+        .expect("current_exe")
+        .canonicalize()
+        .expect("canonicalize current_exe");
+    let mut tried = Vec::new();
+    if let Some(p) = current
+        .parent()
+        .and_then(|p| p.parent())
+        .map(|p| p.join(&exe_name))
+    {
+        if p.is_file() {
+            return p.canonicalize().unwrap_or(p);
+        }
+        tried.push(p);
+    }
+    // Cargo split `build-dir` places test executables outside `<workspace>/target/<profile>`.
+    let profile = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
+    let workspace_bin = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(profile)
+        .join(&exe_name);
+    if workspace_bin.is_file() {
+        return workspace_bin.canonicalize().unwrap_or(workspace_bin);
+    }
+    tried.push(workspace_bin);
+    panic!(
+        "boki-worker binary not found (tried {tried:?}; run `cargo build -p boki-worker` first)"
+    );
+}
+
+fn find_pi_runtime_binary() -> std::path::PathBuf {
+    if let Some(raw) = std::env::var_os("BOKI_PI_RUNTIME_BIN")
+        && !raw.is_empty()
+    {
+        let p = std::path::PathBuf::from(raw);
+        assert!(
+            p.is_file(),
+            "BOKI_PI_RUNTIME_BIN points to missing file: {}",
+            p.display()
+        );
+        return p.canonicalize().unwrap_or(p);
+    }
+    let home = std::env::var_os("HOME").expect("HOME env var required to locate pi-runtime");
+    let candidate = std::path::PathBuf::from(home)
+        .join(".cache/boki/pi-runtime-0.1.1-aarch64-apple-darwin/pi-runtime");
+    assert!(
+        candidate.is_file(),
+        "pinned pi-runtime v0.1.1 not found at {} (set BOKI_PI_RUNTIME_BIN)",
+        candidate.display()
+    );
+    candidate.canonicalize().unwrap_or(candidate)
+}
+
+fn read_chunked_body(reader: &mut impl std::io::BufRead) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        reader.read_line(&mut line)?;
+        let size_str = line.split(';').next().unwrap_or_default().trim();
+        let size = usize::from_str_radix(size_str, 16)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        if size == 0 {
+            loop {
+                line.clear();
+                if reader.read_line(&mut line)? <= 2 {
+                    break;
+                }
+            }
+            return Ok(out);
+        }
+        let mut chunk = vec![0u8; size];
+        reader.read_exact(&mut chunk)?;
+        out.extend_from_slice(&chunk);
+        line.clear();
+        reader.read_line(&mut line)?;
+    }
+}
+
+fn extract_tool_names(body: &Value) -> Vec<String> {
+    let Some(tools) = body["tools"].as_array() else {
+        return Vec::new();
+    };
+    tools
+        .iter()
+        .filter_map(|t| {
+            t["function"]["name"]
+                .as_str()
+                .or_else(|| t["name"].as_str())
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
+fn write_chat_sse_chunk(stream: &mut std::net::TcpStream, payload: Value) -> std::io::Result<()> {
+    use std::io::Write as _;
+    write!(stream, "data: {payload}\n\n")?;
+    stream.flush()
+}
+
+fn serve_mock_openai_chat(
+    mut stream: std::net::TcpStream,
+    expected_key: &str,
+    auth_errors: &std::sync::Mutex<Vec<String>>,
+    requests: &std::sync::Mutex<Vec<Value>>,
+    opened_task_thread: &std::sync::atomic::AtomicBool,
+) -> std::io::Result<()> {
+    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut request_line = String::new();
+    reader.read_line(&mut request_line)?;
+    let path = request_line
+        .split([' ', '?'])
+        .nth(1)
+        .unwrap_or_default()
+        .to_owned();
+
+    let mut content_length = 0usize;
+    let mut chunked = false;
+    let mut auth = String::new();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? <= 2 {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            match name.trim().to_ascii_lowercase().as_str() {
+                "content-length" => content_length = value.trim().parse().unwrap_or(0),
+                "transfer-encoding" => {
+                    chunked = value.to_ascii_lowercase().contains("chunked");
+                }
+                "authorization" => auth = value.trim().to_owned(),
+                _ => {}
+            }
+        }
+    }
+
+    let raw_body = if chunked {
+        read_chunked_body(&mut reader)?
+    } else {
+        let mut buf = vec![0u8; content_length];
+        reader.read_exact(&mut buf)?;
+        buf
+    };
+
+    if path != "/v1/chat/completions" {
+        let body = json!({ "error": { "message": format!("unexpected path {path}") } }).to_string();
+        return write!(
+            stream,
+            "HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        );
+    }
+
+    let expected_header = format!("Bearer {expected_key}");
+    if auth != expected_header {
+        auth_errors
+            .lock()
+            .expect("auth_errors")
+            .push(format!("expected `{expected_header}`, got `{auth}`"));
+        let body = json!({ "error": { "message": "bad auth" } }).to_string();
+        return write!(
+            stream,
+            "HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        );
+    }
+
+    let body: Value = serde_json::from_slice(&raw_body).unwrap_or(Value::Null);
+    let req_num = {
+        let mut guard = requests.lock().expect("requests");
+        guard.push(body.clone());
+        guard.len()
+    };
+
+    let messages = body["messages"].as_array().cloned().unwrap_or_default();
+    let last_user_idx = messages
+        .iter()
+        .rposition(|m| m["role"] == "user")
+        .unwrap_or(0);
+    let turn_messages = &messages[last_user_idx..];
+
+    let mut saw_bash_output = false;
+    let mut saw_submit_result = false;
+    let mut bash_call_ids = Vec::<String>::new();
+    let mut submit_call_ids = Vec::<String>::new();
+    for msg in turn_messages {
+        if let Some(calls) = msg["tool_calls"].as_array() {
+            for call in calls {
+                let name = call["function"]["name"].as_str().unwrap_or_default();
+                let id = call["id"].as_str().unwrap_or_default().to_owned();
+                if matches!(name, "bash" | "Bash") {
+                    bash_call_ids.push(id);
+                } else if name.ends_with("submit_result") {
+                    submit_call_ids.push(id);
+                }
+            }
+        }
+        if msg["role"] == "tool" {
+            let call_id = msg["tool_call_id"].as_str().unwrap_or_default();
+            if bash_call_ids.iter().any(|id| id == call_id) {
+                saw_bash_output = true;
+            }
+            if submit_call_ids.iter().any(|id| id == call_id) {
+                saw_submit_result = true;
+            }
+        }
+    }
+
+    let tools = extract_tool_names(&body);
+    let shell_name = ["bash", "Bash"]
+        .into_iter()
+        .find(|n| tools.iter().any(|t| t == n));
+    let has_bash_tool = shell_name.is_some();
+    let submit_name = tools
+        .iter()
+        .find(|t| t.ends_with("submit_result"))
+        .cloned()
+        .unwrap_or_else(|| "mcp__byokagentresult__submit_result".to_owned());
+
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n"
+    )?;
+    let chunk = |delta: Value, finish_reason: Option<&str>| {
+        json!({
+            "id": format!("chatcmpl-p7-{req_num}"),
+            "object": "chat.completion.chunk",
+            "created": 0,
+            "model": "gpt-4.1-mini",
+            "choices": [{ "index": 0, "delta": delta, "finish_reason": finish_reason }],
+        })
+    };
+
+    write_chat_sse_chunk(&mut stream, chunk(json!({ "role": "assistant" }), None))?;
+
+    if saw_submit_result {
+        let final_text = if has_bash_tool {
+            "P7 persistent answer verified"
+        } else {
+            "Main coordinated P7 diagnostic"
+        };
+        write_chat_sse_chunk(&mut stream, chunk(json!({ "content": final_text }), None))?;
+        write_chat_sse_chunk(&mut stream, chunk(json!({}), Some("stop")))?;
+    } else if saw_bash_output {
+        write_chat_sse_chunk(
+            &mut stream,
+            chunk(
+                json!({
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": format!("call-submit-{req_num}"),
+                        "type": "function",
+                        "function": {
+                            "name": submit_name,
+                            "arguments": "{}",
+                        }
+                    }]
+                }),
+                None,
+            ),
+        )?;
+        write_chat_sse_chunk(&mut stream, chunk(json!({}), Some("tool_calls")))?;
+    } else if let Some(shell_name) = shell_name {
+        write_chat_sse_chunk(
+            &mut stream,
+            chunk(json!({ "content": "Running shell diagnostic" }), None),
+        )?;
+        write_chat_sse_chunk(
+            &mut stream,
+            chunk(
+                json!({
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": format!("call-bash-{req_num}"),
+                        "type": "function",
+                        "function": {
+                            "name": shell_name,
+                            "arguments": json!({ "command": "printf p7-tool-ok" }).to_string(),
+                        }
+                    }]
+                }),
+                None,
+            ),
+        )?;
+        write_chat_sse_chunk(&mut stream, chunk(json!({}), Some("tool_calls")))?;
+    } else {
+        let args = if !opened_task_thread.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            json!({
+                "open_thread": [{
+                    "localId": "diag",
+                    "title": "P7 Diagnostic Task",
+                    "request": "Execute p7 shell check",
+                    "provider": "local-openai",
+                    "reason": "Needs shell tool",
+                }]
+            })
+            .to_string()
+        } else {
+            "{}".to_owned()
+        };
+        write_chat_sse_chunk(
+            &mut stream,
+            chunk(
+                json!({
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": format!("call-submit-{req_num}"),
+                        "type": "function",
+                        "function": {
+                            "name": submit_name,
+                            "arguments": args,
+                        }
+                    }]
+                }),
+                None,
+            ),
+        )?;
+        write_chat_sse_chunk(&mut stream, chunk(json!({}), Some("tool_calls")))?;
+    }
+
+    write_chat_sse_chunk(
+        &mut stream,
+        json!({
+            "choices": [],
+            "usage": { "prompt_tokens": 12, "completion_tokens": 6, "total_tokens": 18 }
+        }),
+    )?;
+    write!(stream, "data: [DONE]\n\n")?;
+    stream.flush()
+}
+
+fn live_matching_pids(bin: &std::path::Path) -> Vec<String> {
+    let needle = bin.to_string_lossy();
+    let out = Command::new("ps")
+        .args(["-axo", "pid=,stat=,args="])
+        .output()
+        .expect("run ps");
+    assert!(out.status.success(), "ps failed: {:?}", out.status);
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let pid = parts.next()?;
+            let stat = parts.next()?;
+            if stat.starts_with('Z') || !line.contains(needle.as_ref()) {
+                return None;
+            }
+            (!pid.is_empty()).then(|| line.trim().to_owned())
+        })
+        .collect()
+}
+
+struct MockOpenAiServer {
+    port: u16,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+    auth_errors: Arc<std::sync::Mutex<Vec<String>>>,
+    requests: Arc<std::sync::Mutex<Vec<Value>>>,
+}
+
+impl MockOpenAiServer {
+    fn start(secret_key: &'static str) -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock openai");
+        let port = listener.local_addr().expect("mock addr").port();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let auth_errors = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let requests = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let stop_srv = Arc::clone(&stop);
+        let auth_errors_srv = Arc::clone(&auth_errors);
+        let requests_srv = Arc::clone(&requests);
+        let opened_task_thread = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let handle = std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                if stop_srv.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
+                let auth_errors = Arc::clone(&auth_errors_srv);
+                let requests = Arc::clone(&requests_srv);
+                let opened = Arc::clone(&opened_task_thread);
+                std::thread::spawn(move || {
+                    drop(serve_mock_openai_chat(
+                        stream,
+                        secret_key,
+                        &auth_errors,
+                        &requests,
+                        &opened,
+                    ));
+                });
+            }
+        });
+        Self {
+            port,
+            stop,
+            handle: Some(handle),
+            auth_errors,
+            requests,
+        }
+    }
+}
+
+impl Drop for MockOpenAiServer {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        let _ = std::net::TcpStream::connect(("127.0.0.1", self.port));
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn real_boki_worker_pi_provider_live_toolgate_and_sqlite_restart_persistence() {
+    let _guard = lock_tcp_port_test().await;
+    use boki_app::bridge::{FileSecrets, SharedSecrets, load_or_generate_host_keys};
+    use boki_app::store::ProviderKeyState;
+    use boki_remote::{connect_managed, generate_phone_keypair, now_unix_ms};
+
+    const SECRET_KEY: &str = "sk-p7-real-worker-key";
+    let worker_bin = find_boki_worker_binary();
+    let pi_bin = find_pi_runtime_binary();
+
+    let mock = MockOpenAiServer::start(SECRET_KEY);
+    let mock_base_url = format!("http://127.0.0.1:{}/v1", mock.port);
+    let auth_errors = Arc::clone(&mock.auth_errors);
+    let requests = Arc::clone(&mock.requests);
+
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path().canonicalize().expect("canonicalize tempdir");
+    let secrets_dir = root.join("secrets");
+
+    let open_bridge = || {
+        let file_secrets = Arc::new(FileSecrets::open(&secrets_dir).expect("open FileSecrets"));
+        let shared = SharedSecrets::new(file_secrets);
+        let (sign_key, host_keys) = load_or_generate_host_keys(&shared).expect("load host keys");
+        let tenant = TenantId::new("tenant-boki-p7-real").expect("tenant");
+        let cfg = PersonalHostConfig::new(root.clone(), "boki-desktop", tenant)
+            .with_runtime_source(RuntimeSource::WorkerBinary(worker_bin.clone()))
+            .with_pi_runtime_executable(pi_bin.clone());
+        PersonalHostBridge::open(cfg, host_keys, sign_key, Box::new(shared)).expect("open bridge")
+    };
+
+    // Bridge #1: blocked without provider -> save provider -> spawns real boki-worker + pi-runtime
+    // -> main thread delegates P7 Diagnostic Task -> task hits ToolGate -> approve -> persists answer.
+    let bridge1 = Arc::new(open_bridge());
+    bridge1.bootstrap_host().await.expect("bootstrap bridge1");
+
+    bridge1
+        .submit_owner_message(
+            "thread-main",
+            "rk-p7-1",
+            None,
+            "Run p7 diagnostic",
+            now_unix_ms(),
+        )
+        .await
+        .expect("submit before provider");
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let snap = bridge1.snapshot().await.expect("snapshot");
+            if snap.threads.iter().any(|t| {
+                t.id == "thread-main"
+                    && t.status_slug == "blocked"
+                    && t.subtitle.contains("Configure a model provider")
+            }) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("thread should block cleanly before provider is configured");
+
+    bridge1
+        .save_provider("local-openai", &mock_base_url, "gpt-4.1-mini", SECRET_KEY)
+        .expect("save local-openai provider");
+
+    let (task_thread_id, approval_id) = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let snap = bridge1.snapshot().await.expect("snapshot");
+            if let Some(pa) = snap.pending_approvals.first() {
+                return (pa.thread_id.clone(), pa.approval_id.clone());
+            }
+            let failed = snap.messages.iter().find(|m| {
+                m.author_kind == "system" && m.delivery_note.as_deref() == Some("Failed")
+            });
+            if let Some(f) = failed {
+                panic!("turn failed before ToolGate approval: {f:?}");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("real pi-runtime ToolGate approval should arrive");
+    assert_ne!(
+        task_thread_id, "thread-main",
+        "expected ToolGate approval on delegated worker thread, not read-only thread-main"
+    );
+
+    bridge1
+        .decide_thread_approval(&task_thread_id, &approval_id, true, "Approve once")
+        .await
+        .expect("approve real pi-runtime ToolGate");
+
+    let snap1 = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let snap = bridge1.snapshot().await.expect("snapshot");
+            if snap.messages.iter().any(|m| {
+                m.thread_id == task_thread_id
+                    && m.author_kind == "assistant"
+                    && m.text.contains("P7 persistent answer verified")
+            }) {
+                return snap;
+            }
+            let failed = snap.messages.iter().find(|m| {
+                m.author_kind == "system" && m.delivery_note.as_deref() == Some("Failed")
+            });
+            if let Some(f) = failed {
+                panic!("turn failed after approval: {f:?}");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("real pi-runtime turn should persist assistant answer");
+
+    assert!(
+        snap1
+            .threads
+            .iter()
+            .any(|t| t.title == "P7 Diagnostic Task" && t.id == task_thread_id),
+        "expected delegated P7 Diagnostic Task thread in snapshot: {:?}",
+        snap1.threads
+    );
+    assert!(
+        !format!("{snap1:?}").contains(SECRET_KEY),
+        "raw provider secret leaked into HostUiSnapshot"
+    );
+    assert!(
+        auth_errors.lock().expect("auth_errors").is_empty(),
+        "unexpected auth errors: {:?}",
+        *auth_errors.lock().expect("auth_errors")
+    );
+    let recorded_reqs = requests.lock().expect("requests").clone();
+    assert!(
+        recorded_reqs.len() >= 4,
+        "expected >=4 OpenAI Chat SSE turns across main + worker threads, got {}",
+        recorded_reqs.len()
+    );
+    assert!(
+        recorded_reqs
+            .iter()
+            .any(|r| r.to_string().contains("p7-tool-ok")),
+        "expected bash tool output `p7-tool-ok` in follow-up provider request"
+    );
+
+    let addr1 = bridge1.enable_remote().await.expect("enable remote 1");
+    let endpoint1 = RemoteEndpoint::LoopbackWs { port: addr1.port() };
+    let pairing = bridge1
+        .start_pairing("https://boki-p7.example")
+        .expect("start pairing");
+    let qr = QrPayload::decode(&pairing.qr_uri).expect("decode qr");
+    let (_phone_sk, phone_keys) = generate_phone_keypair();
+    let paired = pair_with_host(&endpoint1, &qr, &phone_keys, "P7 Phone", now_unix_ms())
+        .await
+        .expect("pair phone");
+    let (conn1, _rx1) = connect_managed(&endpoint1, &paired, Arc::clone(&phone_keys), true)
+        .await
+        .expect("connect phone 1");
+    let board1_main = conn1
+        .call("board.view", json!({ "threadId": "thread-main" }))
+        .await
+        .expect("board.view main 1");
+    let board1_main_str = board1_main.to_string();
+    assert!(board1_main_str.contains("Main"), "{board1_main}");
+    assert!(
+        board1_main_str.contains("P7 Diagnostic Task"),
+        "{board1_main}"
+    );
+    assert!(
+        board1_main_str.contains("Run p7 diagnostic"),
+        "{board1_main}"
+    );
+    assert!(
+        !board1_main_str.contains(SECRET_KEY),
+        "provider secret leaked in board.view"
+    );
+    let board1_task = conn1
+        .call("board.view", json!({ "threadId": &task_thread_id }))
+        .await
+        .expect("board.view task 1");
+    let board1_task_str = board1_task.to_string();
+    assert!(
+        board1_task_str.contains("P7 persistent answer verified"),
+        "{board1_task}"
+    );
+    assert!(
+        !board1_task_str.contains(SECRET_KEY),
+        "provider secret leaked in task board.view"
+    );
+    conn1.close();
+
+    bridge1.shutdown().await;
+    drop(bridge1);
+
+    let leak_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let leaked_workers = live_matching_pids(&worker_bin);
+        let leaked_pi = live_matching_pids(&pi_bin);
+        if leaked_workers.is_empty() && leaked_pi.is_empty() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < leak_deadline,
+            "child processes remained alive after shutdown: workers={leaked_workers:?} pi={leaked_pi:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // Bridge #2: reopen on same TempDir + FileSecrets, verify persistence and zero re-pairing.
+    let bridge2 = Arc::new(open_bridge());
+    bridge2.bootstrap_host().await.expect("bootstrap bridge2");
+    let snap2 = bridge2.snapshot().await.expect("snapshot bridge2");
+    assert_eq!(
+        snap2.threads.iter().filter(|t| t.title == "Main").count(),
+        1,
+        "expected exactly 1 Main thread after restart"
+    );
+    assert!(snap2.threads.iter().any(|t| t.id == "thread-main"));
+    assert!(
+        snap2
+            .threads
+            .iter()
+            .any(|t| t.id == task_thread_id && t.title == "P7 Diagnostic Task")
+    );
+    assert!(
+        snap2
+            .messages
+            .iter()
+            .any(|m| m.author_kind == "owner" && m.text.contains("Run p7 diagnostic"))
+    );
+    assert!(snap2.messages.iter().any(|m| {
+        m.thread_id == task_thread_id
+            && m.author_kind == "assistant"
+            && m.text.contains("P7 persistent answer verified")
+    }));
+    assert!(
+        snap2
+            .providers
+            .iter()
+            .any(|p| { p.name == "local-openai" && p.key_state == ProviderKeyState::Stored })
+    );
+    assert!(
+        !format!("{snap2:?}").contains(SECRET_KEY),
+        "raw provider secret leaked into restarted HostUiSnapshot"
+    );
+
+    let addr2 = bridge2.enable_remote().await.expect("enable remote 2");
+    let endpoint2 = RemoteEndpoint::LoopbackWs { port: addr2.port() };
+    let (conn2, _rx2) = connect_managed(&endpoint2, &paired, phone_keys, true)
+        .await
+        .expect("reconnect paired phone without re-pairing");
+    let board2_main = conn2
+        .call("board.view", json!({ "threadId": "thread-main" }))
+        .await
+        .expect("board.view main 2");
+    let board2_main_str = board2_main.to_string();
+    assert!(
+        board2_main_str.contains("P7 Diagnostic Task"),
+        "{board2_main}"
+    );
+    assert!(
+        board2_main_str.contains("Run p7 diagnostic"),
+        "{board2_main}"
+    );
+    assert!(
+        !board2_main_str.contains(SECRET_KEY),
+        "provider secret leaked in restarted board.view"
+    );
+    let board2_task = conn2
+        .call("board.view", json!({ "threadId": &task_thread_id }))
+        .await
+        .expect("board.view task 2");
+    let board2_task_str = board2_task.to_string();
+    assert!(
+        board2_task_str.contains("P7 persistent answer verified"),
+        "{board2_task}"
+    );
+    assert!(
+        !board2_task_str.contains(SECRET_KEY),
+        "provider secret leaked in restarted task board.view"
+    );
+    conn2.close();
+    bridge2.shutdown().await;
 }

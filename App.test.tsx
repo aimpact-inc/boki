@@ -1,6 +1,6 @@
 import { expect, open, test } from "nsh/test";
 
-test("desktop workbench renders Corgi header, ToolGate approval, and real pairing QR", async () => {
+test("desktop workbench boots clean SQLite Main thread, saves provider, and pairs QR", async () => {
   const app = await open(".", {
     width: 1280,
     height: 820,
@@ -9,8 +9,23 @@ test("desktop workbench renders Corgi header, ToolGate approval, and real pairin
   });
   await app.waitFor("id:desktop-shell");
   await app.waitFor("id:boki-corgi-header");
-  await app.waitFor("Needs your decision");
+  await app.waitFor("Main");
   expect(app.texts()).toContain("Host · 0 TCP ports");
+  expect(app.texts().join("\n")).not.toContain("calendar.create_event");
+  expect(app.texts().join("\n")).not.toContain(
+    "Creates one calendar event for tomorrow at 09:00.",
+  );
+
+  await app.press("id:nav-tab-providers");
+  await app.waitFor("id:desktop-providers-panel");
+  await app.type("id:desktop-provider-name-input", "openai-ui");
+  await app.type("id:desktop-provider-url-input", "https://api.openai.com/v1");
+  await app.type("id:desktop-provider-model-input", "gpt-4.1-mini");
+  await app.type("id:desktop-provider-key-input", "sk-ui-only-test-key");
+  await app.press("id:desktop-provider-save-btn");
+  await app.waitFor("openai-ui");
+  await app.waitFor("Key stored");
+  expect(app.texts().join("\n")).not.toContain("sk-ui-only-test-key");
 
   await app.press("id:nav-tab-remote");
   await app.waitFor("id:desktop-remote-panel");
@@ -42,7 +57,7 @@ test("mobile shell fails closed on invalid QR and omits AlwaysAllow", async () =
   expect(app.texts()).not.toContain("Connected");
 });
 
-test("desktop and mobile live pair, approve, message, and revoke end to end", async () => {
+test("desktop and mobile live pair, message persists to SQLite Turns, and revoke end to end", async () => {
   const desktop = await open(".", {
     width: 1280,
     height: 820,
@@ -50,7 +65,7 @@ test("desktop and mobile live pair, approve, message, and revoke end to end", as
     platform: "macos",
   });
   await desktop.waitFor("id:desktop-shell");
-  await desktop.waitFor("Needs your decision");
+  await desktop.waitFor("Main");
   await desktop.press("id:nav-tab-remote");
   await desktop.waitFor("id:desktop-remote-panel");
   await desktop.type(
@@ -80,11 +95,9 @@ test("desktop and mobile live pair, approve, message, and revoke end to end", as
   await mobile.type("id:mobile-tunnel-input", loopbackUrl);
   await mobile.type("id:mobile-pairing-code-input", qrUri ?? "");
   await mobile.press("id:mobile-pair-connect-btn");
-  await mobile.waitFor("id:mobile-approve-once");
+  await mobile.waitFor("id:mobile-chat-screen");
+  await mobile.waitFor("id:mobile-reconcile-banner", { state: "gone" });
   expect(mobile.texts()).not.toContain("Always allow (Desktop)");
-
-  await mobile.press("id:mobile-approve-once");
-  await mobile.waitFor("id:mobile-approval-bar", { state: "gone" });
 
   await mobile.type("id:mobile-composer-input", "Live mobile note");
   await mobile.press("id:mobile-send-btn");

@@ -70,7 +70,7 @@ use byok_kernel::retention::Keep;
 use byok_kernel::{AttemptId, Digest, InstallationId, RunId, TenantId};
 use byok_platform::directory::{Directory, Kind};
 use byok_platform::key_store::{KeyStoreError, MAX_SECRET_BYTES};
-use byok_runtime::Descriptor;
+use byok_runtime::{Descriptor, Runtime as _};
 use byok_store::blobs::Limits as BlobLimits;
 use byok_store::runs::RunStore;
 use byok_store::{
@@ -113,6 +113,8 @@ const DEFAULT_BOT_INSTRUCTIONS: &str =
     "You are Boki, the owner's personal agent running on their desktop Personal Host.";
 const WORKER_BIN_ENV: &str = "BOKI_WORKER_BIN";
 const WORKER_BIN_NAME: &str = "boki-worker";
+const PI_RUNTIME_BIN_ENV: &str = "BOKI_PI_RUNTIME_BIN";
+const PI_RUNTIME_BIN_NAME: &str = "pi-runtime";
 const MAX_LIVE_STEPS: usize = 64;
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 const MAILBOX_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
@@ -644,6 +646,7 @@ pub struct PersonalHostConfig {
     pub live_snapshot_bytes: usize,
     pub account_descriptors: Vec<Descriptor>,
     pub runtime_source: RuntimeSource,
+    pub pi_runtime_executable: Option<PathBuf>,
     pub host_approves: bool,
     pub device_default_harness: String,
     pub bot_instructions: String,
@@ -663,6 +666,7 @@ impl PersonalHostConfig {
             live_snapshot_bytes: Live::DEFAULT_SNAPSHOT_BYTES,
             account_descriptors: Vec::new(),
             runtime_source: RuntimeSource::AutoWorker,
+            pi_runtime_executable: None,
             host_approves: true,
             device_default_harness: DEFAULT_HARNESS_ID.to_owned(),
             bot_instructions: DEFAULT_BOT_INSTRUCTIONS.to_owned(),
@@ -677,6 +681,11 @@ impl PersonalHostConfig {
 
     pub fn with_runtime_source(mut self, source: RuntimeSource) -> Self {
         self.runtime_source = source;
+        self
+    }
+
+    pub fn with_pi_runtime_executable(mut self, path: impl Into<PathBuf>) -> Self {
+        self.pi_runtime_executable = Some(path.into());
         self
     }
 
@@ -2578,7 +2587,7 @@ impl PersonalHostBridge {
             RuntimeSource::AutoWorker => match resolve_auto_worker_bin() {
                 Some(path) => ResolvedRuntime::Worker(path),
                 None => {
-                    log::warn!(
+                    log::debug!(
                         "No boki-worker binary found (checked {WORKER_BIN_ENV}, sibling, parent); skipping embedded device loop."
                     );
                     return Ok(None);
@@ -2615,6 +2624,10 @@ impl PersonalHostBridge {
         let candidates = match candidates_or_worker {
             ResolvedRuntime::Candidates(list) => list,
             ResolvedRuntime::Worker(worker_bin) => {
+                let pi_executable = resolve_pi_runtime_bin(
+                    self.config.pi_runtime_executable.as_deref(),
+                    &worker_bin,
+                );
                 let workers = homes.workers(worker_bin);
                 let known = workers
                     .runtimes(env.clone())
@@ -2622,9 +2635,16 @@ impl PersonalHostBridge {
                     .map_err(|e| BridgeError::Bootstrap(format!("worker probe failed: {e}")))?;
                 known
                     .into_iter()
-                    .map(|rt| Candidate {
-                        runtime: Arc::new(rt),
-                        executable: None,
+                    .map(|rt| {
+                        let executable = if rt.descriptor().id.as_str() == "pi" {
+                            pi_executable.clone()
+                        } else {
+                            None
+                        };
+                        Candidate {
+                            runtime: Arc::new(rt),
+                            executable,
+                        }
                     })
                     .collect()
             }
@@ -3608,6 +3628,30 @@ fn resolve_auto_worker_bin() -> Option<PathBuf> {
         return Some(parent_bin);
     }
     None
+}
+
+fn resolve_pi_runtime_bin(configured: Option<&Path>, worker_bin: &Path) -> Option<PathBuf> {
+    if let Some(path) = configured {
+        return Some(path.canonicalize().unwrap_or_else(|_| path.to_path_buf()));
+    }
+    if let Some(raw) = std::env::var_os(PI_RUNTIME_BIN_ENV)
+        && !raw.is_empty()
+    {
+        let p = PathBuf::from(raw);
+        return Some(p.canonicalize().unwrap_or(p));
+    }
+    let exe_name = format!("{PI_RUNTIME_BIN_NAME}{EXE_SUFFIX}");
+    let beside_worker = worker_bin.with_file_name(&exe_name);
+    if beside_worker.is_file() {
+        return Some(beside_worker.canonicalize().unwrap_or(beside_worker));
+    }
+    let beside_current = std::env::current_exe()
+        .ok()
+        .and_then(|cur| cur.canonicalize().ok())
+        .map(|cur| cur.with_file_name(&exe_name))?;
+    beside_current
+        .is_file()
+        .then(|| beside_current.canonicalize().unwrap_or(beside_current))
 }
 
 async fn run_live_watch(handler: Arc<HostRemoteHandler>, mut watch: Watch, turn_id: String) {
