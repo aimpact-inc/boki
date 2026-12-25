@@ -42,6 +42,7 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig};
 use uuid::Uuid;
 
+pub use crate::contract::{MOBILE_REMOTE_PAIR_PATH, MOBILE_REMOTE_WS_PATH};
 use crate::contract::{PhoneRemoteMethod, validate_phone_call};
 use crate::fence::{
     FenceError, PhoneCommitCoordinator, RevocationRecord, RevocationStore, SessionRevokeHook,
@@ -54,9 +55,6 @@ use crate::framing::{
 use crate::rate_limit::{MobileAdmissionLimiterOptions, MobileAdmissionLimiters, RateLimitResult};
 use crate::rng::OsRng;
 use crate::sanitize::{sanitize_bridge_event, sanitize_call_result};
-
-pub const MOBILE_REMOTE_PAIR_PATH: &str = "/remote/v1/pair";
-pub const MOBILE_REMOTE_WS_PATH: &str = "/remote/v1/ws";
 
 const DEFAULT_PAIRING_TTL_MS: u64 = 10 * 60 * 1000;
 const DEFAULT_HANDSHAKE_WS_BYTES: usize = 64 * 1024;
