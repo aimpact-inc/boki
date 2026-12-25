@@ -167,6 +167,7 @@ fn accounts_panel(store: BokiStore) -> impl IntoElement {
 fn providers_panel(store: BokiStore) -> impl IntoElement {
     let providers = computed(move || store.read(|s| s.providers.clone()));
     let name_val = signal(SharedString::default());
+    let protocol_val = signal(SharedString::from("openai-chat"));
     let url_val = signal(SharedString::default());
     let model_val = signal(SharedString::default());
     let key_val = signal(SharedString::default());
@@ -181,7 +182,10 @@ fn providers_panel(store: BokiStore) -> impl IntoElement {
         .child(card_section(
             "desktop-provider-form-card",
             "Add or update provider",
-            Some("Uses OpenAI Chat protocol with SSRF endpoint checks.".into()),
+            Some(
+                "Supports OpenAI Chat, OpenAI Responses, Anthropic Messages, and Google Generative AI with SSRF endpoint checks."
+                    .into(),
+            ),
             CardVariant::Default,
             CardSize::Sm,
             view()
@@ -196,6 +200,61 @@ fn providers_panel(store: BokiStore) -> impl IntoElement {
                     false,
                     move |v: &SharedString| name_val.set(v.clone()),
                 ))
+                .child(
+                    view()
+                        .gap_1()
+                        .child(caption_text("Protocol"))
+                        .child(dynamic(move || {
+                            let current = protocol_val.get();
+                            untracked(move || {
+                                const PROTOCOLS: [(&str, &str, &str); 4] = [
+                                    (
+                                        "desktop-provider-proto-openai-chat",
+                                        "openai-chat",
+                                        "OpenAI Chat",
+                                    ),
+                                    (
+                                        "desktop-provider-proto-openai-responses",
+                                        "openai-responses",
+                                        "OpenAI Responses",
+                                    ),
+                                    (
+                                        "desktop-provider-proto-anthropic-messages",
+                                        "anthropic-messages",
+                                        "Anthropic",
+                                    ),
+                                    (
+                                        "desktop-provider-proto-google-generative-ai",
+                                        "google-generative-ai",
+                                        "Google AI",
+                                    ),
+                                ];
+                                view()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .children(PROTOCOLS.into_iter().map(
+                                        move |(test_id, slug, label)| {
+                                            let variant = if current.as_ref() == slug {
+                                                ButtonVariant::Default
+                                            } else {
+                                                ButtonVariant::Outline
+                                            };
+                                            action_button(
+                                                test_id,
+                                                label,
+                                                variant,
+                                                ButtonSize::Sm,
+                                                None,
+                                                false,
+                                                move || protocol_val.set(SharedString::from(slug)),
+                                            )
+                                        },
+                                    ))
+                                    .into_element()
+                            })
+                        })),
+                )
                 .child(field_group_input(
                     "desktop-provider-url-input",
                     "Base URL",
@@ -231,11 +290,12 @@ fn providers_panel(store: BokiStore) -> impl IntoElement {
                     false,
                     move || {
                         let name = name_val.get_untracked();
+                        let protocol = protocol_val.get_untracked();
                         let url = url_val.get_untracked();
                         let model = model_val.get_untracked();
                         let key = key_val.get_untracked();
                         key_val.set(SharedString::default());
-                        store.save_provider(&name, &url, &model, &key);
+                        store.save_provider(&name, &protocol, &url, &model, &key);
                     },
                 ))),
         ))

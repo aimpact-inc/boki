@@ -19,7 +19,10 @@ mod common;
 use boki_app::bridge::{
     MemorySecrets, PersonalHostBridge, PersonalHostConfig, RuntimeSource, decide_send_once,
 };
-use boki_app::store::{BokiState, HostReceipt, MessageAuthor, ReceiptReply, TurnId};
+use boki_app::store::{
+    BokiState, HostReceipt, MessageAuthor, ReceiptReply, ThreadKind, ThreadStatus, ThreadSummary,
+    TurnId,
+};
 use boki_remote::{
     HostKeys, P256PrivateKey, PhoneClient, PhoneKeys, QrPayload, RemoteEndpoint, pair_with_host,
     revocations_path,
@@ -420,7 +423,23 @@ async fn end_to_end_inproc_live_approval_coalesce_and_remote_revocation() {
         "second message must coalesce into first TurnId"
     );
 
-    let mut ui_state = BokiState::default();
+    let mut ui_state = BokiState {
+        active_thread_id: "thread-main".into(),
+        threads: vec![ThreadSummary {
+            id: "thread-main".into(),
+            title: "Main".into(),
+            subtitle: "".into(),
+            kind: ThreadKind::Main,
+            status: ThreadStatus::Idle,
+            needs_you_reason: None,
+            review_seq: 0,
+            unread: false,
+            active_turn_id: None,
+            runtime_label: "pi".into(),
+            tool_gate_supported: true,
+        }],
+        ..BokiState::default()
+    };
     let (uk1, um1) = ui_state
         .send_owner_message("thread-main", "First message", now_bot + 10, false)
         .expect("ui send 1");
@@ -1428,6 +1447,7 @@ async fn desktop_restart_preserves_host_identity_phones_revocation_and_device_st
     bridge
         .save_provider(
             "openai-main",
+            "openai-chat",
             "https://api.openai.com/v1",
             "gpt-4.1",
             provider_secret,
@@ -2031,7 +2051,7 @@ async fn real_boki_worker_pi_provider_live_toolgate_and_sqlite_restart_persisten
         let tenant = TenantId::new("tenant-boki-p7-real").expect("tenant");
         let cfg = PersonalHostConfig::new(root.clone(), "boki-desktop", tenant)
             .with_runtime_source(RuntimeSource::WorkerBinary(worker_bin.clone()))
-            .with_pi_runtime_executable(pi_bin.clone());
+            .with_runtime_executable("pi", pi_bin.clone());
         PersonalHostBridge::open(cfg, host_keys, sign_key, Box::new(shared)).expect("open bridge")
     };
 
@@ -2068,7 +2088,13 @@ async fn real_boki_worker_pi_provider_live_toolgate_and_sqlite_restart_persisten
     .expect("thread should block cleanly before provider is configured");
 
     bridge1
-        .save_provider("local-openai", &mock_base_url, "gpt-4.1-mini", SECRET_KEY)
+        .save_provider(
+            "local-openai",
+            "openai-chat",
+            &mock_base_url,
+            "gpt-4.1-mini",
+            SECRET_KEY,
+        )
         .expect("save local-openai provider");
 
     let (task_thread_id, approval_id) = tokio::time::timeout(Duration::from_secs(60), async {
@@ -2288,4 +2314,86 @@ async fn real_boki_worker_pi_provider_live_toolgate_and_sqlite_restart_persisten
     );
     conn2.close();
     bridge2.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bridge_cancel_turn_stops_held_gated_runtime_and_returns_idle() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path().canonicalize().expect("canonicalize tempdir");
+    let tenant = TenantId::new("tenant-boki-cancel").expect("tenant");
+    let config = PersonalHostConfig::new(root, "boki-desktop", tenant)
+        .with_runtime_source(RuntimeSource::Candidates(vec![common::gated_candidate(
+            "pi",
+        )]))
+        .with_fallback_selection(common::device_default_target("pi"));
+    let (sign_key, host_keys) = generate_host_keys();
+    let bridge = Arc::new(
+        PersonalHostBridge::open(
+            config,
+            host_keys,
+            sign_key,
+            Box::new(MemorySecrets::default()),
+        )
+        .expect("open bridge"),
+    );
+    bridge.bootstrap_host().await.expect("bootstrap host");
+
+    let turn_id = bridge
+        .submit_owner_message(
+            "thread-main",
+            "rk-cancel-1",
+            None,
+            "Hold this turn [[hold]]",
+            boki_remote::now_unix_ms(),
+        )
+        .await
+        .expect("submit held turn");
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let snap = bridge.snapshot().await.expect("snapshot");
+            if snap.threads.iter().any(|t| {
+                t.id == "thread-main"
+                    && t.active_turn_id.as_deref() == Some(turn_id.as_str())
+                    && t.status_slug == "working"
+            }) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("held turn should enter working state with active_turn_id");
+
+    let outcome = bridge
+        .cancel_turn("thread-main", &turn_id)
+        .await
+        .expect("cancel held turn");
+    assert_eq!(outcome, "cancelled");
+
+    let settled = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let snap = bridge.snapshot().await.expect("snapshot");
+            if let Some(main) = snap.threads.iter().find(|t| t.id == "thread-main")
+                && main.active_turn_id.is_none()
+                && matches!(main.status_slug.as_str(), "idle" | "cancelled")
+            {
+                return snap;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("cancelled turn should return thread-main to idle with no active turn");
+
+    assert!(
+        settled
+            .threads
+            .iter()
+            .filter(|t| t.id == "thread-main")
+            .all(|t| t.active_turn_id.is_none()),
+        "expected zero lingering active turns: {:?}",
+        settled.threads
+    );
+    bridge.shutdown().await;
 }

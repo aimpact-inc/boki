@@ -11,7 +11,9 @@ use nsh_design::{
 };
 
 use crate::corgi::{corgi_indicator, needs_you_reason_slug, thread_status_slug};
-use crate::store::{BokiStore, MaintenanceLockState, MessageAuthor, PendingApproval, ThreadKind};
+use crate::store::{
+    BokiStore, MaintenanceLockState, MessageAuthor, PendingApproval, ThreadKind, ThreadStatus,
+};
 use crate::ui::{
     action_button, body_text, caption_text, card_section, divider, field_group_textarea,
     inline_notice, mono_text, progress_bar, status_chip,
@@ -73,6 +75,22 @@ pub fn chat_view(store: BokiStore) -> impl IntoElement {
     });
     let active_approval =
         computed(move || store.read(|s| s.pending_approvals.get(&s.active_thread_id).cloned()));
+    let cancellable_turn = computed(move || {
+        active_thread.with(|opt| {
+            opt.as_ref().and_then(|t| {
+                if matches!(
+                    t.status,
+                    ThreadStatus::Working | ThreadStatus::Waiting | ThreadStatus::NeedsYou
+                ) {
+                    t.active_turn_id
+                        .as_ref()
+                        .map(|tid| (t.id.clone(), tid.0.clone()))
+                } else {
+                    None
+                }
+            })
+        })
+    });
     let lock_blocks = computed(move || store.read(|s| s.maintenance_lock.blocks_mutations()));
     let todo_summary = computed(move || {
         store.read(|s| {
@@ -131,21 +149,44 @@ pub fn chat_view(store: BokiStore) -> impl IntoElement {
                         .review_seq(review_seq_prop)
                         .status_text(status_text),
                 )
-                .child(view().flex_row().items_center().gap_2().child(status_chip(
-                    "desktop-runtime-chip",
-                    move || {
-                        active_thread.with(|opt| match opt {
-                            Some(t) if t.tool_gate_supported => {
-                                SharedString::from(format!("{} · ToolGate", t.runtime_label))
-                            }
-                            Some(t) => {
-                                SharedString::from(format!("{} · Ask/Card only", t.runtime_label))
-                            }
-                            None => SharedString::from("No runtime"),
-                        })
-                    },
-                    BadgeVariant::Outline,
-                ))),
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(dynamic(move || {
+                            let target = cancellable_turn.get();
+                            untracked(move || match target {
+                                Some((thread_id, turn_id)) => action_button(
+                                    "desktop-cancel-turn-btn",
+                                    "Cancel turn",
+                                    ButtonVariant::Outline,
+                                    ButtonSize::Sm,
+                                    Some("square"),
+                                    lock_blocks,
+                                    move || store.cancel_turn(&thread_id, &turn_id),
+                                )
+                                .into_element(),
+                                None => view().into_element(),
+                            })
+                        }))
+                        .child(status_chip(
+                            "desktop-runtime-chip",
+                            move || {
+                                active_thread.with(|opt| match opt {
+                                    Some(t) if t.tool_gate_supported => SharedString::from(
+                                        format!("{} · ToolGate", t.runtime_label),
+                                    ),
+                                    Some(t) => SharedString::from(format!(
+                                        "{} · Ask/Card only",
+                                        t.runtime_label
+                                    )),
+                                    None => SharedString::from("No runtime"),
+                                })
+                            },
+                            BadgeVariant::Outline,
+                        )),
+                ),
         )
         .child(when(
             move || store.read(|s| !matches!(s.maintenance_lock, MaintenanceLockState::Unlocked)),
@@ -246,7 +287,7 @@ pub fn chat_view(store: BokiStore) -> impl IntoElement {
                                                 SharedString::from("Boki")
                                             }
                                             Some(MessageAuthor::System) => {
-                                                SharedString::from("Decision")
+                                                SharedString::from("System")
                                             }
                                             None => SharedString::default(),
                                         })

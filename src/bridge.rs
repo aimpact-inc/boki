@@ -113,8 +113,6 @@ const DEFAULT_BOT_INSTRUCTIONS: &str =
     "You are Boki, the owner's personal agent running on their desktop Personal Host.";
 const WORKER_BIN_ENV: &str = "BOKI_WORKER_BIN";
 const WORKER_BIN_NAME: &str = "boki-worker";
-const PI_RUNTIME_BIN_ENV: &str = "BOKI_PI_RUNTIME_BIN";
-const PI_RUNTIME_BIN_NAME: &str = "pi-runtime";
 const MAX_LIVE_STEPS: usize = 64;
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 const MAILBOX_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
@@ -646,7 +644,7 @@ pub struct PersonalHostConfig {
     pub live_snapshot_bytes: usize,
     pub account_descriptors: Vec<Descriptor>,
     pub runtime_source: RuntimeSource,
-    pub pi_runtime_executable: Option<PathBuf>,
+    pub runtime_executables: BTreeMap<String, PathBuf>,
     pub host_approves: bool,
     pub device_default_harness: String,
     pub bot_instructions: String,
@@ -666,7 +664,7 @@ impl PersonalHostConfig {
             live_snapshot_bytes: Live::DEFAULT_SNAPSHOT_BYTES,
             account_descriptors: Vec::new(),
             runtime_source: RuntimeSource::AutoWorker,
-            pi_runtime_executable: None,
+            runtime_executables: BTreeMap::new(),
             host_approves: true,
             device_default_harness: DEFAULT_HARNESS_ID.to_owned(),
             bot_instructions: DEFAULT_BOT_INSTRUCTIONS.to_owned(),
@@ -684,8 +682,13 @@ impl PersonalHostConfig {
         self
     }
 
-    pub fn with_pi_runtime_executable(mut self, path: impl Into<PathBuf>) -> Self {
-        self.pi_runtime_executable = Some(path.into());
+    pub fn with_runtime_executable(
+        mut self,
+        runtime_id: impl Into<String>,
+        path: impl Into<PathBuf>,
+    ) -> Self {
+        self.runtime_executables
+            .insert(runtime_id.into(), path.into());
         self
     }
 
@@ -1802,6 +1805,53 @@ impl HostRemoteHandler {
         self.bump_and_notify();
         Ok(settled_turn.as_str().to_owned())
     }
+
+    async fn cancel_turn_inner(
+        &self,
+        thread_id: &str,
+        turn_id: Option<&str>,
+    ) -> Result<(Option<String>, &'static str), BridgeError> {
+        let thread = ThreadId::new(thread_id).map_err(|e| {
+            BridgeError::InvalidInput(format!("invalid thread id `{thread_id}`: {e}"))
+        })?;
+        let tv = self
+            .views
+            .thread(&self.tenant, &self.owner_id, &thread)
+            .await?;
+        let target_turn = match turn_id {
+            Some(raw) => BotTurnId::new(raw)
+                .map_err(|e| BridgeError::InvalidInput(format!("invalid turn id `{raw}`: {e}")))?,
+            None => match tv
+                .thread
+                .running()
+                .map(|r| r.turn.clone())
+                .or_else(|| tv.thread.next().map(|q| q.turn.clone()))
+            {
+                Some(t) => t,
+                None => return Ok((None, "already_settled")),
+            },
+        };
+        let turn_label = target_turn.as_str().to_owned();
+        let now_ms = self.app.environment.now();
+        let call = BotCall::of_host(Intent::CancelTurn {
+            thread,
+            turn: target_turn,
+        });
+        match self
+            .turns
+            .command(&self.tenant, &self.owner_id, &call, now_ms)
+            .await
+        {
+            Ok(_) => {
+                let _ = self.turns.advance(now_ms).await;
+                self.wake_tx.notify_one();
+                self.bump_and_notify();
+                Ok((Some(turn_label), "cancelled"))
+            }
+            Err(BotStoreError::Refused(_)) => Ok((Some(turn_label), "already_settled")),
+            Err(err) => Err(BridgeError::Collaboration(err)),
+        }
+    }
 }
 
 fn approval_snapshot(
@@ -2100,45 +2150,17 @@ impl RemoteBridgeHandler for HostRemoteHandler {
                         .get("threadId")
                         .and_then(Value::as_str)
                         .unwrap_or(self.main_thread_id.as_str());
-                    let thread_id = ThreadId::new(thread_str)
-                        .map_err(|_| RemoteRpcError::new("invalid_params"))?;
-                    let tv = self
-                        .views
-                        .thread(&self.tenant, &self.owner_id, &thread_id)
-                        .await
-                        .map_err(|_| RemoteRpcError::new("not_found"))?;
-                    let target_turn = match params.get("turnId").and_then(Value::as_str) {
-                        Some(raw) => BotTurnId::new(raw)
-                            .map_err(|_| RemoteRpcError::new("invalid_params"))?,
-                        None => match tv
-                            .thread
-                            .running()
-                            .map(|r| r.turn.clone())
-                            .or_else(|| tv.thread.next().map(|q| q.turn.clone()))
-                        {
-                            Some(t) => t,
-                            None => return Ok(json!({ "result": "already_settled" })),
-                        },
-                    };
-                    let turn_label = target_turn.as_str().to_owned();
-                    let now_ms = self.app.environment.now();
-                    let call = BotCall::of_host(Intent::CancelTurn {
-                        thread: thread_id,
-                        turn: target_turn,
-                    });
-                    match self
-                        .turns
-                        .command(&self.tenant, &self.owner_id, &call, now_ms)
-                        .await
-                    {
-                        Ok(_) => {
-                            let _ = self.turns.advance(now_ms).await;
-                            self.wake_tx.notify_one();
-                            self.bump_and_notify();
-                            Ok(json!({ "turnId": turn_label, "result": "cancelled" }))
+                    let turn_id = params.get("turnId").and_then(Value::as_str);
+                    match self.cancel_turn_inner(thread_str, turn_id).await {
+                        Ok((Some(turn_label), result)) => {
+                            Ok(json!({ "turnId": turn_label, "result": result }))
                         }
-                        Err(BotStoreError::Refused(_)) => {
-                            Ok(json!({ "turnId": turn_label, "result": "already_settled" }))
+                        Ok((None, result)) => Ok(json!({ "result": result })),
+                        Err(BridgeError::InvalidInput(_)) => {
+                            Err(RemoteRpcError::new("invalid_params"))
+                        }
+                        Err(BridgeError::Collaboration(BotStoreError::NotFound)) => {
+                            Err(RemoteRpcError::new("not_found"))
                         }
                         Err(_) => Err(RemoteRpcError::new("store_unavailable")),
                     }
@@ -2624,11 +2646,7 @@ impl PersonalHostBridge {
         let candidates = match candidates_or_worker {
             ResolvedRuntime::Candidates(list) => list,
             ResolvedRuntime::Worker(worker_bin) => {
-                let pi_executable = resolve_pi_runtime_bin(
-                    self.config.pi_runtime_executable.as_deref(),
-                    &worker_bin,
-                );
-                let workers = homes.workers(worker_bin);
+                let workers = homes.workers(worker_bin.clone());
                 let known = workers
                     .runtimes(env.clone())
                     .await
@@ -2636,11 +2654,11 @@ impl PersonalHostBridge {
                 known
                     .into_iter()
                     .map(|rt| {
-                        let executable = if rt.descriptor().id.as_str() == "pi" {
-                            pi_executable.clone()
-                        } else {
-                            None
-                        };
+                        let executable = resolve_runtime_bin(
+                            rt.descriptor().id.as_str(),
+                            &self.config.runtime_executables,
+                            &worker_bin,
+                        );
                         Candidate {
                             runtime: Arc::new(rt),
                             executable,
@@ -2948,6 +2966,7 @@ impl PersonalHostBridge {
     pub fn save_provider(
         &self,
         name: &str,
+        protocol: &str,
         base_url: &str,
         model: &str,
         api_key: &str,
@@ -2969,7 +2988,7 @@ impl PersonalHostBridge {
                 "provider model is required".to_owned(),
             ));
         }
-        let protocol = Protocol::OpenAiChat;
+        let protocol = parse_provider_protocol(protocol)?;
         let key_change = if !api_key.is_empty() {
             KeyChange::Set(ProviderKey::new(api_key.to_owned()))
         } else {
@@ -3254,6 +3273,16 @@ impl PersonalHostBridge {
         self.remote_handler
             .submit_owner_message_inner(thread_id, request_key, message_key, text, now_ms)
             .await
+    }
+
+    /// Cancels an active or queued turn through `Intent::CancelTurn` and `Turns::advance`.
+    /// Returns `"cancelled"` or `"already_settled"`.
+    pub async fn cancel_turn(&self, thread_id: &str, turn_id: &str) -> Result<String, BridgeError> {
+        let (_turn, outcome) = self
+            .remote_handler
+            .cancel_turn_inner(thread_id, Some(turn_id))
+            .await?;
+        Ok(outcome.to_owned())
     }
 
     /// Queries the Host-side `0..=1` head [`PendingApproval`] for `run`.
@@ -3630,17 +3659,33 @@ fn resolve_auto_worker_bin() -> Option<PathBuf> {
     None
 }
 
-fn resolve_pi_runtime_bin(configured: Option<&Path>, worker_bin: &Path) -> Option<PathBuf> {
-    if let Some(path) = configured {
+/// Parses a provider protocol slug into [`Protocol`], failing closed on unsupported values.
+pub fn parse_provider_protocol(raw: &str) -> Result<Protocol, BridgeError> {
+    match raw.trim() {
+        "openai-chat" => Ok(Protocol::OpenAiChat),
+        "openai-responses" => Ok(Protocol::OpenAiResponses),
+        "anthropic-messages" => Ok(Protocol::AnthropicMessages),
+        "google-generative-ai" => Ok(Protocol::GoogleGenerativeAi),
+        other => Err(BridgeError::InvalidInput(format!(
+            "unsupported provider protocol `{other}`"
+        ))),
+    }
+}
+
+fn resolve_runtime_bin(
+    runtime_id: &str,
+    configured: &BTreeMap<String, PathBuf>,
+    worker_bin: &Path,
+) -> Option<PathBuf> {
+    if let Some(path) = configured.get(runtime_id) {
         return Some(path.canonicalize().unwrap_or_else(|_| path.to_path_buf()));
     }
-    if let Some(raw) = std::env::var_os(PI_RUNTIME_BIN_ENV)
-        && !raw.is_empty()
-    {
+    let env_key = format!("BOKI_{}_RUNTIME_BIN", runtime_id.to_ascii_uppercase());
+    if let Some(raw) = std::env::var_os(env_key).filter(|v| !v.is_empty()) {
         let p = PathBuf::from(raw);
         return Some(p.canonicalize().unwrap_or(p));
     }
-    let exe_name = format!("{PI_RUNTIME_BIN_NAME}{EXE_SUFFIX}");
+    let exe_name = format!("{runtime_id}-runtime{EXE_SUFFIX}");
     let beside_worker = worker_bin.with_file_name(&exe_name);
     if beside_worker.is_file() {
         return Some(beside_worker.canonicalize().unwrap_or(beside_worker));
