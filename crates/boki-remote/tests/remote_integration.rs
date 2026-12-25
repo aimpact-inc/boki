@@ -1304,3 +1304,389 @@ async fn managed_connection_multiplexes_call_and_revocation_without_deadlock() {
 
     svc.disable().await;
 }
+
+fn hex_encode_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+#[tokio::test]
+async fn file_phone_store_and_host_keys_survive_service_restart() {
+    use boki_remote::{FilePhoneStore, HostKeyMaterial, phones_path};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (host_mat, _sign_key, host_keys) = HostKeyMaterial::generate().unwrap();
+    let saved_raw = *host_mat.as_bytes();
+    let expected_host_key_id = host_keys.identity().id();
+
+    let revocations = RevocationStore::open(dir.path()).unwrap();
+    let phone_store = Arc::new(FilePhoneStore::open(dir.path(), &revocations).unwrap());
+    assert_eq!(phone_store.path(), phones_path(dir.path()));
+
+    let bridge = Arc::new(MockBridge::new());
+    let svc = MobileRemoteService::new(
+        dir.path(),
+        Arc::clone(&host_keys),
+        Arc::clone(&phone_store) as Arc<dyn PairedPhoneStore>,
+        Arc::clone(&bridge) as Arc<dyn RemoteBridgeHandler>,
+        ListenerConfig::default(),
+    )
+    .unwrap();
+    let addr = svc.enable().await.unwrap();
+    let pairing = svc.start_pairing("https://persist.example").unwrap();
+    let qr = QrPayload::decode(&pairing.qr_uri).unwrap();
+    let endpoint = RemoteEndpoint::LoopbackWs { port: addr.port() };
+    let phone_keys = new_phone_keys();
+    let phone_id = phone_keys.id().to_string();
+    let paired = pair_with_host(
+        &endpoint,
+        &qr,
+        &phone_keys,
+        "Persisted Phone",
+        now_unix_ms(),
+    )
+    .await
+    .unwrap();
+
+    // First WS connection triggers `touch_seen` and persists `lastSeenAtMs`.
+    let mut client = PhoneClient::connect(&endpoint, &paired, Arc::clone(&phone_keys), false)
+        .await
+        .unwrap();
+    let status = client.call("status", json!({})).await.unwrap();
+    assert_eq!(status["ok"], true);
+    client.close().await;
+
+    let first_seen = phone_store.get(&phone_id).unwrap().last_seen_at_ms.unwrap();
+    // `touch_seen` must remain monotonic.
+    phone_store.touch_seen(&phone_id, first_seen.saturating_sub(5));
+    assert_eq!(
+        phone_store.get(&phone_id).unwrap().last_seen_at_ms,
+        Some(first_seen)
+    );
+    let bumped = first_seen.saturating_add(1_000);
+    phone_store.touch_seen(&phone_id, bumped);
+    assert_eq!(
+        phone_store.get(&phone_id).unwrap().last_seen_at_ms,
+        Some(bumped)
+    );
+
+    let on_disk = std::fs::read_to_string(phones_path(dir.path())).unwrap();
+    let parsed: Value = serde_json::from_str(&on_disk).unwrap();
+    assert_eq!(parsed["schemaVersion"], 1);
+    assert_eq!(parsed["phones"].as_array().unwrap().len(), 1);
+    assert!(!on_disk.contains(&hex_encode_bytes(&saved_raw[..32])));
+    assert!(!on_disk.contains(&hex_encode_bytes(&saved_raw[32..])));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir_mode = std::fs::metadata(dir.path().join("remote"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let file_mode = std::fs::metadata(phones_path(dir.path()))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(file_mode, 0o600);
+    }
+
+    svc.disable().await;
+    drop(svc);
+    drop(phone_store);
+    drop(revocations);
+
+    // Re-open on the exact same root with restored HostKeyMaterial and FilePhoneStore.
+    let (_restored_mat, _restored_sign, restored_keys) =
+        HostKeyMaterial::from_bytes(&saved_raw).unwrap();
+    assert_eq!(restored_keys.identity().id(), expected_host_key_id);
+
+    let revocations2 = RevocationStore::open(dir.path()).unwrap();
+    let phone_store2 = Arc::new(FilePhoneStore::open(dir.path(), &revocations2).unwrap());
+    let loaded = phone_store2.get(&phone_id).unwrap();
+    assert_eq!(loaded.label, "Persisted Phone");
+    assert_eq!(loaded.last_seen_at_ms, Some(bumped));
+
+    let svc2 = MobileRemoteService::new(
+        dir.path(),
+        restored_keys,
+        Arc::clone(&phone_store2) as Arc<dyn PairedPhoneStore>,
+        Arc::clone(&bridge) as Arc<dyn RemoteBridgeHandler>,
+        ListenerConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(svc2.host_keys().identity().id(), expected_host_key_id);
+    let addr2 = svc2.enable().await.unwrap();
+    let endpoint2 = RemoteEndpoint::LoopbackWs { port: addr2.port() };
+
+    let mut client2 = PhoneClient::connect(&endpoint2, &paired, Arc::clone(&phone_keys), false)
+        .await
+        .unwrap();
+    let status2 = client2.call("status", json!({})).await.unwrap();
+    assert_eq!(status2["ok"], true);
+    client2.close().await;
+    svc2.disable().await;
+}
+
+#[tokio::test]
+async fn file_phone_store_revocation_dominates_across_restart() {
+    use boki_remote::{FilePhoneStore, HostKeyMaterial, phones_path};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (host_mat, _sign_key, host_keys) = HostKeyMaterial::generate().unwrap();
+    let saved_raw = *host_mat.as_bytes();
+
+    let revocations = RevocationStore::open(dir.path()).unwrap();
+    let phone_store = Arc::new(FilePhoneStore::open(dir.path(), &revocations).unwrap());
+    let bridge = Arc::new(MockBridge::new());
+    let svc = MobileRemoteService::new(
+        dir.path(),
+        Arc::clone(&host_keys),
+        Arc::clone(&phone_store) as Arc<dyn PairedPhoneStore>,
+        Arc::clone(&bridge) as Arc<dyn RemoteBridgeHandler>,
+        ListenerConfig::default(),
+    )
+    .unwrap();
+    let addr = svc.enable().await.unwrap();
+    let pairing = svc.start_pairing("https://revoke-persist.example").unwrap();
+    let qr = QrPayload::decode(&pairing.qr_uri).unwrap();
+    let endpoint = RemoteEndpoint::LoopbackWs { port: addr.port() };
+    let phone_keys = new_phone_keys();
+    let phone_id = phone_keys.id().to_string();
+    let paired = pair_with_host(&endpoint, &qr, &phone_keys, "Doomed Phone", now_unix_ms())
+        .await
+        .unwrap();
+
+    // Snapshot phones.json before revocation to simulate backup rollback.
+    let stale_record = phone_store.get(&phone_id).unwrap();
+    let stale_snapshot = std::fs::read(phones_path(dir.path())).unwrap();
+
+    svc.revoke_phone(&phone_id).await.unwrap();
+    assert!(phone_store.get(&phone_id).is_none());
+
+    // Inserting a revoked phone into FilePhoneStore via the shared ledger fails closed.
+    let live_revocations = RevocationStore::open(dir.path()).unwrap();
+    let guarded_store = FilePhoneStore::open(dir.path(), &live_revocations).unwrap();
+    let insert_err = guarded_store.insert(stale_record).unwrap_err();
+    assert!(insert_err.contains("revoked"));
+
+    svc.disable().await;
+    drop(svc);
+    drop(phone_store);
+    drop(revocations);
+    drop(guarded_store);
+    drop(live_revocations);
+
+    // Roll back stale phones.json snapshot onto disk.
+    std::fs::write(phones_path(dir.path()), &stale_snapshot).unwrap();
+
+    let revocations2 = RevocationStore::open(dir.path()).unwrap();
+    let phone_store2 = Arc::new(FilePhoneStore::open(dir.path(), &revocations2).unwrap());
+    assert!(phone_store2.list().is_empty());
+
+    let cleaned: Value =
+        serde_json::from_str(&std::fs::read_to_string(phones_path(dir.path())).unwrap()).unwrap();
+    assert_eq!(cleaned["phones"], json!([]));
+
+    let (_mat2, _sk2, host_keys2) = HostKeyMaterial::from_bytes(&saved_raw).unwrap();
+    let svc2 = MobileRemoteService::new(
+        dir.path(),
+        host_keys2,
+        Arc::clone(&phone_store2) as Arc<dyn PairedPhoneStore>,
+        Arc::clone(&bridge) as Arc<dyn RemoteBridgeHandler>,
+        ListenerConfig::default(),
+    )
+    .unwrap();
+    let addr2 = svc2.enable().await.unwrap();
+    let endpoint2 = RemoteEndpoint::LoopbackWs { port: addr2.port() };
+    let err = PhoneClient::connect(&endpoint2, &paired, Arc::clone(&phone_keys), false)
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(err, ClientError::Revoked { .. }));
+    svc2.disable().await;
+}
+
+#[test]
+fn file_phone_store_fails_closed_on_corrupt_symlink_and_invalid_entries() {
+    use boki_remote::{FilePhoneStore, PhoneStoreError, generate_phone_keypair, phones_path};
+
+    let (phone_signing, phone_keys) = generate_phone_keypair();
+    let phone_id = phone_keys.id().to_string();
+    let pub_hex = hex_encode_bytes(&phone_signing.public_key().to_bytes());
+    let (other_signing, _other_keys) = generate_phone_keypair();
+    let other_pub_hex = hex_encode_bytes(&other_signing.public_key().to_bytes());
+
+    let bad_payloads = [
+        "{not-json".to_owned(),
+        json!({ "schemaVersion": 2, "phones": [] }).to_string(),
+        json!({ "schemaVersion": 1, "phones": [], "extra": true }).to_string(),
+        json!({
+            "schemaVersion": 1,
+            "phones": [{
+                "phoneId": phone_id,
+                "label": "A",
+                "signingKeyHex": pub_hex,
+                "pairedAtMs": 1000,
+                "lastSeenAtMs": null,
+                "unexpected": 1
+            }]
+        })
+        .to_string(),
+        json!({
+            "schemaVersion": 1,
+            "phones": [
+                {
+                    "phoneId": phone_id,
+                    "label": "A",
+                    "signingKeyHex": pub_hex,
+                    "pairedAtMs": 1000,
+                    "lastSeenAtMs": null
+                },
+                {
+                    "phoneId": phone_id,
+                    "label": "B",
+                    "signingKeyHex": pub_hex,
+                    "pairedAtMs": 2000,
+                    "lastSeenAtMs": null
+                }
+            ]
+        })
+        .to_string(),
+        json!({
+            "schemaVersion": 1,
+            "phones": [{
+                "phoneId": "bad-phone-id",
+                "label": "A",
+                "signingKeyHex": pub_hex,
+                "pairedAtMs": 1000,
+                "lastSeenAtMs": null
+            }]
+        })
+        .to_string(),
+        json!({
+            "schemaVersion": 1,
+            "phones": [{
+                "phoneId": phone_id,
+                "label": "Mismatched Key",
+                "signingKeyHex": other_pub_hex,
+                "pairedAtMs": 1000,
+                "lastSeenAtMs": null
+            }]
+        })
+        .to_string(),
+    ];
+
+    for payload in bad_payloads {
+        let dir = tempfile::tempdir().unwrap();
+        let remote_dir = dir.path().join("remote");
+        std::fs::create_dir_all(&remote_dir).unwrap();
+        std::fs::write(phones_path(dir.path()), payload).unwrap();
+        let revocations = RevocationStore::open(dir.path()).unwrap();
+        let err = FilePhoneStore::open(dir.path(), &revocations).unwrap_err();
+        assert!(matches!(err, PhoneStoreError::Damaged { .. }));
+    }
+
+    // Directory in place of phones.json fails closed as non-regular file.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(phones_path(dir.path())).unwrap();
+        let revocations = RevocationStore::open(dir.path()).unwrap();
+        let err = FilePhoneStore::open(dir.path(), &revocations).unwrap_err();
+        assert!(matches!(err, PhoneStoreError::Damaged { .. }));
+    }
+
+    #[cfg(unix)]
+    {
+        // Symlinked phones.json fails closed.
+        let dir = tempfile::tempdir().unwrap();
+        let remote_dir = dir.path().join("remote");
+        std::fs::create_dir_all(&remote_dir).unwrap();
+        let target = dir.path().join("real-phones.json");
+        std::fs::write(
+            &target,
+            json!({ "schemaVersion": 1, "phones": [] }).to_string(),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&target, phones_path(dir.path())).unwrap();
+        let revocations = RevocationStore::open(dir.path()).unwrap();
+        let err = FilePhoneStore::open(dir.path(), &revocations).unwrap_err();
+        assert!(matches!(err, PhoneStoreError::Damaged { .. }));
+
+        // Symlinked remote/ directory fails closed.
+        let dir2 = tempfile::tempdir().unwrap();
+        let real_remote = dir2.path().join("real-remote");
+        std::fs::create_dir_all(&real_remote).unwrap();
+        std::os::unix::fs::symlink(&real_remote, dir2.path().join("remote")).unwrap();
+        let revocations2 = RevocationStore::open(dir2.path());
+        assert!(revocations2.is_err());
+        let empty_revocations_dir = tempfile::tempdir().unwrap();
+        let revocations3 = RevocationStore::open(empty_revocations_dir.path()).unwrap();
+        let err2 = FilePhoneStore::open(dir2.path(), &revocations3).unwrap_err();
+        assert!(matches!(err2, PhoneStoreError::Damaged { .. }));
+    }
+}
+
+#[test]
+fn host_key_material_validation_and_redacted_debug() {
+    use boki_remote::{HostKeyError, HostKeyMaterial};
+
+    for bad_len in [0usize, 32, 63, 65] {
+        let buf = vec![1u8; bad_len];
+        let err = HostKeyMaterial::from_bytes(&buf).unwrap_err();
+        assert_eq!(
+            err,
+            HostKeyError::InvalidLength {
+                expected: 64,
+                actual: bad_len
+            }
+        );
+    }
+
+    let (mat, sign_key, host_keys) = HostKeyMaterial::generate().unwrap();
+    let raw = *mat.as_bytes();
+
+    // Zero signing scalar rejected.
+    let mut zero_sign = raw;
+    zero_sign[..32].fill(0);
+    assert!(matches!(
+        HostKeyMaterial::from_bytes(&zero_sign),
+        Err(HostKeyError::InvalidSigningKey(_))
+    ));
+
+    // Zero KEM scalar rejected.
+    let mut zero_kem = raw;
+    zero_kem[32..].fill(0);
+    assert!(matches!(
+        HostKeyMaterial::from_bytes(&zero_kem),
+        Err(HostKeyError::InvalidKemKey(_))
+    ));
+
+    // Equal signing and KEM keys rejected.
+    let mut equal = [0u8; 64];
+    equal[..32].copy_from_slice(&raw[..32]);
+    equal[32..].copy_from_slice(&raw[..32]);
+    assert!(matches!(
+        HostKeyMaterial::from_bytes(&equal),
+        Err(HostKeyError::InvalidHostKeys(_))
+    ));
+
+    // Valid round-trip preserves exact HostKeyId and signing public key.
+    let (mat2, sign_key2, host_keys2) = HostKeyMaterial::from_bytes(&raw).unwrap();
+    assert_eq!(host_keys2.identity().id(), host_keys.identity().id());
+    assert_eq!(sign_key2.public_key(), sign_key.public_key());
+    assert_eq!(mat2.as_bytes(), &raw);
+
+    // Debug output redacts all secret key bytes.
+    let dbg = format!("{mat2:?}");
+    assert!(dbg.contains("[REDACTED]"));
+    assert!(!dbg.contains(&hex_encode_bytes(&raw[..8])));
+    assert!(!dbg.contains(&hex_encode_bytes(&raw[32..40])));
+}
