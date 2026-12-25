@@ -38,4 +38,4 @@ tempfile = "3"
 
 [workspace]
 resolver = "3"
-members = [".", "crates/boki-remote"]
+members = [".", "crates/boki-remote", "crates/boki-relay"]
