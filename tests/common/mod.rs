@@ -47,7 +47,9 @@ impl GatedRuntime {
                 images: false,
                 skills: true,
                 search: false,
+                search_capability: None,
                 accounts: None,
+                prepare_input: false,
             },
         }
     }

@@ -980,6 +980,7 @@ fn device_subsystems_round_trip_and_restart_persistence() -> Result<(), String> 
         images: false,
         skills: true,
         search: false,
+        search_capability: None,
         accounts: Some(AccountConfig {
             config_dir_env: "DEMO_RT_HOME".to_owned(),
             keychain_service_prefix: None,
@@ -987,6 +988,7 @@ fn device_subsystems_round_trip_and_restart_persistence() -> Result<(), String> 
             login_origins: vec!["https://auth.example".to_owned()],
             usage_probe: false,
         }),
+        prepare_input: false,
     };
 
     let open_bridge = || -> Result<(PersonalHostBridge, boki_remote::HostKeyId), String> {
