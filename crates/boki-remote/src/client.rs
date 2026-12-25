@@ -24,13 +24,16 @@ use futures_util::{SinkExt, StreamExt};
 use rustls::ClientConfig;
 use rustls_pki_types::ServerName;
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+use tokio_tungstenite::{
+    Connector, MaybeTlsStream, WebSocketStream, connect_async, connect_async_tls_with_config,
+};
 use url::Url;
 
+use crate::framing::{DEFAULT_MAX_HEAD_BYTES, DEFAULT_MAX_PAIR_BODY_BYTES, read_bounded_body};
 use crate::listener::{MOBILE_REMOTE_PAIR_PATH, MOBILE_REMOTE_WS_PATH};
 use crate::rng::OsRng;
 
@@ -198,7 +201,13 @@ impl PhoneClient {
     ) -> Result<Self, ClientError> {
         let mut session = PhoneSession::new(paired_host, phone_keys)?;
         let ws_url = endpoint.ws_url();
-        let (ws, _resp) = connect_async(&ws_url).await?;
+        let (ws, _resp) = match endpoint {
+            RemoteEndpoint::Wss(_) => {
+                let connector = Connector::Rustls(webpki_tls_config(&ws_url)?);
+                connect_async_tls_with_config(&ws_url, None, false, Some(connector)).await?
+            }
+            RemoteEndpoint::LoopbackWs { .. } => connect_async(&ws_url).await?,
+        };
         let (mut sink, mut stream) = ws.split();
 
         let challenge_text = match stream.next().await {
@@ -358,6 +367,20 @@ impl PhoneClient {
     }
 }
 
+fn webpki_tls_config(label: &str) -> Result<Arc<ClientConfig>, ClientError> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    // Reuse `ring` (same TLS provider as `byok-rust`'s `reqwest`) so mixed CryptoProviders never panic.
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|_| ClientError::InvalidEndpoint(label.to_owned()))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Arc::new(config))
+}
+
 async fn post_json(target: &PairTarget, body: &str) -> Result<(u16, Vec<u8>), ClientError> {
     match target {
         PairTarget::LoopbackHttp { port, path } => {
@@ -366,6 +389,8 @@ async fn post_json(target: &PairTarget, body: &str) -> Result<(u16, Vec<u8>), Cl
             let req = format!(
                 "POST {path} HTTP/1.1\r\n\
                  Host: 127.0.0.1:{port}\r\n\
+                 User-Agent: BokiRemote/0.1\r\n\
+                 Accept: application/json\r\n\
                  Content-Type: application/json\r\n\
                  Content-Length: {}\r\n\
                  Connection: close\r\n\r\n\
@@ -374,22 +399,10 @@ async fn post_json(target: &PairTarget, body: &str) -> Result<(u16, Vec<u8>), Cl
             );
             stream.write_all(req.as_bytes()).await?;
             stream.flush().await?;
-            let mut resp = Vec::new();
-            stream.read_to_end(&mut resp).await?;
-            parse_http_response(&resp)
+            read_http_response(stream).await
         }
         PairTarget::Https { host, port, path } => {
-            let mut roots = rustls::RootCertStore::empty();
-            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            // Reuse `ring` (same TLS provider as `byok-rust`'s `reqwest`) to avoid C/CMake deps.
-            #[allow(deprecated)]
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
-            let config = ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .map_err(|_| ClientError::InvalidEndpoint(host.clone()))?
-                .with_root_certificates(roots)
-                .with_no_client_auth();
-            let connector = TlsConnector::from(Arc::new(config));
+            let connector = TlsConnector::from(webpki_tls_config(host)?);
             let tcp = TcpStream::connect((host.as_str(), *port)).await?;
             let server_name = ServerName::try_from(host.clone())
                 .map_err(|_| ClientError::InvalidEndpoint(host.clone()))?;
@@ -402,6 +415,8 @@ async fn post_json(target: &PairTarget, body: &str) -> Result<(u16, Vec<u8>), Cl
             let req = format!(
                 "POST {path} HTTP/1.1\r\n\
                  Host: {host_header}\r\n\
+                 User-Agent: BokiRemote/0.1\r\n\
+                 Accept: application/json\r\n\
                  Content-Type: application/json\r\n\
                  Content-Length: {}\r\n\
                  Connection: close\r\n\r\n\
@@ -410,26 +425,95 @@ async fn post_json(target: &PairTarget, body: &str) -> Result<(u16, Vec<u8>), Cl
             );
             tls.write_all(req.as_bytes()).await?;
             tls.flush().await?;
-            let mut resp = Vec::new();
-            tls.read_to_end(&mut resp).await?;
-            parse_http_response(&resp)
+            read_http_response(tls).await
         }
     }
 }
 
-fn parse_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>), ClientError> {
-    let split = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or(ClientError::UnexpectedMessage)?;
-    let head = std::str::from_utf8(&raw[..split]).map_err(|_| ClientError::UnexpectedMessage)?;
-    let body = raw[split + 4..].to_vec();
-    let status_line = head.lines().next().ok_or(ClientError::UnexpectedMessage)?;
+async fn read_http_response<R: AsyncReadExt + Unpin>(
+    stream: R,
+) -> Result<(u16, Vec<u8>), ClientError> {
+    let mut reader = BufReader::new(stream);
+    let mut total = 0usize;
+    let status_line = read_header_line(&mut reader, &mut total).await?;
     let status: u16 = status_line
         .split_whitespace()
         .nth(1)
         .ok_or(ClientError::UnexpectedMessage)?
         .parse()
         .map_err(|_| ClientError::UnexpectedMessage)?;
+
+    let mut headers = Vec::new();
+    loop {
+        let line = read_header_line(&mut reader, &mut total).await?;
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+        let trimmed = line
+            .strip_suffix("\r\n")
+            .or_else(|| line.strip_suffix('\n'))
+            .ok_or(ClientError::UnexpectedMessage)?;
+        let (name, value) = trimmed
+            .split_once(':')
+            .ok_or(ClientError::UnexpectedMessage)?;
+        headers.push((
+            name.trim().to_ascii_lowercase(),
+            value.trim_matches(|c| c == ' ' || c == '\t').to_owned(),
+        ));
+    }
+
+    let has_framing = headers
+        .iter()
+        .any(|(name, _)| name == "content-length" || name == "transfer-encoding");
+    let body = if has_framing {
+        read_bounded_body(&mut reader, &headers, DEFAULT_MAX_PAIR_BODY_BYTES)
+            .await
+            .map_err(|_| ClientError::UnexpectedMessage)?
+    } else {
+        let mut buf = Vec::new();
+        reader
+            .take(DEFAULT_MAX_PAIR_BODY_BYTES as u64 + 1)
+            .read_to_end(&mut buf)
+            .await?;
+        if buf.len() > DEFAULT_MAX_PAIR_BODY_BYTES {
+            return Err(ClientError::UnexpectedMessage);
+        }
+        buf
+    };
     Ok((status, body))
+}
+
+async fn read_header_line<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    total: &mut usize,
+) -> Result<String, ClientError> {
+    let mut raw = Vec::new();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Err(ClientError::UnexpectedMessage);
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            *total = total
+                .checked_add(take)
+                .ok_or(ClientError::UnexpectedMessage)?;
+            if *total > DEFAULT_MAX_HEAD_BYTES {
+                return Err(ClientError::UnexpectedMessage);
+            }
+            raw.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            break;
+        }
+        let take = available.len();
+        *total = total
+            .checked_add(take)
+            .ok_or(ClientError::UnexpectedMessage)?;
+        if *total > DEFAULT_MAX_HEAD_BYTES {
+            return Err(ClientError::UnexpectedMessage);
+        }
+        raw.extend_from_slice(available);
+        reader.consume(take);
+    }
+    String::from_utf8(raw).map_err(|_| ClientError::UnexpectedMessage)
 }

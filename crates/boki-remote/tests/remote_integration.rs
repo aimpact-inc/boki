@@ -1051,3 +1051,116 @@ async fn encrypted_ws_round_trip_push_and_revocation_notice() {
 
     svc.disable().await;
 }
+
+#[tokio::test]
+async fn pair_with_host_decodes_chunked_response_without_waiting_for_eof() {
+    let dir = tempfile::tempdir().unwrap();
+    let bridge = Arc::new(MockBridge::new());
+    let store = Arc::new(InMemoryPhoneStore::new());
+    let svc = MobileRemoteService::new(
+        dir.path(),
+        new_host_keys(),
+        Arc::clone(&store) as Arc<dyn PairedPhoneStore>,
+        Arc::clone(&bridge) as Arc<dyn RemoteBridgeHandler>,
+        ListenerConfig::default(),
+    )
+    .unwrap();
+    let host_addr = svc.enable().await.unwrap();
+    let pairing = svc.start_pairing("https://chunked-tunnel.example").unwrap();
+    let qr = QrPayload::decode(&pairing.qr_uri).unwrap();
+
+    // Reverse proxy accepting POST /remote/v1/pair, verifying User-Agent, forwarding to the Host,
+    // and returning Transfer-Encoding: chunked while keeping the TCP socket open.
+    let proxy = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let proxy_port = proxy.local_addr().unwrap().port();
+    let hold_open = Arc::new(tokio::sync::Notify::new());
+    let hold_open_srv = Arc::clone(&hold_open);
+    let proxy_task = tokio::spawn(async move {
+        let (mut client_sock, _) = proxy.accept().await.unwrap();
+        let mut req_buf = Vec::new();
+        let mut tmp_buf = [0u8; 4096];
+        let mut content_len = 0usize;
+        let head_end = loop {
+            let n = client_sock.read(&mut tmp_buf).await.unwrap();
+            assert!(n > 0);
+            req_buf.extend_from_slice(&tmp_buf[..n]);
+            if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = std::str::from_utf8(&req_buf[..pos]).unwrap();
+                assert!(
+                    head.to_ascii_lowercase()
+                        .contains("user-agent: bokiremote/"),
+                    "missing User-Agent header: {head}"
+                );
+                for line in head.lines().skip(1) {
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap();
+                    }
+                }
+                break pos + 4;
+            }
+        };
+        while req_buf.len() < head_end + content_len {
+            let n = client_sock.read(&mut tmp_buf).await.unwrap();
+            assert!(n > 0);
+            req_buf.extend_from_slice(&tmp_buf[..n]);
+        }
+        let req_body = &req_buf[head_end..head_end + content_len];
+
+        let mut upstream = TcpStream::connect(host_addr).await.unwrap();
+        let fwd = format!(
+            "POST /remote/v1/pair HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            host_addr.port(),
+            req_body.len()
+        );
+        upstream.write_all(fwd.as_bytes()).await.unwrap();
+        upstream.write_all(req_body).await.unwrap();
+        upstream.flush().await.unwrap();
+        let mut up_resp = Vec::new();
+        upstream.read_to_end(&mut up_resp).await.unwrap();
+        let split = up_resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let body = &up_resp[split + 4..];
+        let mid = body.len() / 2;
+        let chunked = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n{:x}\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            mid,
+            std::str::from_utf8(&body[..mid]).unwrap(),
+            body.len() - mid,
+            std::str::from_utf8(&body[mid..]).unwrap(),
+        );
+        client_sock.write_all(chunked.as_bytes()).await.unwrap();
+        client_sock.flush().await.unwrap();
+        hold_open_srv.notified().await;
+    });
+
+    let phone_keys = new_phone_keys();
+    let endpoint = RemoteEndpoint::LoopbackWs { port: proxy_port };
+    let paired = tokio::time::timeout(
+        Duration::from_secs(2),
+        pair_with_host(
+            &endpoint,
+            &qr,
+            &phone_keys,
+            "Chunked Test Phone",
+            now_unix_ms(),
+        ),
+    )
+    .await
+    .expect("chunked pair must return without waiting for EOF")
+    .expect("chunked pair succeeds");
+    let direct_endpoint = RemoteEndpoint::LoopbackWs {
+        port: host_addr.port(),
+    };
+    let client = PhoneClient::connect(&direct_endpoint, &paired, Arc::clone(&phone_keys), false)
+        .await
+        .expect("paired credentials authenticate against Host");
+    assert!(client.is_active());
+    client.close().await;
+
+    hold_open.notify_one();
+    proxy_task.await.unwrap();
+    svc.disable().await;
+}

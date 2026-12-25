@@ -680,3 +680,198 @@ async fn end_to_end_inproc_live_approval_coalesce_and_remote_revocation() {
     bridge.disable_remote().await;
     assert_eq!(bridge.listening_port_count(), 0);
 }
+
+struct CloudflaredGuard(std::process::Child);
+
+impl Drop for CloudflaredGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn spawn_quick_tunnel(local_port: u16) -> (CloudflaredGuard, String) {
+    use std::io::{BufRead as _, BufReader};
+    use std::process::Stdio;
+    use std::sync::mpsc;
+
+    let mut child = Command::new("/opt/homebrew/bin/cloudflared")
+        .args([
+            "tunnel",
+            "--no-autoupdate",
+            "--url",
+            &format!("http://127.0.0.1:{local_port}"),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn cloudflared");
+    let stderr = child.stderr.take().expect("cloudflared stderr");
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut published_url = None;
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if published_url.is_none()
+                && let Some(start) = line.find("https://")
+            {
+                let tail = &line[start..];
+                let end = tail
+                    .find(|c: char| c.is_whitespace() || c == '|')
+                    .unwrap_or(tail.len());
+                let candidate = &tail[..end];
+                if candidate.contains(".trycloudflare.com") {
+                    published_url = Some(candidate.to_owned());
+                }
+            }
+            if let Some(ref url) = published_url
+                && line.contains("Registered tunnel connection")
+            {
+                let _ = tx.send(url.clone());
+                break;
+            }
+        }
+    });
+    let url = rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("cloudflared did not publish and register a trycloudflare.com URL in 30s");
+    // Give Cloudflare edge DNS propagation a moment before the first lookup so macOS does not
+    // negative-cache the freshly minted quick-tunnel hostname.
+    std::thread::sleep(Duration::from_secs(4));
+    (CloudflaredGuard(child), url)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_tunnel_p4_round_trip_when_configured() {
+    let run_cf = std::env::var("BOKI_RUN_CLOUDFLARED_E2E").as_deref() == Ok("1");
+    let ext_url = std::env::var("BOKI_TEST_LIVE_TUNNEL_URL").ok();
+    if !run_cf && ext_url.is_none() {
+        return;
+    }
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path().canonicalize().expect("canonicalize tempdir");
+    let tenant = TenantId::new("tenant-boki-tunnel").expect("tenant");
+    let config = PersonalHostConfig::new(root, "boki-desktop", tenant);
+    let bridge = Arc::new(
+        PersonalHostBridge::open(
+            config,
+            generate_host_keys(),
+            Box::new(MemorySecrets::default()),
+        )
+        .expect("open bridge"),
+    );
+    let (device_id, token) = pair_test_device(&bridge).await;
+    let (run, attempt) = offer_and_start_run(&bridge, "run-tunnel-p4", &device_id, &token).await;
+    bridge.remote_handler().set_active_run(Some(run.clone()));
+    let resp = post_messages(
+        &bridge,
+        &token,
+        vec![env_msg(
+            5,
+            "task.await_approval",
+            attempt.as_str(),
+            json!({ "approvalId": "appr-tunnel-1", "summary": "tunnel.tool" }),
+        )],
+    )
+    .await;
+    assert_eq!(resp["outcomes"][0]["outcome"], "accepted", "{resp}");
+
+    let addr = bridge.enable_remote().await.expect("enable remote");
+    let (_cf_guard, tunnel_url) = match ext_url {
+        Some(url) => (None, url),
+        None => {
+            let (guard, url) = spawn_quick_tunnel(addr.port());
+            (Some(guard), url)
+        }
+    };
+    eprintln!(
+        "P4 live tunnel URL: {tunnel_url} -> 127.0.0.1:{}",
+        addr.port()
+    );
+
+    let endpoint = RemoteEndpoint::from_wss_url(&tunnel_url).expect("valid wss tunnel URL");
+    let pairing = bridge.start_pairing(&tunnel_url).expect("start pairing");
+    let qr = QrPayload::decode(&pairing.qr_uri).expect("decode qr");
+    let phone_keys = generate_phone_keys();
+
+    // Quick tunnels need a few seconds for edge DNS/TLS propagation before the first POST lands.
+    let pair_start = std::time::Instant::now();
+    let deadline = pair_start + Duration::from_secs(30);
+    let paired = loop {
+        match pair_with_host(
+            &endpoint,
+            &qr,
+            &phone_keys,
+            "Tunnel P4 Phone",
+            bridge.app().environment.now(),
+        )
+        .await
+        {
+            Ok(p) => break p,
+            Err(err) if std::time::Instant::now() < deadline => {
+                eprintln!("waiting for tunnel propagation: {err}");
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            Err(err) => panic!("pair over live HTTPS tunnel failed: {err}"),
+        }
+    };
+    eprintln!("pair RTT: {}ms", pair_start.elapsed().as_millis());
+
+    let phone_id = phone_keys.id().to_string();
+    let connect_start = std::time::Instant::now();
+    let mut phone = PhoneClient::connect(&endpoint, &paired, Arc::clone(&phone_keys), false)
+        .await
+        .expect("connect over live WSS tunnel");
+    eprintln!(
+        "WSS + direct_channel handshake: {}ms",
+        connect_start.elapsed().as_millis()
+    );
+
+    let rpc_start = std::time::Instant::now();
+    let status = phone.call("status", json!({})).await.expect("status");
+    assert_eq!(status["ok"], true, "{status}");
+    eprintln!(
+        "encrypted RPC `status` RTT: {}ms",
+        rpc_start.elapsed().as_millis()
+    );
+
+    let approve_start = std::time::Instant::now();
+    let approve = phone
+        .call(
+            "activity.approve",
+            json!({ "attemptId": attempt.as_str(), "approvalId": "appr-tunnel-1" }),
+        )
+        .await
+        .expect("activity.approve");
+    assert_eq!(approve["ok"], true, "{approve}");
+    assert!(approve["result"].is_null(), "{approve}");
+    assert!(bridge.pending_approval(&run).await.expect("p").is_none());
+    eprintln!(
+        "encrypted RPC `activity.approve` RTT: {}ms",
+        approve_start.elapsed().as_millis()
+    );
+
+    let forbid = phone
+        .call(
+            "thread.act",
+            json!({ "itemKey": "w1", "action": "alwaysAllow" }),
+        )
+        .await
+        .expect("thread.act response");
+    assert_eq!(forbid["ok"], false, "{forbid}");
+
+    let revoke_start = std::time::Instant::now();
+    bridge.revoke_phone(&phone_id).await.expect("revoke phone");
+    let inbound = tokio::time::timeout(Duration::from_secs(5), phone.next_inbound())
+        .await
+        .expect("revocation timeout")
+        .expect("revocation frame");
+    assert!(
+        matches!(inbound, boki_remote::PhoneInbound::Revoked { .. }),
+        "expected signed RevocationNotice over WSS tunnel, got {inbound:?}"
+    );
+    eprintln!(
+        "revocation push over WSS: {}ms",
+        revoke_start.elapsed().as_millis()
+    );
+    bridge.disable_remote().await;
+}
