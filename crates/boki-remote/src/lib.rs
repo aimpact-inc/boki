@@ -17,6 +17,7 @@ pub mod framing;
 pub mod lan_direct;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod listener;
+pub mod phones;
 pub mod rate_limit;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod relay_host;
@@ -60,6 +61,9 @@ pub use listener::{
     MobileRemoteView, PairedPhoneRecord, PairedPhoneStore, RemoteBridgeHandler, RemoteEventSender,
     RemotePortStore, RemoteRpcError, RemoteRpcResult, remote_port_path, validate_bind_addr,
 };
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub use phones::{FilePhoneStore, PhoneStoreError, phones_path};
+pub use phones::{HostKeyError, HostKeyMaterial};
 pub use rate_limit::{
     MobileAdmissionLimiterOptions, MobileAdmissionLimiters, RateLimitResult, TokenBucketConfig,
     TokenBucketRateLimiter,

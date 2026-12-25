@@ -17,7 +17,8 @@ use std::time::Duration;
 use boki_app::bridge::{MemorySecrets, PersonalHostBridge, PersonalHostConfig, decide_send_once};
 use boki_app::store::{BokiState, HostReceipt, MessageAuthor, ReceiptReply, TurnId};
 use boki_remote::{
-    HostKeys, PhoneClient, PhoneKeys, QrPayload, RemoteEndpoint, pair_with_host, revocations_path,
+    HostKeys, P256PrivateKey, PhoneClient, PhoneKeys, QrPayload, RemoteEndpoint, pair_with_host,
+    revocations_path,
 };
 use byok_bot_collaboration::rules::{
     Coalesce, Command as BotCommand, Decision as BotDecision, Reply as BotReply, Row as BotRow,
@@ -30,7 +31,6 @@ use byok_host::runs::{ApprovalVerdict, Work};
 use byok_kernel::run::{Home, Retry};
 use byok_kernel::{AttemptId, InstallationId, RunId, TenantId};
 use byok_store::Applied;
-use byok_wire::hpke::P256PrivateKey;
 use byok_wire::v9::{MessageType, Payload};
 use bytes::Bytes;
 use http::{Method, Request, StatusCode, header};
@@ -1250,4 +1250,209 @@ async fn live_p5_relay_blank_url_direct_hot_swap_supersede_and_revocation() {
     bridge.disable_remote().await;
     assert_eq!(bridge.listening_port_count(), 0);
     relay.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn desktop_restart_preserves_host_identity_phones_revocation_and_device_state() {
+    let _guard = lock_tcp_port_test().await;
+    use boki_app::bridge::{FileSecrets, SharedSecrets, load_or_generate_host_keys};
+    use boki_app::store::ProviderKeyState;
+    use boki_remote::{ClientError, generate_phone_keypair, now_unix_ms, phones_path};
+    use byok_device::plugins::{MCP_SCHEMA_1_1_0, PLUGIN_SCHEMA_1_1_0};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path().canonicalize().expect("canonicalize tempdir");
+    let secrets_dir = root.join("secrets");
+
+    let ext_skill = root.join("ext-skill");
+    std::fs::create_dir_all(&ext_skill).expect("ext skill dir");
+    std::fs::write(
+        ext_skill.join("SKILL.md"),
+        "---\nname: daily-notes\ndescription: Summarize daily notes\n---\n\n# daily-notes\n",
+    )
+    .expect("write skill");
+
+    let plugin_dir = root.join("sample-plugin-src");
+    std::fs::create_dir_all(plugin_dir.join("skills/hello")).expect("plugin skill dir");
+    std::fs::write(
+        plugin_dir.join("plugin.json"),
+        json!({
+            "$schema": PLUGIN_SCHEMA_1_1_0,
+            "name": "sample-plugin",
+            "version": "1.1.0",
+            "description": "Restart durability plugin",
+        })
+        .to_string(),
+    )
+    .expect("write plugin.json");
+    std::fs::write(
+        plugin_dir.join("skills/hello/SKILL.md"),
+        "---\nname: hello\ndescription: Hello plugin skill\n---\n\n# hello\n",
+    )
+    .expect("write plugin skill");
+    std::fs::write(
+        plugin_dir.join("mcp.json"),
+        json!({
+            "$schema": MCP_SCHEMA_1_1_0,
+            "mcpServers": {
+                "plugin-docs": {
+                    "type": "streamable-http",
+                    "url": "https://plugin-docs.example/mcp"
+                }
+            }
+        })
+        .to_string(),
+    )
+    .expect("write mcp.json");
+
+    let open_bridge = || {
+        let file_secrets = Arc::new(FileSecrets::open(&secrets_dir).expect("open FileSecrets"));
+        let shared = SharedSecrets::new(file_secrets);
+        let (sign_key, host_keys) = load_or_generate_host_keys(&shared).expect("load host keys");
+        let host_key_id = host_keys.identity().id().to_string();
+        let tenant = TenantId::new("tenant-boki-restart").expect("tenant");
+        let bridge = PersonalHostBridge::open(
+            PersonalHostConfig::new(root.clone(), "boki-desktop", tenant),
+            host_keys,
+            sign_key,
+            Box::new(shared),
+        )
+        .expect("open bridge");
+        (bridge, host_key_id)
+    };
+
+    let (bridge, host_id_1) = open_bridge();
+    bridge
+        .bootstrap_default_workspace()
+        .await
+        .expect("bootstrap workspace");
+
+    let provider_secret = "sk-boki-restart-never-expose-741";
+    bridge
+        .save_provider(
+            "openai-main",
+            "https://api.openai.com/v1",
+            "gpt-4.1",
+            provider_secret,
+        )
+        .expect("save provider");
+    bridge
+        .pin_skill("daily-notes", &ext_skill)
+        .expect("pin skill");
+    bridge
+        .install_plugin(&plugin_dir)
+        .expect("install plugin 1.1.0");
+    bridge
+        .add_remote_mcp("docs", "https://mcp.example/mcp", Some("mcp-secret-951"))
+        .expect("add remote mcp");
+    bridge
+        .allow_mcp_tool("https://mcp.example/mcp", "search_docs")
+        .expect("allow mcp tool");
+
+    let addr1 = bridge.enable_remote().await.expect("enable remote 1");
+    let endpoint1 = RemoteEndpoint::LoopbackWs { port: addr1.port() };
+
+    // Pair two phones: one remains paired across restart, one is revoked before restart.
+    let (_kept_sk, kept_keys) = generate_phone_keypair();
+    let kept_id = kept_keys.id().to_string();
+    let pairing1 = bridge
+        .start_pairing("https://my-boki.example")
+        .expect("pairing 1");
+    let qr1 = QrPayload::decode(&pairing1.qr_uri).expect("qr 1");
+    let kept_paired = pair_with_host(&endpoint1, &qr1, &kept_keys, "Kept Phone", now_unix_ms())
+        .await
+        .expect("pair kept phone");
+
+    let (_revoked_sk, revoked_keys) = generate_phone_keypair();
+    let revoked_id = revoked_keys.id().to_string();
+    let pairing2 = bridge
+        .start_pairing("https://my-boki.example")
+        .expect("pairing 2");
+    let qr2 = QrPayload::decode(&pairing2.qr_uri).expect("qr 2");
+    let revoked_paired = pair_with_host(
+        &endpoint1,
+        &qr2,
+        &revoked_keys,
+        "Revoked Phone",
+        now_unix_ms(),
+    )
+    .await
+    .expect("pair revoked phone");
+
+    let phones_file = phones_path(&root);
+    let phones_before_revoke =
+        std::fs::read_to_string(&phones_file).expect("read phones.json before revoke");
+    assert!(phones_before_revoke.contains(&kept_id));
+    assert!(phones_before_revoke.contains(&revoked_id));
+
+    bridge
+        .revoke_phone(&revoked_id)
+        .await
+        .expect("revoke second phone");
+    bridge.disable_remote().await;
+    drop(bridge);
+
+    // Simulate snapshot rollback by restoring the pre-revocation phones.json while leaving
+    // `<root>/remote/revocations.json` intact.
+    std::fs::write(&phones_file, &phones_before_revoke).expect("inject stale phones.json");
+
+    let (reopened, host_id_2) = open_bridge();
+    assert_eq!(host_id_2, host_id_1);
+
+    // Stale revoked phone row is purged from both memory and disk immediately on open.
+    assert_eq!(reopened.paired_phone_ids(), vec![kept_id.clone()]);
+    let phones_after_reopen =
+        std::fs::read_to_string(&phones_file).expect("read phones.json after reopen");
+    assert!(phones_after_reopen.contains(&kept_id));
+    assert!(!phones_after_reopen.contains(&revoked_id));
+
+    let snap = reopened.snapshot().await.expect("snapshot after restart");
+    let snap_debug = format!("{snap:?}");
+    assert!(!snap_debug.contains(provider_secret));
+    assert!(!snap_debug.contains("mcp-secret-951"));
+    assert!(snap.providers.iter().any(|p| {
+        p.name == "openai-main" && p.model == "gpt-4.1" && p.key_state == ProviderKeyState::Stored
+    }));
+    assert!(snap.skills.iter().any(|s| s.id == "daily-notes"));
+    assert!(snap.skills.iter().any(|s| s.id == "hello"));
+    assert!(
+        snap.plugins
+            .iter()
+            .any(|p| p.name == "sample-plugin" && p.version == "1.1.0")
+    );
+    assert!(
+        snap.mcp_servers
+            .iter()
+            .any(|s| s.name == "docs" && s.has_secret)
+    );
+    assert!(
+        snap.mcp_allowlist
+            .iter()
+            .any(|e| { e.server_url == "https://mcp.example/mcp" && e.tool_name == "search_docs" })
+    );
+
+    // Re-enable listener: kept phone reconnects and calls `status` WITHOUT re-pairing;
+    // revoked phone stays blocked with signed RevocationNotice.
+    let addr2 = reopened.enable_remote().await.expect("enable remote 2");
+    let endpoint2 = RemoteEndpoint::LoopbackWs { port: addr2.port() };
+
+    let mut kept_client = PhoneClient::connect(&endpoint2, &kept_paired, kept_keys, true)
+        .await
+        .expect("reconnect kept phone without re-pairing");
+    let status = kept_client
+        .call("status", json!({}))
+        .await
+        .expect("status after restart");
+    assert_eq!(status["ok"], true, "{status}");
+    kept_client.close().await;
+
+    let revoked_err = PhoneClient::connect(&endpoint2, &revoked_paired, revoked_keys, true)
+        .await
+        .expect_err("revoked phone must remain blocked after restart");
+    assert!(
+        matches!(revoked_err, ClientError::Revoked { .. }),
+        "expected ClientError::Revoked, got {revoked_err:?}"
+    );
+
+    reopened.disable_remote().await;
 }

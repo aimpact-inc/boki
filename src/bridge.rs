@@ -4,20 +4,23 @@
 //! default-off loopback listener + `PhoneCommitCoordinator` revocation fence).
 
 use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 use std::future::Future;
+use std::io::{self, ErrorKind, Read as _, Write as _};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use boki_remote::{
-    ActivePairingView, DirectRoute, HostKeys, InMemoryPhoneStore, LanDirectConfig, ListenerConfig,
-    ListenerError, MobileRemoteService, P256PrivateKey, PairedPhoneStore, PhoneId,
-    PhoneRemoteMethod, RelayConfig, RelayConnectionState, RemoteBridgeHandler, RemoteEventSender,
-    RemoteRpcError, RemoteRpcResult, RevocationRecord, now_unix_ms,
+    ActivePairingView, DirectRoute, FilePhoneStore, HostKeyMaterial, HostKeys, LanDirectConfig,
+    ListenerConfig, ListenerError, MobileRemoteService, P256PrivateKey, PairedPhoneStore, PhoneId,
+    PhoneRemoteMethod, PhoneStoreError, RelayConfig, RelayConnectionState, RemoteBridgeHandler,
+    RemoteEventSender, RemoteRpcError, RemoteRpcResult, RevocationRecord, RevocationStore,
+    now_unix_ms,
 };
 use byok_bot_collaboration::rules::{
     Bot, Coalesce, Command as BotCommand, Decision as BotDecision, Message as BotMessage,
@@ -25,23 +28,44 @@ use byok_bot_collaboration::rules::{
     Thread as BotThread, Title, Turn, decide as bot_decide, decide_once,
 };
 use byok_bot_collaboration::{BotId, ThreadId, TurnId as BotTurnId};
+use byok_device::accounts::{AccountError, Accounts};
+use byok_device::gateway::{
+    RemoteAuth, RemoteError, RemoteMcpStore, RemoteSecret, RemoteSecretChange, RemoteSpec,
+};
 use byok_device::home::{DeviceRoot, HomeError};
 use byok_device::http::{Client, IN_PROCESS_ORIGIN};
 use byok_device::identity::{Identity, IdentityError, Secrets};
+use byok_device::plugins::{PluginError, Plugins};
+use byok_device::providers::{
+    Capabilities, KeyChange, KeyState, Protocol, Provider, ProviderError, ProviderKey,
+    ProviderProfileRef, Providers,
+};
+use byok_device::skills::{SkillError, Skills};
 use byok_host::http::{
     AddressKey, App, Environment, Failure, Live, Login, Owner, Results, Settings, Usage, Watch,
 };
 use byok_host::runs::{ApprovalError, ApprovalVerdict, PendingApproval, Runs, Work};
 use byok_kernel::run::{Home, Retry};
 use byok_kernel::{AttemptId, Digest, InstallationId, RunId, TenantId};
-use byok_platform::key_store::KeyStoreError;
+use byok_platform::directory::{Directory, Kind};
+use byok_platform::key_store::{KeyStoreError, MAX_SECRET_BYTES};
+use byok_runtime::Descriptor;
 use byok_store::blobs::Limits;
 use byok_store::{Applied, FileBlobs, SqliteStore, StoreError};
+use byok_wire::v9::common::SkillId;
 use byok_wire::v9::{MessageType, Payload};
 use http::request::Parts;
 use http::{Method, Request, StatusCode, header};
 use serde_json::{Value, json};
 use tokio::sync::watch;
+use zeroize::Zeroizing;
+
+use crate::store::ProviderKeyState;
+
+/// Secret slot storing the 64-byte Host keypair (`sign_32 || kem_32`) in `Secrets`.
+pub const HOST_KEYS_SECRET_NAME: &str = "boki.remote.host-keys.v1";
+
+const MAX_SECRET_NAME_BYTES: usize = 120;
 
 /// Default blob storage limits for the Personal Host SQLite/file store.
 pub const DEFAULT_BLOB_LIMITS: Limits = Limits {
@@ -161,6 +185,399 @@ impl Secrets for MemorySecrets {
     }
 }
 
+/// Reference-counted `Secrets` handle letting `Identity`, `Providers`, `RemoteMcpStore`, and
+/// Host key custody share one authority.
+#[derive(Clone)]
+pub struct SharedSecrets(Arc<dyn Secrets>);
+
+impl SharedSecrets {
+    pub fn new(secrets: Arc<dyn Secrets>) -> Self {
+        Self(secrets)
+    }
+}
+
+impl fmt::Debug for SharedSecrets {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SharedSecrets")
+            .field("file", &self.0.file())
+            .finish()
+    }
+}
+
+impl Secrets for SharedSecrets {
+    fn read(&self, name: &str) -> Result<Option<Vec<u8>>, KeyStoreError> {
+        self.0.read(name)
+    }
+
+    fn write(&self, name: &str, secret: &[u8]) -> Result<(), KeyStoreError> {
+        self.0.write(name, secret)
+    }
+
+    fn delete(&self, name: &str) -> Result<(), KeyStoreError> {
+        self.0.delete(name)
+    }
+
+    fn file(&self) -> Option<&Path> {
+        self.0.file()
+    }
+}
+
+/// Directory-backed `Secrets` strictly for isolated temp-root headless tests so `cargo test` and
+/// `nsh test` persist secrets across restarts without prompting the macOS login Keychain.
+///
+/// Uses `byok_platform::directory::Directory` (`0700` dir, `0600` `O_CREAT|O_EXCL|O_NOFOLLOW` temp
+/// file, `sync_all`, atomic `rename`, parent dir `sync`, and zeroized read buffers).
+pub struct FileSecrets {
+    path: PathBuf,
+    directory: Mutex<Directory>,
+}
+
+impl fmt::Debug for FileSecrets {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FileSecrets")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl FileSecrets {
+    /// Opens or creates a private `0700` secret directory without following symlinks.
+    pub fn open(root: &Path) -> Result<Self, KeyStoreError> {
+        if !root.is_absolute() {
+            return Err(KeyStoreError::Refused(
+                "secret directory path must be absolute",
+            ));
+        }
+        let directory = Directory::create(root).map_err(map_secret_io_error)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = directory
+                .as_file()
+                .metadata()
+                .map_err(map_secret_io_error)?
+                .permissions()
+                .mode();
+            if mode & 0o077 != 0 {
+                return Err(KeyStoreError::Refused(
+                    "secret directory must not be accessible to group or others",
+                ));
+            }
+        }
+        Ok(Self {
+            path: root.to_owned(),
+            directory: Mutex::new(directory),
+        })
+    }
+
+    fn entry_name(name: &str) -> Result<String, KeyStoreError> {
+        if name.is_empty() || name.contains('\0') || name.len() > MAX_SECRET_NAME_BYTES {
+            return Err(KeyStoreError::Name);
+        }
+        let mut encoded = String::with_capacity(2 + name.len() * 2);
+        encoded.push_str("s-");
+        for byte in name.as_bytes() {
+            use std::fmt::Write as _;
+            let _ = write!(encoded, "{byte:02x}");
+        }
+        Ok(encoded)
+    }
+}
+
+fn map_secret_io_error(error: io::Error) -> KeyStoreError {
+    if error.kind() == ErrorKind::InvalidInput {
+        return KeyStoreError::Refused("symlink or invalid secret path rejected");
+    }
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(40) || error.raw_os_error() == Some(62) {
+        return KeyStoreError::Refused("symlink secret path rejected");
+    }
+    KeyStoreError::System(error.raw_os_error().unwrap_or(-1))
+}
+
+fn write_private_atomic(
+    dir: &Directory,
+    entry: &str,
+    tmp_prefix: &str,
+    bytes: &[u8],
+) -> io::Result<()> {
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+    let (mut file, tmp_name) = loop {
+        let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+        let candidate = format!(".{tmp_prefix}-{}-{seq}.tmp", std::process::id());
+        match dir.create_new_file(Path::new(&candidate)) {
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Ok(file) => break (file, candidate),
+            Err(error) => return Err(error),
+        }
+    };
+    let tmp_path = Path::new(&tmp_name);
+    let commit = (|| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        dir.move_to(tmp_path, dir, Path::new(entry))?;
+        dir.sync()
+    })();
+    if let Err(error) = commit {
+        let _ = dir.remove_file(tmp_path);
+        return Err(error);
+    }
+    Ok(())
+}
+
+const PINNED_SKILLS_FILE: &str = "pinned-skills.json";
+const MAX_PINNED_SKILLS_BYTES: usize = 256 * 1024;
+const PINNED_SKILLS_SCHEMA_VERSION: u64 = 1;
+
+/// Durable manifest of user-pinned external skill directories (`<device>/pinned-skills.json`).
+///
+/// `byok_device::skills::Skills::pin` is in-memory only (only `<device>/skills/*` and installed
+/// plugins are scanned on open), so persisting external `(skill_id -> canonical_path)` mappings
+/// keeps user-pinned skills intact across Desktop restarts while preserving tamper detection.
+struct PinnedSkillsStore {
+    directory: Directory,
+    entries: Mutex<BTreeMap<String, PathBuf>>,
+}
+
+impl PinnedSkillsStore {
+    fn open(device_dir: &Path) -> Result<Self, BridgeError> {
+        let directory = Directory::open(device_dir)?;
+        let rel = Path::new(PINNED_SKILLS_FILE);
+        let entries = match directory.kind(rel) {
+            Err(error) if error.kind() == ErrorKind::NotFound => BTreeMap::new(),
+            Err(error) => return Err(BridgeError::Io(error)),
+            Ok(Kind::Link) => {
+                return Err(BridgeError::InvalidInput(
+                    "pinned-skills.json must not be a symlink".to_owned(),
+                ));
+            }
+            Ok(Kind::Directory | Kind::Other) => {
+                return Err(BridgeError::InvalidInput(
+                    "pinned-skills.json must be a regular file".to_owned(),
+                ));
+            }
+            Ok(Kind::File) => {
+                let mut file = directory.open_file(rel)?;
+                let len = file.metadata()?.len();
+                if len > MAX_PINNED_SKILLS_BYTES as u64 {
+                    return Err(BridgeError::InvalidInput(
+                        "pinned-skills.json exceeds size limit".to_owned(),
+                    ));
+                }
+                let mut raw = Vec::with_capacity(len as usize);
+                file.read_to_end(&mut raw)?;
+                if raw.len() > MAX_PINNED_SKILLS_BYTES {
+                    return Err(BridgeError::InvalidInput(
+                        "pinned-skills.json exceeds size limit".to_owned(),
+                    ));
+                }
+                parse_pinned_skills(&raw)?
+            }
+        };
+        Ok(Self {
+            directory,
+            entries: Mutex::new(entries),
+        })
+    }
+
+    fn entries(&self) -> Result<Vec<(String, PathBuf)>, BridgeError> {
+        let guard = self
+            .entries
+            .lock()
+            .map_err(|_| BridgeError::Bootstrap("pinned skills lock poisoned".to_owned()))?;
+        Ok(guard.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+    }
+
+    fn insert(&self, id: String, path: PathBuf) -> Result<(), BridgeError> {
+        let mut guard = self
+            .entries
+            .lock()
+            .map_err(|_| BridgeError::Bootstrap("pinned skills lock poisoned".to_owned()))?;
+        let previous = guard.insert(id.clone(), path);
+        if let Err(err) = self.persist(&guard) {
+            match previous {
+                Some(old) => {
+                    guard.insert(id, old);
+                }
+                None => {
+                    guard.remove(&id);
+                }
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn remove(&self, id: &str) -> Result<bool, BridgeError> {
+        let mut guard = self
+            .entries
+            .lock()
+            .map_err(|_| BridgeError::Bootstrap("pinned skills lock poisoned".to_owned()))?;
+        let Some(previous) = guard.remove(id) else {
+            return Ok(false);
+        };
+        if let Err(err) = self.persist(&guard) {
+            guard.insert(id.to_owned(), previous);
+            return Err(err);
+        }
+        Ok(true)
+    }
+
+    fn persist(&self, entries: &BTreeMap<String, PathBuf>) -> Result<(), BridgeError> {
+        let mut skills_map = serde_json::Map::with_capacity(entries.len());
+        for (id, path) in entries {
+            let text = path.to_str().ok_or_else(|| {
+                BridgeError::InvalidInput(format!("skill `{id}` path must be valid UTF-8"))
+            })?;
+            skills_map.insert(id.clone(), Value::String(text.to_owned()));
+        }
+        let body = json!({
+            "schemaVersion": PINNED_SKILLS_SCHEMA_VERSION,
+            "skills": skills_map,
+        });
+        let encoded = serde_json::to_vec(&body)
+            .map_err(|e| BridgeError::InvalidInput(format!("failed to encode pins: {e}")))?;
+        write_private_atomic(
+            &self.directory,
+            PINNED_SKILLS_FILE,
+            "boki-pinned-skills",
+            &encoded,
+        )?;
+        Ok(())
+    }
+}
+
+fn parse_pinned_skills(raw: &[u8]) -> Result<BTreeMap<String, PathBuf>, BridgeError> {
+    let value: Value = serde_json::from_slice(raw)
+        .map_err(|e| BridgeError::InvalidInput(format!("corrupt pinned-skills.json: {e}")))?;
+    let Some(obj) = value.as_object() else {
+        return Err(BridgeError::InvalidInput(
+            "pinned-skills.json must be a JSON object".to_owned(),
+        ));
+    };
+    for key in obj.keys() {
+        if key != "schemaVersion" && key != "skills" {
+            return Err(BridgeError::InvalidInput(format!(
+                "unknown field `{key}` in pinned-skills.json"
+            )));
+        }
+    }
+    if obj.get("schemaVersion").and_then(Value::as_u64) != Some(PINNED_SKILLS_SCHEMA_VERSION) {
+        return Err(BridgeError::InvalidInput(
+            "unsupported pinned-skills.json schemaVersion".to_owned(),
+        ));
+    }
+    let Some(skills_obj) = obj.get("skills").and_then(Value::as_object) else {
+        return Err(BridgeError::InvalidInput(
+            "pinned-skills.json `skills` must be an object".to_owned(),
+        ));
+    };
+    let mut entries = BTreeMap::new();
+    for (id, val) in skills_obj {
+        SkillId::new(id.as_str()).map_err(|e| {
+            BridgeError::InvalidInput(format!(
+                "invalid skill id `{id}` in pinned-skills.json: {e}"
+            ))
+        })?;
+        let Some(path_str) = val.as_str() else {
+            return Err(BridgeError::InvalidInput(format!(
+                "pinned skill `{id}` path must be a string"
+            )));
+        };
+        let path = PathBuf::from(path_str);
+        if !path.is_absolute() {
+            return Err(BridgeError::InvalidInput(format!(
+                "pinned skill `{id}` path must be absolute"
+            )));
+        }
+        entries.insert(id.clone(), path);
+    }
+    Ok(entries)
+}
+
+impl Secrets for FileSecrets {
+    fn read(&self, name: &str) -> Result<Option<Vec<u8>>, KeyStoreError> {
+        let entry = Self::entry_name(name)?;
+        let dir = self
+            .directory
+            .lock()
+            .map_err(|_| KeyStoreError::Unavailable("lock poisoned"))?;
+        let rel = Path::new(&entry);
+        match dir.kind(rel) {
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(map_secret_io_error(error)),
+            Ok(Kind::Link) => {
+                return Err(KeyStoreError::Refused("secret entry must not be a symlink"));
+            }
+            Ok(Kind::Directory | Kind::Other) => {
+                return Err(KeyStoreError::Refused(
+                    "secret entry must be a regular file",
+                ));
+            }
+            Ok(Kind::File) => {}
+        }
+        let mut file = dir.open_file(rel).map_err(map_secret_io_error)?;
+        let len = file.metadata().map_err(map_secret_io_error)?.len();
+        if len > MAX_SECRET_BYTES as u64 {
+            return Err(KeyStoreError::Refused("secret entry exceeds size limit"));
+        }
+        let mut buf = Zeroizing::new(Vec::with_capacity(len as usize));
+        file.read_to_end(&mut buf).map_err(map_secret_io_error)?;
+        if buf.len() > MAX_SECRET_BYTES {
+            return Err(KeyStoreError::Refused("secret entry exceeds size limit"));
+        }
+        Ok(Some(std::mem::take(&mut *buf)))
+    }
+
+    fn write(&self, name: &str, secret: &[u8]) -> Result<(), KeyStoreError> {
+        let entry = Self::entry_name(name)?;
+        if !(1..=MAX_SECRET_BYTES).contains(&secret.len()) {
+            return Err(KeyStoreError::Length);
+        }
+        let dir = self
+            .directory
+            .lock()
+            .map_err(|_| KeyStoreError::Unavailable("lock poisoned"))?;
+        let buf = Zeroizing::new(secret.to_vec());
+        write_private_atomic(&dir, &entry, "boki-secret", &buf).map_err(map_secret_io_error)
+    }
+
+    fn delete(&self, name: &str) -> Result<(), KeyStoreError> {
+        let entry = Self::entry_name(name)?;
+        let dir = self
+            .directory
+            .lock()
+            .map_err(|_| KeyStoreError::Unavailable("lock poisoned"))?;
+        match dir.remove_file(Path::new(&entry)) {
+            Ok(()) => dir.sync().map_err(map_secret_io_error),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(map_secret_io_error(error)),
+        }
+    }
+
+    fn file(&self) -> Option<&Path> {
+        Some(&self.path)
+    }
+}
+
+/// Loads the durable 64-byte Host keypair (`sign_32 || kem_32`) from `secrets`, or generates and
+/// stores one on first boot so restarts preserve the exact `HostKeyId`.
+pub fn load_or_generate_host_keys(
+    secrets: &dyn Secrets,
+) -> Result<(P256PrivateKey, Arc<HostKeys>), BridgeError> {
+    if let Some(existing) = secrets.read(HOST_KEYS_SECRET_NAME)? {
+        let raw = Zeroizing::new(existing);
+        let (_material, sign_key, host_keys) =
+            HostKeyMaterial::from_bytes(&raw).map_err(|e| BridgeError::HostKeys(e.to_string()))?;
+        return Ok((sign_key, host_keys));
+    }
+    let (material, sign_key, host_keys) =
+        HostKeyMaterial::generate().map_err(|e| BridgeError::HostKeys(e.to_string()))?;
+    secrets.write(HOST_KEYS_SECRET_NAME, material.as_bytes())?;
+    Ok((sign_key, host_keys))
+}
+
 /// Configuration for the in-process Desktop Personal Host bridge.
 #[derive(Debug, Clone)]
 pub struct PersonalHostConfig {
@@ -168,6 +585,7 @@ pub struct PersonalHostConfig {
     pub product_id: String,
     pub tenant_id: TenantId,
     pub live_snapshot_bytes: usize,
+    pub account_descriptors: Vec<Descriptor>,
 }
 
 impl PersonalHostConfig {
@@ -181,7 +599,13 @@ impl PersonalHostConfig {
             product_id: product_id.into(),
             tenant_id,
             live_snapshot_bytes: Live::DEFAULT_SNAPSHOT_BYTES,
+            account_descriptors: Vec::new(),
         }
+    }
+
+    pub fn with_account_descriptors(mut self, descriptors: Vec<Descriptor>) -> Self {
+        self.account_descriptors = descriptors;
+        self
     }
 }
 
@@ -192,6 +616,24 @@ pub enum BridgeError {
     DeviceRoot(#[from] HomeError),
     #[error("identity error: {0}")]
     Identity(#[from] IdentityError),
+    #[error("key store error: {0}")]
+    KeyStore(#[from] KeyStoreError),
+    #[error("host key error: {0}")]
+    HostKeys(String),
+    #[error("phone store error: {0}")]
+    PhoneStore(#[from] PhoneStoreError),
+    #[error("account error: {0}")]
+    Account(#[from] AccountError),
+    #[error("provider error: {0}")]
+    Provider(#[from] ProviderError),
+    #[error("skill error: {0}")]
+    Skill(#[from] SkillError),
+    #[error("plugin error: {0}")]
+    Plugin(#[from] PluginError),
+    #[error("remote MCP error: {0}")]
+    RemoteMcp(#[from] RemoteError),
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
     #[error("store error: {0}")]
     Store(#[from] StoreError),
     #[error("blob store error: {0}")]
@@ -291,6 +733,65 @@ pub struct HostPairingSnapshot {
     pub discovered_routes: Vec<DirectRoute>,
 }
 
+/// Plain account snapshot projected from `byok_device::accounts::Accounts`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostAccountSnapshot {
+    pub id: String,
+    pub runtime: String,
+    pub display_name: String,
+    pub active: bool,
+    pub paused: bool,
+    pub is_default: bool,
+    pub host_state: String,
+}
+
+/// Plain model provider snapshot projected from `byok_device::providers::Providers` (no raw keys).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostProviderSnapshot {
+    pub name: String,
+    pub protocol: String,
+    pub base_url: String,
+    pub model: String,
+    pub key_state: ProviderKeyState,
+}
+
+/// Plain pinned skill snapshot projected from `byok_device::skills::Skills`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostSkillSnapshot {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub files: usize,
+    pub digest: String,
+}
+
+/// Plain installed plugin snapshot projected from `byok_device::plugins::Plugins`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostPluginSnapshot {
+    pub name: String,
+    pub version: String,
+    pub skill_count: usize,
+    pub mcp_count: usize,
+    pub diagnostics: Vec<String>,
+}
+
+/// Plain remote MCP server snapshot projected from `byok_device::gateway::RemoteMcpStore`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostMcpServerSnapshot {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub auth_summary: String,
+    pub has_secret: bool,
+}
+
+/// Plain URL-bound MCP allowlist entry projected from `byok_device::gateway::RemoteMcpStore`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostMcpAllowlistSnapshot {
+    pub server_url: String,
+    pub tool_name: String,
+}
+
 /// Complete authoritative desktop snapshot returned by [`PersonalHostBridge::snapshot`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostUiSnapshot {
@@ -301,6 +802,12 @@ pub struct HostUiSnapshot {
     pub todos_by_turn: BTreeMap<String, Vec<HostTodoSnapshot>>,
     pub pairing: HostPairingSnapshot,
     pub paired_phones: Vec<HostPairedPhoneSnapshot>,
+    pub accounts: Vec<HostAccountSnapshot>,
+    pub providers: Vec<HostProviderSnapshot>,
+    pub skills: Vec<HostSkillSnapshot>,
+    pub plugins: Vec<HostPluginSnapshot>,
+    pub mcp_servers: Vec<HostMcpServerSnapshot>,
+    pub mcp_allowlist: Vec<HostMcpAllowlistSnapshot>,
 }
 
 #[derive(Clone, Debug)]
@@ -1128,9 +1635,16 @@ pub struct PersonalHostBridge {
     app: App,
     client: Client,
     identity: Arc<Identity>,
+    accounts: Accounts,
+    providers: Providers,
+    skills: Skills,
+    pinned_skills: PinnedSkillsStore,
+    remote_mcp: RemoteMcpStore,
+    plugins: Plugins,
+    plugin_diagnostics: Mutex<BTreeMap<String, Vec<String>>>,
     remote_handler: Arc<HostRemoteHandler>,
     remote: MobileRemoteService,
-    phones: Arc<InMemoryPhoneStore>,
+    phones: Arc<FilePhoneStore>,
     host_keys: Arc<HostKeys>,
     host_sign_key: P256PrivateKey,
     relay_active: AtomicBool,
@@ -1163,6 +1677,8 @@ impl PersonalHostBridge {
         let host_dir = config.storage_root.join("host");
         std::fs::create_dir_all(&host_dir)?;
         let device_dir = config.storage_root.join("device");
+        std::fs::create_dir_all(&device_dir)?;
+        let device_dir = device_dir.canonicalize()?;
 
         let mut address_secret = [0u8; 32];
         getrandom::fill(&mut address_secret).map_err(|e| BridgeError::Random(e.to_string()))?;
@@ -1192,15 +1708,31 @@ impl PersonalHostBridge {
             let app = app_for_client.clone();
             async move { app.handle(req).await }
         });
+        let shared_secrets = SharedSecrets::new(Arc::from(secrets));
         let device_root = DeviceRoot::open(&device_dir)?;
+        Directory::open(&device_dir)?.create_dir_all(Path::new("skills"))?;
         let identity = Arc::new(Identity::open_with_client(
             &device_root,
             config.product_id.clone(),
             client.clone(),
-            secrets,
+            Box::new(shared_secrets.clone()),
         )?);
+        let accounts = Accounts::open(&device_root, &config.account_descriptors)?;
+        let providers = Providers::open(&device_root, Box::new(shared_secrets.clone()))?;
+        let pinned_skills = PinnedSkillsStore::open(&device_dir)?;
+        let skills = Skills::from_root(&device_dir.join("skills"))?;
+        for (id, path) in pinned_skills.entries()? {
+            let skill_id = SkillId::new(id.as_str()).map_err(|e| {
+                BridgeError::InvalidInput(format!("invalid pinned skill id `{id}`: {e}"))
+            })?;
+            skills.pin(skill_id, &path)?;
+        }
+        let remote_mcp = RemoteMcpStore::open(&device_root, Box::new(shared_secrets))?;
+        let plugins = Plugins::open(&device_root, skills.clone(), remote_mcp.clone())?;
 
-        let phones = Arc::new(InMemoryPhoneStore::new());
+        let revocations =
+            RevocationStore::open(&config.storage_root).map_err(ListenerError::from)?;
+        let phones = Arc::new(FilePhoneStore::open(&config.storage_root, &revocations)?);
         let remote_handler = Arc::new(HostRemoteHandler::new(
             app.clone(),
             config.tenant_id.clone(),
@@ -1224,6 +1756,13 @@ impl PersonalHostBridge {
             app,
             client,
             identity,
+            accounts,
+            providers,
+            skills,
+            pinned_skills,
+            remote_mcp,
+            plugins,
+            plugin_diagnostics: Mutex::new(BTreeMap::new()),
             remote_handler,
             remote,
             phones,
@@ -1538,6 +2077,226 @@ impl PersonalHostBridge {
         &self.identity
     }
 
+    pub fn accounts(&self) -> &Accounts {
+        &self.accounts
+    }
+
+    pub fn providers(&self) -> &Providers {
+        &self.providers
+    }
+
+    pub fn skills(&self) -> &Skills {
+        &self.skills
+    }
+
+    pub fn remote_mcp(&self) -> &RemoteMcpStore {
+        &self.remote_mcp
+    }
+
+    pub fn plugins(&self) -> &Plugins {
+        &self.plugins
+    }
+
+    /// Pauses or resumes a device-managed account (system default account is immutable).
+    pub fn set_account_paused(
+        &self,
+        runtime: &str,
+        id: &str,
+        paused: bool,
+    ) -> Result<(), BridgeError> {
+        self.accounts.set_paused(runtime, id, paused)?;
+        Ok(())
+    }
+
+    /// Deletes a device-managed account and its isolated directory.
+    pub fn delete_account(&self, runtime: &str, id: &str) -> Result<(), BridgeError> {
+        self.accounts.delete(runtime, id)?;
+        Ok(())
+    }
+
+    /// Creates or updates a provider profile in `DeviceRoot` + shared `Secrets`.
+    /// Raw API keys are wrapped in `ProviderKey` and never returned or logged.
+    pub fn save_provider(
+        &self,
+        name: &str,
+        base_url: &str,
+        model: &str,
+        api_key: &str,
+    ) -> Result<(), BridgeError> {
+        let name = name.trim();
+        let base_url = base_url.trim();
+        let model = model.trim();
+        let api_key = api_key.trim();
+        let profile_ref = ProviderProfileRef::new(name).map_err(|e| {
+            BridgeError::InvalidInput(format!("invalid provider ref `{name}`: {e}"))
+        })?;
+        if base_url.is_empty() {
+            return Err(BridgeError::InvalidInput(
+                "provider base URL is required".to_owned(),
+            ));
+        }
+        if model.is_empty() {
+            return Err(BridgeError::InvalidInput(
+                "provider model is required".to_owned(),
+            ));
+        }
+        let protocol = Protocol::OpenAiChat;
+        let key_change = if !api_key.is_empty() {
+            KeyChange::Set(ProviderKey::new(api_key.to_owned()))
+        } else {
+            let can_keep = self.providers.list().ok().is_some_and(|rows| {
+                rows.into_iter().flatten().any(|p| {
+                    p.binding.profile_ref == profile_ref
+                        && p.provider.base_url == base_url
+                        && p.provider.protocol == protocol
+                })
+            });
+            if can_keep {
+                KeyChange::Keep
+            } else {
+                KeyChange::Missing
+            }
+        };
+        let provider = Provider {
+            protocol,
+            vendor: None,
+            plan: None,
+            base_url: base_url.to_owned(),
+            model: model.to_owned(),
+            context_tokens: 128_000,
+            output_tokens: 8_192,
+            cache_retention: None,
+            allow_lan_http: false,
+            ca_cert_path: None,
+            headers: BTreeMap::new(),
+        };
+        let capabilities =
+            Capabilities::new(Vec::new()).map_err(|e| BridgeError::InvalidInput(e.to_string()))?;
+        self.providers
+            .put(&profile_ref, provider, &capabilities, key_change)?;
+        Ok(())
+    }
+
+    /// Removes a configured provider profile and its secret entry.
+    pub fn remove_provider(&self, name: &str) -> Result<bool, BridgeError> {
+        let profile_ref = ProviderProfileRef::new(name.trim()).map_err(|e| {
+            BridgeError::InvalidInput(format!("invalid provider ref `{}`: {e}", name.trim()))
+        })?;
+        Ok(self.providers.remove(&profile_ref)?)
+    }
+
+    /// Validates, hashes, and pins a local skill directory under `id`.
+    pub fn pin_skill(&self, id: &str, path: &Path) -> Result<(), BridgeError> {
+        let skill_id = SkillId::new(id.trim()).map_err(|e| {
+            BridgeError::InvalidInput(format!("invalid skill id `{}`: {e}", id.trim()))
+        })?;
+        self.skills.pin(skill_id.clone(), path)?;
+        let canonical = match path.canonicalize() {
+            Ok(p) => p,
+            Err(err) => {
+                self.skills.remove(&skill_id);
+                return Err(BridgeError::Io(err));
+            }
+        };
+        if let Err(err) = self
+            .pinned_skills
+            .insert(skill_id.as_str().to_owned(), canonical)
+        {
+            self.skills.remove(&skill_id);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Unpins a local skill by `id`.
+    pub fn remove_skill(&self, id: &str) -> Result<bool, BridgeError> {
+        let skill_id = SkillId::new(id.trim()).map_err(|e| {
+            BridgeError::InvalidInput(format!("invalid skill id `{}`: {e}", id.trim()))
+        })?;
+        let removed_mem = self.skills.remove(&skill_id);
+        let removed_disk = self.pinned_skills.remove(skill_id.as_str())?;
+        Ok(removed_mem || removed_disk)
+    }
+
+    /// Previews and atomically installs an Agent Plugins 1.1.0 directory using digest verification.
+    pub fn install_plugin(&self, path: &Path) -> Result<Vec<String>, BridgeError> {
+        let preview = self.plugins.preview(path)?;
+        let outcome = self.plugins.install(path, &preview.digest)?;
+        let diagnostics: Vec<String> = outcome
+            .diagnostics
+            .into_iter()
+            .map(|d| format!("{:?}: {} — {}", d.kind, d.item, d.message))
+            .collect();
+        if let Ok(mut map) = self.plugin_diagnostics.lock() {
+            map.insert(outcome.plugin.manifest.name, diagnostics.clone());
+        }
+        Ok(diagnostics)
+    }
+
+    /// Removes an installed plugin along with its copied skills and registered remote MCP servers.
+    pub fn remove_plugin(&self, name: &str) -> Result<bool, BridgeError> {
+        let trimmed = name.trim();
+        let removed = self.plugins.remove(trimmed)?;
+        if removed && let Ok(mut map) = self.plugin_diagnostics.lock() {
+            map.remove(trimmed);
+        }
+        Ok(removed)
+    }
+
+    /// Registers or updates a remote `streamable-http` MCP server (zero fixed headers per ADR-0013).
+    pub fn add_remote_mcp(
+        &self,
+        name: &str,
+        url: &str,
+        bearer_token: Option<&str>,
+    ) -> Result<(), BridgeError> {
+        let id = name.trim();
+        let url = url.trim();
+        if id.is_empty() {
+            return Err(BridgeError::InvalidInput(
+                "MCP server name is required".to_owned(),
+            ));
+        }
+        if url.is_empty() {
+            return Err(BridgeError::InvalidInput(
+                "MCP server URL is required".to_owned(),
+            ));
+        }
+        let (auth, secret_change) = match bearer_token.map(str::trim).filter(|t| !t.is_empty()) {
+            Some(token) => (
+                RemoteAuth::BearerToken,
+                RemoteSecretChange::Set(RemoteSecret::new(token.to_owned())),
+            ),
+            None => (RemoteAuth::None, RemoteSecretChange::Clear),
+        };
+        let spec = RemoteSpec {
+            name: id.to_owned(),
+            url: url.to_owned(),
+            auth,
+            headers: BTreeMap::new(),
+        };
+        self.remote_mcp.put_server(id, spec, secret_change)?;
+        Ok(())
+    }
+
+    /// Removes a remote MCP server, its secret, and its URL-bound allowlist entries.
+    pub fn remove_remote_mcp(&self, name: &str) -> Result<bool, BridgeError> {
+        Ok(self.remote_mcp.remove_server(name.trim())?)
+    }
+
+    /// Adds `(canonical_server_url, tool_name)` to the device-local ADR-0013 allowlist.
+    pub fn allow_mcp_tool(&self, server_url: &str, tool_name: &str) -> Result<(), BridgeError> {
+        self.remote_mcp.allow(server_url.trim(), tool_name.trim())?;
+        Ok(())
+    }
+
+    /// Removes `(canonical_server_url, tool_name)` from the device-local ADR-0013 allowlist.
+    pub fn revoke_mcp_tool(&self, server_url: &str, tool_name: &str) -> Result<bool, BridgeError> {
+        Ok(self
+            .remote_mcp
+            .revoke(server_url.trim(), tool_name.trim())?)
+    }
+
     pub fn tenant_id(&self) -> &TenantId {
         &self.config.tenant_id
     }
@@ -1836,6 +2595,12 @@ impl PersonalHostBridge {
             }
         }
 
+        let accounts = self.project_accounts(pairing.host_port_count);
+        let providers = self.project_providers();
+        let skills = self.project_skills();
+        let plugins = self.project_plugins();
+        let (mcp_servers, mcp_allowlist) = self.project_mcp();
+
         Ok(HostUiSnapshot {
             threads,
             messages,
@@ -1844,7 +2609,157 @@ impl PersonalHostBridge {
             todos_by_turn,
             pairing,
             paired_phones,
+            accounts,
+            providers,
+            skills,
+            plugins,
+            mcp_servers,
+            mcp_allowlist,
         })
+    }
+
+    fn project_accounts(&self, host_port_count: u16) -> Vec<HostAccountSnapshot> {
+        let mut out = vec![HostAccountSnapshot {
+            id: "default".to_owned(),
+            runtime: "personal-host".to_owned(),
+            display_name: "Personal Host".to_owned(),
+            active: true,
+            paused: false,
+            is_default: true,
+            host_state: format!("In-process · {host_port_count} TCP ports"),
+        }];
+        for acct in self.accounts.list_managed(None) {
+            let identity = acct.identity.email.as_deref().unwrap_or("managed account");
+            out.push(HostAccountSnapshot {
+                id: acct.id,
+                runtime: acct.runtime.clone(),
+                display_name: acct.label,
+                active: !acct.paused,
+                paused: acct.paused,
+                is_default: false,
+                host_state: format!("{} · {identity}", acct.runtime),
+            });
+        }
+        out
+    }
+
+    fn project_providers(&self) -> Vec<HostProviderSnapshot> {
+        let rows = match self.providers.list() {
+            Ok(rows) => rows,
+            Err(err) => {
+                log::error!("Failed to list providers: {err}");
+                return Vec::new();
+            }
+        };
+        let mut out = Vec::new();
+        for row in rows {
+            match row {
+                Ok(profile) => {
+                    let protocol = match profile.provider.protocol {
+                        Protocol::OpenAiChat => "openai-chat",
+                        Protocol::OpenAiResponses => "openai-responses",
+                        Protocol::AnthropicMessages => "anthropic-messages",
+                        Protocol::GoogleGenerativeAi => "google-generative-ai",
+                    };
+                    let key_state = match profile.key {
+                        KeyState::Stored => ProviderKeyState::Stored,
+                        KeyState::Missing => ProviderKeyState::Missing,
+                        KeyState::NotNeeded => ProviderKeyState::NotNeeded,
+                    };
+                    out.push(HostProviderSnapshot {
+                        name: profile.binding.profile_ref.as_str().to_owned(),
+                        protocol: protocol.to_owned(),
+                        base_url: profile.provider.base_url,
+                        model: profile.provider.model,
+                        key_state,
+                    });
+                }
+                Err(err) => {
+                    log::error!("Skipping unreadable provider profile: {err}");
+                }
+            }
+        }
+        out
+    }
+
+    fn project_skills(&self) -> Vec<HostSkillSnapshot> {
+        self.skills
+            .list()
+            .into_iter()
+            .map(|skill| HostSkillSnapshot {
+                id: skill.id.as_str().to_owned(),
+                name: skill.name,
+                description: skill.description,
+                files: skill.files,
+                digest: skill.digest,
+            })
+            .collect()
+    }
+
+    fn project_plugins(&self) -> Vec<HostPluginSnapshot> {
+        let diagnostics_map = self.plugin_diagnostics.lock().ok();
+        self.plugins
+            .list()
+            .into_iter()
+            .map(|plugin| {
+                let name = plugin.manifest.name;
+                let diagnostics = diagnostics_map
+                    .as_ref()
+                    .and_then(|map| map.get(&name).cloned())
+                    .unwrap_or_default();
+                HostPluginSnapshot {
+                    name,
+                    version: plugin
+                        .manifest
+                        .version
+                        .unwrap_or_else(|| "0.0.0".to_owned()),
+                    skill_count: plugin.skills.len(),
+                    mcp_count: plugin.mcp_servers.len(),
+                    diagnostics,
+                }
+            })
+            .collect()
+    }
+
+    fn project_mcp(&self) -> (Vec<HostMcpServerSnapshot>, Vec<HostMcpAllowlistSnapshot>) {
+        let servers = match self.remote_mcp.list_servers() {
+            Ok(list) => list
+                .into_iter()
+                .map(|srv| {
+                    let auth_summary = match srv.auth {
+                        RemoteAuth::None => "none".to_owned(),
+                        RemoteAuth::BearerToken => "bearer".to_owned(),
+                        RemoteAuth::ApiKey { header } => format!("api-key:{header}"),
+                        RemoteAuth::OAuth { .. } => "oauth".to_owned(),
+                    };
+                    HostMcpServerSnapshot {
+                        id: srv.id,
+                        name: srv.name,
+                        url: srv.url,
+                        auth_summary,
+                        has_secret: srv.has_secret,
+                    }
+                })
+                .collect(),
+            Err(err) => {
+                log::error!("Failed to list remote MCP servers: {err}");
+                Vec::new()
+            }
+        };
+        let allowlist = match self.remote_mcp.list_allowlist() {
+            Ok(list) => list
+                .into_iter()
+                .map(|entry| HostMcpAllowlistSnapshot {
+                    server_url: entry.server_url,
+                    tool_name: entry.tool,
+                })
+                .collect(),
+            Err(err) => {
+                log::error!("Failed to list remote MCP allowlist: {err}");
+                Vec::new()
+            }
+        };
+        (servers, allowlist)
     }
 
     /// Attaches a `Watch` stream backed by P3a's bounded `AttemptId`-isolated `Live` snapshot.

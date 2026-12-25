@@ -1,7 +1,7 @@
 //! Adaptive root shell choosing Desktop workbench or Mobile remote layout by platform and
 //! viewport width while preserving shared store state.
 
-use nsh_base::theme;
+use nsh_base::{Anchor, theme};
 use nsh_core::prelude::*;
 use nsh_design::toaster;
 
@@ -29,5 +29,11 @@ pub fn shell() -> impl IntoElement {
                 }
             })
         }))
-        .child(toaster())
+        .child(toaster().placement(move || {
+            if compact.get() {
+                Anchor::TopCenter
+            } else {
+                Anchor::BottomRight
+            }
+        }))
 }

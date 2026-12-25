@@ -7,16 +7,21 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use boki_remote::{HostKeys, LanDirectConfig, P256PrivateKey, RelayConnectionState, RouteKind};
+use boki_remote::{LanDirectConfig, RelayConnectionState, RouteKind};
 use byok_kernel::TenantId;
 use nsh_core::prelude::*;
 use tokio::sync::mpsc;
+use zeroize::Zeroizing;
 
-use crate::bridge::{HostUiSnapshot, MemorySecrets, PersonalHostBridge, PersonalHostConfig};
+use crate::bridge::{
+    FileSecrets, HostUiSnapshot, PersonalHostBridge, PersonalHostConfig, SharedSecrets,
+    load_or_generate_host_keys,
+};
 use crate::store::{
-    ApprovalChoice, ApprovalTier, BokiState, BokiStore, HostReceipt, LiveStep, MessageAuthor,
-    MessageItem, MessageKey, NeedsYouReason, PairedPhone, PendingApproval, PendingRequestStatus,
-    ReceiptReply, RelayUiState, RequestKey, StoreBackend, ThreadKind, ThreadStatus, ThreadSummary,
+    AccountRecord, ApprovalChoice, ApprovalTier, BokiState, BokiStore, HostReceipt, LiveStep,
+    McpAllowlistEntry, McpServerRecord, MessageAuthor, MessageItem, MessageKey, NeedsYouReason,
+    PairedPhone, PendingApproval, PendingRequestStatus, PluginRecord, ProviderRecord, ReceiptReply,
+    RelayUiState, RequestKey, SkillRecord, StoreBackend, ThreadKind, ThreadStatus, ThreadSummary,
     TodoItem, TurnId,
 };
 
@@ -38,6 +43,43 @@ enum DesktopCmd {
     SetManualTailnetAddr(String),
     MintPairingQr,
     RevokePhone(String),
+    SetAccountPaused {
+        runtime: String,
+        id: String,
+        paused: bool,
+    },
+    DeleteAccount {
+        runtime: String,
+        id: String,
+    },
+    SaveProvider {
+        name: String,
+        base_url: String,
+        model: String,
+        api_key: Zeroizing<String>,
+    },
+    RemoveProvider(String),
+    PinSkill {
+        id: String,
+        path: String,
+    },
+    RemoveSkill(String),
+    InstallPlugin(String),
+    RemovePlugin(String),
+    AddRemoteMcp {
+        name: String,
+        url: String,
+        bearer_token: Option<Zeroizing<String>>,
+    },
+    RemoveRemoteMcp(String),
+    AllowMcpTool {
+        server_url: String,
+        tool_name: String,
+    },
+    RevokeMcpTool {
+        server_url: String,
+        tool_name: String,
+    },
     SendMessage {
         thread_id: String,
         request_key: RequestKey,
@@ -61,32 +103,19 @@ enum DesktopUpdate {
     AlwaysAllowEnabled,
 }
 
-fn generate_host_keys() -> Result<(P256PrivateKey, Arc<HostKeys>), String> {
-    let mut sign_bytes = [0u8; 32];
-    let mut kem_bytes = [0u8; 32];
-    getrandom::fill(&mut sign_bytes).map_err(|e| e.to_string())?;
-    getrandom::fill(&mut kem_bytes).map_err(|e| e.to_string())?;
-    let sign = P256PrivateKey::from_bytes(&sign_bytes).map_err(|e| e.to_string())?;
-    let kem = P256PrivateKey::from_bytes(&kem_bytes).map_err(|e| e.to_string())?;
-    let keys = HostKeys::new(sign.clone(), kem)
-        .map(Arc::new)
-        .map_err(|e| e.to_string())?;
-    Ok((sign, keys))
-}
-
-fn allocate_storage_root() -> (PathBuf, Option<TempRootGuard>) {
+fn allocate_storage_root() -> (PathBuf, Option<TempRootGuard>, bool) {
     if let Some(dir) = data_dir() {
         let path = dir.join("personal-host");
         let _ = std::fs::create_dir_all(&path);
         let canonical = path.canonicalize().unwrap_or(path);
-        return (canonical, None);
+        return (canonical, None, true);
     }
     static COUNTER: AtomicU64 = AtomicU64::new(1);
     let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!("boki-desktop-{}-{seq}", std::process::id()));
     let _ = std::fs::create_dir_all(&path);
     let canonical = path.canonicalize().unwrap_or(path);
-    (canonical.clone(), Some(TempRootGuard(canonical)))
+    (canonical.clone(), Some(TempRootGuard(canonical)), false)
 }
 
 fn apply_host_snapshot_to_state(state: &mut BokiState, snap: HostUiSnapshot) {
@@ -292,6 +321,100 @@ fn apply_host_snapshot_to_state(state: &mut BokiState, snap: HostUiSnapshot) {
             revoked: p.revoked,
         })
         .collect();
+    state.accounts = snap
+        .accounts
+        .into_iter()
+        .map(|a| AccountRecord {
+            id: SharedString::from(a.id),
+            runtime: SharedString::from(a.runtime),
+            display_name: SharedString::from(a.display_name),
+            active: a.active,
+            paused: a.paused,
+            is_default: a.is_default,
+            host_state: SharedString::from(a.host_state),
+        })
+        .collect();
+    state.providers = snap
+        .providers
+        .into_iter()
+        .map(|p| {
+            let hint = format!("{} · {} · {}", p.protocol, p.base_url, p.model);
+            let enabled = !matches!(p.key_state, crate::store::ProviderKeyState::Missing);
+            ProviderRecord {
+                id: SharedString::from(p.name.clone()),
+                name: SharedString::from(p.name),
+                protocol: SharedString::from(p.protocol),
+                base_url: SharedString::from(p.base_url),
+                model: SharedString::from(p.model),
+                key_state: p.key_state,
+                enabled,
+                model_hint: SharedString::from(hint),
+            }
+        })
+        .collect();
+    state.skills = snap
+        .skills
+        .into_iter()
+        .map(|s| {
+            let scope = format!("{} files · {}", s.files, s.digest);
+            SkillRecord {
+                id: SharedString::from(s.id),
+                name: SharedString::from(s.name),
+                description: SharedString::from(s.description),
+                files: s.files,
+                digest: SharedString::from(s.digest),
+                enabled: true,
+                scope: SharedString::from(scope),
+            }
+        })
+        .collect();
+    state.plugins = snap
+        .plugins
+        .into_iter()
+        .map(|p| PluginRecord {
+            id: SharedString::from(p.name.clone()),
+            name: SharedString::from(p.name),
+            enabled: true,
+            version: SharedString::from(p.version),
+            skill_count: p.skill_count,
+            mcp_count: p.mcp_count,
+            diagnostics: p.diagnostics.into_iter().map(SharedString::from).collect(),
+        })
+        .collect();
+    let mcp_allowlist: Vec<McpAllowlistEntry> = snap
+        .mcp_allowlist
+        .into_iter()
+        .map(|e| McpAllowlistEntry {
+            server_url: SharedString::from(e.server_url),
+            tool_name: SharedString::from(e.tool_name),
+        })
+        .collect();
+    state.mcp_servers = snap
+        .mcp_servers
+        .into_iter()
+        .map(|srv| {
+            let url = SharedString::from(srv.url);
+            let allowed = mcp_allowlist.iter().any(|entry| entry.server_url == url);
+            let secret_note = if srv.has_secret {
+                "secret stored"
+            } else {
+                "no secret"
+            };
+            let transport_note =
+                SharedString::from(format!("{} · {secret_note}", srv.auth_summary));
+            McpServerRecord {
+                id: SharedString::from(srv.id),
+                name: SharedString::from(srv.name),
+                url,
+                auth_summary: SharedString::from(srv.auth_summary),
+                has_secret: srv.has_secret,
+                enabled: true,
+                always_allow_desktop_only: allowed,
+                transport_note,
+            }
+        })
+        .collect();
+    state.mcp_allowlist = mcp_allowlist;
 }
 
 struct DesktopHostBackend {
@@ -402,6 +525,81 @@ impl StoreBackend for DesktopHostBackend {
     fn revoke_phone(&self, phone_id: &str) {
         let _ = self.tx.send(DesktopCmd::RevokePhone(phone_id.to_owned()));
     }
+
+    fn set_account_paused(&self, runtime: &str, id: &str, paused: bool) {
+        let _ = self.tx.send(DesktopCmd::SetAccountPaused {
+            runtime: runtime.to_owned(),
+            id: id.to_owned(),
+            paused,
+        });
+    }
+
+    fn delete_account(&self, runtime: &str, id: &str) {
+        let _ = self.tx.send(DesktopCmd::DeleteAccount {
+            runtime: runtime.to_owned(),
+            id: id.to_owned(),
+        });
+    }
+
+    fn save_provider(&self, name: &str, base_url: &str, model: &str, api_key: &str) {
+        let _ = self.tx.send(DesktopCmd::SaveProvider {
+            name: name.to_owned(),
+            base_url: base_url.to_owned(),
+            model: model.to_owned(),
+            api_key: Zeroizing::new(api_key.to_owned()),
+        });
+    }
+
+    fn remove_provider(&self, name: &str) {
+        let _ = self.tx.send(DesktopCmd::RemoveProvider(name.to_owned()));
+    }
+
+    fn pin_skill(&self, id: &str, path: &str) {
+        let _ = self.tx.send(DesktopCmd::PinSkill {
+            id: id.to_owned(),
+            path: path.to_owned(),
+        });
+    }
+
+    fn remove_skill(&self, id: &str) {
+        let _ = self.tx.send(DesktopCmd::RemoveSkill(id.to_owned()));
+    }
+
+    fn install_plugin(&self, path: &str) {
+        let _ = self.tx.send(DesktopCmd::InstallPlugin(path.to_owned()));
+    }
+
+    fn remove_plugin(&self, name: &str) {
+        let _ = self.tx.send(DesktopCmd::RemovePlugin(name.to_owned()));
+    }
+
+    fn add_remote_mcp(&self, name: &str, url: &str, bearer_token: Option<&str>) {
+        let _ = self.tx.send(DesktopCmd::AddRemoteMcp {
+            name: name.to_owned(),
+            url: url.to_owned(),
+            bearer_token: bearer_token
+                .filter(|t| !t.trim().is_empty())
+                .map(|t| Zeroizing::new(t.to_owned())),
+        });
+    }
+
+    fn remove_remote_mcp(&self, name: &str) {
+        let _ = self.tx.send(DesktopCmd::RemoveRemoteMcp(name.to_owned()));
+    }
+
+    fn allow_mcp_tool(&self, server_url: &str, tool_name: &str) {
+        let _ = self.tx.send(DesktopCmd::AllowMcpTool {
+            server_url: server_url.to_owned(),
+            tool_name: tool_name.to_owned(),
+        });
+    }
+
+    fn revoke_mcp_tool(&self, server_url: &str, tool_name: &str) {
+        let _ = self.tx.send(DesktopCmd::RevokeMcpTool {
+            server_url: server_url.to_owned(),
+            tool_name: tool_name.to_owned(),
+        });
+    }
 }
 
 /// Attaches a real SQLite-backed [`PersonalHostBridge`] onto `store` with zero TCP ports open
@@ -415,16 +613,39 @@ pub fn attach_desktop_backend(store: BokiStore) {
     }));
 
     let task = spawn(async move {
-        let (root, temp_guard) = allocate_storage_root();
+        let (root, temp_guard, is_production) = allocate_storage_root();
         let worker_upd = upd_tx.clone();
         let _worker = background(async move {
             let _temp_guard = temp_guard;
-            let (sign_key, host_keys) = match generate_host_keys() {
+            let shared_secrets = if is_production {
+                match byok_platform::key_store::KeyStore::open() {
+                    Ok(ks) => SharedSecrets::new(Arc::new(ks)),
+                    Err(err) => {
+                        log::error!("Failed to open OS KeyStore: {err}");
+                        let _ = worker_upd.send(DesktopUpdate::Notice(Some(format!(
+                            "OS KeyStore unavailable (refusing insecure fallback): {err}"
+                        ))));
+                        return;
+                    }
+                }
+            } else {
+                match FileSecrets::open(&root.join("secrets")) {
+                    Ok(fs) => SharedSecrets::new(Arc::new(fs)),
+                    Err(err) => {
+                        log::error!("Failed to open test FileSecrets: {err}");
+                        let _ = worker_upd.send(DesktopUpdate::Notice(Some(format!(
+                            "Failed to open isolated secret store: {err}"
+                        ))));
+                        return;
+                    }
+                }
+            };
+            let (sign_key, host_keys) = match load_or_generate_host_keys(&shared_secrets) {
                 Ok(pair) => pair,
                 Err(err) => {
-                    log::error!("Failed to generate host keys: {err}");
+                    log::error!("Failed to load or generate host keys: {err}");
                     let _ = worker_upd.send(DesktopUpdate::Notice(Some(format!(
-                        "Failed to generate host keys: {err}"
+                        "Failed to load host keys: {err}"
                     ))));
                     return;
                 }
@@ -441,7 +662,7 @@ pub fn attach_desktop_backend(store: BokiStore) {
                 config,
                 host_keys,
                 sign_key,
-                Box::new(MemorySecrets::default()),
+                Box::new(shared_secrets),
             ) {
                 Ok(b) => b,
                 Err(err) => {
@@ -648,6 +869,142 @@ pub fn attach_desktop_backend(store: BokiStore) {
                                     let _ = worker_upd.send(DesktopUpdate::Notice(Some(err.to_string())));
                                 }
                             }
+                            DesktopCmd::SetAccountPaused {
+                                runtime,
+                                id,
+                                paused,
+                            } => match bridge.set_account_paused(&runtime, &id, paused) {
+                                Ok(()) => {
+                                    let _ = worker_upd.send(DesktopUpdate::Notice(None));
+                                }
+                                Err(err) => {
+                                    let _ = worker_upd.send(DesktopUpdate::Notice(Some(err.to_string())));
+                                }
+                            },
+                            DesktopCmd::DeleteAccount { runtime, id } => {
+                                match bridge.delete_account(&runtime, &id) {
+                                    Ok(()) => {
+                                        let _ = worker_upd.send(DesktopUpdate::Notice(None));
+                                    }
+                                    Err(err) => {
+                                        let _ = worker_upd.send(DesktopUpdate::Notice(Some(err.to_string())));
+                                    }
+                                }
+                            }
+                            DesktopCmd::SaveProvider {
+                                name,
+                                base_url,
+                                model,
+                                api_key,
+                            } => match bridge.save_provider(&name, &base_url, &model, &api_key) {
+                                Ok(()) => {
+                                    let _ = worker_upd.send(DesktopUpdate::Notice(None));
+                                }
+                                Err(err) => {
+                                    let _ = worker_upd.send(DesktopUpdate::Notice(Some(err.to_string())));
+                                }
+                            },
+                            DesktopCmd::RemoveProvider(name) => {
+                                match bridge.remove_provider(&name) {
+                                    Ok(_) => {
+                                        let _ = worker_upd.send(DesktopUpdate::Notice(None));
+                                    }
+                                    Err(err) => {
+                                        let _ = worker_upd.send(DesktopUpdate::Notice(Some(err.to_string())));
+                                    }
+                                }
+                            }
+                            DesktopCmd::PinSkill { id, path } => {
+                                match bridge.pin_skill(&id, std::path::Path::new(path.trim())) {
+                                    Ok(()) => {
+                                        let _ = worker_upd.send(DesktopUpdate::Notice(None));
+                                    }
+                                    Err(err) => {
+                                        let _ = worker_upd.send(DesktopUpdate::Notice(Some(err.to_string())));
+                                    }
+                                }
+                            }
+                            DesktopCmd::RemoveSkill(id) => match bridge.remove_skill(&id) {
+                                Ok(_) => {
+                                    let _ = worker_upd.send(DesktopUpdate::Notice(None));
+                                }
+                                Err(err) => {
+                                    let _ = worker_upd.send(DesktopUpdate::Notice(Some(err.to_string())));
+                                }
+                            },
+                            DesktopCmd::InstallPlugin(path) => {
+                                match bridge.install_plugin(std::path::Path::new(path.trim())) {
+                                    Ok(diagnostics) => {
+                                        let notice = if diagnostics.is_empty() {
+                                            None
+                                        } else {
+                                            Some(format!(
+                                                "Plugin installed with diagnostics: {}",
+                                                diagnostics.join("; ")
+                                            ))
+                                        };
+                                        let _ = worker_upd.send(DesktopUpdate::Notice(notice));
+                                    }
+                                    Err(err) => {
+                                        let _ = worker_upd.send(DesktopUpdate::Notice(Some(err.to_string())));
+                                    }
+                                }
+                            }
+                            DesktopCmd::RemovePlugin(name) => match bridge.remove_plugin(&name) {
+                                Ok(_) => {
+                                    let _ = worker_upd.send(DesktopUpdate::Notice(None));
+                                }
+                                Err(err) => {
+                                    let _ = worker_upd.send(DesktopUpdate::Notice(Some(err.to_string())));
+                                }
+                            },
+                            DesktopCmd::AddRemoteMcp {
+                                name,
+                                url,
+                                bearer_token,
+                            } => {
+                                let token_ref = bearer_token.as_deref().map(String::as_str);
+                                match bridge.add_remote_mcp(&name, &url, token_ref) {
+                                    Ok(()) => {
+                                        let _ = worker_upd.send(DesktopUpdate::Notice(None));
+                                    }
+                                    Err(err) => {
+                                        let _ = worker_upd.send(DesktopUpdate::Notice(Some(err.to_string())));
+                                    }
+                                }
+                            }
+                            DesktopCmd::RemoveRemoteMcp(name) => {
+                                match bridge.remove_remote_mcp(&name) {
+                                    Ok(_) => {
+                                        let _ = worker_upd.send(DesktopUpdate::Notice(None));
+                                    }
+                                    Err(err) => {
+                                        let _ = worker_upd.send(DesktopUpdate::Notice(Some(err.to_string())));
+                                    }
+                                }
+                            }
+                            DesktopCmd::AllowMcpTool {
+                                server_url,
+                                tool_name,
+                            } => match bridge.allow_mcp_tool(&server_url, &tool_name) {
+                                Ok(()) => {
+                                    let _ = worker_upd.send(DesktopUpdate::Notice(None));
+                                }
+                                Err(err) => {
+                                    let _ = worker_upd.send(DesktopUpdate::Notice(Some(err.to_string())));
+                                }
+                            },
+                            DesktopCmd::RevokeMcpTool {
+                                server_url,
+                                tool_name,
+                            } => match bridge.revoke_mcp_tool(&server_url, &tool_name) {
+                                Ok(_) => {
+                                    let _ = worker_upd.send(DesktopUpdate::Notice(None));
+                                }
+                                Err(err) => {
+                                    let _ = worker_upd.send(DesktopUpdate::Notice(Some(err.to_string())));
+                                }
+                            },
                             DesktopCmd::SendMessage {
                                 thread_id,
                                 request_key,
