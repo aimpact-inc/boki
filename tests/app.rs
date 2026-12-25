@@ -10,9 +10,10 @@ use boki_app::corgi::{
     select_display_frame,
 };
 use boki_app::store::{
-    BokiState, BokiStore, DesktopTab, HostReceipt, MaintenanceLockState, MessageAuthor,
-    MobileConnectionState, MobileScreen, PendingRequestStatus, RETRY_WATCHDOG_MS, ReceiptReply,
-    RelayUiState, RequestKey, ThreadKind, ThreadStatus, TurnId,
+    ApprovalChoice, ApprovalTier, BokiState, BokiStore, DesktopTab, HostReceipt,
+    MaintenanceLockState, MessageAuthor, MobileConnectionState, MobileScreen, NeedsYouReason,
+    PendingApproval, PendingRequestStatus, RETRY_WATCHDOG_MS, ReceiptReply, RelayUiState,
+    RequestKey, ThreadKind, ThreadStatus, ThreadSummary, TurnId,
 };
 use boki_app::ui::ensure_boki_theme;
 use nsh_core::platform::Os;
@@ -171,9 +172,75 @@ fn corgi_manifest_rules_and_monotonic_20fps_frames() {
     }
 }
 
+fn test_thread(id: &str, kind: ThreadKind, status: ThreadStatus) -> ThreadSummary {
+    ThreadSummary {
+        id: SharedString::from(id.to_owned()),
+        title: SharedString::from(if kind == ThreadKind::Main {
+            "Main".to_owned()
+        } else {
+            id.to_owned()
+        }),
+        subtitle: SharedString::default(),
+        kind,
+        status,
+        needs_you_reason: None,
+        review_seq: 0,
+        unread: false,
+        active_turn_id: None,
+        runtime_label: "pi".into(),
+        tool_gate_supported: true,
+    }
+}
+
+fn test_pending_approval(approval_id: &str, turn_id: &str) -> PendingApproval {
+    PendingApproval {
+        approval_id: SharedString::from(approval_id.to_owned()),
+        attempt_id: "attempt-1".into(),
+        turn_id: TurnId::new(turn_id.to_owned()),
+        tier: ApprovalTier::ToolGate,
+        reason: NeedsYouReason::ToolApproval,
+        actor: "Boki Main".into(),
+        target: "write diagnostic.txt".into(),
+        impact: "Single-shot approval test fixture.".into(),
+        tool_name: Some("write".into()),
+        choices: vec![
+            ApprovalChoice {
+                id: "approve-once".into(),
+                label: "Approve once".into(),
+                approve: true,
+                desktop_only: false,
+            },
+            ApprovalChoice {
+                id: "always-allow".into(),
+                label: "Always allow".into(),
+                approve: true,
+                desktop_only: true,
+            },
+            ApprovalChoice {
+                id: "reject".into(),
+                label: "Reject".into(),
+                approve: false,
+                desktop_only: false,
+            },
+        ],
+        allow_always_on_desktop: true,
+    }
+}
+
 #[test]
 fn three_identity_reply_turn_coalescing_and_receipt_watchdog() {
-    let mut state = BokiState::default();
+    let mut state = BokiState {
+        active_thread_id: "thread-main".into(),
+        threads: vec![
+            test_thread("thread-main", ThreadKind::Main, ThreadStatus::Idle),
+            test_thread(
+                "thread-review-1",
+                ThreadKind::Task,
+                ThreadStatus::ReadyForReview,
+            ),
+        ],
+        ..BokiState::default()
+    };
     let tid = "thread-main";
 
     // Two distinct owner messages produce distinct RequestKey + MessageKey.
@@ -490,6 +557,18 @@ fn headless_corgi_manual_clock_and_reduce_motion() -> Result<(), String> {
 
     // Verify MaintenanceLock & MobileConnectionState guards at domain boundary.
     let mut state = BokiState {
+        active_thread_id: "thread-main".into(),
+        threads: vec![test_thread(
+            "thread-main",
+            ThreadKind::Main,
+            ThreadStatus::NeedsYou,
+        )],
+        pending_approvals: [(
+            SharedString::from("thread-main"),
+            test_pending_approval("appr-1", "turn-1"),
+        )]
+        .into_iter()
+        .collect(),
         maintenance_lock: MaintenanceLockState::Draining {
             reason: "update".into(),
         },
@@ -644,6 +723,12 @@ fn desktop_relay_superseded_banner_and_mobile_route_badge_render() -> Result<(),
         ensure_boki_theme();
         let initial = BokiState {
             desktop_tab: DesktopTab::Remote,
+            active_thread_id: "thread-main".into(),
+            threads: vec![test_thread(
+                "thread-main",
+                ThreadKind::Main,
+                ThreadStatus::Idle,
+            )],
             relay_enabled: true,
             relay_state: RelayUiState::Superseded,
             ..BokiState::default()
@@ -677,6 +762,12 @@ fn desktop_relay_superseded_banner_and_mobile_route_badge_render() -> Result<(),
     fn MobileRouteHarness() -> impl IntoElement {
         ensure_boki_theme();
         let mut initial = BokiState::new_mobile_unpaired();
+        initial.active_thread_id = "thread-main".into();
+        initial.threads = vec![test_thread(
+            "thread-main",
+            ThreadKind::Main,
+            ThreadStatus::Idle,
+        )];
         initial.has_saved_mobile_pairing = true;
         initial.mobile_connection = MobileConnectionState::Ready;
         initial.mobile_route_label = Some("Tailnet".into());
@@ -709,13 +800,23 @@ fn desktop_relay_superseded_banner_and_mobile_route_badge_render() -> Result<(),
 
 #[test]
 fn desktop_initializing_state_has_no_demo_placeholders_and_mobile_toast_is_top_anchored() {
+    let default = BokiState::default();
+    assert!(default.threads.is_empty());
+    assert!(default.messages.is_empty());
+    assert!(default.pending_approvals.is_empty());
+    assert!(default.providers.is_empty());
+    assert!(default.accounts.is_empty());
+    assert!(default.skills.is_empty());
+    assert!(default.plugins.is_empty());
+    assert!(default.mcp_servers.is_empty());
+    assert!(default.mcp_allowlist.is_empty());
+    assert!(default.live_steps.is_empty());
+    assert!(default.todos_by_turn.is_empty());
+    assert!(default.paired_phones.is_empty());
+    assert!(!default.tray_ready);
+
     let init = BokiState::new_desktop_initializing();
-    assert!(init.accounts.is_empty());
-    assert!(init.providers.is_empty());
-    assert!(init.skills.is_empty());
-    assert!(init.plugins.is_empty());
-    assert!(init.mcp_servers.is_empty());
-    assert!(init.mcp_allowlist.is_empty());
+    assert_eq!(init, default);
 
     let mobile_classes = nsh_design::toaster_overlay_classes(nsh_base::Anchor::TopCenter);
     assert!(mobile_classes.contains("top-0"));
@@ -924,16 +1025,57 @@ fn device_subsystems_round_trip_and_restart_persistence() -> Result<(), String> 
         .set_account_paused("demo-rt", &managed.id, true)
         .map_err(|e| e.to_string())?;
 
-    // Providers: save with key, verify secret is never projected.
+    // Providers: save with key across supported protocols, verify secret is never projected and
+    // unknown protocol fails closed.
     let provider_secret = "sk-boki-never-expose-987654";
     bridge
         .save_provider(
             "openai-main",
+            "openai-chat",
             "https://api.openai.com/v1",
             "gpt-4.1",
             provider_secret,
         )
         .map_err(|e| e.to_string())?;
+    bridge
+        .save_provider(
+            "anthropic-main",
+            "anthropic-messages",
+            "https://api.anthropic.com/v1",
+            "claude-sonnet-4-5",
+            "",
+        )
+        .map_err(|e| e.to_string())?;
+    bridge
+        .save_provider(
+            "responses-main",
+            "openai-responses",
+            "https://api.openai.com/v1",
+            "gpt-4.1",
+            "",
+        )
+        .map_err(|e| e.to_string())?;
+    bridge
+        .save_provider(
+            "google-main",
+            "google-generative-ai",
+            "https://generativelanguage.googleapis.com/v1beta",
+            "gemini-2.5-pro",
+            "",
+        )
+        .map_err(|e| e.to_string())?;
+    assert!(
+        bridge
+            .save_provider(
+                "bad-proto",
+                "custom-proto",
+                "https://bad.example/v1",
+                "m",
+                "",
+            )
+            .is_err(),
+        "unsupported protocol must fail closed"
+    );
 
     // Skills: pin external skill.
     bridge
@@ -965,11 +1107,26 @@ fn device_subsystems_round_trip_and_restart_persistence() -> Result<(), String> 
             .iter()
             .any(|a| a.id == managed.id && a.paused && !a.active)
     );
+    assert!(snap1.providers.iter().any(|p| p.name == "openai-main"
+        && p.protocol == "openai-chat"
+        && p.key_state == ProviderKeyState::Stored));
     assert!(
         snap1
             .providers
             .iter()
-            .any(|p| p.name == "openai-main" && p.key_state == ProviderKeyState::Stored)
+            .any(|p| p.name == "anthropic-main" && p.protocol == "anthropic-messages")
+    );
+    assert!(
+        snap1
+            .providers
+            .iter()
+            .any(|p| p.name == "responses-main" && p.protocol == "openai-responses")
+    );
+    assert!(
+        snap1
+            .providers
+            .iter()
+            .any(|p| p.name == "google-main" && p.protocol == "google-generative-ai")
     );
     assert!(snap1.skills.iter().any(|s| s.id == "boot-skill"));
     assert!(snap1.skills.iter().any(|s| s.id == "daily-notes"));
@@ -1002,6 +1159,7 @@ fn device_subsystems_round_trip_and_restart_persistence() -> Result<(), String> 
     reopened
         .save_provider(
             "openai-main",
+            "openai-chat",
             "https://api.openai.com/v1",
             "gpt-4.1-mini",
             "",
@@ -1046,6 +1204,9 @@ fn device_subsystems_round_trip_and_restart_persistence() -> Result<(), String> 
             .remove_provider("openai-main")
             .map_err(|e| e.to_string())?
     );
+    for extra in ["anthropic-main", "responses-main", "google-main"] {
+        assert!(reopened.remove_provider(extra).map_err(|e| e.to_string())?);
+    }
     assert!(
         reopened
             .revoke_mcp_tool("https://mcp.example/mcp", "search_docs")
@@ -1107,6 +1268,24 @@ fn desktop_workbench_device_panels_end_to_end() -> Result<(), String> {
             .iter()
             .any(|t| t.contains("sk-ui-secret-42"))
     );
+
+    // Switching protocol pill persists anthropic-messages.
+    app.press("id:desktop-provider-proto-anthropic-messages")?;
+    app.clear("id:desktop-provider-name-input")?;
+    app.clear("id:desktop-provider-url-input")?;
+    app.clear("id:desktop-provider-model-input")?;
+    app.type_text("id:desktop-provider-name-input", "anthropic-ui")?;
+    app.type_text(
+        "id:desktop-provider-url-input",
+        "https://api.anthropic.com/v1",
+    )?;
+    app.type_text("id:desktop-provider-model-input", "claude-sonnet-4-5")?;
+    app.press("id:desktop-provider-save-btn")?;
+    app.wait_for_within("anthropic-ui", Duration::from_secs(5))?;
+    app.wait_for_within(
+        "anthropic-messages · https://api.anthropic.com/v1 · claude-sonnet-4-5",
+        Duration::from_secs(5),
+    )?;
 
     // Skills: pin real local SKILL.md directory.
     app.press("id:nav-tab-skills")?;
