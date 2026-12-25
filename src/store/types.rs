@@ -1,0 +1,350 @@
+//! Domain projections held in [`crate::store::BokiStore`].
+
+use nsh_core::prelude::SharedString;
+
+use super::identities::{MessageKey, RequestKey, TurnId};
+
+/// Distinguishes the primary personal thread from delegated task threads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ThreadKind {
+    Main,
+    Task,
+}
+
+/// Host-projected thread status (never inferred from animation timers).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ThreadStatus {
+    Idle,
+    Waiting,
+    Working,
+    NeedsYou,
+    ReadyForReview,
+    Resolved,
+    Failed,
+    Blocked,
+    Offline,
+}
+
+impl ThreadStatus {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "Ready",
+            Self::Waiting => "Waiting",
+            Self::Working => "Working",
+            Self::NeedsYou => "Needs you",
+            Self::ReadyForReview => "Ready for review",
+            Self::Resolved => "Resolved",
+            Self::Failed => "Failed",
+            Self::Blocked => "Blocked",
+            Self::Offline => "Offline",
+        }
+    }
+}
+
+/// Explicit reason triggering `needs-you` (other failures stay in status alerts).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NeedsYouReason {
+    Question,
+    Card,
+    ToolApproval,
+}
+
+impl NeedsYouReason {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Question => "Question",
+            Self::Card => "Card decision",
+            Self::ToolApproval => "Tool approval",
+        }
+    }
+}
+
+/// Three-tier approval boundary aligned with Host ADR-0019.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ApprovalTier {
+    /// Supported across all runtimes (`Ask` / `Card`).
+    BotCardOrQuestion,
+    /// Single-shot execution gate (`pi` built-in + `Gateway` MCP only; `codex`/`claude` native
+    /// built-in tools have `tool_gate: false`).
+    ToolGate,
+    /// Desktop-only persistent policy grant (`AlwaysAllow`).
+    RemoteApprover,
+}
+
+/// Explicit action choice shown on a `Question`, `Card`, or `ToolGate` bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalChoice {
+    pub id: SharedString,
+    pub label: SharedString,
+    pub approve: bool,
+    pub desktop_only: bool,
+}
+
+/// `0..=1` head pending approval bound to a [`TurnId`] and `attempt_id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingApproval {
+    pub approval_id: SharedString,
+    pub attempt_id: SharedString,
+    pub turn_id: TurnId,
+    pub tier: ApprovalTier,
+    pub reason: NeedsYouReason,
+    pub actor: SharedString,
+    pub target: SharedString,
+    pub impact: SharedString,
+    pub tool_name: Option<SharedString>,
+    pub choices: Vec<ApprovalChoice>,
+    pub allow_always_on_desktop: bool,
+}
+
+/// Author of a chat message bubble.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MessageAuthor {
+    Owner,
+    Assistant,
+    System,
+}
+
+/// Chat bubble stored in `virtual_list`, strictly keyed by [`MessageKey`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageItem {
+    pub key: MessageKey,
+    pub thread_id: SharedString,
+    pub request_key: Option<RequestKey>,
+    pub turn_id: Option<TurnId>,
+    pub author: MessageAuthor,
+    pub text: SharedString,
+    pub delivery_note: Option<SharedString>,
+    pub entry_animated: bool,
+    pub coalesced: bool,
+}
+
+/// Single `Live` progress step attached to a [`TurnId`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveStep {
+    pub seq: u64,
+    pub turn_id: TurnId,
+    pub summary: SharedString,
+    pub detail: Option<SharedString>,
+}
+
+/// Latest `todo_progress` item attached to a [`TurnId`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TodoItem {
+    pub id: SharedString,
+    pub label: SharedString,
+    pub done: bool,
+}
+
+/// Thread summary projected into the sidebar / thread list (`virtual_list`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadSummary {
+    pub id: SharedString,
+    pub title: SharedString,
+    pub subtitle: SharedString,
+    pub kind: ThreadKind,
+    pub status: ThreadStatus,
+    pub needs_you_reason: Option<NeedsYouReason>,
+    pub review_seq: u64,
+    pub unread: bool,
+    pub active_turn_id: Option<TurnId>,
+    pub runtime_label: SharedString,
+    pub tool_gate_supported: bool,
+}
+
+/// Three-state native full-package update handover guard (`ADR-0052`; zero `.nshpkg` OTA).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MaintenanceLockState {
+    Unlocked,
+    Draining { reason: SharedString },
+    ReadyForHandover { version: SharedString },
+    Failed { message: SharedString },
+}
+
+impl MaintenanceLockState {
+    pub const fn blocks_mutations(&self) -> bool {
+        matches!(self, Self::Draining { .. } | Self::ReadyForHandover { .. })
+    }
+
+    pub fn label(&self) -> SharedString {
+        match self {
+            Self::Unlocked => SharedString::from("Unlocked"),
+            Self::Draining { reason } => SharedString::from(format!("Draining: {reason}")),
+            Self::ReadyForHandover { version } => {
+                SharedString::from(format!("Ready to install {version}"))
+            }
+            Self::Failed { message } => SharedString::from(format!("Handover failed: {message}")),
+        }
+    }
+}
+
+/// Desktop multi-account entry (M4-13).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountRecord {
+    pub id: SharedString,
+    pub display_name: SharedString,
+    pub active: bool,
+    pub host_state: SharedString,
+}
+
+/// Desktop model provider entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderRecord {
+    pub id: SharedString,
+    pub name: SharedString,
+    pub enabled: bool,
+    pub model_hint: SharedString,
+}
+
+/// Desktop skill entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillRecord {
+    pub id: SharedString,
+    pub name: SharedString,
+    pub enabled: bool,
+    pub scope: SharedString,
+}
+
+/// Desktop plugin entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginRecord {
+    pub id: SharedString,
+    pub name: SharedString,
+    pub enabled: bool,
+    pub version: SharedString,
+}
+
+/// Desktop MCP server entry carrying desktop-only `RemoteApprover` `AlwaysAllow` policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpServerRecord {
+    pub id: SharedString,
+    pub name: SharedString,
+    pub enabled: bool,
+    pub always_allow_desktop_only: bool,
+    pub transport_note: SharedString,
+}
+
+/// Active paired phone device visible on the desktop remote control panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairedPhone {
+    pub phone_id: SharedString,
+    pub device_name: SharedString,
+    pub paired_at: SharedString,
+    pub last_seen: SharedString,
+    pub revoked: bool,
+}
+
+/// Opt-in default-off desktop loopback pairing configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairingInfo {
+    pub listener_enabled: bool,
+    pub bind_addr: SharedString,
+    pub tunnel_url: SharedString,
+    pub pairing_uri: Option<SharedString>,
+    pub qr_expires_in_secs: u64,
+    pub rate_limited_count: u64,
+}
+
+/// Mobile client connection and foreground reconciliation state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MobileConnectionState {
+    Unpaired,
+    Connecting,
+    /// App resumed or reconnected; all mutating buttons stay disabled until authoritative Host
+    /// state refreshes.
+    Reconciling,
+    Ready,
+    Offline {
+        reason: SharedString,
+    },
+    Revoked,
+}
+
+impl MobileConnectionState {
+    pub const fn actions_enabled(&self) -> bool {
+        matches!(self, Self::Ready)
+    }
+
+    pub fn label(&self) -> SharedString {
+        match self {
+            Self::Unpaired => SharedString::from("Not paired"),
+            Self::Connecting => SharedString::from("Connecting"),
+            Self::Reconciling => SharedString::from("Syncing Host state"),
+            Self::Ready => SharedString::from("Connected"),
+            Self::Offline { reason } => SharedString::from(format!("Offline: {reason}")),
+            Self::Revoked => SharedString::from("Device revoked"),
+        }
+    }
+}
+
+/// Primary desktop workbench navigation sections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DesktopTab {
+    Chat,
+    Accounts,
+    Providers,
+    Skills,
+    Plugins,
+    Mcp,
+    Remote,
+    Updates,
+}
+
+impl DesktopTab {
+    pub const ALL: [Self; 8] = [
+        Self::Chat,
+        Self::Accounts,
+        Self::Providers,
+        Self::Skills,
+        Self::Plugins,
+        Self::Mcp,
+        Self::Remote,
+        Self::Updates,
+    ];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::Accounts => "accounts",
+            Self::Providers => "providers",
+            Self::Skills => "skills",
+            Self::Plugins => "plugins",
+            Self::Mcp => "mcp",
+            Self::Remote => "remote",
+            Self::Updates => "updates",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Chat => "Chat",
+            Self::Accounts => "Accounts",
+            Self::Providers => "Providers",
+            Self::Skills => "Skills",
+            Self::Plugins => "Plugins",
+            Self::Mcp => "MCP",
+            Self::Remote => "Mobile Remote",
+            Self::Updates => "Updates",
+        }
+    }
+
+    pub const fn icon(self) -> &'static str {
+        match self {
+            Self::Chat => "message-square",
+            Self::Accounts => "users-round",
+            Self::Providers => "cpu",
+            Self::Skills => "sparkles",
+            Self::Plugins => "blocks",
+            Self::Mcp => "plug",
+            Self::Remote => "link-2",
+            Self::Updates => "download",
+        }
+    }
+}
+
+/// Mobile shell routes (strictly limited — zero admin/key/account/AlwaysAllow views).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MobileScreen {
+    Pairing,
+    Threads,
+    Chat,
+}

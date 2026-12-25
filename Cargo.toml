@@ -1,0 +1,38 @@
+[package]
+name = "boki-app"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Boki personal AI agent desktop and mobile client built with pure Rust NSH 0.11.0"
+
+[dependencies]
+nsh-core = "0.11"
+nsh-base = { version = "0.11", default-features = false }
+nsh-design = { git = "https://github.com/aimpact-inc/nsh-design", rev = "22dcaf0445b73869fd0e636e1b1347ce28493636" }
+async-trait = "0.1"
+boki-remote = { path = "crates/boki-remote" }
+byok-bot-collaboration = { git = "https://github.com/aimpact-inc/byok-rust", rev = "675cdb200b41bcc01792b495271033d0196288b6" }
+byok-device = { git = "https://github.com/aimpact-inc/byok-rust", rev = "675cdb200b41bcc01792b495271033d0196288b6" }
+byok-host = { git = "https://github.com/aimpact-inc/byok-rust", rev = "675cdb200b41bcc01792b495271033d0196288b6" }
+byok-kernel = { git = "https://github.com/aimpact-inc/byok-rust", rev = "675cdb200b41bcc01792b495271033d0196288b6" }
+byok-platform = { git = "https://github.com/aimpact-inc/byok-rust", rev = "675cdb200b41bcc01792b495271033d0196288b6" }
+byok-store = { git = "https://github.com/aimpact-inc/byok-rust", rev = "675cdb200b41bcc01792b495271033d0196288b6", features = ["files", "sqlite"] }
+byok-wire = { git = "https://github.com/aimpact-inc/byok-rust", rev = "675cdb200b41bcc01792b495271033d0196288b6" }
+getrandom = "0.4"
+http = "1"
+log = "0.4"
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+nsh-engine = { version = "0.11", default-features = false }
+nsh-testing = { version = "0.11", default-features = false }
+bytes = "1"
+http-body-util = "0.1"
+p256 = { version = "0.14", default-features = false, features = ["ecdh", "ecdsa"] }
+tempfile = "3"
+
+[workspace]
+resolver = "3"
+members = [".", "crates/boki-remote"]
