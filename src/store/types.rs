@@ -203,6 +203,7 @@ pub struct AccountRecord {
     pub display_name: SharedString,
     pub active: bool,
     pub paused: bool,
+    pub verification_required: bool,
     pub is_default: bool,
     pub host_state: SharedString,
 }

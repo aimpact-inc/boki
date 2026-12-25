@@ -60,6 +60,7 @@ use byok_device::providers::{
 use byok_device::runtimes::{Candidate, Runtimes};
 use byok_device::skills::{SkillError, Skills};
 use byok_device::tasks::{TaskOutbox, Tasks};
+use byok_device::worker::Workers;
 use byok_device::workspaces::AgentWorkspaces;
 use byok_host::extensions::Registry as ExtensionRegistry;
 use byok_host::http::{
@@ -850,6 +851,7 @@ pub struct HostAccountSnapshot {
     pub display_name: String,
     pub active: bool,
     pub paused: bool,
+    pub verification_required: bool,
     pub is_default: bool,
     pub host_state: String,
 }
@@ -912,6 +914,7 @@ pub struct HostUiSnapshot {
     pub pairing: HostPairingSnapshot,
     pub paired_phones: Vec<HostPairedPhoneSnapshot>,
     pub accounts: Vec<HostAccountSnapshot>,
+    pub supported_account_runtimes: Vec<String>,
     pub providers: Vec<HostProviderSnapshot>,
     pub skills: Vec<HostSkillSnapshot>,
     pub plugins: Vec<HostPluginSnapshot>,
@@ -922,7 +925,6 @@ pub struct HostUiSnapshot {
 struct BokiSeat {
     installation: Mutex<Option<InstallationId>>,
     providers: Arc<Providers>,
-    #[allow(dead_code)]
     accounts: Arc<Accounts>,
     skills: Skills,
     default_harness_id: String,
@@ -966,6 +968,24 @@ impl BokiSeat {
             None
         }
     }
+
+    fn resolve_account_for_runtime(
+        &self,
+        runtime: &str,
+        thread: &BotThread,
+    ) -> Result<(BotAccount, Option<byok_wire::v9::common::Uuid>), String> {
+        match thread.account() {
+            None | Some(BotAccount::Default) => Ok((BotAccount::Default, None)),
+            Some(BotAccount::Named(id)) => {
+                self.accounts.resolve_for_launch(runtime, id).map_err(|e| {
+                    format!("Account `{id}` for `{runtime}` {}.", e.public_reason())
+                })?;
+                let wire_id = byok_wire::v9::common::Uuid::new(id)
+                    .map_err(|e| format!("Invalid account id `{id}`: {e}"))?;
+                Ok((BotAccount::Named(id.clone()), Some(wire_id)))
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -987,8 +1007,19 @@ impl TurnProduct for BokiSeat {
         };
         let device_limit = DeviceLimit::new(2).expect("2 satisfies DeviceLimit::new minimum");
         if let Some(profile) = matched {
-            let harness_id = HarnessId::new(&self.default_harness_id)
-                .map_err(|err| StoreError::Backend(Box::new(err)))?;
+            let runtime = self.default_harness_id.clone();
+            let (bot_account, wire_account) =
+                match self.resolve_account_for_runtime(&runtime, thread) {
+                    Ok(pair) => pair,
+                    Err(reason) => {
+                        return Ok(Placed::Nowhere {
+                            reason,
+                            basis: Vec::new(),
+                        });
+                    }
+                };
+            let harness_id =
+                HarnessId::new(&runtime).map_err(|err| StoreError::Backend(Box::new(err)))?;
             let target = ExecutionTarget::Harness(
                 Checked::new(HarnessTarget {
                     harness_id,
@@ -999,7 +1030,7 @@ impl TurnProduct for BokiSeat {
                     effort: None,
                     service_tier: None,
                     service_tier_fallback: None,
-                    account: None,
+                    account: wire_account,
                 })
                 .map_err(|err| StoreError::Backend(Box::new(err)))?,
             );
@@ -1007,8 +1038,8 @@ impl TurnProduct for BokiSeat {
                 device,
                 device_limit,
                 provider: profile.binding.profile_ref.as_str().to_owned(),
-                runtime: self.default_harness_id.clone(),
-                account: BotAccount::Default,
+                runtime,
+                account: bot_account,
                 can_resume: true,
                 target,
                 toolsets: None,
@@ -1028,14 +1059,34 @@ impl TurnProduct for BokiSeat {
                 ExecutionTarget::Harness(t) => t.harness_id.as_str().to_owned(),
                 ExecutionTarget::Auto => self.default_harness_id.clone(),
             };
+            let (bot_account, wire_account) =
+                match self.resolve_account_for_runtime(&runtime, thread) {
+                    Ok(pair) => pair,
+                    Err(reason) => {
+                        return Ok(Placed::Nowhere {
+                            reason,
+                            basis: Vec::new(),
+                        });
+                    }
+                };
+            let target = match (fallback, wire_account) {
+                (ExecutionTarget::Harness(checked), Some(acct_uuid)) => {
+                    let mut inner = checked.into_inner();
+                    inner.account = Some(acct_uuid);
+                    ExecutionTarget::Harness(
+                        Checked::new(inner).map_err(|err| StoreError::Backend(Box::new(err)))?,
+                    )
+                }
+                (other, _) => other,
+            };
             return Ok(Placed::At(Box::new(TurnPlace {
                 device,
                 device_limit,
                 provider: "device-default".to_owned(),
                 runtime,
-                account: BotAccount::Default,
+                account: bot_account,
                 can_resume: true,
-                target: fallback,
+                target,
                 toolsets: None,
                 skills: self.pinned_skills(),
                 tools_version: "1".to_owned(),
@@ -2323,6 +2374,7 @@ pub struct PersonalHostBridge {
     identity: Arc<Identity>,
     device_root: Mutex<Option<DeviceRoot>>,
     accounts: Arc<Accounts>,
+    supported_account_runtimes: Vec<String>,
     providers: Arc<Providers>,
     skills: Skills,
     pinned_skills: PinnedSkillsStore,
@@ -2380,7 +2432,24 @@ impl PersonalHostBridge {
         let shared_secrets = SharedSecrets::new(Arc::from(secrets));
         let device_root = DeviceRoot::open(&device_dir)?;
         Directory::open(&device_dir)?.create_dir_all(Path::new("skills"))?;
-        let accounts = Arc::new(Accounts::open(&device_root, &config.account_descriptors)?);
+        let effective_descriptors: Vec<Descriptor> = if !config.account_descriptors.is_empty() {
+            config.account_descriptors.clone()
+        } else if let RuntimeSource::Candidates(candidates) = &config.runtime_source {
+            candidates
+                .iter()
+                .map(|c| c.runtime.descriptor().clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut supported_account_runtimes: Vec<String> = effective_descriptors
+            .iter()
+            .filter(|d| d.accounts.is_some())
+            .map(|d| d.id.as_str().to_owned())
+            .collect();
+        supported_account_runtimes.sort();
+        supported_account_runtimes.dedup();
+        let accounts = Arc::new(Accounts::open(&device_root, &effective_descriptors)?);
         let providers = Arc::new(Providers::open(
             &device_root,
             Box::new(shared_secrets.clone()),
@@ -2503,6 +2572,7 @@ impl PersonalHostBridge {
             identity,
             device_root: Mutex::new(Some(device_root)),
             accounts,
+            supported_account_runtimes,
             providers,
             skills,
             pinned_skills,
@@ -2953,6 +3023,12 @@ impl PersonalHostBridge {
         paused: bool,
     ) -> Result<(), BridgeError> {
         self.accounts.set_paused(runtime, id, paused)?;
+        Ok(())
+    }
+
+    /// Renames a device-managed account label (system default account is immutable).
+    pub fn rename_account(&self, runtime: &str, id: &str, label: &str) -> Result<(), BridgeError> {
+        self.accounts.rename(runtime, id, label)?;
         Ok(())
     }
 
@@ -3474,6 +3550,7 @@ impl PersonalHostBridge {
             pairing,
             paired_phones,
             accounts,
+            supported_account_runtimes: self.supported_account_runtimes.clone(),
             providers,
             skills,
             plugins,
@@ -3489,6 +3566,7 @@ impl PersonalHostBridge {
             display_name: "Personal Host".to_owned(),
             active: true,
             paused: false,
+            verification_required: false,
             is_default: true,
             host_state: format!("In-process · {host_port_count} TCP ports"),
         }];
@@ -3498,8 +3576,9 @@ impl PersonalHostBridge {
                 id: acct.id,
                 runtime: acct.runtime.clone(),
                 display_name: acct.label,
-                active: !acct.paused,
+                active: !acct.paused && !acct.verification_required,
                 paused: acct.paused,
+                verification_required: acct.verification_required,
                 is_default: false,
                 host_state: format!("{} · {identity}", acct.runtime),
             });
@@ -3679,6 +3758,83 @@ fn resolve_auto_worker_bin() -> Option<PathBuf> {
     let current = std::env::current_exe().ok();
     let env_override = std::env::var_os(WORKER_BIN_ENV);
     resolve_auto_worker_bin_from(current.as_deref(), env_override.as_deref())
+}
+
+struct ProbeDirGuard(PathBuf);
+
+impl Drop for ProbeDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn create_probe_dir(parent: &Path) -> io::Result<ProbeDirGuard> {
+    let base = if parent.is_dir() {
+        parent.to_path_buf()
+    } else {
+        std::env::temp_dir()
+    };
+    let pid = std::process::id();
+    for _ in 0..8 {
+        let mut nonce = [0_u8; 8];
+        getrandom::fill(&mut nonce).map_err(|e| io::Error::other(e.to_string()))?;
+        let hex = u64::from_le_bytes(nonce);
+        let dir = base.join(format!("boki-probe-{pid}-{hex:016x}"));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => {
+                let canonical = dir.canonicalize().unwrap_or(dir);
+                return Ok(ProbeDirGuard(canonical));
+            }
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        ErrorKind::AlreadyExists,
+        "failed to allocate unique worker probe directory",
+    ))
+}
+
+/// Probes the configured `boki-worker` binary before [`PersonalHostBridge::open`] so
+/// `byok_device::accounts::Accounts` registers all multi-account runtime descriptors from
+/// `Descriptor::accounts` without runtime-name branching.
+pub async fn discover_worker_descriptors(
+    runtime_source: &RuntimeSource,
+    scratch_parent: &Path,
+) -> Result<Vec<Descriptor>, BridgeError> {
+    let worker_bin = match runtime_source {
+        RuntimeSource::Disabled | RuntimeSource::Candidates(_) => return Ok(Vec::new()),
+        RuntimeSource::AutoWorker => match resolve_auto_worker_bin() {
+            Some(bin) => bin,
+            None => return Ok(Vec::new()),
+        },
+        RuntimeSource::WorkerBinary(path) => {
+            if !path.is_file() {
+                return Err(BridgeError::Bootstrap(format!(
+                    "worker binary does not exist: {}",
+                    path.display()
+                )));
+            }
+            path.canonicalize().map_err(|e| {
+                BridgeError::Bootstrap(format!(
+                    "failed to canonicalize worker binary {}: {e}",
+                    path.display()
+                ))
+            })?
+        }
+    };
+    let probe_dir = create_probe_dir(scratch_parent)?;
+    let workers = Workers::open(worker_bin, &probe_dir.0)
+        .map_err(|e| BridgeError::Bootstrap(format!("worker probe setup failed: {e}")))?;
+    let env = device_env::of_agents(std::env::vars_os());
+    let runtimes = workers
+        .runtimes(env)
+        .await
+        .map_err(|e| BridgeError::Bootstrap(format!("worker probe failed: {e}")))?;
+    Ok(runtimes
+        .into_iter()
+        .map(|rt| rt.descriptor().clone())
+        .collect())
 }
 
 /// Parses a provider protocol slug into [`Protocol`], failing closed on unsupported values.

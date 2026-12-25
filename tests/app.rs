@@ -941,6 +941,36 @@ fn write_sample_plugin(dir: &std::path::Path, name: &str, version: &str) -> Resu
 }
 
 #[test]
+fn nsh_json_enforces_adr_0001_zero_network_and_no_ota_capabilities() {
+    let raw = include_str!("../nsh.json");
+    let cfg: serde_json::Value = serde_json::from_str(raw).expect("parse nsh.json");
+    assert_eq!(cfg["icon"].as_str(), Some("brand/boki/icon.svg"));
+    let icon_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("brand/boki/icon.svg");
+    let svg = std::fs::read_to_string(&icon_path).expect("read brand/boki/icon.svg");
+    assert!(svg.trim_start().starts_with("<svg"), "icon must be SVG");
+
+    let caps = cfg["capabilities"]
+        .as_object()
+        .expect("capabilities must be explicitly declared");
+    for forbidden in ["network", "process", "fs", "host", "webview"] {
+        assert!(
+            !caps.contains_key(forbidden),
+            "ADR-0001 forbids capability `{forbidden}` in nsh.json"
+        );
+    }
+    assert!(
+        cfg.get("extensions").is_none(),
+        "ADR-0001 forbids extensions in nsh.json"
+    );
+    if let Some(updater) = cfg.get("updater") {
+        assert!(
+            updater.get("packages").is_none(),
+            "ADR-0001 forbids .nshpkg OTA updater.packages"
+        );
+    }
+}
+
+#[test]
 fn device_subsystems_round_trip_and_restart_persistence() -> Result<(), String> {
     use boki_app::bridge::{
         FileSecrets, PersonalHostBridge, PersonalHostConfig, SharedSecrets,
@@ -1025,6 +1055,9 @@ fn device_subsystems_round_trip_and_restart_persistence() -> Result<(), String> 
         .map_err(|e| e.to_string())?;
     bridge
         .set_account_paused("demo-rt", &managed.id, true)
+        .map_err(|e| e.to_string())?;
+    bridge
+        .rename_account("demo-rt", &managed.id, "Primary Work")
         .map_err(|e| e.to_string())?;
 
     // Providers: save with key across supported protocols, verify secret is never projected and
@@ -1173,9 +1206,15 @@ fn device_subsystems_round_trip_and_restart_persistence() -> Result<(), String> 
         .map_err(|e| e.to_string())?;
     assert!(
         snap2
+            .supported_account_runtimes
+            .iter()
+            .any(|r| r == "demo-rt")
+    );
+    assert!(
+        snap2
             .accounts
             .iter()
-            .any(|a| a.id == managed.id && a.paused)
+            .any(|a| a.id == managed.id && a.paused && a.display_name == "Primary Work")
     );
     assert!(snap2.providers.iter().any(|p| {
         p.name == "openai-main"

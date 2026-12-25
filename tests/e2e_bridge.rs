@@ -2104,12 +2104,29 @@ async fn real_boki_worker_pi_provider_live_toolgate_and_sqlite_restart_persisten
     let root = tmp.path().canonicalize().expect("canonicalize tempdir");
     let secrets_dir = root.join("secrets");
 
+    let discovered = boki_app::bridge::discover_worker_descriptors(
+        &RuntimeSource::WorkerBinary(worker_bin.clone()),
+        &root,
+    )
+    .await
+    .expect("discover real boki-worker descriptors");
+    let expected_multi_account: Vec<String> = discovered
+        .iter()
+        .filter(|d| d.accounts.is_some())
+        .map(|d| d.id.as_str().to_owned())
+        .collect();
+    assert!(
+        !expected_multi_account.is_empty(),
+        "expected boki-worker to expose at least one multi-account descriptor"
+    );
+
     let open_bridge = || {
         let file_secrets = Arc::new(FileSecrets::open(&secrets_dir).expect("open FileSecrets"));
         let shared = SharedSecrets::new(file_secrets);
         let (sign_key, host_keys) = load_or_generate_host_keys(&shared).expect("load host keys");
         let tenant = TenantId::new("tenant-boki-p7-real").expect("tenant");
         let cfg = PersonalHostConfig::new(root.clone(), "boki-desktop", tenant)
+            .with_account_descriptors(discovered.clone())
             .with_runtime_source(RuntimeSource::WorkerBinary(worker_bin.clone()))
             .with_runtime_executable("pi", pi_bin.clone());
         PersonalHostBridge::open(cfg, host_keys, sign_key, Box::new(shared)).expect("open bridge")
@@ -2119,6 +2136,17 @@ async fn real_boki_worker_pi_provider_live_toolgate_and_sqlite_restart_persisten
     // -> main thread delegates P7 Diagnostic Task -> task hits ToolGate -> approve -> persists answer.
     let bridge1 = Arc::new(open_bridge());
     bridge1.bootstrap_host().await.expect("bootstrap bridge1");
+    let boot_snap = bridge1.snapshot().await.expect("boot snapshot");
+    for rt in &expected_multi_account {
+        assert!(
+            boot_snap.supported_account_runtimes.contains(rt),
+            "missing supported multi-account runtime `{rt}` in snapshot"
+        );
+        assert!(
+            bridge1.accounts().supports(rt),
+            "Accounts did not register discovered runtime `{rt}`"
+        );
+    }
 
     bridge1
         .submit_owner_message(
@@ -2635,8 +2663,13 @@ async fn macos_app_bundle_sidecars_discovered_by_auto_worker_without_env_or_cach
         std::fs::set_permissions(bin, perms).expect("chmod 0755");
     }
 
-    // Sign pi-runtime, boki-worker, and outer .app inside-out with Hardened Runtime.
+    // Sign pi-runtime, boki-worker, and outer .app inside-out with Hardened Runtime
+    // (plus --timestamp for non-ad-hoc identities, matching scripts/package-macos.sh).
     // Raw Mach-O bytes on disk change; byok-worker verifies pi-runtime via codeSha256.
+    let sign_id = std::env::var("BOKI_TEST_CODESIGN_ID")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "-".to_owned());
     for (target, id) in [
         (&bundle_pi, Some("com.aimpact.boki.pi-runtime.test")),
         (&bundle_worker, Some("com.aimpact.boki.worker.test")),
@@ -2644,11 +2677,14 @@ async fn macos_app_bundle_sidecars_discovered_by_auto_worker_without_env_or_cach
     ] {
         let mut cmd = Command::new("codesign");
         cmd.args(["--force", "--options", "runtime"]);
+        if sign_id != "-" {
+            cmd.arg("--timestamp");
+        }
         if let Some(identifier) = id {
             cmd.args(["--identifier", identifier]);
         }
         let st = cmd
-            .args(["--sign", "-"])
+            .args(["--sign", &sign_id])
             .arg(target)
             .status()
             .expect("run codesign");

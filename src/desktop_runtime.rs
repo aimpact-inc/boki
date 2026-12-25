@@ -48,6 +48,11 @@ enum DesktopCmd {
         id: String,
         paused: bool,
     },
+    RenameAccount {
+        runtime: String,
+        id: String,
+        label: String,
+    },
     DeleteAccount {
         runtime: String,
         id: String,
@@ -335,9 +340,15 @@ fn apply_host_snapshot_to_state(state: &mut BokiState, snap: HostUiSnapshot) {
             display_name: SharedString::from(a.display_name),
             active: a.active,
             paused: a.paused,
+            verification_required: a.verification_required,
             is_default: a.is_default,
             host_state: SharedString::from(a.host_state),
         })
+        .collect();
+    state.supported_account_runtimes = snap
+        .supported_account_runtimes
+        .into_iter()
+        .map(SharedString::from)
         .collect();
     state.providers = snap
         .providers
@@ -539,6 +550,14 @@ impl StoreBackend for DesktopHostBackend {
         });
     }
 
+    fn rename_account(&self, runtime: &str, id: &str, label: &str) {
+        let _ = self.tx.send(DesktopCmd::RenameAccount {
+            runtime: runtime.to_owned(),
+            id: id.to_owned(),
+            label: label.to_owned(),
+        });
+    }
+
     fn delete_account(&self, runtime: &str, id: &str) {
         let _ = self.tx.send(DesktopCmd::DeleteAccount {
             runtime: runtime.to_owned(),
@@ -677,7 +696,17 @@ pub fn attach_desktop_backend(store: BokiStore) {
                     return;
                 }
             };
-            let config = PersonalHostConfig::new(root, "boki-desktop", tenant);
+            let _ = std::fs::create_dir_all(&root);
+            let mut config = PersonalHostConfig::new(root.clone(), "boki-desktop", tenant);
+            match crate::bridge::discover_worker_descriptors(&config.runtime_source, &root).await {
+                Ok(descriptors) if !descriptors.is_empty() => {
+                    config = config.with_account_descriptors(descriptors);
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    log::warn!("Skipping initial account descriptor discovery: {err}");
+                }
+            }
             let bridge = match PersonalHostBridge::open(
                 config,
                 host_keys,
@@ -901,6 +930,16 @@ pub fn attach_desktop_backend(store: BokiStore) {
                                     let _ = worker_upd.send(DesktopUpdate::Notice(Some(err.to_string())));
                                 }
                             },
+                            DesktopCmd::RenameAccount { runtime, id, label } => {
+                                match bridge.rename_account(&runtime, &id, &label) {
+                                    Ok(()) => {
+                                        let _ = worker_upd.send(DesktopUpdate::Notice(None));
+                                    }
+                                    Err(err) => {
+                                        let _ = worker_upd.send(DesktopUpdate::Notice(Some(err.to_string())));
+                                    }
+                                }
+                            }
                             DesktopCmd::DeleteAccount { runtime, id } => {
                                 match bridge.delete_account(&runtime, &id) {
                                     Ok(()) => {

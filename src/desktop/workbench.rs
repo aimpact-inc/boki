@@ -69,6 +69,7 @@ fn secret_field_input(
 
 fn accounts_panel(store: BokiStore) -> impl IntoElement {
     let accounts = computed(move || store.read(|s| s.accounts.clone()));
+    let supported = computed(move || store.read(|s| s.supported_account_runtimes.clone()));
     view()
         .test_id("desktop-accounts-panel")
         .gap_3()
@@ -76,6 +77,25 @@ fn accounts_panel(store: BokiStore) -> impl IntoElement {
         .child(caption_text(
             "Personal Host runs in-process on desktop with single-writer DeviceRoot ownership.",
         ))
+        .child(dynamic(move || {
+            let runtimes = supported.get();
+            untracked(move || {
+                if runtimes.is_empty() {
+                    return view().into_element();
+                }
+                let list = runtimes
+                    .iter()
+                    .map(|r| r.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                status_chip(
+                    "desktop-account-runtimes-chip",
+                    format!("Multi-account runtimes: {list}"),
+                    BadgeVariant::Outline,
+                )
+                .into_element()
+            })
+        }))
         .child(dynamic(move || {
             let items = accounts.get();
             untracked(move || {
@@ -87,68 +107,105 @@ fn accounts_panel(store: BokiStore) -> impl IntoElement {
                     .children(items.into_iter().map(move |acct| {
                         let runtime_pause = acct.runtime.clone();
                         let id_pause = acct.id.clone();
+                        let runtime_rename = acct.runtime.clone();
+                        let id_rename = acct.id.clone();
                         let runtime_del = acct.runtime.clone();
                         let id_del = acct.id.clone();
                         let next_paused = !acct.paused;
+                        let draft_label = signal(acct.display_name.clone());
+                        let (status_label, status_variant) = if acct.verification_required {
+                            ("Needs re-auth", BadgeVariant::Warning)
+                        } else if acct.paused {
+                            ("Paused", BadgeVariant::Warning)
+                        } else if acct.active {
+                            ("Active", BadgeVariant::Success)
+                        } else {
+                            ("Inactive", BadgeVariant::Secondary)
+                        };
                         let body = view()
-                            .flex_row()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
                             .gap_2()
-                            .child(status_chip(
-                                "desktop-account-status",
-                                if acct.paused {
-                                    "Paused"
-                                } else if acct.active {
-                                    "Active"
-                                } else {
-                                    "Inactive"
-                                },
-                                if acct.paused {
-                                    BadgeVariant::Warning
-                                } else if acct.active {
-                                    BadgeVariant::Success
-                                } else {
-                                    BadgeVariant::Secondary
-                                },
-                            ))
-                            .child(if acct.is_default {
-                                status_chip(
-                                    "desktop-account-default-chip",
-                                    "System default",
-                                    BadgeVariant::Outline,
-                                )
-                                .into_element()
-                            } else {
+                            .child(
                                 view()
                                     .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_between()
                                     .gap_2()
-                                    .child(action_button(
-                                        "desktop-account-pause-btn",
-                                        if acct.paused { "Resume" } else { "Pause" },
-                                        ButtonVariant::Secondary,
-                                        ButtonSize::Sm,
-                                        None,
-                                        false,
-                                        move || {
-                                            store.set_account_paused(
-                                                &runtime_pause,
-                                                &id_pause,
-                                                next_paused,
-                                            );
-                                        },
+                                    .child(status_chip(
+                                        "desktop-account-status",
+                                        status_label,
+                                        status_variant,
                                     ))
-                                    .child(action_button(
-                                        "desktop-account-delete-btn",
-                                        "Delete",
-                                        ButtonVariant::Destructive,
-                                        ButtonSize::Sm,
-                                        Some("trash-2"),
-                                        false,
-                                        move || store.delete_account(&runtime_del, &id_del),
-                                    ))
-                                    .into_element()
+                                    .child(if acct.is_default {
+                                        status_chip(
+                                            "desktop-account-default-chip",
+                                            "System default",
+                                            BadgeVariant::Outline,
+                                        )
+                                        .into_element()
+                                    } else {
+                                        view()
+                                            .flex_row()
+                                            .gap_2()
+                                            .child(action_button(
+                                                "desktop-account-pause-btn",
+                                                if acct.paused { "Resume" } else { "Pause" },
+                                                ButtonVariant::Secondary,
+                                                ButtonSize::Sm,
+                                                None,
+                                                false,
+                                                move || {
+                                                    store.set_account_paused(
+                                                        &runtime_pause,
+                                                        &id_pause,
+                                                        next_paused,
+                                                    );
+                                                },
+                                            ))
+                                            .child(action_button(
+                                                "desktop-account-delete-btn",
+                                                "Delete",
+                                                ButtonVariant::Destructive,
+                                                ButtonSize::Sm,
+                                                Some("trash-2"),
+                                                false,
+                                                move || store.delete_account(&runtime_del, &id_del),
+                                            ))
+                                            .into_element()
+                                    }),
+                            )
+                            .when(!acct.is_default, |v| {
+                                v.child(
+                                    view()
+                                        .flex_row()
+                                        .items_end()
+                                        .gap_2()
+                                        .child(view().flex_1().child(field_group_input(
+                                            "desktop-account-rename-input",
+                                            "Display label",
+                                            "Work Account",
+                                            None,
+                                            false,
+                                            move || Some(draft_label.get()),
+                                            false,
+                                            move |v| draft_label.set(v.clone()),
+                                        )))
+                                        .child(action_button(
+                                            "desktop-account-rename-btn",
+                                            "Rename",
+                                            ButtonVariant::Secondary,
+                                            ButtonSize::Sm,
+                                            None,
+                                            false,
+                                            move || {
+                                                store.rename_account(
+                                                    &runtime_rename,
+                                                    &id_rename,
+                                                    &draft_label.get_untracked(),
+                                                );
+                                            },
+                                        )),
+                                )
                             });
                         card_section(
                             "desktop-account-card",
