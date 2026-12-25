@@ -76,6 +76,8 @@ pub trait StoreBackend: 'static {
 
     fn set_account_paused(&self, _runtime: &str, _id: &str, _paused: bool) {}
 
+    fn rename_account(&self, _runtime: &str, _id: &str, _label: &str) {}
+
     fn delete_account(&self, _runtime: &str, _id: &str) {}
 
     fn save_provider(
@@ -134,6 +136,7 @@ pub struct BokiState {
     pub host_port_count: u16,
     pub tray_ready: bool,
     pub accounts: Vec<AccountRecord>,
+    pub supported_account_runtimes: Vec<SharedString>,
     pub providers: Vec<ProviderRecord>,
     pub skills: Vec<SkillRecord>,
     pub plugins: Vec<PluginRecord>,
@@ -173,6 +176,7 @@ impl Default for BokiState {
             host_port_count: 0,
             tray_ready: false,
             accounts: Vec::new(),
+            supported_account_runtimes: Vec::new(),
             providers: Vec::new(),
             skills: Vec::new(),
             plugins: Vec::new(),
@@ -590,6 +594,30 @@ impl BokiStore {
     pub fn set_account_paused(&self, runtime: &str, id: &str, paused: bool) {
         if let Some(backend) = self.backend.with(|b| b.clone()) {
             backend.set_account_paused(runtime, id, paused);
+        }
+    }
+
+    pub fn rename_account(&self, runtime: &str, id: &str, label: &str) {
+        let trimmed = label.trim().to_owned();
+        if trimmed.is_empty()
+            || self
+                .state
+                .with_untracked(|s| s.maintenance_lock.blocks_mutations())
+        {
+            return;
+        }
+        let next_name = SharedString::from(trimmed.clone());
+        self.state.update(|s| {
+            if let Some(acct) = s
+                .accounts
+                .iter_mut()
+                .find(|a| !a.is_default && a.runtime == runtime && a.id == id)
+            {
+                acct.display_name = next_name.clone();
+            }
+        });
+        if let Some(backend) = self.backend.with(|b| b.clone()) {
+            backend.rename_account(runtime, id, &trimmed);
         }
     }
 

@@ -2,6 +2,7 @@
   "name": "Boki",
   "id": "com.aimpact.boki",
   "version": "0.1.0",
+  "icon": "brand/boki/icon.svg",
   "appearance": "system",
   "theme": "theme.json",
   "rust": ".",
