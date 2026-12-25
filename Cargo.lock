@@ -223,9 +223,10 @@ dependencies = [
  "byok-device",
  "byok-host",
  "byok-kernel",
- "byok-platform",
+ "byok-platform 0.0.0 (git+https://github.com/aimpact-inc/byok-rust?rev=126ab8d1fadaae61d3259545cf4e010b2f2415d0)",
+ "byok-runtime",
  "byok-store",
- "byok-wire",
+ "byok-wire 0.0.0 (git+https://github.com/aimpact-inc/byok-rust?rev=126ab8d1fadaae61d3259545cf4e010b2f2415d0)",
  "bytes",
  "futures-util",
  "getrandom 0.4.4",
@@ -243,6 +244,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-tungstenite 0.29.0",
+ "zeroize",
 ]
 
 [[package]]
@@ -274,8 +276,8 @@ version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "boki-relay",
- "byok-platform",
- "byok-wire",
+ "byok-platform 0.0.0 (git+https://github.com/aimpact-inc/byok-rust?rev=675cdb200b41bcc01792b495271033d0196288b6)",
+ "byok-wire 0.0.0 (git+https://github.com/aimpact-inc/byok-rust?rev=675cdb200b41bcc01792b495271033d0196288b6)",
  "futures-util",
  "getrandom 0.4.4",
  "if-addrs",
@@ -325,13 +327,13 @@ checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 [[package]]
 name = "byok-bot-collaboration"
 version = "0.0.0"
-source = "git+https://github.com/aimpact-inc/byok-rust?rev=675cdb200b41bcc01792b495271033d0196288b6#675cdb200b41bcc01792b495271033d0196288b6"
+source = "git+https://github.com/aimpact-inc/byok-rust?rev=126ab8d1fadaae61d3259545cf4e010b2f2415d0#126ab8d1fadaae61d3259545cf4e010b2f2415d0"
 dependencies = [
  "async-trait",
  "byok-host",
  "byok-kernel",
  "byok-store",
- "byok-wire",
+ "byok-wire 0.0.0 (git+https://github.com/aimpact-inc/byok-rust?rev=126ab8d1fadaae61d3259545cf4e010b2f2415d0)",
  "serde",
  "serde_json",
  "sha2",
@@ -341,15 +343,15 @@ dependencies = [
 [[package]]
 name = "byok-device"
 version = "0.0.0"
-source = "git+https://github.com/aimpact-inc/byok-rust?rev=675cdb200b41bcc01792b495271033d0196288b6#675cdb200b41bcc01792b495271033d0196288b6"
+source = "git+https://github.com/aimpact-inc/byok-rust?rev=126ab8d1fadaae61d3259545cf4e010b2f2415d0#126ab8d1fadaae61d3259545cf4e010b2f2415d0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
  "byok-kernel",
- "byok-platform",
+ "byok-platform 0.0.0 (git+https://github.com/aimpact-inc/byok-rust?rev=126ab8d1fadaae61d3259545cf4e010b2f2415d0)",
  "byok-runtime",
  "byok-store",
- "byok-wire",
+ "byok-wire 0.0.0 (git+https://github.com/aimpact-inc/byok-rust?rev=126ab8d1fadaae61d3259545cf4e010b2f2415d0)",
  "bytes",
  "ed25519-dalek",
  "getrandom 0.4.4",
@@ -365,6 +367,7 @@ dependencies = [
  "sha2",
  "thiserror",
  "tokio",
+ "unicode-normalization",
  "url",
  "uuid",
  "zeroize",
@@ -373,13 +376,13 @@ dependencies = [
 [[package]]
 name = "byok-host"
 version = "0.0.0"
-source = "git+https://github.com/aimpact-inc/byok-rust?rev=675cdb200b41bcc01792b495271033d0196288b6#675cdb200b41bcc01792b495271033d0196288b6"
+source = "git+https://github.com/aimpact-inc/byok-rust?rev=126ab8d1fadaae61d3259545cf4e010b2f2415d0#126ab8d1fadaae61d3259545cf4e010b2f2415d0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
  "byok-kernel",
  "byok-store",
- "byok-wire",
+ "byok-wire 0.0.0 (git+https://github.com/aimpact-inc/byok-rust?rev=126ab8d1fadaae61d3259545cf4e010b2f2415d0)",
  "bytes",
  "ed25519-dalek",
  "hmac",
@@ -397,10 +400,22 @@ dependencies = [
 [[package]]
 name = "byok-kernel"
 version = "0.0.0"
-source = "git+https://github.com/aimpact-inc/byok-rust?rev=675cdb200b41bcc01792b495271033d0196288b6#675cdb200b41bcc01792b495271033d0196288b6"
+source = "git+https://github.com/aimpact-inc/byok-rust?rev=126ab8d1fadaae61d3259545cf4e010b2f2415d0#126ab8d1fadaae61d3259545cf4e010b2f2415d0"
 dependencies = [
  "serde",
  "thiserror",
+]
+
+[[package]]
+name = "byok-platform"
+version = "0.0.0"
+source = "git+https://github.com/aimpact-inc/byok-rust?rev=126ab8d1fadaae61d3259545cf4e010b2f2415d0#126ab8d1fadaae61d3259545cf4e010b2f2415d0"
+dependencies = [
+ "libc",
+ "parking_lot",
+ "thiserror",
+ "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]
@@ -418,7 +433,7 @@ dependencies = [
 [[package]]
 name = "byok-runtime"
 version = "0.0.0"
-source = "git+https://github.com/aimpact-inc/byok-rust?rev=675cdb200b41bcc01792b495271033d0196288b6#675cdb200b41bcc01792b495271033d0196288b6"
+source = "git+https://github.com/aimpact-inc/byok-rust?rev=126ab8d1fadaae61d3259545cf4e010b2f2415d0#126ab8d1fadaae61d3259545cf4e010b2f2415d0"
 dependencies = [
  "async-trait",
  "byok-kernel",
@@ -432,7 +447,7 @@ dependencies = [
 [[package]]
 name = "byok-store"
 version = "0.0.0"
-source = "git+https://github.com/aimpact-inc/byok-rust?rev=675cdb200b41bcc01792b495271033d0196288b6#675cdb200b41bcc01792b495271033d0196288b6"
+source = "git+https://github.com/aimpact-inc/byok-rust?rev=126ab8d1fadaae61d3259545cf4e010b2f2415d0#126ab8d1fadaae61d3259545cf4e010b2f2415d0"
 dependencies = [
  "async-trait",
  "byok-kernel",
@@ -442,6 +457,31 @@ dependencies = [
  "sha2",
  "thiserror",
  "tokio",
+]
+
+[[package]]
+name = "byok-wire"
+version = "0.0.0"
+source = "git+https://github.com/aimpact-inc/byok-rust?rev=126ab8d1fadaae61d3259545cf4e010b2f2415d0#126ab8d1fadaae61d3259545cf4e010b2f2415d0"
+dependencies = [
+ "aes-gcm",
+ "base64 0.23.1",
+ "ed25519-dalek",
+ "emojis",
+ "hkdf",
+ "hmac",
+ "hpke",
+ "indexmap",
+ "jiff-tzdb",
+ "p256",
+ "percent-encoding",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "url",
+ "zeroize",
 ]
 
 [[package]]
@@ -3720,6 +3760,15 @@ name = "unicode-linebreak"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b09c83c3c29d37506a3e260c08c03743a6bb66a9cd432c6934ab501a190571f"
+
+[[package]]
+name = "unicode-normalization"
+version = "0.1.26"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
+dependencies = [
+ "tinyvec",
+]
 
 [[package]]
 name = "unicode-properties"
