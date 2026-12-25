@@ -10,6 +10,8 @@ nsh-core = "0.11"
 nsh-base = { version = "0.11", default-features = false }
 nsh-design = { git = "https://github.com/aimpact-inc/nsh-design", rev = "22dcaf0445b73869fd0e636e1b1347ce28493636" }
 boki-remote = { path = "crates/boki-remote" }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "sync", "time"] }
 
 [target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
 async-trait = "0.1"
@@ -20,18 +22,17 @@ byok-kernel = { git = "https://github.com/aimpact-inc/byok-rust", rev = "675cdb2
 byok-platform = { git = "https://github.com/aimpact-inc/byok-rust", rev = "675cdb200b41bcc01792b495271033d0196288b6" }
 byok-store = { git = "https://github.com/aimpact-inc/byok-rust", rev = "675cdb200b41bcc01792b495271033d0196288b6", features = ["files", "sqlite"] }
 byok-wire = { git = "https://github.com/aimpact-inc/byok-rust", rev = "675cdb200b41bcc01792b495271033d0196288b6" }
+bytes = "1"
 getrandom = "0.4"
 http = "1"
+http-body-util = "0.1"
 log = "0.4"
-serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]
 nsh-engine = { version = "0.11", default-features = false }
 nsh-testing = { version = "0.11", default-features = false }
-bytes = "1"
-http-body-util = "0.1"
 p256 = { version = "0.14", default-features = false, features = ["ecdh", "ecdsa"] }
 tempfile = "3"
 

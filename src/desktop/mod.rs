@@ -19,6 +19,7 @@ use crate::ui::{action_button, caption_text, divider, key_hint, section_heading,
 pub fn desktop_shell() -> impl IntoElement {
     let store = boki_store();
     let quick_open = signal(false);
+    let active_tab = computed(move || store.read(|s| s.desktop_tab));
 
     on_key("mod+k", move |_| {
         quick_open.set(!quick_open.get_untracked());
@@ -42,7 +43,7 @@ pub fn desktop_shell() -> impl IntoElement {
                 .min_w(px(0.0))
                 .bg(move || theme().background)
                 .child(dynamic(move || {
-                    let tab = store.read(|s| s.desktop_tab);
+                    let tab = active_tab.get();
                     untracked(move || match tab {
                         DesktopTab::Chat => chat::chat_view(store).into_element(),
                         DesktopTab::Remote => remote::remote_panel(store).into_element(),

@@ -4,7 +4,8 @@
 use nsh_base::theme;
 use nsh_core::prelude::*;
 use nsh_design::{
-    AlertVariant, BadgeVariant, ButtonSize, ButtonVariant, CardSize, CardVariant, toast_info,
+    AlertVariant, BadgeVariant, ButtonSize, ButtonVariant, CardSize, CardVariant, toast_error,
+    toast_info,
 };
 
 use crate::store::BokiStore;
@@ -15,7 +16,11 @@ use crate::ui::{
 
 /// Opt-in desktop Mobile Remote pairing and active device revocation panel.
 pub fn remote_panel(store: BokiStore) -> impl IntoElement {
-    scroll().flex_1().child(
+    let paired_phones = computed(move || store.read(|s| s.paired_phones.clone()));
+    scroll()
+        .keyboard_taps(KeyboardTaps::Handled)
+        .flex_1()
+        .child(
         view()
             .test_id("desktop-remote-panel")
             .p_6()
@@ -75,7 +80,15 @@ pub fn remote_panel(store: BokiStore) -> impl IntoElement {
                                     .gap_1()
                                     .accessible(true)
                                     .label("Pairing QR payload")
-                                    .child(body_text("QR Pairing Ready"))
+                                    .child(body_text(move || {
+                                        if store.read(|s| s.pairing.pairing_uri.is_some()) {
+                                            SharedString::from("QR Pairing Ready")
+                                        } else {
+                                            SharedString::from(
+                                                "Single-use QR redeemed or waiting for HTTPS tunnel URL",
+                                            )
+                                        }
+                                    }))
                                     .child(mono_text(move || {
                                         store.read(|s| {
                                             s.pairing
@@ -93,25 +106,52 @@ pub fn remote_panel(store: BokiStore) -> impl IntoElement {
                                         })
                                     })),
                             )
-                            .child(action_button(
-                                "desktop-copy-pairing-uri",
-                                "Copy pairing URI",
-                                ButtonVariant::Outline,
-                                ButtonSize::Sm,
-                                Some("copy"),
-                                false,
-                                move || {
-                                    let uri = store.read_untracked(|s| {
-                                        s.pairing.pairing_uri.clone().unwrap_or_default()
-                                    });
-                                    let uri_owned = uri.to_string();
-                                    spawn(async move {
-                                        let _ = set_clipboard_text(uri_owned).await;
-                                        toast_info("Pairing URI copied");
-                                    });
-                                },
-                            )),
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .child(action_button(
+                                        "desktop-copy-pairing-uri",
+                                        "Copy pairing URI",
+                                        ButtonVariant::Outline,
+                                        ButtonSize::Sm,
+                                        Some("copy"),
+                                        move || store.read(|s| s.pairing.pairing_uri.is_none()),
+                                        move || {
+                                            let uri = store.read_untracked(|s| {
+                                                s.pairing.pairing_uri.clone().unwrap_or_default()
+                                            });
+                                            let uri_owned = uri.to_string();
+                                            spawn(async move {
+                                                let _ = set_clipboard_text(uri_owned).await;
+                                                toast_info("Pairing URI copied");
+                                            });
+                                        },
+                                    ))
+                                    .child(action_button(
+                                        "desktop-new-pairing-qr-btn",
+                                        "New pairing QR",
+                                        ButtonVariant::Secondary,
+                                        ButtonSize::Sm,
+                                        Some("refresh-cw"),
+                                        false,
+                                        move || {
+                                            if let Err(err) = store.mint_new_pairing_qr() {
+                                                toast_error(err);
+                                            }
+                                        },
+                                    )),
+                            ),
                     )
+                },
+            ))
+            .child(when(
+                move || store.read(|s| s.last_notice.is_some()),
+                move || {
+                    caption_text(move || {
+                        store.read(|s| s.last_notice.clone().unwrap_or_default())
+                    })
                 },
             ))
             .child(card_section(
@@ -121,7 +161,7 @@ pub fn remote_panel(store: BokiStore) -> impl IntoElement {
                 CardVariant::Default,
                 CardSize::Sm,
                 dynamic(move || {
-                    let phones = store.read(|s| s.paired_phones.clone());
+                    let phones = paired_phones.get();
                     untracked(move || {
                         if phones.is_empty() {
                             return caption_text("No paired phones yet.").into_element();

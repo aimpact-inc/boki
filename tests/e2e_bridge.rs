@@ -875,3 +875,131 @@ async fn live_tunnel_p4_round_trip_when_configured() {
     );
     bridge.disable_remote().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn phone_connection_exercises_full_bootstrap_workspace_schemas() {
+    use boki_remote::{connect_managed, generate_phone_keypair};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path().canonicalize().expect("canonicalize tempdir");
+    let tenant = TenantId::new("tenant-boki-ws").expect("tenant");
+    let config = PersonalHostConfig::new(root, "boki-desktop", tenant);
+    let bridge = Arc::new(
+        PersonalHostBridge::open(
+            config,
+            generate_host_keys(),
+            Box::new(MemorySecrets::default()),
+        )
+        .expect("open bridge"),
+    );
+    bridge
+        .bootstrap_default_workspace()
+        .await
+        .expect("bootstrap workspace");
+
+    let addr = bridge.enable_remote().await.expect("enable remote");
+    let pairing = bridge
+        .start_pairing("https://boki-ws.example")
+        .expect("start pairing");
+    let qr = QrPayload::decode(&pairing.qr_uri).expect("decode qr");
+    let endpoint = RemoteEndpoint::LoopbackWs { port: addr.port() };
+    let (_sk, phone_keys) = generate_phone_keypair();
+    let paired = pair_with_host(
+        &endpoint,
+        &qr,
+        &phone_keys,
+        "Workspace Phone",
+        boki_remote::now_unix_ms(),
+    )
+    .await
+    .expect("pair");
+    let (conn, _rx) = connect_managed(&endpoint, &paired, Arc::clone(&phone_keys), true)
+        .await
+        .expect("connect managed");
+
+    let status = conn.call("status", json!({})).await.expect("status");
+    assert_eq!(status["ok"], true, "{status}");
+    assert_eq!(status["result"]["state"], "running", "{status}");
+
+    let board = conn
+        .call("board.view", json!({ "threadId": "thread-main" }))
+        .await
+        .expect("board.view");
+    assert_eq!(board["ok"], true, "{board}");
+    assert_eq!(board["result"]["thread"]["threadId"], "thread-main");
+
+    let cards = conn
+        .call("activity.cards", json!({}))
+        .await
+        .expect("activity.cards");
+    assert_eq!(cards["ok"], true, "{cards}");
+    let arr = cards["result"].as_array().expect("cards array");
+    assert_eq!(arr.len(), 1, "{cards}");
+    assert_eq!(
+        arr[0]["approvals"]["items"][0]["approvalId"], "appr-1",
+        "{cards}"
+    );
+
+    // Idempotent retry returns the exact same TurnId; once busy, queued messages coalesce.
+    let send1 = conn
+        .call(
+            "thread.send",
+            json!({ "threadId": "thread-main", "requestKey": "rk-1", "text": "First" }),
+        )
+        .await
+        .expect("send1");
+    assert_eq!(send1["ok"], true, "{send1}");
+    let turn1 = send1["result"]["turnId"]
+        .as_str()
+        .expect("turn1")
+        .to_owned();
+    let retry1 = conn
+        .call(
+            "thread.send",
+            json!({ "threadId": "thread-main", "requestKey": "rk-1", "text": "First" }),
+        )
+        .await
+        .expect("retry1");
+    assert_eq!(retry1["result"]["turnId"].as_str(), Some(turn1.as_str()));
+    let send2 = conn
+        .call(
+            "thread.send",
+            json!({ "threadId": "thread-main", "requestKey": "rk-2", "text": "Second" }),
+        )
+        .await
+        .expect("send2");
+    assert_eq!(send2["ok"], true, "{send2}");
+    let turn2 = send2["result"]["turnId"]
+        .as_str()
+        .expect("turn2")
+        .to_owned();
+    let send3 = conn
+        .call(
+            "thread.send",
+            json!({ "threadId": "thread-main", "requestKey": "rk-3", "text": "Third" }),
+        )
+        .await
+        .expect("send3");
+    assert_eq!(send3["result"]["turnId"].as_str(), Some(turn2.as_str()));
+
+    let approve = conn
+        .call(
+            "activity.approve",
+            json!({ "attemptId": "run-main-101.1", "approvalId": "appr-1" }),
+        )
+        .await
+        .expect("approve");
+    assert_eq!(approve["ok"], true, "{approve}");
+    assert!(approve["result"].is_null(), "{approve}");
+    let run = RunId::new("run-main-101").expect("run");
+    assert!(bridge.pending_approval(&run).await.expect("p").is_none());
+
+    let cancel = conn
+        .call("thread.cancel", json!({ "turnId": turn1 }))
+        .await
+        .expect("cancel");
+    assert_eq!(cancel["ok"], true, "{cancel}");
+
+    conn.close();
+    bridge.disable_remote().await;
+}

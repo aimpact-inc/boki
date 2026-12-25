@@ -1164,3 +1164,143 @@ async fn pair_with_host_decodes_chunked_response_without_waiting_for_eof() {
     proxy_task.await.unwrap();
     svc.disable().await;
 }
+
+#[test]
+fn origin_gate_and_stored_pairing_round_trip() {
+    use boki_remote::{
+        StoredPhonePairing, generate_phone_keypair, resolve_paired_endpoint,
+        resolve_pairing_endpoint,
+    };
+
+    let host_keys = new_host_keys();
+    let secret = boki_remote::PairingSecret::from_bytes([7u8; 16]);
+    let qr = QrPayload::new(
+        "https://boki-tunnel.example",
+        host_keys.identity().clone(),
+        secret,
+    )
+    .unwrap();
+
+    // Empty input uses pinned QR host URL.
+    assert_eq!(
+        resolve_pairing_endpoint("", &qr, false).unwrap(),
+        RemoteEndpoint::from_wss_url("https://boki-tunnel.example").unwrap()
+    );
+    // Exact origin match succeeds (`wss://` and trailing slash canonicalize equally).
+    assert_eq!(
+        resolve_pairing_endpoint("wss://boki-tunnel.example/", &qr, false).unwrap(),
+        RemoteEndpoint::from_wss_url("https://boki-tunnel.example").unwrap()
+    );
+    // Wrong HTTPS origin fails closed with OriginMismatch.
+    assert!(matches!(
+        resolve_pairing_endpoint("https://evil.example", &qr, true),
+        Err(ClientError::OriginMismatch { .. })
+    ));
+    // Cleartext loopback allowed ONLY when `allow_loopback_override` is true.
+    assert!(matches!(
+        resolve_pairing_endpoint("http://127.0.0.1:48210", &qr, false),
+        Err(ClientError::InvalidEndpoint(_))
+    ));
+    assert_eq!(
+        resolve_pairing_endpoint("http://127.0.0.1:48210", &qr, true).unwrap(),
+        RemoteEndpoint::LoopbackWs { port: 48210 }
+    );
+    // LAN IP rejected even when loopback override is enabled.
+    assert!(matches!(
+        resolve_pairing_endpoint("http://192.168.1.10:48210", &qr, true),
+        Err(ClientError::InvalidEndpoint(_))
+    ));
+
+    // StoredPhonePairing round-trip preserves signing identity and loopback override.
+    let (signing, keys) = generate_phone_keypair();
+    let mut rng = TestRng;
+    let (_req, mut pending) = byok_wire::direct_channel::PendingPairing::start(
+        &qr,
+        &keys,
+        "Test",
+        now_unix_ms(),
+        &mut rng,
+    )
+    .unwrap();
+    let now = now_unix_ms();
+    let req_msg = byok_wire::direct_channel::redeem(
+        &_req,
+        &host_keys,
+        &qr,
+        now + 60_000,
+        serde_json::Map::new(),
+        now,
+    )
+    .unwrap();
+    let confirm = req_msg.confirm(now).unwrap();
+    let paired = pending.finish(&confirm).unwrap();
+
+    assert_eq!(
+        resolve_paired_endpoint(Some("http://127.0.0.1:48210"), &paired, true).unwrap(),
+        RemoteEndpoint::LoopbackWs { port: 48210 }
+    );
+    let stored = StoredPhonePairing::new(
+        &signing,
+        paired.clone(),
+        Some("http://127.0.0.1:48210".to_owned()),
+    );
+    let json = stored.to_json_zeroizing().unwrap();
+    let (restored_keys, restored_paired, restored_override) =
+        StoredPhonePairing::from_json(&json).unwrap();
+    assert_eq!(restored_keys.id(), keys.id());
+    assert_eq!(restored_paired.host_url(), paired.host_url());
+    assert_eq!(restored_override.as_deref(), Some("http://127.0.0.1:48210"));
+}
+
+#[tokio::test]
+async fn managed_connection_multiplexes_call_and_revocation_without_deadlock() {
+    use boki_remote::{connect_managed, generate_phone_keypair};
+
+    let dir = tempfile::tempdir().unwrap();
+    let bridge = Arc::new(MockBridge::new());
+    let store = Arc::new(InMemoryPhoneStore::new());
+    let svc = MobileRemoteService::new(
+        dir.path(),
+        new_host_keys(),
+        Arc::clone(&store) as Arc<dyn PairedPhoneStore>,
+        Arc::clone(&bridge) as Arc<dyn RemoteBridgeHandler>,
+        ListenerConfig::default(),
+    )
+    .unwrap();
+    let addr = svc.enable().await.unwrap();
+    let pairing = svc.start_pairing("https://managed.example").unwrap();
+    let qr = QrPayload::decode(&pairing.qr_uri).unwrap();
+    let endpoint = RemoteEndpoint::LoopbackWs { port: addr.port() };
+    let (_sk, phone_keys) = generate_phone_keypair();
+    let paired = pair_with_host(&endpoint, &qr, &phone_keys, "Managed Phone", now_unix_ms())
+        .await
+        .unwrap();
+
+    let (conn, mut rx) = connect_managed(&endpoint, &paired, Arc::clone(&phone_keys), true)
+        .await
+        .unwrap();
+    let status = conn.call("status", json!({})).await.unwrap();
+    assert_eq!(status["ok"], true);
+
+    svc.event_sender()
+        .send(json!({ "kind": "changed", "seq": 1 }));
+    let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        ev,
+        PhoneInbound::Event(json!({ "kind": "changed", "seq": 1 }))
+    );
+
+    let phone_id = phone_keys.id().to_string();
+    svc.revoke_phone(&phone_id).await.unwrap();
+    let revoked = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(revoked, PhoneInbound::Revoked { .. }));
+    assert!(conn.call("status", json!({})).await.is_err());
+
+    svc.disable().await;
+}

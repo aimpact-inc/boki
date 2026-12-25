@@ -29,6 +29,7 @@ use crate::ui::{
 pub fn mobile_shell() -> impl IntoElement {
     let store = boki_store();
     let actions_ready = computed(move || store.read(|s| s.mobile_connection.actions_enabled()));
+    let active_screen = computed(move || store.read(|s| s.mobile_screen));
 
     view()
         .test_id("mobile-shell")
@@ -51,8 +52,39 @@ pub fn mobile_shell() -> impl IntoElement {
                 ))
             },
         ))
+        .child(when(
+            move || store.read(|s| matches!(s.mobile_connection, MobileConnectionState::Revoked)),
+            move || {
+                view().px_3().pt_3().child(inline_notice(
+                    "mobile-revoked-banner",
+                    AlertVariant::Destructive,
+                    "Device revoked",
+                    "Desktop revoked this device pairing. Pair again to reconnect.",
+                    true,
+                ))
+            },
+        ))
+        .child(when(
+            move || {
+                store.read(|s| matches!(s.mobile_connection, MobileConnectionState::Offline { .. }))
+            },
+            move || {
+                view().px_3().pt_3().child(inline_notice(
+                    "mobile-offline-banner",
+                    AlertVariant::Warning,
+                    "Offline",
+                    move || {
+                        store.read(|s| match &s.mobile_connection {
+                            MobileConnectionState::Offline { reason } => reason.clone(),
+                            _ => SharedString::default(),
+                        })
+                    },
+                    true,
+                ))
+            },
+        ))
         .child(view().flex_1().min_h(px(0.0)).child(dynamic(move || {
-            let screen = store.read(|s| s.mobile_screen);
+            let screen = active_screen.get();
             untracked(move || match screen {
                 MobileScreen::Pairing => mobile_pairing(store).into_element(),
                 MobileScreen::Threads => mobile_threads(store).into_element(),
@@ -72,11 +104,36 @@ fn mobile_header(store: BokiStore) -> impl IntoElement {
         .justify_between()
         .gap_2()
         .child(section_heading("Boki Remote", 1))
-        .child(status_chip(
-            "mobile-connection-badge",
-            move || store.read(|s| s.mobile_connection.label()),
-            BadgeVariant::Secondary,
-        ))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(status_chip(
+                    "mobile-connection-badge",
+                    move || store.read(|s| s.mobile_connection.label()),
+                    BadgeVariant::Secondary,
+                ))
+                .child(when(
+                    move || {
+                        store.read(|s| {
+                            s.has_saved_mobile_pairing
+                                || matches!(s.mobile_connection, MobileConnectionState::Revoked)
+                        })
+                    },
+                    move || {
+                        action_button(
+                            "mobile-unpair-btn",
+                            "Unpair",
+                            ButtonVariant::Outline,
+                            ButtonSize::Sm,
+                            None,
+                            false,
+                            move || store.unpair_mobile(),
+                        )
+                    },
+                )),
+        )
 }
 
 fn mobile_nav_bar(store: BokiStore) -> impl IntoElement {
@@ -115,7 +172,10 @@ fn mobile_nav_bar(store: BokiStore) -> impl IntoElement {
 }
 
 fn mobile_pairing(store: BokiStore) -> impl IntoElement {
-    scroll().flex_1().child(
+    scroll()
+        .keyboard_taps(KeyboardTaps::Handled)
+        .flex_1()
+        .child(
         view()
             .test_id("mobile-pairing-screen")
             .p_4()
@@ -157,10 +217,19 @@ fn mobile_pairing(store: BokiStore) -> impl IntoElement {
                         false,
                         move || {
                             if let Err(err) = store.pair_mobile() {
+                                store.set_notice(Some(err.clone()));
                                 toast_error(err);
                             }
                         },
                     )),
+            ))
+            .child(when(
+                move || store.read(|s| s.last_notice.is_some()),
+                move || {
+                    caption_text(move || {
+                        store.read(|s| s.last_notice.clone().unwrap_or_default())
+                    })
+                },
             ))
             .child(caption_text(
                 "Mobile Remote never exposes AlwaysAllow, API keys, account edits, or persona settings.",
@@ -225,6 +294,7 @@ fn mobile_threads(store: BokiStore) -> impl IntoElement {
                     }))
             })
             .test_id("mobile-thread-list")
+            .keyboard_taps(KeyboardTaps::Handled)
             .keys(move || {
                 store.read(|s| s.threads.iter().map(|t| t.id.clone()).collect::<Vec<_>>())
             })
@@ -317,7 +387,7 @@ fn mobile_chat(store: BokiStore, actions_ready: Memo<bool>) -> impl IntoElement 
                     ButtonSize::Sm,
                     Some("refresh-cw"),
                     false,
-                    move || store.finish_foreground_reconcile(),
+                    move || store.request_mobile_sync(),
                 )),
         )
         .child(
@@ -355,6 +425,7 @@ fn mobile_chat(store: BokiStore, actions_ready: Memo<bool>) -> impl IntoElement 
                 },
             )
             .test_id("mobile-message-list")
+            .keyboard_taps(KeyboardTaps::Handled)
             .keys(move || {
                 thread_messages
                     .with(|list| list.iter().map(|m| m.key.0.clone()).collect::<Vec<_>>())
@@ -456,7 +527,10 @@ fn mobile_approval_bar(
                             variant,
                             ButtonSize::Lg,
                             None,
-                            move || !actions_ready.get(),
+                            move || {
+                                !actions_ready.get()
+                                    || store.read(|s| s.approval_in_flight.is_some())
+                            },
                             move || {
                                 if let Err(err) = store.decide_approval(&tid, &aid, &cid, true) {
                                     toast_error(err);

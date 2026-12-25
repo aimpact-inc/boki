@@ -13,6 +13,7 @@ pub mod identities;
 pub mod types;
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use nsh_core::prelude::*;
 
@@ -27,6 +28,50 @@ pub use types::{
     SkillRecord, ThreadKind, ThreadStatus, ThreadSummary, TodoItem,
 };
 
+/// Engine-thread backend trait decoupling [`BokiStore`] from desktop Host IPC and mobile remote
+/// WebSocket transport.
+pub trait StoreBackend: 'static {
+    fn select_thread(&self, _thread_id: &str) {}
+
+    fn send_owner_message(
+        &self,
+        _thread_id: &str,
+        _body: &str,
+        _now_ms: u64,
+        _from_mobile: bool,
+    ) -> Result<(RequestKey, MessageKey), SharedString> {
+        Err("Messaging backend unavailable".into())
+    }
+
+    fn decide_approval(
+        &self,
+        _thread_id: &str,
+        _approval_id: &str,
+        _choice_id: &str,
+        _from_mobile: bool,
+    ) -> Result<(), SharedString> {
+        Err("Approval backend unavailable".into())
+    }
+
+    fn set_remote_listener_enabled(&self, _enabled: bool) {}
+
+    fn set_remote_tunnel_url(&self, _url: SharedString) {}
+
+    fn mint_new_pairing_qr(&self) -> Result<(), SharedString> {
+        Err("Remote listener unavailable".into())
+    }
+
+    fn revoke_phone(&self, _phone_id: &str) {}
+
+    fn pair_mobile(&self, _tunnel_url: &str, _qr_uri: &str) -> Result<(), SharedString> {
+        Err("Mobile transport unavailable".into())
+    }
+
+    fn request_mobile_sync(&self) {}
+
+    fn unpair_mobile(&self) {}
+}
+
 /// Plain Rust state snapshot driving both the reactive UI store and headless unit tests.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BokiState {
@@ -39,6 +84,7 @@ pub struct BokiState {
     pub live_steps: Vec<LiveStep>,
     pub todos_by_turn: HashMap<TurnId, Vec<TodoItem>>,
     pub pending_approvals: HashMap<SharedString, PendingApproval>,
+    pub approval_in_flight: Option<SharedString>,
     pub maintenance_lock: MaintenanceLockState,
     pub host_port_count: u16,
     pub tray_ready: bool,
@@ -50,6 +96,7 @@ pub struct BokiState {
     pub pairing: PairingInfo,
     pub paired_phones: Vec<PairedPhone>,
     pub mobile_connection: MobileConnectionState,
+    pub has_saved_mobile_pairing: bool,
     pub mobile_tunnel_url: SharedString,
     pub mobile_pairing_code: SharedString,
     pub last_notice: Option<SharedString>,
@@ -206,6 +253,7 @@ impl Default for BokiState {
             }],
             todos_by_turn,
             pending_approvals,
+            approval_in_flight: None,
             maintenance_lock: MaintenanceLockState::Unlocked,
             host_port_count: 0,
             tray_ready: true,
@@ -258,6 +306,7 @@ impl Default for BokiState {
             },
             paired_phones: Vec::new(),
             mobile_connection: MobileConnectionState::Unpaired,
+            has_saved_mobile_pairing: false,
             mobile_tunnel_url: "".into(),
             mobile_pairing_code: "".into(),
             last_notice: None,
@@ -267,6 +316,46 @@ impl Default for BokiState {
 }
 
 impl BokiState {
+    /// Empty initial state for Desktop while `PersonalHostBridge` opens and hydrates from SQLite.
+    pub fn new_desktop_initializing() -> Self {
+        Self {
+            threads: Vec::new(),
+            messages: Vec::new(),
+            live_steps: Vec::new(),
+            todos_by_turn: HashMap::new(),
+            pending_approvals: HashMap::new(),
+            approval_in_flight: None,
+            tray_ready: false,
+            host_port_count: 0,
+            ..Self::default()
+        }
+    }
+
+    /// Empty initial state for an unpaired Mobile client before any Host pairing completes.
+    pub fn new_mobile_unpaired() -> Self {
+        Self {
+            active_thread_id: SharedString::default(),
+            threads: Vec::new(),
+            messages: Vec::new(),
+            live_steps: Vec::new(),
+            todos_by_turn: HashMap::new(),
+            pending_approvals: HashMap::new(),
+            approval_in_flight: None,
+            accounts: Vec::new(),
+            providers: Vec::new(),
+            skills: Vec::new(),
+            plugins: Vec::new(),
+            mcp_servers: Vec::new(),
+            paired_phones: Vec::new(),
+            mobile_screen: MobileScreen::Pairing,
+            mobile_connection: MobileConnectionState::Unpaired,
+            has_saved_mobile_pairing: false,
+            tray_ready: false,
+            host_port_count: 0,
+            ..Self::default()
+        }
+    }
+
     fn alloc_id(&mut self, prefix: &str) -> SharedString {
         let seq = self.next_seq;
         self.next_seq += 1;
@@ -475,16 +564,8 @@ impl BokiState {
     pub fn set_remote_listener_enabled(&mut self, enabled: bool) {
         self.pairing.listener_enabled = enabled;
         if enabled {
-            let tunnel = self.pairing.tunnel_url.trim();
-            self.pairing.bind_addr = "127.0.0.1:48210".into();
-            self.pairing.pairing_uri = Some(if tunnel.is_empty() {
-                "boki://pair?host=127.0.0.1:48210&code=demo-qr".into()
-            } else {
-                SharedString::from(format!("boki://pair?tunnel={tunnel}&code=demo-qr"))
-            });
-            self.pairing.qr_expires_in_secs = 300;
             self.host_port_count = 1;
-            self.last_notice = Some("Loopback listener active on 127.0.0.1".into());
+            self.last_notice = Some("Starting loopback listener on 127.0.0.1".into());
         } else {
             self.pairing.bind_addr = "127.0.0.1:0".into();
             self.pairing.pairing_uri = None;
@@ -535,6 +616,7 @@ impl BokiState {
 #[derive(Clone, Copy)]
 pub struct BokiStore {
     state: Signal<BokiState>,
+    backend: Stored<Option<Rc<dyn StoreBackend>>>,
 }
 
 impl Default for BokiStore {
@@ -545,9 +627,18 @@ impl Default for BokiStore {
 
 impl BokiStore {
     pub fn new() -> Self {
+        Self::new_with_state(BokiState::default())
+    }
+
+    pub fn new_with_state(initial: BokiState) -> Self {
         Self {
-            state: signal(BokiState::default()),
+            state: signal(initial),
+            backend: stored(None),
         }
+    }
+
+    pub fn attach_backend(&self, backend: Rc<dyn StoreBackend>) {
+        self.backend.replace(Some(backend));
     }
 
     pub fn read<R>(&self, f: impl FnOnce(&BokiState) -> R) -> R {
@@ -556,6 +647,10 @@ impl BokiStore {
 
     pub fn read_untracked<R>(&self, f: impl FnOnce(&BokiState) -> R) -> R {
         self.state.with_untracked(f)
+    }
+
+    pub fn update(&self, f: impl FnOnce(&mut BokiState)) {
+        self.state.update(f);
     }
 
     pub fn set_desktop_tab(&self, tab: DesktopTab) {
@@ -568,6 +663,9 @@ impl BokiStore {
 
     pub fn select_thread(&self, thread_id: &str) {
         self.state.update(|s| s.select_thread(thread_id));
+        if let Some(backend) = self.backend.with(|b| b.clone()) {
+            backend.select_thread(thread_id);
+        }
     }
 
     pub fn send_owner_message(
@@ -576,10 +674,15 @@ impl BokiStore {
         body: &str,
         now_ms: u64,
         from_mobile: bool,
-    ) -> Result<(RequestKey, MessageKey), &'static str> {
-        let mut out = Err("not run");
+    ) -> Result<(RequestKey, MessageKey), SharedString> {
+        if let Some(backend) = self.backend.with(|b| b.clone()) {
+            return backend.send_owner_message(thread_id, body, now_ms, from_mobile);
+        }
+        let mut out = Err(SharedString::from("not run"));
         self.state.update(|s| {
-            out = s.send_owner_message(thread_id, body, now_ms, from_mobile);
+            out = s
+                .send_owner_message(thread_id, body, now_ms, from_mobile)
+                .map_err(SharedString::from);
         });
         out
     }
@@ -602,10 +705,15 @@ impl BokiStore {
         approval_id: &str,
         choice_id: &str,
         from_mobile: bool,
-    ) -> Result<(), &'static str> {
-        let mut res = Err("not run");
+    ) -> Result<(), SharedString> {
+        if let Some(backend) = self.backend.with(|b| b.clone()) {
+            return backend.decide_approval(thread_id, approval_id, choice_id, from_mobile);
+        }
+        let mut res = Err(SharedString::from("not run"));
         self.state.update(|s| {
-            res = s.decide_approval(thread_id, approval_id, choice_id, from_mobile);
+            res = s
+                .decide_approval(thread_id, approval_id, choice_id, from_mobile)
+                .map_err(SharedString::from);
         });
         res
     }
@@ -647,25 +755,33 @@ impl BokiStore {
     }
 
     pub fn set_remote_tunnel_url(&self, url: SharedString) {
-        self.state.update(|s| {
-            s.pairing.tunnel_url = url.clone();
-            if s.pairing.listener_enabled {
-                let trimmed = url.trim();
-                s.pairing.pairing_uri = Some(if trimmed.is_empty() {
-                    "boki://pair?host=127.0.0.1:48210&code=demo-qr".into()
-                } else {
-                    SharedString::from(format!("boki://pair?tunnel={trimmed}&code=demo-qr"))
-                });
-            }
-        });
+        self.state.update(|s| s.pairing.tunnel_url = url.clone());
+        if let Some(backend) = self.backend.with(|b| b.clone()) {
+            backend.set_remote_tunnel_url(url);
+        }
     }
 
     pub fn set_remote_listener_enabled(&self, enabled: bool) {
+        if let Some(backend) = self.backend.with(|b| b.clone()) {
+            backend.set_remote_listener_enabled(enabled);
+            return;
+        }
         self.state
             .update(|s| s.set_remote_listener_enabled(enabled));
     }
 
+    pub fn mint_new_pairing_qr(&self) -> Result<(), SharedString> {
+        if let Some(backend) = self.backend.with(|b| b.clone()) {
+            return backend.mint_new_pairing_qr();
+        }
+        Err("Remote listener unavailable".into())
+    }
+
     pub fn revoke_phone(&self, phone_id: &str) {
+        if let Some(backend) = self.backend.with(|b| b.clone()) {
+            backend.revoke_phone(phone_id);
+            return;
+        }
         self.state.update(|s| s.revoke_phone(phone_id));
     }
 
@@ -677,18 +793,30 @@ impl BokiStore {
         self.state.update(|s| s.mobile_pairing_code = code);
     }
 
-    pub fn pair_mobile(&self) -> Result<(), &'static str> {
-        let mut ok = Err("not run");
-        self.state.update(|s| {
-            if s.mobile_tunnel_url.trim().is_empty() {
-                ok = Err("Enter a tunnel URL first");
-                return;
-            }
-            s.mobile_connection = MobileConnectionState::Reconciling;
-            s.mobile_screen = MobileScreen::Chat;
-            ok = Ok(());
-        });
-        ok
+    pub fn pair_mobile(&self) -> Result<(), SharedString> {
+        let (tunnel_url, qr_uri) = self
+            .state
+            .with_untracked(|s| (s.mobile_tunnel_url.clone(), s.mobile_pairing_code.clone()));
+        if let Some(backend) = self.backend.with(|b| b.clone()) {
+            return backend.pair_mobile(&tunnel_url, &qr_uri);
+        }
+        Err("Mobile transport unavailable".into())
+    }
+
+    pub fn request_mobile_sync(&self) {
+        if let Some(backend) = self.backend.with(|b| b.clone()) {
+            backend.request_mobile_sync();
+            return;
+        }
+        self.finish_foreground_reconcile();
+    }
+
+    pub fn unpair_mobile(&self) {
+        if let Some(backend) = self.backend.with(|b| b.clone()) {
+            backend.unpair_mobile();
+            return;
+        }
+        self.state.update(|s| *s = BokiState::new_mobile_unpaired());
     }
 
     pub fn begin_foreground_reconcile(&self) {
@@ -702,13 +830,6 @@ impl BokiStore {
     pub fn set_notice(&self, notice: Option<SharedString>) {
         self.state.update(|s| s.last_notice = notice);
     }
-}
-
-/// Provides a fresh [`BokiStore`] on the current owner.
-pub fn provide_boki_store() -> BokiStore {
-    let store = BokiStore::new();
-    provide_context(store);
-    store
 }
 
 /// Reads the [`BokiStore`] provided by the app root (call during component build only).

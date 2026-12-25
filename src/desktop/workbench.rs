@@ -14,6 +14,7 @@ use crate::ui::{
 /// Renders the active non-chat desktop workbench section.
 pub fn workbench_view(store: BokiStore, tab: DesktopTab) -> impl IntoElement {
     scroll()
+        .keyboard_taps(KeyboardTaps::Handled)
         .flex_1()
         .child(view().p_6().gap_4().child(match tab {
             DesktopTab::Accounts => accounts_panel(store).into_element(),

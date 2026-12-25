@@ -285,15 +285,65 @@ fn desktop_workbench_light_dark_and_maintenance_lock() -> Result<(), String> {
         // Opt-in Mobile Remote pairing opens loopback listener only when toggled ON.
         app.press("id:nav-tab-remote")?;
         app.wait_for("id:desktop-remote-panel")?;
+        app.type_text(
+            "id:desktop-remote-tunnel-input",
+            "https://boki-desktop-test.example",
+        )?;
         app.press("id:desktop-remote-enable-switch")?;
         app.wait_for("id:desktop-pairing-qr-card")?;
         app.wait_for("Host · 1 TCP ports")?;
+        app.wait_for("QR Pairing Ready")?;
+        assert!(
+            app.screen()
+                .texts()
+                .iter()
+                .any(|t| t.starts_with("byok-remote://v1/pair?"))
+        );
     }
     Ok(())
 }
 
 #[test]
 fn mobile_shell_reconciliation_and_no_admin_controls() -> Result<(), String> {
+    use boki_app::bridge::{MemorySecrets, PersonalHostBridge, PersonalHostConfig};
+    use boki_remote::{HostKeys, P256PrivateKey};
+    use byok_kernel::{RunId, TenantId};
+
+    let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+    let tmp = tempfile::TempDir::new().map_err(|e| e.to_string())?;
+    let root = tmp.path().canonicalize().map_err(|e| e.to_string())?;
+    let mut sign_bytes = [0u8; 32];
+    let mut kem_bytes = [0u8; 32];
+    getrandom::fill(&mut sign_bytes).map_err(|e| e.to_string())?;
+    getrandom::fill(&mut kem_bytes).map_err(|e| e.to_string())?;
+    let host_keys = std::sync::Arc::new(
+        HostKeys::new(
+            P256PrivateKey::from_bytes(&sign_bytes).map_err(|e| e.to_string())?,
+            P256PrivateKey::from_bytes(&kem_bytes).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?,
+    );
+    let tenant = TenantId::new("tenant-boki-mobile-ui").map_err(|e| e.to_string())?;
+    let bridge = std::sync::Arc::new(
+        PersonalHostBridge::open(
+            PersonalHostConfig::new(root, "boki-desktop", tenant),
+            host_keys,
+            Box::new(MemorySecrets::default()),
+        )
+        .map_err(|e| e.to_string())?,
+    );
+    let (addr, pairing) = rt.block_on(async {
+        bridge
+            .bootstrap_default_workspace()
+            .await
+            .map_err(|e| e.to_string())?;
+        let addr = bridge.enable_remote().await.map_err(|e| e.to_string())?;
+        let pairing = bridge
+            .start_pairing("https://my-boki.example")
+            .map_err(|e| e.to_string())?;
+        Ok::<_, String>((addr, pairing))
+    })?;
+
     let mut app = mobile_engine(ColorScheme::Light, true);
     app.wait_for("id:mobile-shell")?;
     app.wait_for("id:mobile-pairing-screen")?;
@@ -304,22 +354,59 @@ fn mobile_shell_reconciliation_and_no_admin_controls() -> Result<(), String> {
     assert!(!app.screen().shows("MCP & RemoteApprover"));
     assert!(!app.screen().shows("Updates & MaintenanceLock"));
 
-    // Pair transitions to Chat in Reconciling state: approval buttons MUST stay disabled!
+    // Invalid QR code fails closed on the pairing screen (never enters chat).
     app.type_text("id:mobile-tunnel-input", "https://my-boki.example")?;
     app.type_text("id:mobile-pairing-code-input", "code-123")?;
     app.press("id:mobile-pair-connect-btn")?;
+    app.wait_for("id:mobile-pairing-screen")?;
+    assert!(!app.screen().shows("Connected"));
+
+    // Real QR + loopback override pairs, reconciles live SQLite state, and enables single-shot approval.
+    let loopback = format!("http://127.0.0.1:{}", addr.port());
+    app.clear("id:mobile-tunnel-input")?;
+    app.clear("id:mobile-pairing-code-input")?;
+    app.type_text("id:mobile-tunnel-input", &loopback)?;
+    app.type_text("id:mobile-pairing-code-input", &pairing.qr_uri)?;
+    app.press("id:mobile-pair-connect-btn")?;
     app.wait_for("id:mobile-chat-screen")?;
-    app.wait_for("id:mobile-reconcile-banner")?;
-    assert!(!app.screen().enabled("id:mobile-approve-once")?);
-    assert!(!app.screen().enabled("id:mobile-approve-reject")?);
+    app.wait_for_within("id:mobile-approve-once", Duration::from_secs(5))?;
+    app.wait_for_gone("id:mobile-reconcile-banner", Duration::from_secs(5))?;
+    assert!(app.screen().enabled("id:mobile-approve-once")?);
     assert!(!app.screen().shows("Always allow (Desktop)"));
 
-    // Completing foreground authoritative reconciliation enables single-shot approval actions.
-    app.press("id:mobile-refresh-btn")?;
-    app.wait_for_gone("id:mobile-reconcile-banner", Duration::from_secs(1))?;
-    assert!(app.screen().enabled("id:mobile-approve-once")?);
+    // Single-shot approval commits straight into SQLite PersonalHostBridge.
     app.press("id:mobile-approve-once")?;
-    app.wait_for_gone("id:mobile-approval-bar", Duration::from_secs(1))?;
+    app.wait_for_gone("id:mobile-approval-bar", Duration::from_secs(5))?;
+    let run = RunId::new("run-main-101").map_err(|e| e.to_string())?;
+    let pending = rt
+        .block_on(bridge.pending_approval(&run))
+        .map_err(|e| e.to_string())?;
+    assert!(pending.is_none(), "expected SQLite approval to be cleared");
+
+    // Sending a message settles through thread.send onto the Host workspace.
+    app.type_text("id:mobile-composer-input", "Hello from mobile")?;
+    app.press("id:mobile-send-btn")?;
+    app.wait_for_within("Hello from mobile", Duration::from_secs(5))?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let snap = rt.block_on(bridge.snapshot()).map_err(|e| e.to_string())?;
+        if snap.messages.iter().any(|m| m.text == "Hello from mobile") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "host workspace never received mobile message"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    // Desktop revocation pushes RevocationNotice and flips Mobile UI to Device revoked.
+    let phone_ids = bridge.paired_phone_ids();
+    assert_eq!(phone_ids.len(), 1);
+    rt.block_on(bridge.revoke_phone(&phone_ids[0]))
+        .map_err(|e| e.to_string())?;
+    app.wait_for_within("id:mobile-revoked-banner", Duration::from_secs(5))?;
+    rt.block_on(bridge.disable_remote());
     Ok(())
 }
 
