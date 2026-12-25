@@ -1,5 +1,6 @@
 //! Mobile remote control boundary for Boki Desktop & Mobile (Rust port and hardening of
-//! `byok-sdk` `ADR-0079`, without vendor relay / LAN Direct / APNs-FCM push).
+//! `byok-sdk` `ADR-0079`, extended with P5 dual-priority framing, outbound Host Relay connector,
+//! and opt-in `LAN / Tailnet Direct` hot-swap + fallback).
 //!
 //! All cryptography, pairing, handshake, activation, revocation notices, and padded AEAD framing
 //! reuse [`byok_wire::direct_channel`] directly with zero local reimplementation. On desktop
@@ -13,11 +14,15 @@ pub mod contract;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod fence;
 pub mod framing;
+pub mod lan_direct;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod listener;
 pub mod rate_limit;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub mod relay_host;
 mod rng;
 pub mod sanitize;
+pub mod scheduler;
 
 pub use byok_wire::direct_channel::{
     DEFAULT_MAX_FRAMES_PER_KEY, HostIdentity, HostKeyId, HostKeys, MAX_PLAINTEXT_BYTES,
@@ -25,8 +30,9 @@ pub use byok_wire::direct_channel::{
 };
 pub use byok_wire::hpke::{P256PrivateKey, P256PublicKey};
 pub use client::{
-    ClientError, PhoneClient, PhoneConnection, PhoneInbound, RemoteEndpoint, StoredPhonePairing,
-    connect_managed, generate_phone_keypair, pair_with_host, resolve_paired_endpoint,
+    ActiveTransportRoute, ClientError, PhoneClient, PhoneConnection, PhoneConnectionOptions,
+    PhoneInbound, RemoteEndpoint, StoredPhonePairing, connect_managed,
+    connect_managed_with_options, generate_phone_keypair, pair_with_host, resolve_paired_endpoint,
     resolve_pairing_endpoint,
 };
 pub use contract::{
@@ -43,6 +49,12 @@ pub use framing::{
     validate_ws_upgrade_headers,
 };
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub use lan_direct::discover_direct_routes;
+pub use lan_direct::{
+    DirectRoute, LanDirectConfig, RouteKind, classify_direct_ip, make_routes_frame,
+    parse_manual_tailnet_addr, parse_routes_frame,
+};
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub use listener::{
     ActivePairingView, InMemoryPhoneStore, ListenerConfig, ListenerError, MobileRemoteService,
     MobileRemoteView, PairedPhoneRecord, PairedPhoneStore, RemoteBridgeHandler, RemoteEventSender,
@@ -52,9 +64,23 @@ pub use rate_limit::{
     MobileAdmissionLimiterOptions, MobileAdmissionLimiters, RateLimitResult, TokenBucketConfig,
     TokenBucketRateLimiter,
 };
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub use relay_host::{
+    HostHello, HostReady, RELAY_CLOSE_HOST_RECONNECTED, RELAY_CLOSE_RECONNECTED_SAME_INSTANCE,
+    RELAY_CLOSE_SUPERSEDED, RELAY_CLOSE_UNAUTHORIZED, RELAY_CLOSE_UNAVAILABLE,
+    RELAY_HOST_AUTH_DOMAIN, RELAY_MAX_CLOCK_SKEW_MS, RELAY_PROTOCOL_VERSION, RelayConfig,
+    RelayConnectionState, RelayError, RelayWakeTarget, build_host_hello, host_hello_signed_bytes,
+    is_valid_instance_id, relay_room_urls, verify_host_hello,
+};
 pub use sanitize::{
     contains_local_filesystem_path, redact_sensitive_text, sanitize_bridge_event,
     sanitize_call_result, sanitize_method_result,
+};
+pub use scheduler::{
+    ChunkReassembler, DualPriorityScheduler, HEARTBEAT_INTERVAL, HEARTBEAT_TIMEOUT,
+    HeartbeatTracker, MAX_CONCURRENT_CHUNKS, MAX_REASSEMBLED_BYTES, Priority, Reassembled,
+    SCHEDULER_CHUNK_BYTES, SCHEDULER_WATERMARK_BYTES, SchedulerError, make_ping_frame,
+    make_pong_frame, parse_ping_frame, parse_pong_frame, split_utf8_chunks,
 };
 
 /// Current Unix epoch time in milliseconds, clamped to `u64::MAX`.
