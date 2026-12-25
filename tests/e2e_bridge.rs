@@ -1641,8 +1641,58 @@ fn find_boki_worker_binary() -> std::path::PathBuf {
     );
 }
 
+fn pi_runtime_manifest_entry() -> (String, String, String) {
+    let manifest_raw = include_str!("../scripts/pi-runtime-manifest.json");
+    let manifest: Value =
+        serde_json::from_str(manifest_raw).expect("parse scripts/pi-runtime-manifest.json");
+    let version = manifest["version"]
+        .as_str()
+        .expect("manifest version")
+        .to_owned();
+    let target = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => "aarch64-apple-darwin",
+        ("macos", "x86_64") => "x86_64-apple-darwin",
+        ("linux", "x86_64") => "x86_64-unknown-linux-gnu",
+        ("windows", "x86_64") => "x86_64-pc-windows-msvc",
+        (os, arch) => panic!("unsupported platform for pinned pi-runtime: {os}/{arch}"),
+    };
+    let exe_sha = manifest["archives"]
+        .as_object()
+        .expect("manifest archives")
+        .values()
+        .find(|entry| entry["target"].as_str() == Some(target))
+        .and_then(|entry| entry["executableSha256"].as_str())
+        .unwrap_or_else(|| panic!("no manifest entry for target {target}"))
+        .to_owned();
+    (version, target.to_owned(), exe_sha)
+}
+
+fn sha256_file_hex(path: &std::path::Path) -> String {
+    let out = if cfg!(target_os = "macos") {
+        Command::new("shasum")
+            .args(["-a", "256"])
+            .arg(path)
+            .output()
+    } else {
+        Command::new("sha256sum").arg(path).output()
+    }
+    .expect("run sha256 tool");
+    assert!(
+        out.status.success(),
+        "sha256 tool failed on {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .next()
+        .expect("sha256 digest")
+        .to_owned()
+}
+
 fn find_pi_runtime_binary() -> std::path::PathBuf {
-    if let Some(raw) = std::env::var_os("BOKI_PI_RUNTIME_BIN")
+    let (version, target, expected_sha) = pi_runtime_manifest_entry();
+    let resolved = if let Some(raw) = std::env::var_os("BOKI_PI_RUNTIME_BIN")
         && !raw.is_empty()
     {
         let p = std::path::PathBuf::from(raw);
@@ -1651,17 +1701,27 @@ fn find_pi_runtime_binary() -> std::path::PathBuf {
             "BOKI_PI_RUNTIME_BIN points to missing file: {}",
             p.display()
         );
-        return p.canonicalize().unwrap_or(p);
-    }
-    let home = std::env::var_os("HOME").expect("HOME env var required to locate pi-runtime");
-    let candidate = std::path::PathBuf::from(home)
-        .join(".cache/boki/pi-runtime-0.1.2-aarch64-apple-darwin/pi-runtime");
-    assert!(
-        candidate.is_file(),
-        "pinned pi-runtime v0.1.2 not found at {} (set BOKI_PI_RUNTIME_BIN)",
-        candidate.display()
+        p.canonicalize().unwrap_or(p)
+    } else {
+        let home = std::env::var_os("HOME").expect("HOME env var required to locate pi-runtime");
+        let candidate = std::path::PathBuf::from(home).join(format!(
+            ".cache/boki/pi-runtime-{version}-{target}/pi-runtime"
+        ));
+        assert!(
+            candidate.is_file(),
+            "pinned pi-runtime v{version} not found at {} (set BOKI_PI_RUNTIME_BIN)",
+            candidate.display()
+        );
+        candidate.canonicalize().unwrap_or(candidate)
+    };
+    let actual_sha = sha256_file_hex(&resolved);
+    assert_eq!(
+        actual_sha,
+        expected_sha,
+        "pi-runtime SHA-256 mismatch at {} against scripts/pi-runtime-manifest.json v{version}",
+        resolved.display()
     );
-    candidate.canonicalize().unwrap_or(candidate)
+    resolved
 }
 
 fn read_chunked_body(reader: &mut impl std::io::BufRead) -> std::io::Result<Vec<u8>> {
@@ -2396,4 +2456,242 @@ async fn bridge_cancel_turn_stops_held_gated_runtime_and_returns_idle() {
         settled.threads
     );
     bridge.shutdown().await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn macos_app_bundle_sidecars_discovered_by_auto_worker_without_env_or_cache() {
+    use boki_app::bridge::{FileSecrets, SharedSecrets, load_or_generate_host_keys};
+    use boki_remote::now_unix_ms;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    const SECRET_KEY: &str = "sk-p9-bundle-sidecar-key";
+
+    if std::env::var_os("BOKI_BUNDLE_CHILD_ROLE").is_some() {
+        assert!(
+            std::env::var_os("BOKI_WORKER_BIN").is_none(),
+            "child must not receive BOKI_WORKER_BIN"
+        );
+        assert!(
+            std::env::var_os("BOKI_PI_RUNTIME_BIN").is_none(),
+            "child must not receive BOKI_PI_RUNTIME_BIN"
+        );
+        let cur = std::env::current_exe()
+            .expect("child current_exe")
+            .canonicalize()
+            .expect("canonical child current_exe");
+        assert!(
+            cur.ends_with("Boki.app/Contents/MacOS/Boki"),
+            "expected child inside Boki.app/Contents/MacOS/Boki, got {}",
+            cur.display()
+        );
+        let clean_home = std::path::PathBuf::from(std::env::var_os("HOME").expect("child HOME"));
+        assert!(
+            !clean_home.join(".cache/boki").exists(),
+            "child HOME must not contain .cache/boki"
+        );
+
+        let openai_url = std::env::var("BOKI_BUNDLE_CHILD_OPENAI_URL").expect("child openai url");
+        let root =
+            std::path::PathBuf::from(std::env::var_os("BOKI_BUNDLE_CHILD_ROOT").expect("root"))
+                .canonicalize()
+                .expect("canonical root");
+        let secrets_dir = root.join("secrets");
+        let file_secrets = Arc::new(FileSecrets::open(&secrets_dir).expect("open FileSecrets"));
+        let shared = SharedSecrets::new(file_secrets);
+        let (sign_key, host_keys) = load_or_generate_host_keys(&shared).expect("load host keys");
+        let tenant = TenantId::new("tenant-boki-p9-bundle").expect("tenant");
+        // Default PersonalHostConfig uses RuntimeSource::AutoWorker and empty runtime_executables.
+        let cfg = PersonalHostConfig::new(root, "boki-desktop", tenant);
+        let bridge = Arc::new(
+            PersonalHostBridge::open(cfg, host_keys, sign_key, Box::new(shared))
+                .expect("open bundle bridge"),
+        );
+        bridge
+            .bootstrap_host()
+            .await
+            .expect("bootstrap bundle host");
+        bridge
+            .save_provider(
+                "local-openai",
+                "openai-chat",
+                &openai_url,
+                "gpt-4.1-mini",
+                SECRET_KEY,
+            )
+            .expect("save provider");
+        bridge
+            .submit_owner_message(
+                "thread-main",
+                "rk-p9-1",
+                None,
+                "Run p7 diagnostic",
+                now_unix_ms(),
+            )
+            .await
+            .expect("submit message");
+
+        let (task_thread_id, approval_id) = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let snap = bridge.snapshot().await.expect("snapshot");
+                if let Some(pa) = snap.pending_approvals.first() {
+                    return (pa.thread_id.clone(), pa.approval_id.clone());
+                }
+                let failed = snap.messages.iter().find(|m| {
+                    m.author_kind == "system" && m.delivery_note.as_deref() == Some("Failed")
+                });
+                if let Some(f) = failed {
+                    panic!("bundle turn failed before ToolGate approval: {f:?}");
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("bundled pi-runtime ToolGate approval should arrive");
+        assert_ne!(task_thread_id, "thread-main");
+
+        bridge
+            .decide_thread_approval(&task_thread_id, &approval_id, true, "Approve once")
+            .await
+            .expect("approve bundled ToolGate");
+
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let snap = bridge.snapshot().await.expect("snapshot");
+                if snap.messages.iter().any(|m| {
+                    m.thread_id == task_thread_id
+                        && m.author_kind == "assistant"
+                        && m.text.contains("P7 persistent answer verified")
+                }) {
+                    assert!(
+                        !format!("{snap:?}").contains(SECRET_KEY),
+                        "raw provider secret leaked into HostUiSnapshot"
+                    );
+                    return;
+                }
+                let failed = snap.messages.iter().find(|m| {
+                    m.author_kind == "system" && m.delivery_note.as_deref() == Some("Failed")
+                });
+                if let Some(f) = failed {
+                    panic!("bundle turn failed after approval: {f:?}");
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("bundled pi-runtime turn should persist assistant answer");
+
+        bridge.shutdown().await;
+        return;
+    }
+
+    let _guard = lock_tcp_port_test().await;
+    let (_version, _target, expected_pi_sha) = pi_runtime_manifest_entry();
+    let worker_src = find_boki_worker_binary();
+    let pi_src = find_pi_runtime_binary();
+
+    let mock = MockOpenAiServer::start(SECRET_KEY);
+    let mock_base_url = format!("http://127.0.0.1:{}/v1", mock.port);
+
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path().canonicalize().expect("canonical tempdir");
+    let app_bundle = root.join("Boki.app");
+    let contents_dir = app_bundle.join("Contents");
+    let macos_dir = contents_dir.join("MacOS");
+    let clean_home = root.join("clean-home");
+    let child_storage = root.join("child-storage");
+    std::fs::create_dir_all(&macos_dir).expect("create MacOS dir");
+    std::fs::create_dir_all(&clean_home).expect("create clean HOME");
+    std::fs::create_dir_all(&child_storage).expect("create child storage");
+
+    std::fs::write(
+        contents_dir.join("Info.plist"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleExecutable</key><string>Boki</string>
+  <key>CFBundleIdentifier</key><string>com.aimpact.boki.test</string>
+  <key>CFBundleName</key><string>Boki</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>0.1.0</string>
+  <key>CFBundleVersion</key><string>1</string>
+</dict></plist>
+"#,
+    )
+    .expect("write Info.plist");
+
+    let bundle_exe = macos_dir.join("Boki");
+    let bundle_worker = macos_dir.join("boki-worker");
+    let bundle_pi = macos_dir.join("pi-runtime");
+    let cur_exe = std::env::current_exe().expect("current_exe");
+    if std::fs::hard_link(&cur_exe, &bundle_exe).is_err() {
+        std::fs::copy(&cur_exe, &bundle_exe).expect("copy test exe into bundle");
+    }
+    std::fs::copy(&worker_src, &bundle_worker).expect("copy boki-worker into bundle");
+    std::fs::copy(&pi_src, &bundle_pi).expect("copy pi-runtime into bundle");
+    for bin in [&bundle_exe, &bundle_worker, &bundle_pi] {
+        let mut perms = std::fs::metadata(bin).expect("stat").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(bin, perms).expect("chmod 0755");
+    }
+
+    // Sign boki-worker and outer .app WITHOUT --deep to preserve pi-runtime Pin::Release SHA-256.
+    for target in [&bundle_worker, &app_bundle] {
+        let st = Command::new("codesign")
+            .args(["--force", "--sign", "-"])
+            .arg(target)
+            .status()
+            .expect("run codesign");
+        assert!(st.success(), "codesign failed for {}", target.display());
+    }
+    let verify = Command::new("codesign")
+        .args(["--verify", "--deep", "--strict"])
+        .arg(&app_bundle)
+        .status()
+        .expect("verify codesign");
+    assert!(verify.success(), "codesign --verify failed for bundle");
+    assert_eq!(
+        sha256_file_hex(&bundle_pi),
+        expected_pi_sha,
+        "bundled pi-runtime SHA-256 changed after codesign"
+    );
+
+    let output = Command::new(&bundle_exe)
+        .args([
+            "--exact",
+            "macos_app_bundle_sidecars_discovered_by_auto_worker_without_env_or_cache",
+            "--nocapture",
+        ])
+        .env_remove("BOKI_WORKER_BIN")
+        .env_remove("BOKI_PI_RUNTIME_BIN")
+        .env("HOME", &clean_home)
+        .env("BOKI_BUNDLE_CHILD_ROLE", "1")
+        .env("BOKI_BUNDLE_CHILD_OPENAI_URL", &mock_base_url)
+        .env("BOKI_BUNDLE_CHILD_ROOT", &child_storage)
+        .output()
+        .expect("spawn bundled child test");
+    assert!(
+        output.status.success(),
+        "bundled child failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        mock.auth_errors.lock().expect("auth_errors").is_empty(),
+        "unexpected auth errors: {:?}",
+        *mock.auth_errors.lock().expect("auth_errors")
+    );
+    let reqs = mock.requests.lock().expect("requests").clone();
+    assert!(
+        reqs.iter().any(|r| r.to_string().contains("p7-tool-ok")),
+        "expected p7-tool-ok output from bundled pi-runtime"
+    );
+    assert!(
+        live_matching_pids(&bundle_worker).is_empty(),
+        "leaked bundled boki-worker processes"
+    );
+    assert!(
+        live_matching_pids(&bundle_pi).is_empty(),
+        "leaked bundled pi-runtime processes"
+    );
 }

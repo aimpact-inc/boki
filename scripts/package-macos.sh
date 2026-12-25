@@ -1,0 +1,240 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+manifest="${repo_root}/scripts/pi-runtime-manifest.json"
+out_dir="${repo_root}/.nsh/out"
+arch=""
+sign_id="-"
+offline=0
+
+usage() {
+  cat <<'EOF'
+Usage: scripts/package-macos.sh [OPTIONS]
+
+Packages Boki.app via `nsh package --target macos`, bundles `boki-worker` and
+the SHA-256-pinned `pi-runtime` inside `Contents/MacOS/`, signs without `--deep`
+so `pi-runtime`'s `Pin::Release` digest stays intact, and verifies the bundle.
+
+Options:
+  --out <DIR>        Output directory (default: .nsh/out)
+  --arch <ARCH>      arm64 or x86_64 (default: host arch; universal refused)
+  --sign <IDENTITY>  Code signing identity (default: - ad-hoc)
+  --offline          Do not download from the network; use cached inputs
+  -h, --help         Show this help
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --out)
+      out_dir="$2"
+      shift 2
+      ;;
+    --arch)
+      arch="$2"
+      shift 2
+      ;;
+    --sign)
+      sign_id="$2"
+      shift 2
+      ;;
+    --offline)
+      offline=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "error: unknown option: $1" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+done
+
+if [[ "$(uname -s)" != "Darwin" ]]; then
+  echo "error: scripts/package-macos.sh runs on macOS only" >&2
+  exit 1
+fi
+
+if [[ -z "$arch" ]]; then
+  case "$(uname -m)" in
+    arm64) arch="arm64" ;;
+    x86_64) arch="x86_64" ;;
+    other)
+      echo "error: unsupported macOS host arch: $other" >&2
+      exit 1
+      ;;
+  esac
+fi
+
+case "$arch" in
+  arm64) rust_target="aarch64-apple-darwin" ;;
+  x86_64) rust_target="x86_64-apple-darwin" ;;
+  universal)
+    echo "error: --arch universal is unsupported because byok-worker Pin::Release pins single-arch pi-runtime SHA-256 digests" >&2
+    exit 1
+    ;;
+  *)
+    echo "error: unsupported --arch '$arch' (expected arm64 or x86_64)" >&2
+    exit 1
+    ;;
+esac
+
+if [[ "$sign_id" != "-" ]]; then
+  echo "error: --sign '$sign_id' is refused: re-signing pi-runtime changes its Pin::Release SHA-256 unless scripts/pi-runtime-manifest.json and byok-worker pin a pre-signed release binary" >&2
+  exit 1
+fi
+
+if [[ ! -f "$manifest" ]]; then
+  echo "error: missing manifest: $manifest" >&2
+  exit 1
+fi
+
+for tool in jq shasum unzip curl codesign nsh cargo; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    echo "error: required tool not found in PATH: $tool" >&2
+    exit 1
+  fi
+done
+
+version="$(jq -er '.version' "$manifest")"
+archive="$(jq -er --arg t "$rust_target" '.archives | to_entries[] | select(.value.target == $t) | .key' "$manifest")"
+archive_sha="$(jq -er --arg t "$rust_target" '.archives | to_entries[] | select(.value.target == $t) | .value.sha256' "$manifest")"
+exe_sha="$(jq -er --arg t "$rust_target" '.archives | to_entries[] | select(.value.target == $t) | .value.executableSha256' "$manifest")"
+
+sha256_of() {
+  shasum -a 256 "$1" | awk '{print $1}'
+}
+
+resolve_pi_runtime() {
+  if [[ -n "${BOKI_PI_RUNTIME_BIN:-}" ]]; then
+    if [[ ! -f "$BOKI_PI_RUNTIME_BIN" ]]; then
+      echo "error: BOKI_PI_RUNTIME_BIN not found: $BOKI_PI_RUNTIME_BIN" >&2
+      exit 1
+    fi
+    local actual
+    actual="$(sha256_of "$BOKI_PI_RUNTIME_BIN")"
+    if [[ "$actual" != "$exe_sha" ]]; then
+      echo "error: BOKI_PI_RUNTIME_BIN SHA-256 mismatch (expected $exe_sha, got $actual)" >&2
+      exit 1
+    fi
+    printf '%s\n' "$BOKI_PI_RUNTIME_BIN"
+    return
+  fi
+
+  local cache_dir="${HOME}/.cache/boki/pi-runtime-${version}-${rust_target}"
+  local cached_bin="${cache_dir}/pi-runtime"
+  if [[ -f "$cached_bin" ]]; then
+    local actual
+    actual="$(sha256_of "$cached_bin")"
+    if [[ "$actual" == "$exe_sha" ]]; then
+      printf '%s\n' "$cached_bin"
+      return
+    fi
+    echo "warn: cached pi-runtime SHA-256 mismatch ($actual != $exe_sha); refreshing" >&2
+  fi
+
+  if [[ "$offline" -eq 1 ]]; then
+    echo "error: --offline set and verified pi-runtime v${version} (${rust_target}) not found at $cached_bin" >&2
+    exit 1
+  fi
+
+  mkdir -p "$cache_dir"
+  local url="https://github.com/aimpact-inc/pi-runtime/releases/download/v${version}/${archive}"
+  local zip_path="${cache_dir}/${archive}"
+  curl --fail --silent --show-error --location --retry 3 --output "$zip_path" "$url"
+  local got_zip_sha
+  got_zip_sha="$(sha256_of "$zip_path")"
+  if [[ "$got_zip_sha" != "$archive_sha" ]]; then
+    echo "error: archive SHA-256 mismatch for $archive (expected $archive_sha, got $got_zip_sha)" >&2
+    exit 1
+  fi
+  unzip -q -o "$zip_path" pi-runtime -d "$cache_dir"
+  chmod 0755 "$cached_bin"
+  local got_exe_sha
+  got_exe_sha="$(sha256_of "$cached_bin")"
+  if [[ "$got_exe_sha" != "$exe_sha" ]]; then
+    echo "error: extracted pi-runtime SHA-256 mismatch (expected $exe_sha, got $got_exe_sha)" >&2
+    exit 1
+  fi
+  printf '%s\n' "$cached_bin"
+}
+
+pi_bin="$(resolve_pi_runtime)"
+
+mkdir -p "$out_dir"
+out_dir="$(cd "$out_dir" && pwd)"
+
+nsh_args=(package --target macos --arch "$arch" -o "$out_dir")
+cargo_args=(build --release --locked -p boki-worker --target "$rust_target")
+if [[ "$offline" -eq 1 ]]; then
+  nsh_args+=(--offline)
+  cargo_args+=(--offline)
+fi
+
+(cd "$repo_root" && nsh "${nsh_args[@]}")
+
+app_bundle=""
+if [[ -d "${out_dir}/Boki.app" ]]; then
+  app_bundle="${out_dir}/Boki.app"
+else
+  app_bundle="$(find "$out_dir" -maxdepth 1 -type d -name '*.app' -print -quit)"
+fi
+if [[ -z "$app_bundle" || ! -f "${app_bundle}/Contents/Info.plist" ]]; then
+  echo "error: packaged .app bundle not found in $out_dir" >&2
+  exit 1
+fi
+
+bundle_exe_name="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "${app_bundle}/Contents/Info.plist")"
+macos_dir="${app_bundle}/Contents/MacOS"
+if [[ ! -f "${macos_dir}/${bundle_exe_name}" ]]; then
+  echo "error: bundle executable missing: ${macos_dir}/${bundle_exe_name}" >&2
+  exit 1
+fi
+
+worker_bin="${repo_root}/target/${rust_target}/release/boki-worker"
+(cd "$repo_root" && cargo "${cargo_args[@]}")
+if [[ ! -f "$worker_bin" ]]; then
+  # Support split build-dir setups (e.g. huacnlee/cargo).
+  worker_bin="$(
+    cd "$repo_root" && cargo "${cargo_args[@]}" --message-format=json \
+      | jq -er 'select(.executable != null and .target.name == "boki-worker") | .executable' \
+      | tail -n 1
+  )"
+fi
+if [[ ! -f "$worker_bin" ]]; then
+  echo "error: built boki-worker binary not found" >&2
+  exit 1
+fi
+
+install -m 0755 "$worker_bin" "${macos_dir}/boki-worker"
+cp "$pi_bin" "${macos_dir}/pi-runtime"
+chmod 0755 "${macos_dir}/pi-runtime"
+
+got_pi_sha="$(sha256_of "${macos_dir}/pi-runtime")"
+if [[ "$got_pi_sha" != "$exe_sha" ]]; then
+  echo "error: bundled pi-runtime SHA-256 mismatch before signing (expected $exe_sha, got $got_pi_sha)" >&2
+  exit 1
+fi
+
+# Sign boki-worker and outer .app WITHOUT --deep so pi-runtime's embedded
+# linker-signed bytes stay untouched and satisfy byok-worker Pin::Release.
+codesign --force --sign "$sign_id" "${macos_dir}/boki-worker"
+codesign --force --sign "$sign_id" "$app_bundle"
+
+got_pi_sha_after="$(sha256_of "${macos_dir}/pi-runtime")"
+if [[ "$got_pi_sha_after" != "$exe_sha" ]]; then
+  echo "error: bundled pi-runtime SHA-256 changed after signing (expected $exe_sha, got $got_pi_sha_after)" >&2
+  exit 1
+fi
+
+codesign --verify --deep --strict --verbose=2 "$app_bundle"
+
+echo "Packaged: ${app_bundle}"
+echo "Executable: ${macos_dir}/${bundle_exe_name}"
+echo "Worker: ${macos_dir}/boki-worker"
+echo "Runtime: ${macos_dir}/pi-runtime (v${version}, sha256=${got_pi_sha_after})"

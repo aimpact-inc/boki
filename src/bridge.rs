@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env::consts::EXE_SUFFIX;
+use std::ffi::OsStr;
 use std::fmt;
 use std::future::Future;
 use std::io::{self, ErrorKind, Read as _, Write as _};
@@ -3636,27 +3637,48 @@ enum ResolvedRuntime {
     Candidates(Vec<Candidate>),
 }
 
-fn resolve_auto_worker_bin() -> Option<PathBuf> {
+fn is_macos_bundle_exe_dir(dir: &Path) -> bool {
+    dir.file_name() == Some(OsStr::new("MacOS"))
+        && dir.parent().and_then(Path::file_name) == Some(OsStr::new("Contents"))
+}
+
+/// Resolves the `boki-worker` sidecar binary from explicit env override, sibling of `current_exe`,
+/// macOS `Contents/Helpers`, or parent directory of `target/<profile>/deps/<test>`.
+pub fn resolve_auto_worker_bin_from(
+    current_exe: Option<&Path>,
+    env_override: Option<&OsStr>,
+) -> Option<PathBuf> {
     let exe_name = format!("{WORKER_BIN_NAME}{EXE_SUFFIX}");
-    if let Some(raw) = std::env::var_os(WORKER_BIN_ENV)
-        && !raw.is_empty()
-    {
+    if let Some(raw) = env_override.filter(|v| !v.is_empty()) {
         let p = PathBuf::from(raw);
         if p.is_file() {
             return Some(p.canonicalize().unwrap_or(p));
         }
         log::warn!("{WORKER_BIN_ENV} points to missing file: {}", p.display());
     }
-    let current = std::env::current_exe().ok()?.canonicalize().ok()?;
+    let current = current_exe?.canonicalize().ok()?;
     let sibling = current.with_file_name(&exe_name);
     if sibling.is_file() {
         return Some(sibling);
     }
-    let parent_bin = current.parent()?.parent()?.join(&exe_name);
+    let exe_dir = current.parent()?;
+    if is_macos_bundle_exe_dir(exe_dir) {
+        let helper = exe_dir.parent()?.join("Helpers").join(&exe_name);
+        if helper.is_file() {
+            return Some(helper);
+        }
+    }
+    let parent_bin = exe_dir.parent()?.join(&exe_name);
     if parent_bin.is_file() {
         return Some(parent_bin);
     }
     None
+}
+
+fn resolve_auto_worker_bin() -> Option<PathBuf> {
+    let current = std::env::current_exe().ok();
+    let env_override = std::env::var_os(WORKER_BIN_ENV);
+    resolve_auto_worker_bin_from(current.as_deref(), env_override.as_deref())
 }
 
 /// Parses a provider protocol slug into [`Protocol`], failing closed on unsupported values.
@@ -3672,19 +3694,19 @@ pub fn parse_provider_protocol(raw: &str) -> Result<Protocol, BridgeError> {
     }
 }
 
-fn resolve_runtime_bin(
+/// Resolves a runtime companion binary (`<runtime_id>-runtime`) from explicit config, env override,
+/// sibling of `worker_bin`, sibling of `current_exe`, or macOS `Contents/Helpers`.
+pub fn resolve_runtime_bin_from(
     runtime_id: &str,
     configured: &BTreeMap<String, PathBuf>,
     worker_bin: &Path,
+    current_exe: Option<&Path>,
+    env_override: Option<&OsStr>,
 ) -> Option<PathBuf> {
     if let Some(path) = configured.get(runtime_id) {
         return Some(path.canonicalize().unwrap_or_else(|_| path.to_path_buf()));
     }
-    let env_key = format!(
-        "BOKI_{}_RUNTIME_BIN",
-        runtime_id.replace('-', "_").to_ascii_uppercase()
-    );
-    if let Some(raw) = std::env::var_os(env_key).filter(|v| !v.is_empty()) {
+    if let Some(raw) = env_override.filter(|v| !v.is_empty()) {
         let p = PathBuf::from(raw);
         return Some(p.canonicalize().unwrap_or(p));
     }
@@ -3693,13 +3715,39 @@ fn resolve_runtime_bin(
     if beside_worker.is_file() {
         return Some(beside_worker.canonicalize().unwrap_or(beside_worker));
     }
-    let beside_current = std::env::current_exe()
-        .ok()
-        .and_then(|cur| cur.canonicalize().ok())
-        .map(|cur| cur.with_file_name(&exe_name))?;
-    beside_current
-        .is_file()
-        .then(|| beside_current.canonicalize().unwrap_or(beside_current))
+    let cur = current_exe?.canonicalize().ok()?;
+    let beside_current = cur.with_file_name(&exe_name);
+    if beside_current.is_file() {
+        return Some(beside_current);
+    }
+    let exe_dir = cur.parent()?;
+    if is_macos_bundle_exe_dir(exe_dir) {
+        let helper = exe_dir.parent()?.join("Helpers").join(&exe_name);
+        if helper.is_file() {
+            return Some(helper);
+        }
+    }
+    None
+}
+
+fn resolve_runtime_bin(
+    runtime_id: &str,
+    configured: &BTreeMap<String, PathBuf>,
+    worker_bin: &Path,
+) -> Option<PathBuf> {
+    let env_key = format!(
+        "BOKI_{}_RUNTIME_BIN",
+        runtime_id.replace('-', "_").to_ascii_uppercase()
+    );
+    let env_override = std::env::var_os(env_key);
+    let current = std::env::current_exe().ok();
+    resolve_runtime_bin_from(
+        runtime_id,
+        configured,
+        worker_bin,
+        current.as_deref(),
+        env_override.as_deref(),
+    )
 }
 
 async fn run_live_watch(handler: Arc<HostRemoteHandler>, mut watch: Watch, turn_id: String) {
