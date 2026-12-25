@@ -15,14 +15,14 @@ tokio = { version = "1", features = ["macros", "sync", "time"] }
 
 [target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
 async-trait = "0.1"
-byok-bot-collaboration = { git = "https://github.com/aimpact-inc/byok-rust", rev = "8b044fb1f72c8c787c963ca73cb7e274f55e6375" }
-byok-device = { git = "https://github.com/aimpact-inc/byok-rust", rev = "8b044fb1f72c8c787c963ca73cb7e274f55e6375" }
-byok-host = { git = "https://github.com/aimpact-inc/byok-rust", rev = "8b044fb1f72c8c787c963ca73cb7e274f55e6375" }
-byok-kernel = { git = "https://github.com/aimpact-inc/byok-rust", rev = "8b044fb1f72c8c787c963ca73cb7e274f55e6375" }
-byok-platform = { git = "https://github.com/aimpact-inc/byok-rust", rev = "8b044fb1f72c8c787c963ca73cb7e274f55e6375" }
-byok-runtime = { git = "https://github.com/aimpact-inc/byok-rust", rev = "8b044fb1f72c8c787c963ca73cb7e274f55e6375" }
-byok-store = { git = "https://github.com/aimpact-inc/byok-rust", rev = "8b044fb1f72c8c787c963ca73cb7e274f55e6375", features = ["files", "sqlite"] }
-byok-wire = { git = "https://github.com/aimpact-inc/byok-rust", rev = "8b044fb1f72c8c787c963ca73cb7e274f55e6375" }
+byok-bot-collaboration = { git = "https://github.com/aimpact-inc/byok-rust", rev = "a82c541a74ef5a54d6ad77e6903511813a461a1a" }
+byok-device = { git = "https://github.com/aimpact-inc/byok-rust", rev = "a82c541a74ef5a54d6ad77e6903511813a461a1a" }
+byok-host = { git = "https://github.com/aimpact-inc/byok-rust", rev = "a82c541a74ef5a54d6ad77e6903511813a461a1a" }
+byok-kernel = { git = "https://github.com/aimpact-inc/byok-rust", rev = "a82c541a74ef5a54d6ad77e6903511813a461a1a" }
+byok-platform = { git = "https://github.com/aimpact-inc/byok-rust", rev = "a82c541a74ef5a54d6ad77e6903511813a461a1a" }
+byok-runtime = { git = "https://github.com/aimpact-inc/byok-rust", rev = "a82c541a74ef5a54d6ad77e6903511813a461a1a" }
+byok-store = { git = "https://github.com/aimpact-inc/byok-rust", rev = "a82c541a74ef5a54d6ad77e6903511813a461a1a", features = ["files", "sqlite"] }
+byok-wire = { git = "https://github.com/aimpact-inc/byok-rust", rev = "a82c541a74ef5a54d6ad77e6903511813a461a1a" }
 bytes = "1"
 getrandom = "0.4"
 http = "1"
