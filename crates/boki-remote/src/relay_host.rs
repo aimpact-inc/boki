@@ -1,16 +1,12 @@
-//! Self-contained P5 Host Relay connector and wire contract v1 types (`not(ios/android)`).
+//! P5 Host Relay connector (`not(ios/android)`) built directly on `boki-relay`'s frozen wire
+//! contract v1 and P-256 ECDSA authenticator.
 //!
-//! Wire types are intentionally kept minimal and self-contained here until Wave 2 swaps them to
-//! re-export `boki-relay`. Every relay payload stays strictly opaque (pairing ciphertext or
-//! `byok_wire::direct_channel` AEAD frames); the relay never holds decryption keys.
+//! Every relay payload stays strictly opaque (pairing ciphertext or `byok_wire::direct_channel`
+//! AEAD frames); the relay never holds decryption keys.
 //!
-//! Frozen P5 Relay Wire Contract v1 invariants enforced:
-//! - Base64url uses RFC 4648 URL-safe alphabet without `=` padding (`URL_SAFE_NO_PAD`).
-//! - `HostHello` signs `b"boki-relay-host-auth-v1\n" || "{hostKeyId}\n{instanceId}\n{timestampMs}"`
-//!   with IEEE P1363 64-byte `(r || s)` ECDSA-P256-SHA256.
-//! - WebSocket close code `4000` (`superseded_by_newer_host`) places the Host into
-//!   [`RelayConnectionState::Superseded`] standby with **zero auto-reconnect** until
-//!   `MobileRemoteService::resume_relay` is explicitly called.
+//! WebSocket close code `4000` (`superseded_by_newer_host`) places the Host into
+//! [`RelayConnectionState::Superseded`] standby with **zero auto-reconnect** until
+//! `MobileRemoteService::resume_relay` is explicitly called.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -19,16 +15,23 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use byok_wire::direct_channel::{HostIdentity, HostKeys};
+pub use boki_relay::auth::{
+    AuthError, VerifiedHost, host_hello_signing_bytes, sign_host_hello, verify_host_hello,
+};
+pub use boki_relay::wire::{
+    CLOSE_CODE_HOST_OFFLINE, CLOSE_CODE_HOST_RECONNECTED, CLOSE_CODE_RECONNECTED_SAME_INSTANCE,
+    CLOSE_CODE_ROOM_FULL, CLOSE_CODE_SUPERSEDED, CLOSE_CODE_UNAUTHORIZED_HOST,
+    CLOSE_REASON_HOST_OFFLINE, CLOSE_REASON_HOST_RECONNECTED,
+    CLOSE_REASON_RECONNECTED_SAME_INSTANCE, CLOSE_REASON_ROOM_FULL, CLOSE_REASON_SUPERSEDED,
+    CLOSE_REASON_UNAUTHORIZED_HOST, FrameKind, HOST_HELLO_MAX_CLOCK_SKEW_MS, HostHello, HostReady,
+    HostToRelayMessage, PushWakeProvider, PushWakeTarget, RELAY_AUTH_DOMAIN,
+    RELAY_PROTOCOL_VERSION, RelayToHostMessage, decode_base64url, encode_base64url, host_ws_url,
+    room_url, validate_instance_id,
+};
+use byok_wire::direct_channel::HostKeys;
 use byok_wire::hpke::P256PrivateKey;
 use futures_util::{SinkExt, StreamExt};
-use p256::ecdsa::signature::{Signer as _, Verifier as _};
-use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
 use parking_lot::Mutex;
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::{Connector, connect_async, connect_async_tls_with_config};
@@ -41,23 +44,6 @@ use crate::listener::{
 };
 use crate::rate_limit::RateLimitResult;
 use crate::scheduler::{HEARTBEAT_INTERVAL, HEARTBEAT_TIMEOUT};
-
-/// Relay protocol version mandated by P5 Wire Contract v1.
-pub const RELAY_PROTOCOL_VERSION: u8 = 1;
-/// Domain separation prefix for `HostHello` P-256 ECDSA authentication.
-pub const RELAY_HOST_AUTH_DOMAIN: &[u8] = b"boki-relay-host-auth-v1\n";
-/// Maximum allowed clock skew for `HostHello` timestamp verification (`5 min`).
-pub const RELAY_MAX_CLOCK_SKEW_MS: u64 = 300_000;
-/// Close code indicating a newer Host instance replaced this room connection (standby; no retry).
-pub const RELAY_CLOSE_SUPERSEDED: u16 = 4000;
-/// Close code indicating `HostHello` authentication failed.
-pub const RELAY_CLOSE_UNAUTHORIZED: u16 = 4001;
-/// Close code indicating this same `instanceId` reconnected elsewhere.
-pub const RELAY_CLOSE_RECONNECTED_SAME_INSTANCE: u16 = 4002;
-/// Close code sent to phones when their attached Host reconnects.
-pub const RELAY_CLOSE_HOST_RECONNECTED: u16 = 1012;
-/// Close code sent when a room is full or the Host is offline.
-pub const RELAY_CLOSE_UNAVAILABLE: u16 = 1013;
 
 const RELAY_READY_TIMEOUT: Duration = Duration::from_secs(10);
 const RELAY_RECONNECT_MIN: Duration = Duration::from_millis(200);
@@ -75,15 +61,6 @@ pub enum RelayConnectionState {
     Offline { reason: String },
 }
 
-/// Optional keyless push-wake target registered with the Relay after `host_ready`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RelayWakeTarget {
-    pub provider: String,
-    pub endpoint: String,
-    pub opaque_token: String,
-}
-
 /// Configuration for connecting `MobileRemoteService` to a P5 Relay.
 #[derive(Clone)]
 pub struct RelayConfig {
@@ -96,7 +73,7 @@ pub struct RelayConfig {
     /// Permits `http://127.0.0.1:<port>` / `ws://127.0.0.1:<port>` relays for tests only.
     pub allow_loopback_relay: bool,
     /// Optional keyless wake registration target sent after `host_ready`.
-    pub wake_target: Option<RelayWakeTarget>,
+    pub wake_target: Option<PushWakeTarget>,
     /// Encrypted-channel heartbeat interval (defaults to `20s`).
     pub heartbeat_interval: Duration,
     /// Encrypted-channel heartbeat timeout (defaults to `10s`).
@@ -130,7 +107,7 @@ impl RelayConfig {
     }
 }
 
-/// Errors produced when validating or signing Relay wire contract v1 messages.
+/// Errors produced when validating Relay URLs or signing `HostHello` messages.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum RelayError {
     #[error("invalid relay base URL: {0}")]
@@ -139,52 +116,16 @@ pub enum RelayError {
     SigningKeyMismatch,
     #[error("invalid instanceId (must be 1..=64 printable non-whitespace ASCII chars)")]
     InvalidInstanceId,
-    #[error("invalid host identity or signature encoding")]
-    InvalidAuth,
-    #[error("host_hello timestamp exceeds allowed clock skew")]
-    ClockSkewExceeded,
+    #[error("host authentication error: {0}")]
+    Auth(#[from] AuthError),
 }
 
-/// Byte-exact `host_hello` payload (Frozen P5 Relay Wire Contract v1).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HostHello {
-    #[serde(rename = "type")]
-    pub msg_type: String,
-    pub version: u8,
-    pub host_key_id: String,
-    pub host_sign_public_key: String,
-    pub host_kem_public_key: String,
-    pub instance_id: String,
-    pub timestamp_ms: u64,
-    pub signature: String,
-}
-
-/// Byte-exact `host_ready` reply sent by the Relay after `HostHello` succeeds.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HostReady {
-    #[serde(rename = "type")]
-    pub msg_type: String,
-    pub version: u8,
-    pub host_key_id: String,
-    pub superseded_previous: bool,
-}
-
-/// Validates an `instanceId`: `1..=64` printable non-whitespace ASCII characters.
+/// Returns `true` when `instance_id` satisfies the P5 wire contract v1 rules.
 pub fn is_valid_instance_id(instance_id: &str) -> bool {
-    (1..=64).contains(&instance_id.len()) && instance_id.bytes().all(|b| b.is_ascii_graphic())
+    validate_instance_id(instance_id).is_ok()
 }
 
-/// Constructs the exact bytes signed by `HostHello.signature`.
-pub fn host_hello_signed_bytes(host_key_id: &str, instance_id: &str, timestamp_ms: u64) -> Vec<u8> {
-    let mut out = Vec::with_capacity(RELAY_HOST_AUTH_DOMAIN.len() + 128);
-    out.extend_from_slice(RELAY_HOST_AUTH_DOMAIN);
-    out.extend_from_slice(format!("{host_key_id}\n{instance_id}\n{timestamp_ms}").as_bytes());
-    out
-}
-
-/// Builds and signs a byte-exact `HostHello` using `HostKeys` and its matching signing scalar.
+/// Builds and signs a byte-exact [`HostHello`] using `HostKeys` and its matching signing scalar.
 pub fn build_host_hello(
     host_keys: &HostKeys,
     host_sign_key: &P256PrivateKey,
@@ -198,60 +139,13 @@ pub fn build_host_hello(
     if !is_valid_instance_id(instance_id) {
         return Err(RelayError::InvalidInstanceId);
     }
-    let host_key_id = identity.id().to_string();
-    let msg = host_hello_signed_bytes(&host_key_id, instance_id, timestamp_ms);
     let raw_scalar = host_sign_key.to_bytes();
-    let signing =
-        SigningKey::from_bytes((&*raw_scalar).into()).map_err(|_| RelayError::InvalidAuth)?;
-    let sig: Signature = signing.sign(&msg);
-    Ok(HostHello {
-        msg_type: "host_hello".to_owned(),
-        version: RELAY_PROTOCOL_VERSION,
-        host_key_id,
-        host_sign_public_key: URL_SAFE_NO_PAD.encode(identity.signing_key().to_bytes()),
-        host_kem_public_key: URL_SAFE_NO_PAD.encode(identity.kem_key().to_bytes()),
-        instance_id: instance_id.to_owned(),
-        timestamp_ms,
-        signature: URL_SAFE_NO_PAD.encode(sig.to_bytes()),
-    })
+    let kem_sec1 = identity.kem_key().to_bytes();
+    let hello = sign_host_hello(&raw_scalar, &kem_sec1, instance_id, timestamp_ms)?;
+    Ok(hello)
 }
 
-/// Verifies a `HostHello` against the room's `expected_host_key_id` and clock skew limit.
-pub fn verify_host_hello(
-    hello: &HostHello,
-    expected_host_key_id: &str,
-    now_ms: u64,
-) -> Result<(), RelayError> {
-    if hello.msg_type != "host_hello"
-        || hello.version != RELAY_PROTOCOL_VERSION
-        || hello.host_key_id != expected_host_key_id
-        || !is_valid_instance_id(&hello.instance_id)
-    {
-        return Err(RelayError::InvalidAuth);
-    }
-    if now_ms.abs_diff(hello.timestamp_ms) > RELAY_MAX_CLOCK_SKEW_MS {
-        return Err(RelayError::ClockSkewExceeded);
-    }
-    let identity: HostIdentity = serde_json::from_value(json!({
-        "hostKeyId": hello.host_key_id,
-        "hostSignPublicKey": hello.host_sign_public_key,
-        "hostKemPublicKey": hello.host_kem_public_key,
-    }))
-    .map_err(|_| RelayError::InvalidAuth)?;
-    let sig_bytes = URL_SAFE_NO_PAD
-        .decode(hello.signature.as_bytes())
-        .map_err(|_| RelayError::InvalidAuth)?;
-    let sig = Signature::from_slice(&sig_bytes).map_err(|_| RelayError::InvalidAuth)?;
-    let sign_sec1 = identity.signing_key().to_bytes();
-    let verifying =
-        VerifyingKey::from_sec1_bytes(&sign_sec1).map_err(|_| RelayError::InvalidAuth)?;
-    let msg = host_hello_signed_bytes(&hello.host_key_id, &hello.instance_id, hello.timestamp_ms);
-    verifying
-        .verify(&msg, &sig)
-        .map_err(|_| RelayError::InvalidAuth)
-}
-
-/// Resolves a Relay base URL into `(host_ws_url, room_http_url)`.
+/// Resolves a Relay base URL into `(host_ws_url, room_http_url)` via `boki_relay::wire`.
 ///
 /// Production relays require `https://` / `wss://`. Cleartext `http://127.0.0.1:<port>` /
 /// `ws://127.0.0.1:<port>` is accepted only when `allow_loopback_relay` is `true`.
@@ -275,11 +169,9 @@ pub fn relay_room_urls(
     let is_loopback = host
         .parse::<Ipv4Addr>()
         .is_ok_and(|ip| ip == Ipv4Addr::LOCALHOST);
-    let (http_scheme, ws_scheme) = match parsed.scheme() {
-        "https" | "wss" => ("https", "wss"),
-        "http" | "ws" if allow_loopback_relay && is_loopback && parsed.port().is_some() => {
-            ("http", "ws")
-        }
+    let http_scheme = match parsed.scheme() {
+        "https" | "wss" => "https",
+        "http" | "ws" if allow_loopback_relay && is_loopback && parsed.port().is_some() => "http",
         _ => return Err(RelayError::InvalidUrl(base_url.to_owned())),
     };
     let authority = match parsed.port() {
@@ -287,8 +179,11 @@ pub fn relay_room_urls(
         None => host.to_owned(),
     };
     let base_path = parsed.path().trim_end_matches('/');
-    let room_http = format!("{http_scheme}://{authority}{base_path}/relay/v1/room/{host_key_id}");
-    let host_ws = format!("{ws_scheme}://{authority}{base_path}/relay/v1/room/{host_key_id}/host");
+    let normalized_base = format!("{http_scheme}://{authority}{base_path}");
+    let room_http = room_url(&normalized_base, host_key_id)
+        .map_err(|_| RelayError::InvalidUrl(base_url.to_owned()))?;
+    let host_ws = host_ws_url(&normalized_base, host_key_id)
+        .map_err(|_| RelayError::InvalidUrl(base_url.to_owned()))?;
     Ok((host_ws, room_http))
 }
 
@@ -366,7 +261,7 @@ pub(crate) fn spawn_relay_supervisor(
                 }
                 ConnOutcome::Unauthorized => {
                     task_state_tx.send_replace(RelayConnectionState::Offline {
-                        reason: "unauthorized_host".to_owned(),
+                        reason: CLOSE_REASON_UNAUTHORIZED_HOST.to_owned(),
                     });
                     if !wait_for_resume(&mut cmd_rx).await {
                         task_state_tx.send_replace(RelayConnectionState::Disabled);
@@ -466,13 +361,12 @@ impl crate::listener::SessionSink for RelayPhoneSink {
             if self.closed {
                 return false;
             }
-            let payload = json!({
-                "type": "frame",
-                "connId": self.conn_id,
-                "kind": "text",
-                "data": text,
-            });
-            let Ok(encoded) = serde_json::to_string(&payload) else {
+            let msg = HostToRelayMessage::Frame {
+                conn_id: self.conn_id.clone(),
+                kind: FrameKind::Text,
+                data: text,
+            };
+            let Ok(encoded) = serde_json::to_string(&msg) else {
                 return false;
             };
             self.outbound_tx.send(encoded).await.is_ok()
@@ -487,13 +381,12 @@ impl crate::listener::SessionSink for RelayPhoneSink {
             if self.closed {
                 return false;
             }
-            let payload = json!({
-                "type": "frame",
-                "connId": self.conn_id,
-                "kind": "binary",
-                "data": URL_SAFE_NO_PAD.encode(&bytes),
-            });
-            let Ok(encoded) = serde_json::to_string(&payload) else {
+            let msg = HostToRelayMessage::Frame {
+                conn_id: self.conn_id.clone(),
+                kind: FrameKind::Binary,
+                data: encode_base64url(&bytes),
+            };
+            let Ok(encoded) = serde_json::to_string(&msg) else {
                 return false;
             };
             self.outbound_tx.send(encoded).await.is_ok()
@@ -511,13 +404,12 @@ impl crate::listener::SessionSink for RelayPhoneSink {
             }
             self.closed = true;
             self.phones.lock().remove(&self.conn_id);
-            let payload = json!({
-                "type": "phone_close",
-                "connId": self.conn_id,
-                "code": code,
-                "reason": reason,
-            });
-            if let Ok(encoded) = serde_json::to_string(&payload) {
+            let msg = HostToRelayMessage::PhoneClose {
+                conn_id: self.conn_id.clone(),
+                code,
+                reason: reason.to_owned(),
+            };
+            if let Ok(encoded) = serde_json::to_string(&msg) {
                 let _ = self.outbound_tx.send(encoded).await;
             }
         })
@@ -614,10 +506,7 @@ async fn run_single_relay_connection(
                     was_connected: false,
                 };
             };
-            if ready.msg_type != "host_ready"
-                || ready.version != RELAY_PROTOCOL_VERSION
-                || ready.host_key_id != host_key_id
-            {
+            if ready.version != RELAY_PROTOCOL_VERSION || ready.host_key_id != host_key_id {
                 return ConnOutcome::Disconnected {
                     reason: "invalid_host_ready".to_owned(),
                     was_connected: false,
@@ -654,10 +543,9 @@ async fn run_single_relay_connection(
     }
 
     if let Some(target) = &config.wake_target {
-        let wake_msg = json!({
-            "type": "wake_register",
-            "target": target,
-        });
+        let wake_msg = HostToRelayMessage::WakeRegister {
+            target: Some(target.clone()),
+        };
         if let Ok(encoded) = serde_json::to_string(&wake_msg) {
             let _ = ws_sink.send(WsMessage::Text(encoded.into())).await;
         }
@@ -695,7 +583,7 @@ async fn run_single_relay_connection(
                 }
             }
             _ = ping_interval.tick() => {
-                let ping = json!({ "type": "ping", "ts": (shared.config.now)() });
+                let ping = HostToRelayMessage::Ping { ts: (shared.config.now)() };
                 if let Ok(encoded) = serde_json::to_string(&ping)
                     && let Err(err) = ws_sink.send(WsMessage::Text(encoded.into())).await
                 {
@@ -708,11 +596,11 @@ async fn run_single_relay_connection(
             incoming = ws_stream.next() => {
                 match incoming {
                     Some(Ok(WsMessage::Text(text))) => {
-                        let Ok(value) = serde_json::from_str::<Value>(text.as_str()) else {
+                        let Ok(msg) = serde_json::from_str::<RelayToHostMessage>(text.as_str()) else {
                             continue;
                         };
-                        handle_relay_text_message(
-                            &value,
+                        handle_relay_message(
+                            msg,
                             shared,
                             config,
                             &outbound_tx,
@@ -766,8 +654,8 @@ fn classify_close_frame(
     };
     let code: u16 = frame.code.into();
     match code {
-        RELAY_CLOSE_SUPERSEDED => ConnOutcome::Superseded,
-        RELAY_CLOSE_UNAUTHORIZED => ConnOutcome::Unauthorized,
+        CLOSE_CODE_SUPERSEDED => ConnOutcome::Superseded,
+        CLOSE_CODE_UNAUTHORIZED_HOST => ConnOutcome::Unauthorized,
         _ => ConnOutcome::Disconnected {
             reason: if frame.reason.is_empty() {
                 format!("close_{code}")
@@ -779,74 +667,61 @@ fn classify_close_frame(
     }
 }
 
-async fn handle_relay_text_message(
-    value: &Value,
+async fn handle_relay_message(
+    msg: RelayToHostMessage,
     shared: &Arc<SharedState>,
     config: &RelayConfig,
     outbound_tx: &mpsc::Sender<String>,
     phones: &Arc<Mutex<HashMap<String, mpsc::Sender<RelayPhoneInbound>>>>,
     shutdown_rx: &watch::Receiver<bool>,
 ) {
-    let Some(msg_type) = value.get("type").and_then(Value::as_str) else {
-        return;
-    };
-    match msg_type {
-        "ping" => {
-            if let Some(ts) = value.get("ts").and_then(Value::as_u64) {
-                let pong = json!({ "type": "pong", "ts": ts });
-                if let Ok(encoded) = serde_json::to_string(&pong) {
-                    let _ = outbound_tx.send(encoded).await;
-                }
+    match msg {
+        RelayToHostMessage::Ping { ts } => {
+            let pong = HostToRelayMessage::Pong { ts };
+            if let Ok(encoded) = serde_json::to_string(&pong) {
+                let _ = outbound_tx.send(encoded).await;
             }
         }
-        "pong" | "wake_ack" => {}
-        "pair_request" => {
-            let Some(req_id) = value.get("reqId").and_then(Value::as_str) else {
-                return;
-            };
-            let Some(body) = value.get("body").and_then(Value::as_str) else {
-                return;
-            };
+        RelayToHostMessage::Pong { .. }
+        | RelayToHostMessage::WakeAck { .. }
+        | RelayToHostMessage::HostReady { .. } => {}
+        RelayToHostMessage::PairRequest { req_id, body } => {
             let (status, retry_after_secs, resp_body) =
                 if body.len() > shared.config.max_pair_body_bytes {
                     (413, None, r#"{"error":"payload_too_large"}"#.to_owned())
                 } else {
-                    process_pair_request(shared, body)
+                    process_pair_request(shared, &body)
                 };
-            let reply = json!({
-                "type": "pair_response",
-                "reqId": req_id,
-                "status": status,
-                "retryAfterSecs": retry_after_secs,
-                "body": resp_body,
-            });
+            let reply = HostToRelayMessage::PairResponse {
+                req_id,
+                status,
+                retry_after_secs,
+                body: resp_body,
+            };
             if let Ok(encoded) = serde_json::to_string(&reply) {
                 let _ = outbound_tx.send(encoded).await;
             }
         }
-        "phone_open" => {
-            let Some(conn_id) = value.get("connId").and_then(Value::as_str) else {
-                return;
-            };
+        RelayToHostMessage::PhoneOpen { conn_id } => {
             if conn_id.is_empty() || conn_id.len() > 128 {
                 return;
             }
             if let RateLimitResult::Limited { .. } = shared.limiters.consume_handshake_upgrade() {
-                send_phone_close(outbound_tx, conn_id, 4429, "rate_limit_exceeded").await;
+                send_phone_close(outbound_tx, &conn_id, 4429, "rate_limit_exceeded").await;
                 return;
             }
             let Some(count_guard) = WsCountGuard::try_acquire(shared) else {
-                send_phone_close(outbound_tx, conn_id, 4429, "rate_limit_exceeded").await;
+                send_phone_close(outbound_tx, &conn_id, 4429, "rate_limit_exceeded").await;
                 return;
             };
 
             let (in_tx, in_rx) = mpsc::channel::<RelayPhoneInbound>(RELAY_PHONE_INBOUND_QUEUE);
-            if let Some(prev) = phones.lock().insert(conn_id.to_owned(), in_tx) {
+            if let Some(prev) = phones.lock().insert(conn_id.clone(), in_tx) {
                 let _ = prev.try_send(RelayPhoneInbound::Close);
             }
 
             let session_sink = RelayPhoneSink {
-                conn_id: conn_id.to_owned(),
+                conn_id,
                 outbound_tx: outbound_tx.clone(),
                 phones: Arc::clone(phones),
                 closed: false,
@@ -870,46 +745,36 @@ async fn handle_relay_text_message(
                 .await;
             });
         }
-        "frame" => {
-            let Some(conn_id) = value.get("connId").and_then(Value::as_str) else {
-                return;
-            };
-            let Some(kind) = value.get("kind").and_then(Value::as_str) else {
-                return;
-            };
-            let Some(data) = value.get("data").and_then(Value::as_str) else {
-                return;
-            };
+        RelayToHostMessage::Frame {
+            conn_id,
+            kind,
+            data,
+        } => {
             let inbound = match kind {
-                "text" => RelayPhoneInbound::Text(data.to_owned()),
-                "binary" => match URL_SAFE_NO_PAD.decode(data.as_bytes()) {
+                FrameKind::Text => RelayPhoneInbound::Text(data),
+                FrameKind::Binary => match decode_base64url(&data) {
                     Ok(bytes) => RelayPhoneInbound::Binary(bytes),
                     Err(_) => {
-                        if let Some(tx) = phones.lock().remove(conn_id) {
+                        if let Some(tx) = phones.lock().remove(&conn_id) {
                             let _ = tx.try_send(RelayPhoneInbound::Close);
                         }
-                        send_phone_close(outbound_tx, conn_id, 1002, "invalid_base64").await;
+                        send_phone_close(outbound_tx, &conn_id, 1002, "invalid_base64").await;
                         return;
                     }
                 },
-                _ => return,
             };
-            let tx_opt = phones.lock().get(conn_id).cloned();
+            let tx_opt = phones.lock().get(&conn_id).cloned();
             if let Some(tx) = tx_opt
                 && tx.send(inbound).await.is_err()
             {
-                phones.lock().remove(conn_id);
+                phones.lock().remove(&conn_id);
             }
         }
-        "phone_close" => {
-            let Some(conn_id) = value.get("connId").and_then(Value::as_str) else {
-                return;
-            };
-            if let Some(tx) = phones.lock().remove(conn_id) {
+        RelayToHostMessage::PhoneClose { conn_id, .. } => {
+            if let Some(tx) = phones.lock().remove(&conn_id) {
                 let _ = tx.try_send(RelayPhoneInbound::Close);
             }
         }
-        _ => {}
     }
 }
 
@@ -919,13 +784,12 @@ async fn send_phone_close(
     code: u16,
     reason: &str,
 ) {
-    let payload = json!({
-        "type": "phone_close",
-        "connId": conn_id,
-        "code": code,
-        "reason": reason,
-    });
-    if let Ok(encoded) = serde_json::to_string(&payload) {
+    let msg = HostToRelayMessage::PhoneClose {
+        conn_id: conn_id.to_owned(),
+        code,
+        reason: reason.to_owned(),
+    };
+    if let Ok(encoded) = serde_json::to_string(&msg) {
         let _ = outbound_tx.send(encoded).await;
     }
 }

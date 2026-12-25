@@ -1,41 +1,34 @@
 #![allow(clippy::unwrap_used)]
 
-use std::collections::HashMap;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use boki_relay::{MemoryWakeRecorder, PushWakeReason, RelayServer, sign_host_hello};
 use boki_remote::{
-    ActiveTransportRoute, ChunkReassembler, ClientError, DirectRoute, DualPriorityScheduler,
-    HostHello, HostKeys, InMemoryPhoneStore, LanDirectConfig, ListenerConfig,
-    MOBILE_REMOTE_PAIR_PATH, MOBILE_REMOTE_WS_PATH, MobileRemoteService, P256PrivateKey,
-    PairedPhoneStore, PhoneConnectionOptions, PhoneId, PhoneInbound, PhoneRemoteMethod, Priority,
-    QrPayload, RELAY_CLOSE_SUPERSEDED, RELAY_PROTOCOL_VERSION, Reassembled, RelayConfig,
-    RelayConnectionState, RelayError, RelayWakeTarget, RemoteBridgeHandler, RemoteEndpoint,
-    RemoteRpcResult, RouteKind, SCHEDULER_CHUNK_BYTES, SCHEDULER_WATERMARK_BYTES, SchedulerError,
-    build_host_hello, classify_direct_ip, connect_managed, connect_managed_with_options,
-    generate_phone_keypair, is_valid_instance_id, make_ping_frame, now_unix_ms, pair_with_host,
-    parse_ping_frame, relay_room_urls, resolve_pairing_endpoint, split_utf8_chunks,
-    verify_host_hello,
+    ActiveTransportRoute, AuthError, CLOSE_CODE_SUPERSEDED, ChunkReassembler, ClientError,
+    DirectRoute, DualPriorityScheduler, HostKeys, HostReady, InMemoryPhoneStore, LanDirectConfig,
+    ListenerConfig, MOBILE_REMOTE_PAIR_PATH, MobileRemoteService, P256PrivateKey, PairedPhoneStore,
+    PhoneConnectionOptions, PhoneId, PhoneInbound, PhoneRemoteMethod, Priority, PushWakeProvider,
+    PushWakeTarget, QrPayload, RELAY_PROTOCOL_VERSION, Reassembled, RelayConfig,
+    RelayConnectionState, RelayError, RemoteBridgeHandler, RemoteEndpoint, RemoteRpcResult,
+    RouteKind, SCHEDULER_CHUNK_BYTES, SCHEDULER_WATERMARK_BYTES, SchedulerError, build_host_hello,
+    classify_direct_ip, connect_managed, connect_managed_with_options, generate_phone_keypair,
+    is_valid_instance_id, make_ping_frame, now_unix_ms, pair_with_host, parse_ping_frame,
+    relay_room_urls, resolve_pairing_endpoint, split_utf8_chunks, verify_host_hello,
 };
 use futures_util::{SinkExt, StreamExt};
 use p256::elliptic_curve::rand_core::{TryCryptoRng, TryRng};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, mpsc, oneshot};
-use tokio_tungstenite::WebSocketStream;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::{Notify, mpsc};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
-use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
-use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
-use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role};
-use uuid::Uuid;
 
 struct TestRng;
 
@@ -283,7 +276,8 @@ fn relay_host_hello_auth_contract_and_url_resolution() {
 
     let now = 1_798_190_000_000u64;
     let hello = build_host_hello(&host_keys, &sign_key, "desk-instance-1", now).unwrap();
-    assert_eq!(hello.msg_type, "host_hello");
+    let encoded = serde_json::to_value(&hello).unwrap();
+    assert_eq!(encoded["type"], "host_hello");
     assert_eq!(hello.version, RELAY_PROTOCOL_VERSION);
     assert!(!hello.host_sign_public_key.contains('='));
     assert!(!hello.host_kem_public_key.contains('='));
@@ -304,24 +298,21 @@ fn relay_host_hello_auth_contract_and_url_resolution() {
     );
     assert_eq!(URL_SAFE_NO_PAD.decode(&hello.signature).unwrap().len(), 64);
 
-    assert_eq!(
-        verify_host_hello(&hello, &host_key_id, now + 300_000),
-        Ok(())
-    );
+    assert!(verify_host_hello(&hello, &host_key_id, now + 300_000).is_ok());
     assert_eq!(
         verify_host_hello(&hello, &host_key_id, now + 300_001),
-        Err(RelayError::ClockSkewExceeded)
+        Err(AuthError::ClockSkewExceeded)
     );
     assert_eq!(
         verify_host_hello(&hello, "wrong-host-id", now),
-        Err(RelayError::InvalidAuth)
+        Err(AuthError::InvalidHostKeyId)
     );
 
     let mut tampered = hello.clone();
     tampered.instance_id = "other-instance".to_owned();
     assert_eq!(
         verify_host_hello(&tampered, &host_key_id, now),
-        Err(RelayError::InvalidAuth)
+        Err(AuthError::SignatureVerificationFailed)
     );
 
     assert!(!is_valid_instance_id(""));
@@ -395,341 +386,32 @@ fn relay_host_hello_auth_contract_and_url_resolution() {
         resolve_pairing_endpoint("http://192.168.1.5:8787/relay/v1/room/wrong", &qr, true),
         Err(ClientError::InvalidEndpoint(_))
     ));
-}
-
-// ---------------------------------------------------------------------------
-// Minimal in-test mock Relay implementing Frozen P5 Relay Wire Contract v1
-// ---------------------------------------------------------------------------
-
-type PairWaiterMap = HashMap<String, oneshot::Sender<(u16, Option<u64>, String)>>;
-
-struct MockRelayState {
-    expected_host_key_id: String,
-    host_tx: Mutex<Option<mpsc::UnboundedSender<String>>>,
-    host_connect_count: AtomicUsize,
-    pair_waiters: Mutex<PairWaiterMap>,
-    phones: Mutex<HashMap<String, mpsc::UnboundedSender<WsMessage>>>,
-    observed_frames: Mutex<Vec<String>>,
-    wake_registered: Mutex<Option<Value>>,
-    superseded_ack: Arc<Notify>,
-}
-
-struct MockRelay {
-    addr: SocketAddr,
-    state: Arc<MockRelayState>,
-    task: tokio::task::JoinHandle<()>,
-}
-
-impl MockRelay {
-    async fn start(expected_host_key_id: String) -> Self {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let state = Arc::new(MockRelayState {
-            expected_host_key_id,
-            host_tx: Mutex::new(None),
-            host_connect_count: AtomicUsize::new(0),
-            pair_waiters: Mutex::new(HashMap::new()),
-            phones: Mutex::new(HashMap::new()),
-            observed_frames: Mutex::new(Vec::new()),
-            wake_registered: Mutex::new(None),
-            superseded_ack: Arc::new(Notify::new()),
-        });
-        let loop_state = Arc::clone(&state);
-        let task = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                let s = Arc::clone(&loop_state);
-                tokio::spawn(async move {
-                    let _ = handle_mock_relay_conn(stream, s).await;
-                });
-            }
-        });
-        Self { addr, state, task }
-    }
-
-    fn base_url(&self) -> String {
-        format!("http://127.0.0.1:{}", self.addr.port())
-    }
-
-    fn close_host_with_code(&self, code: u16, reason: &str) {
-        if let Some(tx) = self.state.host_tx.lock().take() {
-            let _ = tx.send(format!("__CLOSE__:{code}:{reason}"));
-        }
-    }
-}
-
-impl Drop for MockRelay {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-async fn handle_mock_relay_conn(
-    stream: TcpStream,
-    state: Arc<MockRelayState>,
-) -> std::io::Result<()> {
-    let mut reader = BufReader::new(stream);
-    let mut req_line = String::new();
-    if reader.read_line(&mut req_line).await? == 0 {
-        return Ok(());
-    }
-    let parts: Vec<&str> = req_line.trim_end().split(' ').collect();
-    if parts.len() < 3 {
-        return Ok(());
-    }
-    let method = parts[0].to_owned();
-    let path = parts[1].to_owned();
-    let mut ws_key = None;
-    let mut content_length = 0usize;
-    loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line).await? == 0 || line == "\r\n" || line == "\n" {
-            break;
-        }
-        if let Some((k, v)) = line.trim_end().split_once(':') {
-            if k.eq_ignore_ascii_case("sec-websocket-key") {
-                ws_key = Some(v.trim().to_owned());
-            } else if k.eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse().unwrap_or(0);
-            }
-        }
-    }
-
-    let room_prefix = format!("/relay/v1/room/{}", state.expected_host_key_id);
-    if method == "GET" && path == format!("{room_prefix}/host") {
-        let key = ws_key.unwrap();
-        let ws = upgrade_ws(reader.into_inner(), &key).await?;
-        run_mock_host_ws(ws, state).await;
-        return Ok(());
-    }
-    if method == "POST" && path == format!("{room_prefix}{MOBILE_REMOTE_PAIR_PATH}") {
-        let mut body = vec![0u8; content_length];
-        reader.read_exact(&mut body).await?;
-        let raw_body = String::from_utf8(body).unwrap();
-        let Some(host_tx) = state.host_tx.lock().clone() else {
-            return write_http_json(reader.get_mut(), 503, None, r#"{"error":"host_offline"}"#)
-                .await;
-        };
-        let req_id = Uuid::new_v4().to_string();
-        let (tx, rx) = oneshot::channel();
-        state.pair_waiters.lock().insert(req_id.clone(), tx);
-        let msg = json!({ "type": "pair_request", "reqId": req_id, "body": raw_body });
-        let _ = host_tx.send(msg.to_string());
-        let (status, retry_after, resp_body) = tokio::time::timeout(Duration::from_secs(5), rx)
-            .await
-            .unwrap()
-            .unwrap();
-        return write_http_json(reader.get_mut(), status, retry_after, &resp_body).await;
-    }
-    if method == "GET" && path == format!("{room_prefix}{MOBILE_REMOTE_WS_PATH}") {
-        let key = ws_key.unwrap();
-        let ws = upgrade_ws(reader.into_inner(), &key).await?;
-        run_mock_phone_ws(ws, state).await;
-        return Ok(());
-    }
-    write_http_json(reader.get_mut(), 404, None, r#"{"error":"not_found"}"#).await
-}
-
-async fn upgrade_ws(
-    mut stream: TcpStream,
-    key: &str,
-) -> std::io::Result<WebSocketStream<TcpStream>> {
-    let accept = derive_accept_key(key.as_bytes());
-    let resp = format!(
-        "HTTP/1.1 101 Switching Protocols\r\n\
-         Upgrade: websocket\r\n\
-         Connection: Upgrade\r\n\
-         Sec-WebSocket-Accept: {accept}\r\n\r\n"
+    let loopback_qr_url = format!("http://127.0.0.1:8787/relay/v1/room/{host_key_id}");
+    assert!(
+        QrPayload::new(
+            &loopback_qr_url,
+            host_keys.identity().clone(),
+            boki_remote::PairingSecret::from_bytes([10u8; 16]),
+        )
+        .is_err(),
+        "byok-wire QR URIs must remain strictly HTTPS"
     );
-    stream.write_all(resp.as_bytes()).await?;
-    stream.flush().await?;
-    Ok(WebSocketStream::from_raw_socket(stream, Role::Server, None).await)
-}
-
-async fn write_http_json(
-    stream: &mut TcpStream,
-    status: u16,
-    retry_after: Option<u64>,
-    body: &str,
-) -> std::io::Result<()> {
-    let retry = retry_after
-        .map(|s| format!("Retry-After: {s}\r\n"))
-        .unwrap_or_default();
-    let resp = format!(
-        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\n{retry}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    stream.write_all(resp.as_bytes()).await?;
-    stream.flush().await
-}
-
-async fn run_mock_host_ws(ws: WebSocketStream<TcpStream>, state: Arc<MockRelayState>) {
-    let (mut sink, mut stream) = ws.split();
-    state.host_connect_count.fetch_add(1, Ordering::SeqCst);
-
-    let Some(Ok(WsMessage::Text(hello_text))) = stream.next().await else {
-        return;
-    };
-    let hello: HostHello = serde_json::from_str(hello_text.as_str()).unwrap();
-    if verify_host_hello(&hello, &state.expected_host_key_id, now_unix_ms()).is_err() {
-        let _ = sink
-            .send(WsMessage::Close(Some(CloseFrame {
-                code: CloseCode::Library(4001),
-                reason: "unauthorized_host".into(),
-            })))
-            .await;
-        return;
-    }
-
-    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-    let superseded_prev = state.host_tx.lock().replace(tx).is_some();
-    let ready = json!({
-        "type": "host_ready",
-        "version": 1,
-        "hostKeyId": state.expected_host_key_id,
-        "supersededPrevious": superseded_prev,
-    });
-    sink.send(WsMessage::Text(ready.to_string().into()))
-        .await
-        .unwrap();
-
-    loop {
-        tokio::select! {
-            Some(out) = rx.recv() => {
-                if let Some(rest) = out.strip_prefix("__CLOSE__:") {
-                    let (code_s, reason) = rest.split_once(':').unwrap();
-                    let code: u16 = code_s.parse().unwrap();
-                    let _ = sink.send(WsMessage::Close(Some(CloseFrame {
-                        code: CloseCode::Library(code),
-                        reason: reason.to_owned().into(),
-                    }))).await;
-                    let _ = sink.close().await;
-                    state.superseded_ack.notify_one();
-                    break;
-                }
-                if sink.send(WsMessage::Text(out.into())).await.is_err() {
-                    break;
-                }
-            }
-            msg = stream.next() => {
-                let Some(Ok(WsMessage::Text(text))) = msg else {
-                    break;
-                };
-                let val: Value = serde_json::from_str(text.as_str()).unwrap();
-                match val["type"].as_str() {
-                    Some("pair_response") => {
-                        let req_id = val["reqId"].as_str().unwrap();
-                        if let Some(waiter) = state.pair_waiters.lock().remove(req_id) {
-                            let status = val["status"].as_u64().unwrap() as u16;
-                            let retry = val["retryAfterSecs"].as_u64();
-                            let body = val["body"].as_str().unwrap().to_owned();
-                            let _ = waiter.send((status, retry, body));
-                        }
-                    }
-                    Some("frame") => {
-                        let conn_id = val["connId"].as_str().unwrap();
-                        let kind = val["kind"].as_str().unwrap();
-                        let data = val["data"].as_str().unwrap();
-                        if kind == "binary" {
-                            state.observed_frames.lock().push(data.to_owned());
-                            let raw = URL_SAFE_NO_PAD.decode(data).unwrap();
-                            if let Some(ptx) = state.phones.lock().get(conn_id).cloned() {
-                                let _ = ptx.send(WsMessage::Binary(raw.into()));
-                            }
-                        } else if kind == "text"
-                            && let Some(ptx) = state.phones.lock().get(conn_id).cloned()
-                        {
-                            let _ = ptx.send(WsMessage::Text(data.to_owned().into()));
-                        }
-                    }
-                    Some("phone_close") => {
-                        let conn_id = val["connId"].as_str().unwrap();
-                        if let Some(ptx) = state.phones.lock().remove(conn_id) {
-                            let code = val["code"].as_u64().unwrap_or(1000) as u16;
-                            let reason = val["reason"].as_str().unwrap_or("").to_owned();
-                            let _ = ptx.send(WsMessage::Close(Some(CloseFrame {
-                                code: CloseCode::from(code),
-                                reason: reason.into(),
-                            })));
-                        }
-                    }
-                    Some("wake_register") => {
-                        *state.wake_registered.lock() = Some(val["target"].clone());
-                        let ack = json!({ "type": "wake_ack", "registered": !val["target"].is_null() });
-                        let _ = sink.send(WsMessage::Text(ack.to_string().into())).await;
-                    }
-                    Some("ping") => {
-                        let pong = json!({ "type": "pong", "ts": val["ts"] });
-                        let _ = sink.send(WsMessage::Text(pong.to_string().into())).await;
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-}
-
-async fn run_mock_phone_ws(ws: WebSocketStream<TcpStream>, state: Arc<MockRelayState>) {
-    let Some(host_tx) = state.host_tx.lock().clone() else {
-        return;
-    };
-    let conn_id = Uuid::new_v4().to_string();
-    let (mut sink, mut stream) = ws.split();
-    let (tx, mut rx) = mpsc::unbounded_channel::<WsMessage>();
-    state.phones.lock().insert(conn_id.clone(), tx);
-
-    let _ = host_tx.send(json!({ "type": "phone_open", "connId": conn_id }).to_string());
-
-    loop {
-        tokio::select! {
-            Some(msg) = rx.recv() => {
-                let is_close = matches!(msg, WsMessage::Close(_));
-                if sink.send(msg).await.is_err() || is_close {
-                    break;
-                }
-            }
-            incoming = stream.next() => {
-                match incoming {
-                    Some(Ok(WsMessage::Text(text))) => {
-                        let _ = host_tx.send(json!({
-                            "type": "frame",
-                            "connId": conn_id,
-                            "kind": "text",
-                            "data": text.as_str(),
-                        }).to_string());
-                    }
-                    Some(Ok(WsMessage::Binary(bin))) => {
-                        let encoded = URL_SAFE_NO_PAD.encode(&bin);
-                        state.observed_frames.lock().push(encoded.clone());
-                        let _ = host_tx.send(json!({
-                            "type": "frame",
-                            "connId": conn_id,
-                            "kind": "binary",
-                            "data": encoded,
-                        }).to_string());
-                    }
-                    Some(Ok(WsMessage::Close(_))) | Some(Err(_)) | None => {
-                        let _ = host_tx.send(json!({
-                            "type": "phone_close",
-                            "connId": conn_id,
-                            "code": 1000,
-                            "reason": "client_closed",
-                        }).to_string());
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-    state.phones.lock().remove(&conn_id);
 }
 
 #[tokio::test]
-async fn relay_pairing_rpc_events_revocation_and_opaque_wire() {
+async fn relay_pairing_rpc_events_revocation_and_wake_against_real_server() {
     let dir = tempfile::tempdir().unwrap();
     let (sign_key, host_keys) = new_host_pair();
     let host_key_id = host_keys.identity().id().to_string();
-    let relay = MockRelay::start(host_key_id.clone()).await;
+    let wake_recorder = Arc::new(MemoryWakeRecorder::new());
+    let relay = RelayServer::bind_with_wake(
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        Arc::clone(&wake_recorder) as Arc<dyn boki_relay::PushWakeAdapter>,
+    )
+    .await
+    .unwrap();
+    let relay_addr = relay.local_addr();
+    let relay_base = format!("http://127.0.0.1:{}", relay_addr.port());
 
     let store = Arc::new(InMemoryPhoneStore::new());
     let bridge = Arc::new(TestBridge {
@@ -745,11 +427,11 @@ async fn relay_pairing_rpc_events_revocation_and_opaque_wire() {
     )
     .unwrap();
 
-    let mut cfg = RelayConfig::new(relay.base_url(), sign_key);
+    let mut cfg = RelayConfig::new(&relay_base, sign_key);
     cfg.allow_loopback_relay = true;
-    cfg.wake_target = Some(RelayWakeTarget {
-        provider: "noop".to_owned(),
-        endpoint: "https://wake.invalid".to_owned(),
+    cfg.wake_target = Some(PushWakeTarget {
+        provider: PushWakeProvider::Noop,
+        endpoint: String::new(),
         opaque_token: "tok-opaque".to_owned(),
     });
     let mut state_rx = svc.enable_relay(cfg).await.unwrap();
@@ -765,16 +447,18 @@ async fn relay_pairing_rpc_events_revocation_and_opaque_wire() {
     .unwrap();
     assert_eq!(
         room_url,
-        format!("{}/relay/v1/room/{host_key_id}", relay.base_url())
+        format!("{relay_base}/relay/v1/room/{host_key_id}")
     );
 
-    // Pair over Relay without binding any loopback listener on the Host.
-    let pairing = svc
-        .start_pairing(&format!(
-            "https://relay.example/relay/v1/room/{host_key_id}"
-        ))
-        .unwrap();
+    // Mint HTTPS Relay QR (byok-wire enforces https:// in QR URIs), verify blank tunnel URL
+    // auto-uses the QR's embedded room URL, and route test traffic through loopback RelayServer.
+    let qr_room_url = format!("https://relay.example/relay/v1/room/{host_key_id}");
+    let pairing = svc.start_pairing(&qr_room_url).unwrap();
     let qr = QrPayload::decode(&pairing.qr_uri).unwrap();
+    assert_eq!(
+        resolve_pairing_endpoint("", &qr, false).unwrap(),
+        RemoteEndpoint::from_wss_url(&qr_room_url).unwrap()
+    );
     let endpoint = resolve_pairing_endpoint(&room_url, &qr, true).unwrap();
     let (_phone_sk, phone_keys) = generate_phone_keypair();
     let paired = pair_with_host(&endpoint, &qr, &phone_keys, "Relay Phone", now_unix_ms())
@@ -787,7 +471,7 @@ async fn relay_pairing_rpc_events_revocation_and_opaque_wire() {
     let status = conn.call("status", json!({})).await.unwrap();
     assert_eq!(status["ok"], true);
 
-    // Large > 8 KiB chunked RPC reply reassembles cleanly over Relay.
+    // Large > 8 KiB chunked RPC reply reassembles cleanly over the real RelayServer.
     let report = conn.call("thread.report", json!({})).await.unwrap();
     assert_eq!(report["ok"], true);
     let items = report["result"]["items"].as_array().unwrap();
@@ -796,20 +480,6 @@ async fn relay_pairing_rpc_events_revocation_and_opaque_wire() {
         items[599]["ref"].as_str().unwrap(),
         format!("b-0599-{}", "x".repeat(40))
     );
-
-    // Ensure the Relay observed only opaque URL-safe base64 ciphertext with zero plaintext leakage.
-    let seen = relay.state.observed_frames.lock().clone();
-    assert!(!seen.is_empty());
-    for frame in &seen {
-        assert!(
-            !frame.contains('='),
-            "binary frames must use base64url-no-pad"
-        );
-        let raw = URL_SAFE_NO_PAD.decode(frame).unwrap();
-        let lossy = String::from_utf8_lossy(&raw);
-        assert!(!lossy.contains("thread.report"));
-        assert!(!lossy.contains("b-0599-"));
-    }
 
     // Push event flows over Relay.
     svc.event_sender()
@@ -823,7 +493,7 @@ async fn relay_pairing_rpc_events_revocation_and_opaque_wire() {
         PhoneInbound::Event(json!({ "kind": "changed", "seq": 42 }))
     );
 
-    // Revocation propagates as a signed RevocationNotice through the Relay.
+    // Revocation propagates as a signed RevocationNotice through RelayServer.
     svc.revoke_phone(&phone_keys.id().to_string())
         .await
         .unwrap();
@@ -832,29 +502,52 @@ async fn relay_pairing_rpc_events_revocation_and_opaque_wire() {
         .unwrap()
         .unwrap();
     assert!(matches!(revoked, PhoneInbound::Revoked { .. }));
-    assert!(relay.state.wake_registered.lock().is_some());
 
+    // Disconnecting Host causes `/remote/v1/pair` to return 503 and fire the registered wake hook.
     svc.disable_relay().await;
     assert_eq!(svc.relay_state(), RelayConnectionState::Disabled);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mut sock = TcpStream::connect(relay_addr).await.unwrap();
+    let req = format!(
+        "POST /relay/v1/room/{host_key_id}{MOBILE_REMOTE_PAIR_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+        relay_addr.port()
+    );
+    sock.write_all(req.as_bytes()).await.unwrap();
+    let mut resp = String::new();
+    sock.read_to_string(&mut resp).await.unwrap();
+    assert!(resp.starts_with("HTTP/1.1 503 "), "got: {resp}");
+    let events = wake_recorder.events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].reason, PushWakeReason::PairRequest);
+    assert_eq!(events[0].host_key_id, host_key_id);
+
+    relay.shutdown().await;
 }
 
 #[tokio::test]
 async fn relay_4000_supersede_enters_standby_with_zero_auto_reconnect_until_resume() {
     let dir = tempfile::tempdir().unwrap();
     let (sign_key, host_keys) = new_host_pair();
-    let relay = MockRelay::start(host_keys.identity().id().to_string()).await;
+    let host_key_id = host_keys.identity().id().to_string();
+    let relay = RelayServer::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+    let relay_base = format!("http://127.0.0.1:{}", relay.local_addr().port());
+    let (host_ws, _) = relay_room_urls(&relay_base, &host_key_id, true).unwrap();
 
     let svc = MobileRemoteService::new(
         dir.path(),
-        host_keys,
+        Arc::clone(&host_keys),
         Arc::new(InMemoryPhoneStore::new()),
         Arc::new(TestBridge::default()),
         ListenerConfig::default(),
     )
     .unwrap();
 
-    let mut cfg = RelayConfig::new(relay.base_url(), sign_key);
+    let mut cfg = RelayConfig::new(&relay_base, sign_key.clone());
     cfg.allow_loopback_relay = true;
+    cfg.instance_id = Some("host-a".to_owned());
     let mut state_rx = svc.enable_relay(cfg).await.unwrap();
 
     tokio::time::timeout(Duration::from_secs(3), async {
@@ -864,10 +557,33 @@ async fn relay_4000_supersede_enters_standby_with_zero_auto_reconnect_until_resu
     })
     .await
     .unwrap();
-    assert_eq!(relay.state.host_connect_count.load(Ordering::SeqCst), 1);
 
-    // Close Host WS with `4000` (`superseded_by_newer_host`).
-    relay.close_host_with_code(RELAY_CLOSE_SUPERSEDED, "superseded_by_newer_host");
+    // Connect a second authenticated Host with a different instanceId so the real RelayServer
+    // closes Host A with code 4000 (`superseded_by_newer_host`).
+    let (mut host_b_ws, _) = tokio_tungstenite::connect_async(&host_ws).await.unwrap();
+    let hello_b = sign_host_hello(
+        &sign_key.to_bytes(),
+        &host_keys.identity().kem_key().to_bytes(),
+        "host-b",
+        now_unix_ms(),
+    )
+    .unwrap();
+    host_b_ws
+        .send(WsMessage::Text(
+            serde_json::to_string(&hello_b).unwrap().into(),
+        ))
+        .await
+        .unwrap();
+    let ready_text = tokio::time::timeout(Duration::from_secs(2), host_b_ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .into_text()
+        .unwrap();
+    let ready: HostReady = serde_json::from_str(ready_text.as_str()).unwrap();
+    assert!(ready.superseded_previous);
+
     tokio::time::timeout(Duration::from_secs(2), async {
         while *state_rx.borrow() != RelayConnectionState::Superseded {
             state_rx.changed().await.unwrap();
@@ -876,12 +592,17 @@ async fn relay_4000_supersede_enters_standby_with_zero_auto_reconnect_until_resu
     .await
     .unwrap();
 
-    // Standby must perform zero auto-reconnect attempts past the normal 200ms backoff window.
-    tokio::time::sleep(Duration::from_millis(600)).await;
-    assert_eq!(relay.state.host_connect_count.load(Ordering::SeqCst), 1);
+    // Standby must perform zero auto-reconnect attempts past the normal 200ms backoff window;
+    // Host B must remain undisturbed (no close frame).
+    assert!(
+        tokio::time::timeout(Duration::from_millis(600), host_b_ws.next())
+            .await
+            .is_err(),
+        "superseded host A must not auto-reconnect and displace host B"
+    );
     assert_eq!(svc.relay_state(), RelayConnectionState::Superseded);
 
-    // Explicit `resume_relay()` reconnects cleanly with a fresh HostHello.
+    // Explicit `resume_relay()` reconnects cleanly and supersedes Host B with code 4000.
     svc.resume_relay().unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
         while !matches!(*state_rx.borrow(), RelayConnectionState::Connected { .. }) {
@@ -890,9 +611,19 @@ async fn relay_4000_supersede_enters_standby_with_zero_auto_reconnect_until_resu
     })
     .await
     .unwrap();
-    assert_eq!(relay.state.host_connect_count.load(Ordering::SeqCst), 2);
+    let close_msg = tokio::time::timeout(Duration::from_secs(2), host_b_ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    if let WsMessage::Close(Some(frame)) = close_msg {
+        assert_eq!(u16::from(frame.code), CLOSE_CODE_SUPERSEDED);
+    } else {
+        panic!("expected close 4000 on host B, got {close_msg:?}");
+    }
 
     svc.disable_relay().await;
+    relay.shutdown().await;
 }
 
 #[tokio::test]

@@ -8,10 +8,11 @@ use boki_app::corgi::{
     select_display_frame,
 };
 use boki_app::store::{
-    BokiState, HostReceipt, MaintenanceLockState, MessageAuthor, MobileConnectionState,
-    PendingRequestStatus, RETRY_WATCHDOG_MS, ReceiptReply, RequestKey, ThreadKind, ThreadStatus,
-    TurnId,
+    BokiState, BokiStore, DesktopTab, HostReceipt, MaintenanceLockState, MessageAuthor,
+    MobileConnectionState, MobileScreen, PendingRequestStatus, RETRY_WATCHDOG_MS, ReceiptReply,
+    RelayUiState, RequestKey, ThreadKind, ThreadStatus, TurnId,
 };
+use boki_app::ui::ensure_boki_theme;
 use nsh_core::platform::Os;
 use nsh_core::prelude::*;
 use nsh_core::time::{Clock, now};
@@ -316,18 +317,16 @@ fn mobile_shell_reconciliation_and_no_admin_controls() -> Result<(), String> {
     let mut kem_bytes = [0u8; 32];
     getrandom::fill(&mut sign_bytes).map_err(|e| e.to_string())?;
     getrandom::fill(&mut kem_bytes).map_err(|e| e.to_string())?;
-    let host_keys = std::sync::Arc::new(
-        HostKeys::new(
-            P256PrivateKey::from_bytes(&sign_bytes).map_err(|e| e.to_string())?,
-            P256PrivateKey::from_bytes(&kem_bytes).map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| e.to_string())?,
-    );
+    let sign = P256PrivateKey::from_bytes(&sign_bytes).map_err(|e| e.to_string())?;
+    let kem = P256PrivateKey::from_bytes(&kem_bytes).map_err(|e| e.to_string())?;
+    let host_keys =
+        std::sync::Arc::new(HostKeys::new(sign.clone(), kem).map_err(|e| e.to_string())?);
     let tenant = TenantId::new("tenant-boki-mobile-ui").map_err(|e| e.to_string())?;
     let bridge = std::sync::Arc::new(
         PersonalHostBridge::open(
             PersonalHostConfig::new(root, "boki-desktop", tenant),
             host_keys,
+            sign,
             Box::new(MemorySecrets::default()),
         )
         .map_err(|e| e.to_string())?,
@@ -609,4 +608,74 @@ fn corgi_assets_bundle_covers_every_manifest_entry() {
             );
         }
     }
+}
+
+#[test]
+fn desktop_relay_superseded_banner_and_mobile_route_badge_render() -> Result<(), String> {
+    #[component]
+    fn RelaySupersededHarness() -> impl IntoElement {
+        ensure_boki_theme();
+        let initial = BokiState {
+            desktop_tab: DesktopTab::Remote,
+            relay_enabled: true,
+            relay_state: RelayUiState::Superseded,
+            ..BokiState::default()
+        };
+        let store = BokiStore::new_with_state(initial);
+        provide_context(store);
+        nsh_core::element::desktop::window().id("main").content(|| {
+            view()
+                .flex_1()
+                .bg(move || nsh_base::theme().background)
+                .child(boki_app::desktop::desktop_shell())
+        })
+    }
+
+    let mut desktop = Headless::start(EngineConfig {
+        viewport: Size::new(Points(1280.0), Points(820.0)),
+        environment: Environment {
+            os: Os::MacOs,
+            ..Environment::default()
+        },
+        clock: Clock::manual(SystemTime::UNIX_EPOCH),
+        ..EngineConfig::new(Root::of::<RelaySupersededHarness>())
+    })
+    .expect("start desktop harness");
+    desktop.wait_for("id:desktop-shell")?;
+    desktop.wait_for("id:desktop-relay-superseded-banner")?;
+    desktop.wait_for("id:desktop-remote-resume-relay-btn")?;
+    desktop.wait_for("Superseded")?;
+
+    #[component]
+    fn MobileRouteHarness() -> impl IntoElement {
+        ensure_boki_theme();
+        let mut initial = BokiState::new_mobile_unpaired();
+        initial.has_saved_mobile_pairing = true;
+        initial.mobile_connection = MobileConnectionState::Ready;
+        initial.mobile_route_label = Some("Tailnet".into());
+        initial.mobile_screen = MobileScreen::Chat;
+        let store = BokiStore::new_with_state(initial);
+        provide_context(store);
+        nsh_core::element::desktop::window().id("main").content(|| {
+            view()
+                .flex_1()
+                .bg(move || nsh_base::theme().background)
+                .child(boki_app::mobile::mobile_shell())
+        })
+    }
+
+    let mut mobile = Headless::start(EngineConfig {
+        viewport: Size::new(Points(390.0), Points(844.0)),
+        environment: Environment {
+            os: Os::Ios,
+            ..Environment::default()
+        },
+        clock: Clock::manual(SystemTime::UNIX_EPOCH),
+        ..EngineConfig::new(Root::of::<MobileRouteHarness>())
+    })
+    .expect("start mobile harness");
+    mobile.wait_for("id:mobile-shell")?;
+    mobile.wait_for("id:mobile-route-badge")?;
+    mobile.wait_for("Tailnet")?;
+    Ok(())
 }

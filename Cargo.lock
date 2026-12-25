@@ -217,6 +217,7 @@ name = "boki-app"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "boki-relay",
  "boki-remote",
  "byok-bot-collaboration",
  "byok-device",
@@ -226,6 +227,7 @@ dependencies = [
  "byok-store",
  "byok-wire",
  "bytes",
+ "futures-util",
  "getrandom 0.4.4",
  "http",
  "http-body-util",
@@ -240,6 +242,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-tungstenite 0.29.0",
 ]
 
 [[package]]
@@ -270,6 +273,7 @@ name = "boki-remote"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "boki-relay",
  "byok-platform",
  "byok-wire",
  "futures-util",

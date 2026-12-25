@@ -66,11 +66,12 @@ impl TryRng for TestOsRng {
 
 impl TryCryptoRng for TestOsRng {}
 
-fn generate_host_keys() -> Arc<HostKeys> {
+fn generate_host_keys() -> (P256PrivateKey, Arc<HostKeys>) {
     let mut rng = TestOsRng;
     let sign = P256PrivateKey::generate(&mut rng);
     let kem = P256PrivateKey::generate(&mut rng);
-    Arc::new(HostKeys::new(sign, kem).expect("host keys"))
+    let keys = Arc::new(HostKeys::new(sign.clone(), kem).expect("host keys"));
+    (sign, keys)
 }
 
 fn generate_phone_keys() -> Arc<PhoneKeys> {
@@ -270,16 +271,29 @@ fn process_listening_tcp_ports() -> usize {
     }
 }
 
+static TCP_PORT_TEST_GUARD: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+    std::sync::OnceLock::new();
+
+async fn lock_tcp_port_test() -> tokio::sync::MutexGuard<'static, ()> {
+    TCP_PORT_TEST_GUARD
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn end_to_end_inproc_live_approval_coalesce_and_remote_revocation() {
+    let _guard = lock_tcp_port_test().await;
     let tmp = TempDir::new().expect("tempdir");
     let root = tmp.path().canonicalize().expect("canonicalize tempdir");
     let tenant = TenantId::new("tenant-boki").expect("tenant");
     let config = PersonalHostConfig::new(root, "boki-desktop", tenant);
+    let (sign_key, host_keys) = generate_host_keys();
     let bridge = Arc::new(
         PersonalHostBridge::open(
             config,
-            generate_host_keys(),
+            host_keys,
+            sign_key,
             Box::new(MemorySecrets::default()),
         )
         .expect("open bridge"),
@@ -751,10 +765,12 @@ async fn live_tunnel_p4_round_trip_when_configured() {
     let root = tmp.path().canonicalize().expect("canonicalize tempdir");
     let tenant = TenantId::new("tenant-boki-tunnel").expect("tenant");
     let config = PersonalHostConfig::new(root, "boki-desktop", tenant);
+    let (sign_key, host_keys) = generate_host_keys();
     let bridge = Arc::new(
         PersonalHostBridge::open(
             config,
-            generate_host_keys(),
+            host_keys,
+            sign_key,
             Box::new(MemorySecrets::default()),
         )
         .expect("open bridge"),
@@ -879,15 +895,18 @@ async fn live_tunnel_p4_round_trip_when_configured() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn phone_connection_exercises_full_bootstrap_workspace_schemas() {
     use boki_remote::{connect_managed, generate_phone_keypair};
+    let _guard = lock_tcp_port_test().await;
 
     let tmp = TempDir::new().expect("tempdir");
     let root = tmp.path().canonicalize().expect("canonicalize tempdir");
     let tenant = TenantId::new("tenant-boki-ws").expect("tenant");
     let config = PersonalHostConfig::new(root, "boki-desktop", tenant);
+    let (sign_key, host_keys) = generate_host_keys();
     let bridge = Arc::new(
         PersonalHostBridge::open(
             config,
-            generate_host_keys(),
+            host_keys,
+            sign_key,
             Box::new(MemorySecrets::default()),
         )
         .expect("open bridge"),
@@ -1002,4 +1021,233 @@ async fn phone_connection_exercises_full_bootstrap_workspace_schemas() {
 
     conn.close();
     bridge.disable_remote().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_p5_relay_blank_url_direct_hot_swap_supersede_and_revocation() {
+    let _guard = lock_tcp_port_test().await;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    use boki_relay::{HostReady, RelayServer, sign_host_hello};
+    use boki_remote::{
+        ActiveTransportRoute, CLOSE_CODE_SUPERSEDED, DirectRoute, LanDirectConfig,
+        PhoneConnectionOptions, PhoneInbound, RelayConnectionState, RouteKind,
+        connect_managed_with_options, generate_phone_keypair, now_unix_ms, relay_room_urls,
+        resolve_pairing_endpoint,
+    };
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+    let relay = RelayServer::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .expect("bind relay");
+    let relay_base = format!("http://127.0.0.1:{}", relay.local_addr().port());
+
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path().canonicalize().expect("canonicalize tempdir");
+    let tenant = TenantId::new("tenant-boki-p5").expect("tenant");
+    let (sign_key, host_keys) = generate_host_keys();
+    let host_key_id = host_keys.identity().id().to_string();
+    let bridge = Arc::new(
+        PersonalHostBridge::open(
+            PersonalHostConfig::new(root, "boki-desktop", tenant),
+            Arc::clone(&host_keys),
+            sign_key.clone(),
+            Box::new(MemorySecrets::default()),
+        )
+        .expect("open bridge"),
+    );
+    bridge
+        .bootstrap_default_workspace()
+        .await
+        .expect("bootstrap workspace");
+
+    // Outbound Relay opens ZERO listening TCP ports.
+    let mut relay_rx = bridge
+        .enable_relay(&relay_base, true)
+        .await
+        .expect("enable relay");
+    let room_url = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let RelayConnectionState::Connected { room_url } = relay_rx.borrow().clone() {
+                return room_url;
+            }
+            relay_rx.changed().await.expect("relay state");
+        }
+    })
+    .await
+    .expect("relay connected");
+    assert_eq!(bridge.listening_port_count(), 0);
+    assert_eq!(
+        room_url,
+        format!("{relay_base}/relay/v1/room/{host_key_id}")
+    );
+
+    // Enable opt-in LAN/Tailnet Direct listener (opens 1 WS-only TCP port).
+    let direct_addr = bridge
+        .enable_lan_direct(LanDirectConfig {
+            enabled: true,
+            preferred_port: 0,
+            manual_tailnet_addr: Some("100.64.10.9:49152".to_owned()),
+        })
+        .await
+        .expect("enable lan direct")
+        .expect("bound direct addr");
+    assert_eq!(bridge.listening_port_count(), 1);
+
+    // Mint HTTPS Relay QR (byok-wire enforces https:// in QR URIs), verify blank tunnel URL
+    // auto-resolves to the QR's embedded room URL, and pair over the local RelayServer.
+    let qr_room_url = format!("https://relay.example/relay/v1/room/{host_key_id}");
+    let pairing = bridge.start_pairing(&qr_room_url).expect("start pairing");
+    let qr = QrPayload::decode(&pairing.qr_uri).expect("decode qr");
+    assert_eq!(
+        resolve_pairing_endpoint("", &qr, false).expect("blank url endpoint"),
+        boki_remote::RemoteEndpoint::from_wss_url(&qr_room_url).expect("wss endpoint")
+    );
+    let endpoint = resolve_pairing_endpoint(&room_url, &qr, true).expect("loopback relay endpoint");
+    let (_phone_sk, phone_keys) = generate_phone_keypair();
+    let paired = pair_with_host(&endpoint, &qr, &phone_keys, "P5 Phone", now_unix_ms())
+        .await
+        .expect("pair over relay");
+
+    // Clear initial route push so connection starts on Relay before testing hot-swap.
+    bridge.remote_service().push_direct_routes(Vec::new());
+    let (conn, mut rx) = connect_managed_with_options(
+        &endpoint,
+        &paired,
+        Arc::clone(&phone_keys),
+        true,
+        PhoneConnectionOptions {
+            heartbeat_interval: Duration::from_millis(200),
+            heartbeat_timeout: Duration::from_millis(600),
+            direct_probe_timeout: Duration::from_secs(2),
+            enable_direct_upgrade: true,
+            allow_loopback_direct: true,
+        },
+    )
+    .await
+    .expect("connect managed over relay");
+    let mut route_rx = conn.subscribe_route();
+    assert_eq!(conn.active_route(), ActiveTransportRoute::TunnelOrRelay);
+
+    // RPC approve + message over Relay.
+    let approve = conn
+        .call(
+            "activity.approve",
+            json!({ "attemptId": "run-main-101.1", "approvalId": "appr-1" }),
+        )
+        .await
+        .expect("approve over relay");
+    assert_eq!(approve["ok"], true, "{approve}");
+    let send = conn
+        .call(
+            "thread.send",
+            json!({ "threadId": "thread-main", "requestKey": "rk-p5-1", "text": "Hello over P5" }),
+        )
+        .await
+        .expect("send over relay");
+    assert_eq!(send["ok"], true, "{send}");
+
+    // Hot-swap to Direct route once idle.
+    let direct_sock = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), direct_addr.port());
+    bridge
+        .remote_service()
+        .push_direct_routes(vec![DirectRoute {
+            addr: direct_sock.to_string(),
+            kind: RouteKind::Tailnet,
+        }]);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while *route_rx.borrow() != ActiveTransportRoute::TailnetDirect(direct_sock) {
+            route_rx.changed().await.expect("route swap");
+        }
+    })
+    .await
+    .expect("hot-swap to TailnetDirect");
+    let status = conn
+        .call("status", json!({}))
+        .await
+        .expect("status on direct");
+    assert_eq!(status["ok"], true, "{status}");
+
+    // Simulate a competing Host superseding our Host WS -> 4000 standby, zero auto-reconnect.
+    let (host_ws, _) = relay_room_urls(&relay_base, &host_key_id, true).expect("host ws url");
+    let (mut other_host, _) = tokio_tungstenite::connect_async(&host_ws)
+        .await
+        .expect("connect competing host");
+    let other_hello = sign_host_hello(
+        &sign_key.to_bytes(),
+        &host_keys.identity().kem_key().to_bytes(),
+        "other-desktop-2",
+        now_unix_ms(),
+    )
+    .expect("sign competing hello");
+    other_host
+        .send(WsMessage::Text(
+            serde_json::to_string(&other_hello).expect("ser").into(),
+        ))
+        .await
+        .expect("send competing hello");
+    let ready_text = tokio::time::timeout(Duration::from_secs(2), other_host.next())
+        .await
+        .expect("ready timeout")
+        .expect("ready item")
+        .expect("ready ok")
+        .into_text()
+        .expect("ready text");
+    let ready: HostReady = serde_json::from_str(ready_text.as_str()).expect("decode ready");
+    assert!(ready.superseded_previous);
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while *relay_rx.borrow() != RelayConnectionState::Superseded {
+            relay_rx.changed().await.expect("superseded");
+        }
+    })
+    .await
+    .expect("enter Superseded standby");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), other_host.next())
+            .await
+            .is_err(),
+        "Superseded standby must not auto-reconnect"
+    );
+
+    // Explicit resume_relay() reclaims the room and closes competing Host with 4000.
+    bridge.resume_relay().expect("resume relay");
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !matches!(*relay_rx.borrow(), RelayConnectionState::Connected { .. }) {
+            relay_rx.changed().await.expect("reconnected");
+        }
+    })
+    .await
+    .expect("relay resumed");
+    match tokio::time::timeout(Duration::from_secs(2), other_host.next())
+        .await
+        .expect("close timeout")
+        .expect("close item")
+        .expect("close ok")
+    {
+        WsMessage::Close(Some(frame)) => assert_eq!(u16::from(frame.code), CLOSE_CODE_SUPERSEDED),
+        other => panic!("expected close 4000, got {other:?}"),
+    }
+
+    // Revocation propagates as a signed RevocationNotice over the active connection.
+    bridge
+        .revoke_phone(&phone_keys.id().to_string())
+        .await
+        .expect("revoke phone");
+    let mut saw_revoked = false;
+    for _ in 0..8 {
+        if let Ok(Some(msg)) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await
+            && matches!(msg, PhoneInbound::Revoked { .. })
+        {
+            saw_revoked = true;
+            break;
+        }
+    }
+    assert!(saw_revoked, "expected PhoneInbound::Revoked");
+
+    conn.close();
+    bridge.disable_remote().await;
+    assert_eq!(bridge.listening_port_count(), 0);
+    relay.shutdown().await;
 }

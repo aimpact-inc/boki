@@ -546,6 +546,23 @@ impl MobileRemoteService {
         self.clear_active_pairing();
         self.disable_lan_direct().await;
         self.disable_relay().await;
+        self.stop_loopback_listener().await;
+    }
+
+    /// Stops only the `127.0.0.1` loopback listener while keeping an active Relay or LAN Direct
+    /// transport running. Clears active pairing only if Relay is also disabled.
+    pub async fn disable_loopback(&self) {
+        *self.shared.enabled.lock() = false;
+        if !*self.shared.relay_enabled.lock() {
+            self.clear_active_pairing();
+        }
+        self.stop_loopback_listener().await;
+        self.shared
+            .changes_tx
+            .send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    async fn stop_loopback_listener(&self) {
         let running = self.running.lock().await.take();
         if let Some(running) = running {
             let _ = running.shutdown_tx.send(true);

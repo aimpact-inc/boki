@@ -66,11 +66,16 @@ pub use rate_limit::{
 };
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub use relay_host::{
-    HostHello, HostReady, RELAY_CLOSE_HOST_RECONNECTED, RELAY_CLOSE_RECONNECTED_SAME_INSTANCE,
-    RELAY_CLOSE_SUPERSEDED, RELAY_CLOSE_UNAUTHORIZED, RELAY_CLOSE_UNAVAILABLE,
-    RELAY_HOST_AUTH_DOMAIN, RELAY_MAX_CLOCK_SKEW_MS, RELAY_PROTOCOL_VERSION, RelayConfig,
-    RelayConnectionState, RelayError, RelayWakeTarget, build_host_hello, host_hello_signed_bytes,
-    is_valid_instance_id, relay_room_urls, verify_host_hello,
+    AuthError, CLOSE_CODE_HOST_OFFLINE, CLOSE_CODE_HOST_RECONNECTED,
+    CLOSE_CODE_RECONNECTED_SAME_INSTANCE, CLOSE_CODE_ROOM_FULL, CLOSE_CODE_SUPERSEDED,
+    CLOSE_CODE_UNAUTHORIZED_HOST, CLOSE_REASON_HOST_OFFLINE, CLOSE_REASON_HOST_RECONNECTED,
+    CLOSE_REASON_RECONNECTED_SAME_INSTANCE, CLOSE_REASON_ROOM_FULL, CLOSE_REASON_SUPERSEDED,
+    CLOSE_REASON_UNAUTHORIZED_HOST, FrameKind, HOST_HELLO_MAX_CLOCK_SKEW_MS, HostHello, HostReady,
+    HostToRelayMessage, PushWakeProvider, PushWakeTarget, RELAY_AUTH_DOMAIN,
+    RELAY_PROTOCOL_VERSION, RelayConfig, RelayConnectionState, RelayError, RelayToHostMessage,
+    VerifiedHost, build_host_hello, decode_base64url, encode_base64url, host_hello_signing_bytes,
+    host_ws_url, is_valid_instance_id, relay_room_urls, room_url, sign_host_hello,
+    validate_instance_id, verify_host_hello,
 };
 pub use sanitize::{
     contains_local_filesystem_path, redact_sensitive_text, sanitize_bridge_event,

@@ -8,14 +8,16 @@ use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use boki_remote::{
-    ActivePairingView, HostKeys, InMemoryPhoneStore, ListenerConfig, ListenerError,
-    MobileRemoteService, PairedPhoneStore, PhoneId, PhoneRemoteMethod, RemoteBridgeHandler,
-    RemoteEventSender, RemoteRpcError, RemoteRpcResult, RevocationRecord, now_unix_ms,
+    ActivePairingView, DirectRoute, HostKeys, InMemoryPhoneStore, LanDirectConfig, ListenerConfig,
+    ListenerError, MobileRemoteService, P256PrivateKey, PairedPhoneStore, PhoneId,
+    PhoneRemoteMethod, RelayConfig, RelayConnectionState, RemoteBridgeHandler, RemoteEventSender,
+    RemoteRpcError, RemoteRpcResult, RevocationRecord, now_unix_ms,
 };
 use byok_bot_collaboration::rules::{
     Bot, Coalesce, Command as BotCommand, Decision as BotDecision, Message as BotMessage,
@@ -275,7 +277,7 @@ pub struct HostPairedPhoneSnapshot {
     pub revoked: bool,
 }
 
-/// Plain loopback listener / active QR snapshot exported to the desktop UI runtime.
+/// Plain loopback/relay/direct status snapshot exported to the desktop UI runtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostPairingSnapshot {
     pub listener_enabled: bool,
@@ -283,6 +285,10 @@ pub struct HostPairingSnapshot {
     pub pairing_uri: Option<String>,
     pub qr_expires_in_secs: u64,
     pub host_port_count: u16,
+    pub relay_enabled: bool,
+    pub relay_state: RelayConnectionState,
+    pub lan_direct_enabled: bool,
+    pub discovered_routes: Vec<DirectRoute>,
 }
 
 /// Complete authoritative desktop snapshot returned by [`PersonalHostBridge::snapshot`].
@@ -1126,6 +1132,9 @@ pub struct PersonalHostBridge {
     remote: MobileRemoteService,
     phones: Arc<InMemoryPhoneStore>,
     host_keys: Arc<HostKeys>,
+    host_sign_key: P256PrivateKey,
+    relay_active: AtomicBool,
+    lan_direct_active: AtomicBool,
 }
 
 impl std::fmt::Debug for PersonalHostBridge {
@@ -1139,12 +1148,18 @@ impl std::fmt::Debug for PersonalHostBridge {
 
 impl PersonalHostBridge {
     /// Opens an in-process SQLite-backed Personal Host (`0` TCP listener ports until
-    /// [`Self::enable_remote`] is explicitly invoked).
+    /// [`Self::enable_remote`] or [`Self::enable_lan_direct`] is explicitly invoked).
     pub fn open(
         config: PersonalHostConfig,
         host_keys: Arc<HostKeys>,
+        host_sign_key: P256PrivateKey,
         secrets: Box<dyn Secrets>,
     ) -> Result<Self, BridgeError> {
+        if host_sign_key.public_key() != *host_keys.identity().signing_key() {
+            return Err(BridgeError::Remote(ListenerError::InvalidPairing(
+                "host signing key does not match HostKeys identity".to_owned(),
+            )));
+        }
         let host_dir = config.storage_root.join("host");
         std::fs::create_dir_all(&host_dir)?;
         let device_dir = config.storage_root.join("device");
@@ -1213,6 +1228,9 @@ impl PersonalHostBridge {
             remote,
             phones,
             host_keys,
+            host_sign_key,
+            relay_active: AtomicBool::new(false),
+            lan_direct_active: AtomicBool::new(false),
         })
     }
 
@@ -1544,9 +1562,11 @@ impl PersonalHostBridge {
         self.phones.list().into_iter().map(|p| p.phone_id).collect()
     }
 
-    /// Returns `0` while Mobile Remote is disabled (zero listening sockets), or `1` when active.
+    /// Returns count of listening TCP sockets (`loopback` + `LAN/Tailnet Direct`).
+    /// Outbound Relay opens `0` listening ports.
     pub fn listening_port_count(&self) -> u16 {
         u16::from(self.remote.view().enabled)
+            + u16::from(self.lan_direct_active.load(Ordering::Relaxed))
     }
 
     /// Opt-in enabling of the `127.0.0.1` loopback listener for user-owned HTTPS/WSS tunnels.
@@ -1554,9 +1574,72 @@ impl PersonalHostBridge {
         self.remote.enable().await
     }
 
-    /// Disables the loopback listener and disconnects all active phone sessions.
+    /// Disables only the `127.0.0.1` loopback listener while keeping Relay / Direct active.
+    pub async fn disable_loopback(&self) {
+        self.remote.disable_loopback().await;
+    }
+
+    /// Disables loopback listener, Relay, and LAN Direct, and disconnects all active phone sessions.
     pub async fn disable_remote(&self) {
+        self.relay_active.store(false, Ordering::Relaxed);
+        self.lan_direct_active.store(false, Ordering::Relaxed);
         self.remote.disable().await;
+    }
+
+    /// Connects this Host outbound to a P5 Relay room and returns a state observer.
+    pub async fn enable_relay(
+        &self,
+        relay_url: &str,
+        allow_loopback: bool,
+    ) -> Result<watch::Receiver<RelayConnectionState>, ListenerError> {
+        let mut cfg = RelayConfig::new(relay_url, self.host_sign_key.clone());
+        cfg.allow_loopback_relay = allow_loopback;
+        let rx = self.remote.enable_relay(cfg).await?;
+        self.relay_active.store(true, Ordering::Relaxed);
+        Ok(rx)
+    }
+
+    /// Disconnects the outbound Host Relay connector.
+    pub async fn disable_relay(&self) {
+        self.relay_active.store(false, Ordering::Relaxed);
+        self.remote.disable_relay().await;
+    }
+
+    /// Leaves `Superseded` standby (or `Offline`) and reconnects to the Relay room.
+    pub fn resume_relay(&self) -> Result<(), ListenerError> {
+        self.remote.resume_relay()
+    }
+
+    /// Current Host Relay connection lifecycle state.
+    pub fn relay_state(&self) -> RelayConnectionState {
+        self.remote.relay_state()
+    }
+
+    /// Subscribes to Host Relay connection state changes.
+    pub fn subscribe_relay_state(&self) -> watch::Receiver<RelayConnectionState> {
+        self.remote.subscribe_relay_state()
+    }
+
+    /// Opt-in `LAN / Tailnet Direct` `/remote/v1/ws`-only listener (default OFF).
+    pub async fn enable_lan_direct(
+        &self,
+        config: LanDirectConfig,
+    ) -> Result<Option<SocketAddr>, ListenerError> {
+        let bound = self.remote.enable_lan_direct(config).await?;
+        self.lan_direct_active
+            .store(bound.is_some(), Ordering::Relaxed);
+        Ok(bound)
+    }
+
+    /// Stops the `LAN / Tailnet Direct` listener and clears advertised routes.
+    pub async fn disable_lan_direct(&self) {
+        self.lan_direct_active.store(false, Ordering::Relaxed);
+        self.remote.disable_lan_direct().await;
+    }
+
+    /// Currently advertised direct-connect route candidates.
+    pub fn lan_direct_routes(&self) -> Vec<DirectRoute> {
+        self.remote.lan_direct_routes()
     }
 
     /// Generates a pairing QR bound to `host_url` without invalidating on `429` flood traffic.
@@ -1711,6 +1794,7 @@ impl PersonalHostBridge {
             }
             None => (None, 0),
         };
+        let lan_direct_enabled = self.lan_direct_active.load(Ordering::Relaxed);
         let pairing = HostPairingSnapshot {
             listener_enabled: view.enabled,
             bind_addr: view
@@ -1719,7 +1803,11 @@ impl PersonalHostBridge {
                 .unwrap_or_else(|| "127.0.0.1:0".to_owned()),
             pairing_uri,
             qr_expires_in_secs,
-            host_port_count: u16::from(view.enabled),
+            host_port_count: u16::from(view.enabled) + u16::from(lan_direct_enabled),
+            relay_enabled: self.relay_active.load(Ordering::Relaxed),
+            relay_state: self.remote.relay_state(),
+            lan_direct_enabled,
+            discovered_routes: self.remote.lan_direct_routes(),
         };
 
         let mut paired_phones: Vec<HostPairedPhoneSnapshot> = view

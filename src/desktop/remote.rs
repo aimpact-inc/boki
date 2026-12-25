@@ -1,5 +1,6 @@
-//! Desktop opt-in Mobile Remote pairing panel (default OFF = 0 TCP listener ports) and active
-//! phone revocation panel backed by `PhoneCommitCoordinator`.
+//! Desktop opt-in Mobile Remote pairing panel (loopback listener default OFF, outbound encrypted
+//! Relay, opt-in LAN / Tailnet Direct, and active phone revocation backed by
+//! `PhoneCommitCoordinator`).
 
 use nsh_base::theme;
 use nsh_core::prelude::*;
@@ -8,15 +9,18 @@ use nsh_design::{
     toast_info,
 };
 
-use crate::store::BokiStore;
+use crate::store::{BokiStore, RelayUiState};
 use crate::ui::{
     action_button, body_text, caption_text, card_section, field_group_input, inline_notice,
     mono_text, section_heading, setting_switch, status_chip,
 };
 
-/// Opt-in desktop Mobile Remote pairing and active device revocation panel.
+/// Opt-in desktop Mobile Remote pairing, Relay, Direct, and active device revocation panel.
 pub fn remote_panel(store: BokiStore) -> impl IntoElement {
     let paired_phones = computed(move || store.read(|s| s.paired_phones.clone()));
+    let discovered_routes = computed(move || store.read(|s| s.discovered_routes.clone()));
+    let relay_state = computed(move || store.read(|s| s.relay_state.clone()));
+
     scroll()
         .keyboard_taps(KeyboardTaps::Handled)
         .flex_1()
@@ -29,14 +33,135 @@ pub fn remote_panel(store: BokiStore) -> impl IntoElement {
             .child(inline_notice(
                 "desktop-remote-security-note",
                 AlertVariant::Default,
-                "Default-off loopback listener",
-                "While disabled, Boki opens 0 TCP ports. When enabled, it binds 127.0.0.1 only for a user-owned HTTPS/WSS tunnel and applies PhoneCommitCoordinator revocation.",
+                "Default-off remote transports",
+                "While disabled, Boki opens 0 TCP ports. Loopback (127.0.0.1), outbound Encrypted Relay (0 listening ports), and LAN / Tailnet Direct are all opt-in and enforce PhoneCommitCoordinator revocation.",
                 false,
+            ))
+            .child(card_section(
+                "desktop-relay-card",
+                "Encrypted Relay",
+                Some("Outbound WebSocket relay (0 listening ports; stores no keys or plaintext).".into()),
+                CardVariant::Default,
+                CardSize::Sm,
+                view()
+                    .gap_3()
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(setting_switch(
+                                "desktop-remote-relay-switch",
+                                "Enable Encrypted Relay",
+                                move || store.read(|s| s.relay_enabled),
+                                false,
+                                move |checked: &bool| store.set_relay_enabled(*checked),
+                            ))
+                            .child(dynamic(move || {
+                                let state = relay_state.get();
+                                let variant = match &state {
+                                    RelayUiState::Connected { .. } => BadgeVariant::Success,
+                                    RelayUiState::Connecting => BadgeVariant::Secondary,
+                                    RelayUiState::Superseded => BadgeVariant::Warning,
+                                    RelayUiState::Offline { .. } => BadgeVariant::Destructive,
+                                    RelayUiState::Disabled => BadgeVariant::Outline,
+                                };
+                                status_chip("desktop-relay-status-badge", state.label(), variant)
+                            })),
+                    )
+                    .child(field_group_input(
+                        "desktop-remote-relay-input",
+                        "Relay URL (HTTPS/WSS)",
+                        "https://relay.example",
+                        Some("Room URL is derived from this Host's P-256 identity."),
+                        true,
+                        move || Some(store.read(|s| s.relay_url.clone())),
+                        false,
+                        move |value: &SharedString| store.set_relay_url(value.clone()),
+                    ))
+                    .child(when(
+                        move || {
+                            store.read(|s| matches!(s.relay_state, RelayUiState::Connected { .. }))
+                        },
+                        move || {
+                            mono_text(move || {
+                                store.read(|s| match &s.relay_state {
+                                    RelayUiState::Connected { room_url } => room_url.clone(),
+                                    _ => SharedString::default(),
+                                })
+                            })
+                        },
+                    ))
+                    .child(when(
+                        move || {
+                            store.read(|s| matches!(s.relay_state, RelayUiState::Superseded))
+                        },
+                        move || {
+                            view()
+                                .gap_2()
+                                .child(inline_notice(
+                                    "desktop-relay-superseded-banner",
+                                    AlertVariant::Warning,
+                                    "Relay superseded",
+                                    "Another host claimed this room. Standby uses zero auto-reconnect until you resume.",
+                                    true,
+                                ))
+                                .child(view().flex_row().child(action_button(
+                                    "desktop-remote-resume-relay-btn",
+                                    "Resume Relay",
+                                    ButtonVariant::Default,
+                                    ButtonSize::Sm,
+                                    Some("refresh-cw"),
+                                    false,
+                                    move || store.resume_relay(),
+                                )))
+                        },
+                    )),
+            ))
+            .child(card_section(
+                "desktop-lan-direct-card",
+                "LAN / Tailnet Direct",
+                Some("Opt-in /remote/v1/ws-only fast path for same-LAN or Tailscale devices.".into()),
+                CardVariant::Default,
+                CardSize::Sm,
+                view()
+                    .gap_3()
+                    .child(setting_switch(
+                        "desktop-lan-direct-switch",
+                        "Allow LAN / Tailnet Direct",
+                        move || store.read(|s| s.lan_direct_enabled),
+                        false,
+                        move |checked: &bool| store.set_lan_direct_enabled(*checked),
+                    ))
+                    .child(field_group_input(
+                        "desktop-tailnet-addr-input",
+                        "Tailscale address",
+                        "100.101.7.3",
+                        Some("Optional userspace Tailscale address (ip or ip:port)."),
+                        true,
+                        move || Some(store.read(|s| s.manual_tailnet_addr.clone())),
+                        false,
+                        move |value: &SharedString| store.set_manual_tailnet_addr(value.clone()),
+                    ))
+                    .child(dynamic(move || {
+                        let routes = discovered_routes.get();
+                        untracked(move || {
+                            if routes.is_empty() {
+                                return caption_text("No direct routes advertised.")
+                                    .into_element();
+                            }
+                            view()
+                                .gap_1()
+                                .children(routes.into_iter().map(mono_text))
+                                .into_element()
+                        })
+                    })),
             ))
             .child(card_section(
                 "desktop-remote-toggle-card",
                 "Loopback listener",
-                Some("Opt-in P4 user-owned tunnel (P5 relay deferred).".into()),
+                Some("Opt-in P4 user-owned HTTPS/WSS tunnel.".into()),
                 CardVariant::Default,
                 CardSize::Sm,
                 view()
@@ -60,7 +185,13 @@ pub fn remote_panel(store: BokiStore) -> impl IntoElement {
                     )),
             ))
             .child(when(
-                move || store.read(|s| s.pairing.listener_enabled),
+                move || {
+                    store.read(|s| {
+                        s.pairing.listener_enabled
+                            || matches!(s.relay_state, RelayUiState::Connected { .. })
+                            || s.pairing.pairing_uri.is_some()
+                    })
+                },
                 move || {
                     card_section(
                         "desktop-pairing-qr-card",
@@ -85,7 +216,7 @@ pub fn remote_panel(store: BokiStore) -> impl IntoElement {
                                             SharedString::from("QR Pairing Ready")
                                         } else {
                                             SharedString::from(
-                                                "Single-use QR redeemed or waiting for HTTPS tunnel URL",
+                                                "Single-use QR redeemed or waiting for HTTPS tunnel / Relay room URL",
                                             )
                                         }
                                     }))
@@ -99,10 +230,27 @@ pub fn remote_panel(store: BokiStore) -> impl IntoElement {
                                     }))
                                     .child(caption_text(move || {
                                         store.read(|s| {
-                                            SharedString::from(format!(
-                                                "Bind {} · expires in {}s",
-                                                s.pairing.bind_addr, s.pairing.qr_expires_in_secs
-                                            ))
+                                            let relay_connected = matches!(
+                                                s.relay_state,
+                                                RelayUiState::Connected { .. }
+                                            );
+                                            if s.pairing.listener_enabled {
+                                                SharedString::from(format!(
+                                                    "Bind {} · expires in {}s",
+                                                    s.pairing.bind_addr,
+                                                    s.pairing.qr_expires_in_secs
+                                                ))
+                                            } else if relay_connected {
+                                                SharedString::from(format!(
+                                                    "Relay room · expires in {}s",
+                                                    s.pairing.qr_expires_in_secs
+                                                ))
+                                            } else {
+                                                SharedString::from(format!(
+                                                    "Expires in {}s",
+                                                    s.pairing.qr_expires_in_secs
+                                                ))
+                                            }
                                         })
                                     })),
                             )
