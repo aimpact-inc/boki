@@ -3,7 +3,8 @@
 //! (`rules::decide_once` coalescing & `Receipt` idempotency), and `boki-remote` (`ADR-0079`
 //! default-off loopback listener + `PhoneCommitCoordinator` revocation fence).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::env::consts::EXE_SUFFIX;
 use std::fmt;
 use std::future::Future;
 use std::io::{self, ErrorKind, Read as _, Write as _};
@@ -22,42 +23,72 @@ use boki_remote::{
     RemoteEventSender, RemoteRpcError, RemoteRpcResult, RevocationRecord, RevocationStore,
     now_unix_ms,
 };
+use byok_bot_collaboration::content::Model as BotModel;
 use byok_bot_collaboration::rules::{
-    Bot, Coalesce, Command as BotCommand, Decision as BotDecision, Message as BotMessage,
-    Receipt as BotReceipt, Reply as BotReply, Request as BotRequest, Row as BotRow,
-    Thread as BotThread, Title, Turn, decide as bot_decide, decide_once,
+    Account as BotAccount, Block, Bot, Coalesce, Command as BotCommand, Decision as BotDecision,
+    Ending, Failure as TurnFailure, Idle, Limits, Live as BotLive, Message as BotMessage, Need,
+    Receipt as BotReceipt, Reply as BotReply, Request as BotRequest, Source as TurnSource, Status,
+    Thread as BotThread, Title, Turn, Verdict as CardVerdict, decide_once,
 };
-use byok_bot_collaboration::{BotId, ThreadId, TurnId as BotTurnId};
+use byok_bot_collaboration::store::{
+    Call as BotCall, Error as BotStoreError, Intent, Request as BotStoreRequest,
+};
+use byok_bot_collaboration::turns::{
+    Choice as SeatChoice, DeviceLimit, Parts as TurnParts, Place as TurnPlace, Placed,
+    Product as TurnProduct, Profile as BotProfile, Said, Turns,
+};
+use byok_bot_collaboration::views::{Listed, PAGE_MAX, ThreadView, TurnView, Views, Which};
+use byok_bot_collaboration::{BotId, CardId, PersonId, QuestionId, ThreadId, TurnId as BotTurnId};
 use byok_device::accounts::{AccountError, Accounts};
+use byok_device::admission::TaskAdmission;
+use byok_device::connection::{HttpTransport, Introduction};
+use byok_device::environment as device_env;
+use byok_device::executions::Executions;
 use byok_device::gateway::{
     RemoteAuth, RemoteError, RemoteMcpStore, RemoteSecret, RemoteSecretChange, RemoteSpec,
 };
 use byok_device::home::{DeviceRoot, HomeError};
 use byok_device::http::{Client, IN_PROCESS_ORIGIN};
 use byok_device::identity::{Identity, IdentityError, Secrets};
+use byok_device::mailbox::Connection;
 use byok_device::plugins::{PluginError, Plugins};
 use byok_device::providers::{
-    Capabilities, KeyChange, KeyState, Protocol, Provider, ProviderError, ProviderKey,
-    ProviderProfileRef, Providers,
+    Capabilities, KeyChange, KeyState, Profile as StoredProviderProfile, Protocol, Provider,
+    ProviderError, ProviderKey, ProviderProfileRef, Providers,
 };
+use byok_device::runtimes::{Candidate, Runtimes};
 use byok_device::skills::{SkillError, Skills};
+use byok_device::tasks::{TaskOutbox, Tasks};
+use byok_device::workspaces::AgentWorkspaces;
+use byok_host::extensions::Registry as ExtensionRegistry;
 use byok_host::http::{
-    AddressKey, App, Environment, Failure, Live, Login, Owner, Results, Settings, Usage, Watch,
+    AddressKey, App, Environment, Failure, Live, Login, Owner, Results, Seen, Settings, Usage,
+    Watch,
 };
-use byok_host::runs::{ApprovalError, ApprovalVerdict, PendingApproval, Runs, Work};
-use byok_kernel::run::{Home, Retry};
+use byok_host::runs::{ApprovalError, ApprovalVerdict, PendingApproval};
+use byok_kernel::retention::Keep;
 use byok_kernel::{AttemptId, Digest, InstallationId, RunId, TenantId};
 use byok_platform::directory::{Directory, Kind};
 use byok_platform::key_store::{KeyStoreError, MAX_SECRET_BYTES};
 use byok_runtime::Descriptor;
-use byok_store::blobs::Limits;
-use byok_store::{Applied, FileBlobs, SqliteStore, StoreError};
-use byok_wire::v9::common::SkillId;
-use byok_wire::v9::{MessageType, Payload};
+use byok_store::blobs::Limits as BlobLimits;
+use byok_store::runs::RunStore;
+use byok_store::{
+    Applied, FileBlobs, Mailbox, SqliteJournal, SqliteMailbox, SqliteProfileStore, SqliteStore,
+    StoreError,
+};
+use byok_wire::v9::common::{HarnessId, SkillId};
+use byok_wire::v9::event::{
+    AgentEvent, HARNESS_TODO_TOOLS, ReceivedEvent, ToolValue, is_readable_todo_result,
+};
+use byok_wire::v9::lifecycle::{AwaitApproval, Progress};
+use byok_wire::v9::offer::{EgressPolicy, ExecutionTarget, HarnessSelection, HarnessTarget};
+use byok_wire::v9::{Checked, MessageType, Payload, UniqueList};
 use http::request::Parts;
-use http::{Method, Request, StatusCode, header};
 use serde_json::{Value, json};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
+use tokio::task::JoinHandle;
+use tokio::time::{sleep, timeout};
 use zeroize::Zeroizing;
 
 use crate::store::ProviderKeyState;
@@ -68,16 +99,27 @@ pub const HOST_KEYS_SECRET_NAME: &str = "boki.remote.host-keys.v1";
 const MAX_SECRET_NAME_BYTES: usize = 120;
 
 /// Default blob storage limits for the Personal Host SQLite/file store.
-pub const DEFAULT_BLOB_LIMITS: Limits = Limits {
+pub const DEFAULT_BLOB_LIMITS: BlobLimits = BlobLimits {
     blob: 16 * 1024 * 1024,
     tenant: 64 * 1024 * 1024,
     uploads: 4,
 };
 
 const DEFAULT_BOT_ID: &str = "boki";
+const DEFAULT_OWNER_ID: &str = "owner";
 const DEFAULT_MAIN_THREAD_ID: &str = "thread-main";
-const DEFAULT_MAIN_RUN_ID: &str = "run-main-101";
-const DEFAULT_MAIN_TURN_ID: &str = "turn-101";
+const DEFAULT_HARNESS_ID: &str = "pi";
+const DEFAULT_BOT_INSTRUCTIONS: &str =
+    "You are Boki, the owner's personal agent running on their desktop Personal Host.";
+const WORKER_BIN_ENV: &str = "BOKI_WORKER_BIN";
+const WORKER_BIN_NAME: &str = "boki-worker";
+const MAX_LIVE_STEPS: usize = 64;
+const STOP_TIMEOUT: Duration = Duration::from_secs(10);
+const MAILBOX_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
+const PUMP_MAX_WAIT: Duration = Duration::from_secs(5);
+const PUMP_MIN_WAIT: Duration = Duration::from_millis(10);
+const TURN_WAIT_MS: u64 = 60 * 60_000;
+const TURN_CONTEXT_BYTES: usize = 32_768;
 
 /// System-clock `Environment` implementation backed by OS CSPRNG (`getrandom::fill`).
 #[derive(Debug, Default)]
@@ -578,6 +620,21 @@ pub fn load_or_generate_host_keys(
     Ok((sign_key, host_keys))
 }
 
+/// How the embedded in-process `byok-device` runner discovers agent runtimes.
+#[derive(Debug, Clone, Default)]
+pub enum RuntimeSource {
+    /// Looks for `BOKI_WORKER_BIN`, sibling `boki-worker`, or parent `boki-worker`.
+    /// When absent, logs a warning and leaves the embedded device loop disabled.
+    #[default]
+    AutoWorker,
+    /// Uses an explicit worker binary path; fails closed if missing or unreadable.
+    WorkerBinary(PathBuf),
+    /// Uses an explicit in-process candidate list (for example `ScriptedRuntime` tests).
+    Candidates(Vec<Candidate>),
+    /// Disables the embedded device loop (for low-level wire v9 protocol tests).
+    Disabled,
+}
+
 /// Configuration for the in-process Desktop Personal Host bridge.
 #[derive(Debug, Clone)]
 pub struct PersonalHostConfig {
@@ -586,6 +643,11 @@ pub struct PersonalHostConfig {
     pub tenant_id: TenantId,
     pub live_snapshot_bytes: usize,
     pub account_descriptors: Vec<Descriptor>,
+    pub runtime_source: RuntimeSource,
+    pub host_approves: bool,
+    pub device_default_harness: String,
+    pub bot_instructions: String,
+    pub fallback_selection: Option<ExecutionTarget>,
 }
 
 impl PersonalHostConfig {
@@ -600,11 +662,43 @@ impl PersonalHostConfig {
             tenant_id,
             live_snapshot_bytes: Live::DEFAULT_SNAPSHOT_BYTES,
             account_descriptors: Vec::new(),
+            runtime_source: RuntimeSource::AutoWorker,
+            host_approves: true,
+            device_default_harness: DEFAULT_HARNESS_ID.to_owned(),
+            bot_instructions: DEFAULT_BOT_INSTRUCTIONS.to_owned(),
+            fallback_selection: None,
         }
     }
 
     pub fn with_account_descriptors(mut self, descriptors: Vec<Descriptor>) -> Self {
         self.account_descriptors = descriptors;
+        self
+    }
+
+    pub fn with_runtime_source(mut self, source: RuntimeSource) -> Self {
+        self.runtime_source = source;
+        self
+    }
+
+    pub fn with_host_approves(mut self, host_approves: bool) -> Self {
+        self.host_approves = host_approves;
+        self
+    }
+
+    pub fn with_device_default_harness(mut self, harness_id: impl Into<String>) -> Self {
+        self.device_default_harness = harness_id.into();
+        self
+    }
+
+    pub fn with_bot_instructions(mut self, instructions: impl Into<String>) -> Self {
+        self.bot_instructions = instructions.into();
+        self
+    }
+
+    /// Configures a fallback `ExecutionTarget` (such as `device-default`) used when no ready
+    /// provider profile exists (intended for `ScriptedRuntime` tests).
+    pub fn with_fallback_selection(mut self, target: ExecutionTarget) -> Self {
+        self.fallback_selection = Some(target);
         self
     }
 }
@@ -634,6 +728,8 @@ pub enum BridgeError {
     RemoteMcp(#[from] RemoteError),
     #[error("invalid input: {0}")]
     InvalidInput(String),
+    #[error("collaboration error: {0}")]
+    Collaboration(#[from] BotStoreError),
     #[error("store error: {0}")]
     Store(#[from] StoreError),
     #[error("blob store error: {0}")]
@@ -810,17 +906,241 @@ pub struct HostUiSnapshot {
     pub mcp_allowlist: Vec<HostMcpAllowlistSnapshot>,
 }
 
-#[derive(Clone, Debug)]
-struct ApprovalDisplayMeta {
-    actor: String,
-    target: String,
-    impact: String,
-    tool_name: Option<String>,
-    turn_id: String,
+struct BokiSeat {
+    installation: Mutex<Option<InstallationId>>,
+    providers: Arc<Providers>,
+    #[allow(dead_code)]
+    accounts: Arc<Accounts>,
+    skills: Skills,
+    default_harness_id: String,
+    fallback_selection: Option<ExecutionTarget>,
 }
 
-#[derive(Clone, Debug)]
-struct WorkspaceThread {
+impl BokiSeat {
+    fn set_installation(&self, installation: InstallationId) {
+        if let Ok(mut guard) = self.installation.lock() {
+            *guard = Some(installation);
+        }
+    }
+
+    fn installation(&self) -> Option<InstallationId> {
+        self.installation.lock().ok().and_then(|g| g.clone())
+    }
+
+    fn ready_profiles(&self) -> Result<Vec<StoredProviderProfile>, StoreError> {
+        let rows = self
+            .providers
+            .list()
+            .map_err(|err| StoreError::Backend(Box::new(err)))?;
+        let mut ready = Vec::new();
+        for row in rows {
+            match row {
+                Ok(profile) if profile.key != KeyState::Missing => ready.push(profile),
+                Ok(_) => {}
+                Err(err) => {
+                    log::error!("Skipping unreadable provider profile during placement: {err}");
+                }
+            }
+        }
+        Ok(ready)
+    }
+
+    fn pinned_skills(&self) -> Option<UniqueList<SkillId, 1, 16>> {
+        let skill_ids: Vec<SkillId> = self.skills.list().into_iter().map(|s| s.id).collect();
+        if (1..=16).contains(&skill_ids.len()) {
+            UniqueList::new(skill_ids).ok()
+        } else {
+            None
+        }
+    }
+}
+
+#[async_trait]
+impl TurnProduct for BokiSeat {
+    async fn place(&self, _tenant: &TenantId, thread: &BotThread) -> Result<Placed, StoreError> {
+        let Some(device) = self.installation() else {
+            return Ok(Placed::Nowhere {
+                reason: "Personal Host device is not paired yet.".to_owned(),
+                basis: Vec::new(),
+            });
+        };
+        let ready = self.ready_profiles()?;
+        let wanted = thread.provider();
+        let matched = match wanted {
+            Some(ref_id) => ready
+                .iter()
+                .find(|p| p.binding.profile_ref.as_str() == ref_id),
+            None => ready.first(),
+        };
+        let device_limit = DeviceLimit::new(2).expect("2 satisfies DeviceLimit::new minimum");
+        if let Some(profile) = matched {
+            let harness_id = HarnessId::new(&self.default_harness_id)
+                .map_err(|err| StoreError::Backend(Box::new(err)))?;
+            let target = ExecutionTarget::Harness(
+                Checked::new(HarnessTarget {
+                    harness_id,
+                    selection: HarnessSelection::ByokProfile {
+                        provider_profile: profile.binding.clone(),
+                        model_id: None,
+                    },
+                    effort: None,
+                    service_tier: None,
+                    service_tier_fallback: None,
+                    account: None,
+                })
+                .map_err(|err| StoreError::Backend(Box::new(err)))?,
+            );
+            return Ok(Placed::At(Box::new(TurnPlace {
+                device,
+                device_limit,
+                provider: profile.binding.profile_ref.as_str().to_owned(),
+                runtime: self.default_harness_id.clone(),
+                account: BotAccount::Default,
+                can_resume: true,
+                target,
+                toolsets: None,
+                skills: self.pinned_skills(),
+                tools_version: "1".to_owned(),
+                actions: Vec::new(),
+                egress: default_egress_policy(),
+                limits: Limits::DEFAULT,
+                wait: TURN_WAIT_MS,
+                basis: Vec::new(),
+            })));
+        }
+        if let Some(fallback) = self.fallback_selection.clone()
+            && (wanted.is_none() || wanted == Some("device-default"))
+        {
+            let runtime = match &fallback {
+                ExecutionTarget::Harness(t) => t.harness_id.as_str().to_owned(),
+                ExecutionTarget::Auto => self.default_harness_id.clone(),
+            };
+            return Ok(Placed::At(Box::new(TurnPlace {
+                device,
+                device_limit,
+                provider: "device-default".to_owned(),
+                runtime,
+                account: BotAccount::Default,
+                can_resume: true,
+                target: fallback,
+                toolsets: None,
+                skills: self.pinned_skills(),
+                tools_version: "1".to_owned(),
+                actions: Vec::new(),
+                egress: default_egress_policy(),
+                limits: Limits::DEFAULT,
+                wait: TURN_WAIT_MS,
+                basis: Vec::new(),
+            })));
+        }
+        let reason = match wanted {
+            Some(name) => format!(
+                "Provider `{name}` is missing or unavailable. Configure it in Providers before sending messages."
+            ),
+            None => "Configure a model provider in Providers before sending messages.".to_owned(),
+        };
+        Ok(Placed::Nowhere {
+            reason,
+            basis: Vec::new(),
+        })
+    }
+
+    async fn choice(&self, _tenant: &TenantId, _bot: &BotId) -> Result<SeatChoice, StoreError> {
+        let models = self
+            .ready_profiles()?
+            .into_iter()
+            .map(|p| BotModel {
+                id: p.binding.profile_ref.as_str().to_owned(),
+                note: Some(p.provider.model),
+            })
+            .collect();
+        Ok(SeatChoice {
+            models,
+            ..SeatChoice::default()
+        })
+    }
+}
+
+fn default_egress_policy() -> EgressPolicy {
+    let raw = json!({
+        "instruction": "policy-template",
+        "agentRef": { "agentId": "boki", "profileRevision": "1" },
+        "session": { "mode": "fresh" },
+        "target": {
+            "lane": "harness",
+            "harnessId": DEFAULT_HARNESS_ID,
+            "selection": { "mode": "device-default" },
+        },
+        "egressPolicy": {
+            "policyRevision": "default-v1",
+            "activity": {
+                "delivery": "latest-value",
+                "maxCoalesceMs": 250,
+                "maxEventBytes": 262_144,
+            },
+            "reliable": {
+                "maxPendingEventsPerAgent": 256,
+                "maxPendingBytesPerAgent": 4_194_304,
+                "maxPendingBytesPerTenant": 16_777_216,
+            },
+            "transfers": {
+                "workspace": "disabled",
+                "transcript": "disabled",
+                "artifact": "disabled",
+            },
+        },
+    });
+    let Payload::TaskOffer(offer) = Payload::decode(MessageType::TaskOffer, &raw.to_string())
+        .expect("static egress policy template satisfies wire v9 schema")
+    else {
+        unreachable!("TaskOffer decode always yields Payload::TaskOffer");
+    };
+    offer
+        .terms()
+        .egress_policy
+        .clone()
+        .expect("static egress policy template includes egressPolicy")
+}
+
+#[derive(Default)]
+struct LiveCache {
+    steps: Vec<HostLiveStepSnapshot>,
+    todos_by_turn: BTreeMap<String, Vec<HostTodoSnapshot>>,
+    revision: u64,
+}
+
+impl LiveCache {
+    fn push_step(&mut self, turn_id: &str, summary: String, detail: Option<String>) -> u64 {
+        let seq = self.steps.last().map_or(1, |s| s.seq.saturating_add(1));
+        self.steps.push(HostLiveStepSnapshot {
+            seq,
+            turn_id: turn_id.to_owned(),
+            summary,
+            detail,
+        });
+        if self.steps.len() > MAX_LIVE_STEPS {
+            let excess = self.steps.len() - MAX_LIVE_STEPS;
+            self.steps.drain(0..excess);
+        }
+        self.bump_revision()
+    }
+
+    fn set_todos(&mut self, turn_id: &str, todos: Vec<HostTodoSnapshot>) -> u64 {
+        if todos.is_empty() {
+            self.todos_by_turn.remove(turn_id);
+        } else {
+            self.todos_by_turn.insert(turn_id.to_owned(), todos);
+        }
+        self.bump_revision()
+    }
+
+    fn bump_revision(&mut self) -> u64 {
+        self.revision = self.revision.saturating_add(1);
+        self.revision
+    }
+}
+
+struct ProjectedThread {
     id: String,
     title: String,
     subtitle: String,
@@ -833,14 +1153,10 @@ struct WorkspaceThread {
     runtime_label: String,
     tool_gate_supported: bool,
     at_ms: u64,
-    bot_thread: Option<BotThread>,
-    joinable_turn: Option<Turn>,
-    bound_run: Option<(RunId, AttemptId)>,
-    approval_meta: Option<ApprovalDisplayMeta>,
+    cancellable_turn: Option<String>,
 }
 
-#[derive(Clone, Debug)]
-struct WorkspaceMessage {
+struct ProjectedMessage {
     key: String,
     thread_id: String,
     request_key: Option<String>,
@@ -852,44 +1168,36 @@ struct WorkspaceMessage {
     coalesced: bool,
 }
 
-#[derive(Default)]
-struct HostWorkspace {
-    seeded: bool,
-    bot: Option<Bot>,
-    threads: Vec<WorkspaceThread>,
-    messages: Vec<WorkspaceMessage>,
-    receipts: BTreeMap<String, BotReceipt>,
-    live_steps: Vec<HostLiveStepSnapshot>,
-    todos_by_turn: BTreeMap<String, Vec<HostTodoSnapshot>>,
-    next_seq: u64,
-    revision: u64,
-}
-
-impl HostWorkspace {
-    fn alloc_id(&mut self, prefix: &str) -> String {
-        self.next_seq = self.next_seq.saturating_add(1);
-        format!("{prefix}-{}", self.next_seq)
-    }
-
-    fn bump_revision(&mut self) -> u64 {
-        self.revision = self.revision.saturating_add(1);
-        self.revision
-    }
+struct ProjectedWorkspace {
+    bot_name: String,
+    main_thread_id: String,
+    threads: Vec<ProjectedThread>,
+    messages: Vec<ProjectedMessage>,
+    approvals: Vec<HostApprovalSnapshot>,
 }
 
 type ApprovalHook = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
 /// `RemoteBridgeHandler` projecting validated `PHONE_REMOTE_METHODS` calls directly onto the
-/// in-process `byok_host::http::App` and single-authority `HostWorkspace` under
+/// in-process `byok_host::http::App` and authoritative SQLite `Turns`/`Views` state under
 /// `PhoneCommitCoordinator` fencing.
 pub struct HostRemoteHandler {
     app: App,
+    turns: Turns,
+    views: Views,
     tenant: TenantId,
+    bot_id: BotId,
+    owner_id: PersonId,
+    main_thread_id: ThreadId,
+    default_harness_id: String,
+    host_approves: bool,
     active_run: Mutex<Option<RunId>>,
     approval_hook: Mutex<Option<ApprovalHook>>,
-    workspace: Mutex<HostWorkspace>,
+    live_cache: Mutex<LiveCache>,
+    wake_tx: Arc<Notify>,
     changes_tx: watch::Sender<u64>,
     events: Mutex<Option<RemoteEventSender>>,
+    seq_counter: AtomicU64,
 }
 
 impl std::fmt::Debug for HostRemoteHandler {
@@ -901,16 +1209,37 @@ impl std::fmt::Debug for HostRemoteHandler {
 }
 
 impl HostRemoteHandler {
-    pub fn new(app: App, tenant: TenantId) -> Self {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        app: App,
+        turns: Turns,
+        views: Views,
+        tenant: TenantId,
+        bot_id: BotId,
+        owner_id: PersonId,
+        main_thread_id: ThreadId,
+        default_harness_id: String,
+        host_approves: bool,
+        wake_tx: Arc<Notify>,
+    ) -> Self {
         let (changes_tx, _) = watch::channel(0u64);
         Self {
             app,
+            turns,
+            views,
             tenant,
+            bot_id,
+            owner_id,
+            main_thread_id,
+            default_harness_id,
+            host_approves,
             active_run: Mutex::new(None),
             approval_hook: Mutex::new(None),
-            workspace: Mutex::new(HostWorkspace::default()),
+            live_cache: Mutex::new(LiveCache::default()),
+            wake_tx,
             changes_tx,
             events: Mutex::new(None),
+            seq_counter: AtomicU64::new(0),
         }
     }
 
@@ -920,13 +1249,13 @@ impl HostRemoteHandler {
         }
     }
 
-    /// Subscribes to monotonic workspace revisions emitted on every Host mutation.
+    /// Subscribes to monotonic revisions emitted on Host state and live progress changes.
     pub fn subscribe_changes(&self) -> watch::Receiver<u64> {
         self.changes_tx.subscribe()
     }
 
-    /// Sets the run projected into mobile `status` / `activity.cards` views when running without
-    /// a seeded multi-thread workspace.
+    /// Sets the run projected into `status` / `activity.cards` views during standalone
+    /// `Runs::submit` protocol tests when `RuntimeSource::Disabled`.
     pub fn set_active_run(&self, run: Option<RunId>) {
         if let Ok(mut guard) = self.active_run.lock() {
             *guard = run;
@@ -945,6 +1274,25 @@ impl HostRemoteHandler {
         self.active_run.lock().ok().and_then(|g| g.clone())
     }
 
+    fn alloc_id(&self, prefix: &str, now_ms: u64) -> String {
+        let seq = self.seq_counter.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut entropy = [0u8; 4];
+        let _ = getrandom::fill(&mut entropy);
+        let tag = u32::from_le_bytes(entropy);
+        format!("{prefix}-{now_ms}-{seq}-{tag:08x}")
+    }
+
+    fn bump_and_notify(&self) {
+        let rev = self
+            .live_cache
+            .lock()
+            .ok()
+            .map(|mut cache| cache.bump_revision());
+        if let Some(rev) = rev {
+            self.notify_changed(rev);
+        }
+    }
+
     fn notify_changed(&self, rev: u64) {
         let _ = self.changes_tx.send(rev);
         if let Ok(guard) = self.events.lock()
@@ -954,72 +1302,224 @@ impl HostRemoteHandler {
         }
     }
 
-    async fn collect_bound_approvals(&self) -> Result<Vec<HostApprovalSnapshot>, StoreError> {
-        let bindings: Vec<(String, RunId, Option<ApprovalDisplayMeta>)> = self
-            .workspace
+    fn record_live_step(&self, turn_id: &str, summary: String, detail: Option<String>) {
+        let rev = self
+            .live_cache
             .lock()
             .ok()
-            .map(|ws| {
-                if ws.seeded {
-                    ws.threads
-                        .iter()
-                        .filter_map(|t| {
-                            t.bound_run.as_ref().map(|(run, _)| {
-                                (t.id.clone(), run.clone(), t.approval_meta.clone())
-                            })
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                }
-            })
-            .unwrap_or_default();
-
-        if bindings.is_empty() {
-            let Some(run) = self.current_run() else {
-                return Ok(Vec::new());
-            };
-            let Some(item) = self.app.runs.pending_approval(&self.tenant, &run).await? else {
-                return Ok(Vec::new());
-            };
-            return Ok(vec![HostApprovalSnapshot {
-                thread_id: DEFAULT_MAIN_THREAD_ID.to_owned(),
-                approval_id: item.approval_id.to_string(),
-                attempt_id: item.attempt.as_str().to_owned(),
-                turn_id: DEFAULT_MAIN_TURN_ID.to_owned(),
-                actor: "Boki Main".to_owned(),
-                target: "ToolGate approval".to_owned(),
-                impact: "Single-shot ToolGate approval.".to_owned(),
-                tool_name: None,
-            }]);
+            .map(|mut cache| cache.push_step(turn_id, summary, detail));
+        if let Some(rev) = rev {
+            self.notify_changed(rev);
         }
+    }
 
+    fn record_todos(&self, turn_id: &str, todos: Vec<HostTodoSnapshot>) {
+        let rev = self
+            .live_cache
+            .lock()
+            .ok()
+            .map(|mut cache| cache.set_todos(turn_id, todos));
+        if let Some(rev) = rev {
+            self.notify_changed(rev);
+        }
+    }
+
+    async fn load_bot_and_threads(
+        &self,
+        now_ms: u64,
+    ) -> Result<Option<(String, Vec<ThreadView>)>, StoreError> {
+        let page = match self
+            .views
+            .bots(&self.tenant, &self.owner_id, now_ms, None, PAGE_MAX)
+            .await
+        {
+            Ok(p) => p,
+            Err(BotStoreError::Store(e)) => return Err(e),
+            Err(BotStoreError::NotFound) => return Ok(None),
+            Err(err) => return Err(StoreError::Backend(Box::new(err))),
+        };
+        let Some(bot_view) = page.items.into_iter().find(|b| b.bot.id() == &self.bot_id) else {
+            return Ok(None);
+        };
+        let bot_name = bot_view.profile.name;
+        let mut threads = vec![bot_view.main];
+        let mut cursor = None;
+        loop {
+            let page = self
+                .views
+                .threads(
+                    &self.tenant,
+                    &self.owner_id,
+                    (&self.bot_id, Listed::All),
+                    cursor.as_ref(),
+                    PAGE_MAX,
+                )
+                .await
+                .map_err(StoreError::from)?;
+            threads.extend(page.items);
+            match page.next {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        Ok(Some((bot_name, threads)))
+    }
+
+    async fn load_all_turns(&self, thread_id: &ThreadId) -> Result<Vec<TurnView>, StoreError> {
         let mut out = Vec::new();
-        for (thread_id, run, meta) in bindings {
-            if let Some(item) = self.app.runs.pending_approval(&self.tenant, &run).await? {
-                let (actor, target, impact, tool_name, turn_id) = match meta {
-                    Some(m) => (m.actor, m.target, m.impact, m.tool_name, m.turn_id),
-                    None => (
-                        "Boki Main".to_owned(),
-                        "ToolGate approval".to_owned(),
-                        "Single-shot ToolGate approval.".to_owned(),
-                        None,
-                        DEFAULT_MAIN_TURN_ID.to_owned(),
-                    ),
-                };
-                out.push(HostApprovalSnapshot {
-                    thread_id,
-                    approval_id: item.approval_id.to_string(),
-                    attempt_id: item.attempt.as_str().to_owned(),
-                    turn_id,
-                    actor,
-                    target,
-                    impact,
-                    tool_name,
-                });
+        let mut cursor = Which::After(0);
+        loop {
+            let page = self
+                .views
+                .turns(&self.tenant, &self.owner_id, thread_id, cursor, PAGE_MAX)
+                .await
+                .map_err(StoreError::from)?;
+            out.extend(page.items);
+            match page.next {
+                Some(next) => cursor = next,
+                None => break,
             }
         }
         Ok(out)
+    }
+
+    async fn project_workspace(
+        &self,
+        include_messages: bool,
+    ) -> Result<ProjectedWorkspace, StoreError> {
+        let now_ms = self.app.environment.now();
+        let Some((bot_name, thread_views)) = self.load_bot_and_threads(now_ms).await? else {
+            let approvals = self.standalone_approvals().await?;
+            return Ok(ProjectedWorkspace {
+                bot_name: "Boki".to_owned(),
+                main_thread_id: self.main_thread_id.as_str().to_owned(),
+                threads: Vec::new(),
+                messages: Vec::new(),
+                approvals,
+            });
+        };
+
+        let mut threads = Vec::with_capacity(thread_views.len());
+        let mut messages = Vec::new();
+        let mut approvals = Vec::new();
+        let mut main_thread_id = self.main_thread_id.as_str().to_owned();
+
+        for tv in thread_views {
+            let thread = &tv.thread;
+            let tid_str = thread.id().as_str().to_owned();
+            let is_main = thread.is_main();
+            if is_main {
+                main_thread_id = tid_str.clone();
+            }
+
+            let pending = match thread.running() {
+                Some(running) => {
+                    self.app
+                        .runs
+                        .pending_approval(&self.tenant, &running.run)
+                        .await?
+                }
+                None => None,
+            };
+
+            if let (Some(running), Some(pa)) = (thread.running(), pending.as_ref()) {
+                approvals.push(approval_snapshot(
+                    &tid_str,
+                    pa,
+                    running.turn.as_str(),
+                    &bot_name,
+                ));
+            }
+
+            let live = BotLive {
+                approval: pending.as_ref().map(|pa| pa.approval_id.to_string()),
+                ..BotLive::default()
+            };
+            let status = thread.status(&live);
+            let (status_slug, needs_you_reason, cancellable_turn) =
+                map_thread_status(&status, thread);
+            let block = thread.next().and_then(|q| q.block.as_ref());
+            let subtitle = block
+                .map(format_block_reason)
+                .unwrap_or_else(|| format_status_subtitle(&status, tv.words.as_deref()));
+            let active_turn_id = thread
+                .running()
+                .map(|r| r.turn.as_str().to_owned())
+                .or_else(|| thread.next().map(|q| q.turn.as_str().to_owned()));
+            let runtime_label = thread
+                .running()
+                .map(|r| r.setup.runtime.clone())
+                .unwrap_or_else(|| self.default_harness_id.clone());
+
+            threads.push(ProjectedThread {
+                id: tid_str.clone(),
+                title: thread.title().as_str().to_owned(),
+                subtitle,
+                is_main,
+                status_slug: status_slug.to_owned(),
+                needs_you_reason: needs_you_reason.map(str::to_owned),
+                review_seq: 0,
+                unread: thread.unread(),
+                active_turn_id,
+                runtime_label,
+                tool_gate_supported: self.host_approves,
+                at_ms: thread.moved_at(),
+                cancellable_turn,
+            });
+
+            if include_messages {
+                let turns = self.load_all_turns(thread.id()).await?;
+                for turn_view in turns {
+                    project_turn_messages(&tid_str, &turn_view, &mut messages);
+                }
+                if let Some(queued) = thread.next()
+                    && let Some(block) = queued.block.as_ref()
+                {
+                    messages.push(ProjectedMessage {
+                        key: format!("block-{}", queued.turn),
+                        thread_id: tid_str,
+                        request_key: None,
+                        turn_id: Some(queued.turn.as_str().to_owned()),
+                        author_kind: "system".to_owned(),
+                        text: format_block_reason(block),
+                        delivery_note: Some("Blocked".to_owned()),
+                        at_ms: queued.since,
+                        coalesced: false,
+                    });
+                }
+            }
+        }
+
+        if approvals.is_empty() {
+            approvals = self.standalone_approvals().await?;
+        }
+
+        Ok(ProjectedWorkspace {
+            bot_name,
+            main_thread_id,
+            threads,
+            messages,
+            approvals,
+        })
+    }
+
+    async fn standalone_approvals(&self) -> Result<Vec<HostApprovalSnapshot>, StoreError> {
+        let Some(run) = self.current_run() else {
+            return Ok(Vec::new());
+        };
+        let Some(pa) = self.app.runs.pending_approval(&self.tenant, &run).await? else {
+            return Ok(Vec::new());
+        };
+        Ok(vec![approval_snapshot(
+            self.main_thread_id.as_str(),
+            &pa,
+            run.as_str(),
+            "Boki",
+        )])
+    }
+
+    async fn collect_bound_approvals(&self) -> Result<Vec<HostApprovalSnapshot>, StoreError> {
+        Ok(self.project_workspace(false).await?.approvals)
     }
 
     fn build_activity_card_json(item: &HostApprovalSnapshot) -> Value {
@@ -1054,20 +1554,14 @@ impl HostRemoteHandler {
 
     fn build_board_view_json(
         &self,
-        approvals: &[HostApprovalSnapshot],
+        ws: &ProjectedWorkspace,
         requested_thread: Option<&str>,
     ) -> Value {
-        let approval_by_thread: HashMap<&str, &HostApprovalSnapshot> = approvals
+        let approval_by_thread: HashMap<&str, &HostApprovalSnapshot> = ws
+            .approvals
             .iter()
             .map(|a| (a.thread_id.as_str(), a))
             .collect();
-
-        let (threads, messages) = self
-            .workspace
-            .lock()
-            .ok()
-            .map(|ws| (ws.threads.clone(), ws.messages.clone()))
-            .unwrap_or_default();
 
         let mut grouped: BTreeMap<&'static str, Vec<Value>> = BTreeMap::new();
         for status in [
@@ -1086,19 +1580,15 @@ impl HostRemoteHandler {
         let mut thread_summaries: Vec<(String, Value)> = Vec::new();
         let mut cancellable_by_thread: HashMap<String, Vec<String>> = HashMap::new();
 
-        for t in &threads {
+        for t in &ws.threads {
             let pending = approval_by_thread.get(t.id.as_str()).copied();
-            let projected_status: &'static str = if pending.is_some() {
-                "needs_you"
-            } else {
-                match t.status_slug.as_str() {
-                    "needs_you" => "needs_you",
-                    "working" => "working",
-                    "ready_for_review" => "ready_for_review",
-                    "waiting" => "waiting",
-                    "resolved" => "resolved",
-                    _ => "idle",
-                }
+            let projected_status: &'static str = match t.status_slug.as_str() {
+                "needs_you" | "failed" | "blocked" => "needs_you",
+                "working" => "working",
+                "ready_for_review" => "ready_for_review",
+                "waiting" => "waiting",
+                "resolved" => "resolved",
+                _ => "idle",
             };
             if projected_status == "needs_you" {
                 needs_you_count += 1;
@@ -1117,10 +1607,10 @@ impl HostRemoteHandler {
             };
             let mut summary = json!({
                 "id": t.id,
-                "botId": DEFAULT_BOT_ID,
+                "botId": self.bot_id.as_str(),
                 "origin": if t.is_main { "main" } else { "owner" },
                 "title": t.title,
-                "state": "open",
+                "state": if t.status_slug == "resolved" { "closed" } else { "open" },
                 "status": projected_status,
                 "at": t.at_ms,
                 "note": t.subtitle,
@@ -1135,9 +1625,7 @@ impl HostRemoteHandler {
             if let Some(bucket) = grouped.get_mut(projected_status) {
                 bucket.push(summary.clone());
             }
-            if let Some(turn) = t.active_turn_id.as_ref()
-                && matches!(projected_status, "working" | "needs_you")
-            {
+            if let Some(turn) = t.cancellable_turn.as_ref() {
                 cancellable_by_thread.insert(t.id.clone(), vec![turn.clone()]);
             }
             thread_summaries.push((t.id.clone(), summary));
@@ -1163,12 +1651,6 @@ impl HostRemoteHandler {
         .collect();
 
         let bot_state = if busy { "working" } else { "idle" };
-        let main_thread_id = threads
-            .iter()
-            .find(|t| t.is_main)
-            .map(|t| t.id.as_str())
-            .unwrap_or(DEFAULT_MAIN_THREAD_ID);
-
         let selected_id = requested_thread
             .filter(|id| thread_summaries.iter().any(|(tid, _)| tid == id))
             .map(str::to_owned)
@@ -1176,26 +1658,18 @@ impl HostRemoteHandler {
 
         let mut board = json!({
             "bots": [{
-                "id": DEFAULT_BOT_ID,
-                "name": "Boki",
+                "id": self.bot_id.as_str(),
+                "name": ws.bot_name,
                 "role": "assistant",
                 "persona": "Personal agent",
-                "model": "device-default",
+                "model": "byok-profile",
                 "archived": false,
                 "state": bot_state,
-                "pendingApprovals": approvals.len(),
-                "mainThreadId": main_thread_id,
+                "pendingApprovals": ws.approvals.len(),
+                "mainThreadId": ws.main_thread_id,
             }],
             "roles": [{ "id": "assistant" }],
-            "models": [{
-                "id": "device-default",
-                "label": "Personal Host",
-                "runtime": "pi",
-                "mcpToolsets": true,
-                "skills": true,
-                "resources": true,
-                "keyProfile": false,
-            }],
+            "models": [],
             "providerLabels": [],
             "groups": groups,
             "needsYou": needs_you_count,
@@ -1206,7 +1680,8 @@ impl HostRemoteHandler {
         if let Some(tid) = selected_id
             && let Some((_, summary)) = thread_summaries.into_iter().find(|(id, _)| id == &tid)
         {
-            let items: Vec<Value> = messages
+            let items: Vec<Value> = ws
+                .messages
                 .iter()
                 .filter(|m| m.thread_id == tid)
                 .map(|m| {
@@ -1237,7 +1712,7 @@ impl HostRemoteHandler {
                 obj.insert(
                     "thread".to_owned(),
                     json!({
-                        "botId": DEFAULT_BOT_ID,
+                        "botId": self.bot_id.as_str(),
                         "threadId": tid,
                         "thread": summary,
                         "items": items,
@@ -1252,186 +1727,219 @@ impl HostRemoteHandler {
         board
     }
 
-    fn apply_approval_outcome_to_workspace(
-        &self,
-        attempt: &AttemptId,
-        approval_id: &str,
-        approve: bool,
-        choice_label: &str,
-        thread_hint: Option<&str>,
-    ) {
-        let rev = {
-            let Ok(mut ws) = self.workspace.lock() else {
-                return;
-            };
-            if !ws.seeded {
-                return;
-            }
-            let Some(idx) = ws.threads.iter().position(|t| {
-                thread_hint.is_some_and(|hint| t.id == hint)
-                    || t.bound_run
-                        .as_ref()
-                        .is_some_and(|(_, bound_attempt)| bound_attempt == attempt)
-            }) else {
-                return;
-            };
-            let thread_id = ws.threads[idx].id.clone();
-            let turn_id = ws.threads[idx].active_turn_id.clone();
-            let (actor, target) = match ws.threads[idx].approval_meta.as_ref() {
-                Some(m) => (m.actor.clone(), m.target.clone()),
-                None => ("Boki Main".to_owned(), approval_id.to_owned()),
-            };
-            ws.threads[idx].status_slug = if approve {
-                "working".to_owned()
-            } else {
-                "idle".to_owned()
-            };
-            ws.threads[idx].needs_you_reason = None;
-            ws.threads[idx].subtitle = if approve {
-                "Executing approved step".to_owned()
-            } else {
-                "Rejected by owner".to_owned()
-            };
-            let msg_key = ws.alloc_id("msg");
-            ws.messages.push(WorkspaceMessage {
-                key: msg_key,
-                thread_id,
-                request_key: None,
-                turn_id: turn_id.clone(),
-                author_kind: "system".to_owned(),
-                text: format!("{actor} · {target} -> {choice_label}"),
-                delivery_note: None,
-                at_ms: now_unix_ms(),
-                coalesced: false,
-            });
-            if let Some(tid) = turn_id {
-                let seq = ws.live_steps.len() as u64 + 1;
-                ws.live_steps.push(HostLiveStepSnapshot {
-                    seq,
-                    turn_id: tid,
-                    summary: if approve {
-                        "Approval granted".to_owned()
-                    } else {
-                        "Approval rejected".to_owned()
-                    },
-                    detail: Some(format!("{target} -> {choice_label}")),
-                });
-            }
-            ws.bump_revision()
-        };
-        self.notify_changed(rev);
-    }
-
-    fn submit_owner_message_inner(
+    async fn submit_owner_message_inner(
         &self,
         thread_id: &str,
         request_key: &str,
         message_key: Option<&str>,
         text: &str,
         now_ms: u64,
-    ) -> Result<String, String> {
+    ) -> Result<String, BridgeError> {
         let trimmed = text.trim();
         if trimmed.is_empty() {
-            return Err("empty message".to_owned());
+            return Err(BridgeError::InvalidInput("empty message".to_owned()));
         }
+        let thread = ThreadId::new(thread_id).map_err(|e| {
+            BridgeError::InvalidInput(format!("invalid thread id `{thread_id}`: {e}"))
+        })?;
+        let candidate_id = self.alloc_id("turn", now_ms);
+        let new = BotTurnId::new(candidate_id)
+            .map_err(|e| BridgeError::InvalidInput(format!("invalid turn id: {e}")))?;
+        let msg_id = message_key
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.alloc_id("msg", now_ms));
         let digest = format!("len:{}:{trimmed}", trimmed.len());
-        let (turn_id, rev) = {
-            let mut ws = self
-                .workspace
-                .lock()
-                .map_err(|_| "workspace lock poisoned".to_owned())?;
-            if let Some(receipt) = ws.receipts.get(request_key).cloned()
-                && let Some(existing_turn) = receipt.turn()
-                && receipt.answer.as_ref().is_some_and(|a| a.digest == digest)
-            {
-                return Ok(existing_turn.as_str().to_owned());
-            }
-
-            let Some(bot) = ws.bot.clone() else {
-                // Unseeded standalone handler fallback (used by narrow protocol tests).
-                let turn = format!("turn-{}", now_ms);
-                return Ok(turn);
-            };
-            let Some(thread_idx) = ws.threads.iter().position(|t| t.id == thread_id) else {
-                return Err("unknown thread".to_owned());
-            };
-            let Some(bot_thread) = ws.threads[thread_idx].bot_thread.clone() else {
-                return Err("thread unavailable".to_owned());
-            };
-            let joinable = ws.threads[thread_idx].joinable_turn.clone();
-            let candidate_id = ws.alloc_id("turn");
-            let candidate_turn =
-                BotTurnId::new(&candidate_id).map_err(|e| format!("invalid turn id: {e}"))?;
-            let msg_id = message_key
-                .map(str::to_owned)
-                .unwrap_or_else(|| ws.alloc_id("msg"));
-            let coalesce = Coalesce::new(10_000, 8, 1024, 32_768).ok();
-            let prev_receipt = ws.receipts.get(request_key);
-            let (decision, reply) = decide_send_once(
-                &bot,
-                &bot_thread,
-                joinable.as_ref(),
-                candidate_turn,
-                request_key,
-                &digest,
-                prev_receipt,
-                &msg_id,
-                trimmed,
-                coalesce.as_ref(),
+        let coalesce = Coalesce::new(
+            Coalesce::WINDOW_MS,
+            Coalesce::MAX_MESSAGES,
+            Coalesce::MAX_BYTES,
+            TURN_CONTEXT_BYTES,
+        )
+        .map_err(|e| BridgeError::Bootstrap(e.to_string()))?;
+        let reply = self
+            .turns
+            .say(
+                &self.tenant,
+                &self.owner_id,
+                Said {
+                    thread,
+                    new,
+                    message: BotMessage {
+                        id: msg_id,
+                        text: trimmed.to_owned(),
+                        quoted: Vec::new(),
+                        images: Vec::new(),
+                        received_at: now_ms,
+                    },
+                    request: BotStoreRequest {
+                        key: request_key.to_owned(),
+                        digest,
+                    },
+                    coalesce,
+                },
                 now_ms,
             )
-            .map_err(|e| e.to_string())?;
-
-            let BotReply::Turn(settled_turn) = reply else {
-                return Err("unexpected bot reply".to_owned());
-            };
-            let mut already_coalesced = false;
-            if let BotDecision::Commit { rows, .. } = decision {
-                for row in rows {
-                    match row {
-                        BotRow::Thread(t) => ws.threads[thread_idx].bot_thread = Some(t),
-                        BotRow::Turn(turn) => {
-                            already_coalesced = ws.threads[thread_idx]
-                                .joinable_turn
-                                .as_ref()
-                                .is_some_and(|prev| prev.id == turn.id);
-                            ws.threads[thread_idx].joinable_turn = Some(turn);
-                        }
-                        BotRow::Receipt(r) => {
-                            ws.receipts.insert(r.key.clone(), r);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            let turn_str = settled_turn.as_str().to_owned();
-            ws.threads[thread_idx].active_turn_id = Some(turn_str.clone());
-            if ws.threads[thread_idx].status_slug == "idle" {
-                ws.threads[thread_idx].status_slug = "working".to_owned();
-            }
-            let delivery_note = if already_coalesced {
-                format!("Coalesced into {turn_str}")
-            } else {
-                format!("Turn {turn_str}")
-            };
-            let existing_msg_idx = ws.messages.iter().position(|m| m.key == msg_id);
-            if existing_msg_idx.is_none() {
-                ws.messages.push(WorkspaceMessage {
-                    key: msg_id,
-                    thread_id: thread_id.to_owned(),
-                    request_key: Some(request_key.to_owned()),
-                    turn_id: Some(turn_str.clone()),
-                    author_kind: "owner".to_owned(),
-                    text: trimmed.to_owned(),
-                    delivery_note: Some(delivery_note),
-                    at_ms: now_ms,
-                    coalesced: already_coalesced,
-                });
-            }
-            (turn_str, ws.bump_revision())
+            .await?;
+        let BotReply::Turn(settled_turn) = reply else {
+            return Err(BridgeError::Bootstrap("unexpected bot reply".to_owned()));
         };
-        self.notify_changed(rev);
-        Ok(turn_id)
+        if let Ok(round) = self.turns.advance(now_ms).await {
+            for trouble in round.failed {
+                log::warn!("Turns::advance trouble after send: {trouble}");
+            }
+        }
+        self.wake_tx.notify_one();
+        self.bump_and_notify();
+        Ok(settled_turn.as_str().to_owned())
+    }
+}
+
+fn approval_snapshot(
+    thread_id: &str,
+    pa: &PendingApproval,
+    turn_id: &str,
+    actor: &str,
+) -> HostApprovalSnapshot {
+    let target = match &pa.request {
+        AwaitApproval::Plain(plain) => plain.summary.clone(),
+        AwaitApproval::Sealed(_) => "Sealed ToolGate approval".to_owned(),
+    };
+    HostApprovalSnapshot {
+        thread_id: thread_id.to_owned(),
+        approval_id: pa.approval_id.to_string(),
+        attempt_id: pa.attempt.as_str().to_owned(),
+        turn_id: turn_id.to_owned(),
+        actor: actor.to_owned(),
+        target,
+        impact: "Explicit single-shot ToolGate approval required.".to_owned(),
+        tool_name: None,
+    }
+}
+
+fn map_thread_status(
+    status: &Status,
+    thread: &BotThread,
+) -> (&'static str, Option<&'static str>, Option<String>) {
+    match status {
+        Status::Resolved { .. } => ("resolved", None, None),
+        Status::NeedsYou(Need::Question { .. }) => ("needs_you", Some("question"), None),
+        Status::NeedsYou(Need::Card { .. }) => ("needs_you", Some("card"), None),
+        Status::NeedsYou(Need::Approval { .. }) => (
+            "needs_you",
+            Some("tool_approval"),
+            thread.running().map(|r| r.turn.as_str().to_owned()),
+        ),
+        Status::NeedsYou(Need::Blocked { turn, .. }) => {
+            ("blocked", None, Some(turn.as_str().to_owned()))
+        }
+        Status::NeedsYou(Need::Quota(_)) => ("blocked", None, None),
+        Status::NeedsYou(Need::Failed { .. }) => ("failed", None, None),
+        Status::Working { turn } => ("working", None, Some(turn.as_str().to_owned())),
+        Status::Acting { .. } => ("working", None, None),
+        Status::Waiting { turn, .. } => ("waiting", None, Some(turn.as_str().to_owned())),
+        Status::ReadyForReview { .. } => ("ready_for_review", None, None),
+        Status::Idle(_) => ("idle", None, None),
+    }
+}
+
+fn format_block_reason(block: &Block) -> String {
+    match block {
+        Block::NoOffer { reason } => reason.clone(),
+        Block::BudgetExhausted => "Turn budget exhausted.".to_owned(),
+    }
+}
+
+fn format_turn_failure(failure: &TurnFailure) -> String {
+    match failure {
+        TurnFailure::Quota(q) => match q.resets_at.as_deref() {
+            Some(at) => format!("Provider quota exhausted (resets at {at})."),
+            None => "Provider quota exhausted.".to_owned(),
+        },
+        TurnFailure::Declined => "Device declined the task.".to_owned(),
+        TurnFailure::Expired => "Task expired before the device started it.".to_owned(),
+        TurnFailure::NoResult => "Task result is no longer available.".to_owned(),
+        TurnFailure::Run { class, reason } => match reason.as_deref() {
+            Some(r) if !r.trim().is_empty() => format!("Turn failed ({class}): {r}"),
+            _ => format!("Turn failed ({class})."),
+        },
+    }
+}
+
+fn format_status_subtitle(status: &Status, last_words: Option<&str>) -> String {
+    match status {
+        Status::NeedsYou(Need::Approval { .. }) => "Tool approval required".to_owned(),
+        Status::NeedsYou(Need::Question { .. }) => "Question waiting for your answer".to_owned(),
+        Status::NeedsYou(Need::Card { .. }) => "Action card waiting for approval".to_owned(),
+        Status::NeedsYou(Need::Blocked { block, .. }) => format_block_reason(block),
+        Status::NeedsYou(Need::Quota(q)) => format_turn_failure(&TurnFailure::Quota(q.clone())),
+        Status::NeedsYou(Need::Failed { failure, .. }) => format_turn_failure(failure),
+        Status::Working { .. } => "Working".to_owned(),
+        Status::Acting { .. } => "Running approved action".to_owned(),
+        Status::Waiting { .. } => "Waiting to start".to_owned(),
+        Status::ReadyForReview { .. } => "Ready for review".to_owned(),
+        Status::Resolved { .. } => "Resolved".to_owned(),
+        Status::Idle(Idle::Note(note)) => note.clone(),
+        Status::Idle(Idle::Scheduled { .. }) => "Scheduled".to_owned(),
+        Status::Idle(Idle::Quiet) => last_words.unwrap_or("Ready").to_owned(),
+    }
+}
+
+fn project_turn_messages(thread_id: &str, turn_view: &TurnView, out: &mut Vec<ProjectedMessage>) {
+    let turn_id_str = turn_view.turn.id.as_str();
+    if let TurnSource::Owner { messages, .. } = &turn_view.turn.source {
+        let coalesced = messages.len() > 1;
+        for msg in messages {
+            let delivery_note = if coalesced {
+                Some(format!("Coalesced into {turn_id_str}"))
+            } else {
+                Some(format!("Turn {turn_id_str}"))
+            };
+            out.push(ProjectedMessage {
+                key: msg.id.clone(),
+                thread_id: thread_id.to_owned(),
+                request_key: None,
+                turn_id: Some(turn_id_str.to_owned()),
+                author_kind: "owner".to_owned(),
+                text: msg.text.clone(),
+                delivery_note,
+                at_ms: msg.received_at,
+                coalesced,
+            });
+        }
+    }
+    let answer_text = turn_view
+        .answer
+        .as_ref()
+        .map(|a| a.text.as_str())
+        .filter(|t| !t.trim().is_empty());
+    if let Some(text) = answer_text {
+        let at_ms = turn_view.end.as_ref().map_or(0, |e| e.at);
+        out.push(ProjectedMessage {
+            key: format!("answer-{turn_id_str}"),
+            thread_id: thread_id.to_owned(),
+            request_key: None,
+            turn_id: Some(turn_id_str.to_owned()),
+            author_kind: "assistant".to_owned(),
+            text: text.to_owned(),
+            delivery_note: None,
+            at_ms,
+            coalesced: false,
+        });
+    } else if let Some(end) = turn_view.end.as_ref()
+        && let Ending::Failed { failure } = &end.ending
+    {
+        out.push(ProjectedMessage {
+            key: format!("fail-{turn_id_str}"),
+            thread_id: thread_id.to_owned(),
+            request_key: None,
+            turn_id: Some(turn_id_str.to_owned()),
+            author_kind: "system".to_owned(),
+            text: format_turn_failure(failure),
+            delivery_note: Some("Failed".to_owned()),
+            at_ms: end.at,
+            coalesced: false,
+        });
     }
 }
 
@@ -1445,28 +1953,16 @@ impl RemoteBridgeHandler for HostRemoteHandler {
         Box::pin(async move {
             match method {
                 PhoneRemoteMethod::Status => {
-                    let approvals = self
-                        .collect_bound_approvals()
+                    let ws = self
+                        .project_workspace(false)
                         .await
                         .map_err(|_| RemoteRpcError::new("store_unavailable"))?;
-                    let active_work = self
-                        .workspace
-                        .lock()
-                        .ok()
-                        .map(|ws| {
-                            if ws.seeded {
-                                ws.threads
-                                    .iter()
-                                    .filter(|t| {
-                                        matches!(t.status_slug.as_str(), "working" | "needs_you")
-                                    })
-                                    .count()
-                                    .max(approvals.len())
-                            } else {
-                                approvals.len()
-                            }
-                        })
-                        .unwrap_or(approvals.len());
+                    let active_work = ws
+                        .threads
+                        .iter()
+                        .filter(|t| matches!(t.status_slug.as_str(), "working" | "needs_you"))
+                        .count()
+                        .max(ws.approvals.len());
                     Ok(json!({
                         "state": "running",
                         "pid": std::process::id(),
@@ -1474,12 +1970,12 @@ impl RemoteBridgeHandler for HostRemoteHandler {
                     }))
                 }
                 PhoneRemoteMethod::BoardView => {
-                    let approvals = self
-                        .collect_bound_approvals()
+                    let ws = self
+                        .project_workspace(true)
                         .await
                         .map_err(|_| RemoteRpcError::new("store_unavailable"))?;
                     let requested_thread = params.get("threadId").and_then(Value::as_str);
-                    Ok(self.build_board_view_json(&approvals, requested_thread))
+                    Ok(self.build_board_view_json(&ws, requested_thread))
                 }
                 PhoneRemoteMethod::ActivityCards => {
                     let approvals = self
@@ -1547,14 +2043,7 @@ impl RemoteBridgeHandler for HostRemoteHandler {
                         .decide_approval(&self.tenant, &attempt, approval_id, verdict, now_ms)
                         .await
                         .map_err(|_| RemoteRpcError::new("approval_refused"))?;
-                    let label = if approve { "Approve once" } else { "Reject" };
-                    self.apply_approval_outcome_to_workspace(
-                        &attempt,
-                        approval_id,
-                        approve,
-                        label,
-                        None,
-                    );
+                    self.bump_and_notify();
                     // `phone_sanitize` enforces void (`null`) replies for `activity.approve`/`reject`.
                     Ok(Value::Null)
                 }
@@ -1562,42 +2051,88 @@ impl RemoteBridgeHandler for HostRemoteHandler {
                     let thread_id = params
                         .get("threadId")
                         .and_then(Value::as_str)
-                        .unwrap_or(DEFAULT_MAIN_THREAD_ID);
+                        .unwrap_or(self.main_thread_id.as_str());
                     Ok(json!({ "threadId": thread_id }))
                 }
                 PhoneRemoteMethod::ThreadSend => {
                     let thread_id = params
                         .get("threadId")
                         .and_then(Value::as_str)
-                        .unwrap_or(DEFAULT_MAIN_THREAD_ID);
+                        .unwrap_or(self.main_thread_id.as_str());
                     let text = params
                         .get("text")
                         .or_else(|| params.get("message"))
                         .and_then(Value::as_str)
                         .ok_or(RemoteRpcError::new("invalid_params"))?;
+                    let now_ms = self.app.environment.now();
                     let req_key = params
                         .get("requestKey")
                         .and_then(Value::as_str)
                         .map(str::to_owned)
-                        .unwrap_or_else(|| format!("phone-{}", now_unix_ms()));
+                        .unwrap_or_else(|| self.alloc_id("phone", now_ms));
                     let msg_key = params.get("messageKey").and_then(Value::as_str);
                     let turn_id = self
-                        .submit_owner_message_inner(
-                            thread_id,
-                            &req_key,
-                            msg_key,
-                            text,
-                            now_unix_ms(),
-                        )
-                        .map_err(|_| RemoteRpcError::new("invalid_params"))?;
+                        .submit_owner_message_inner(thread_id, &req_key, msg_key, text, now_ms)
+                        .await
+                        .map_err(|err| match err {
+                            BridgeError::InvalidInput(_) => RemoteRpcError::new("invalid_params"),
+                            BridgeError::Collaboration(BotStoreError::NotFound) => {
+                                RemoteRpcError::new("not_found")
+                            }
+                            BridgeError::Collaboration(BotStoreError::Refused(_)) => {
+                                RemoteRpcError::new("refused")
+                            }
+                            _ => RemoteRpcError::new("store_unavailable"),
+                        })?;
                     Ok(json!({ "turnId": turn_id }))
                 }
                 PhoneRemoteMethod::ThreadCancel => {
-                    let turn_id = params
-                        .get("turnId")
+                    let thread_str = params
+                        .get("threadId")
                         .and_then(Value::as_str)
-                        .unwrap_or(DEFAULT_MAIN_TURN_ID);
-                    Ok(json!({ "turnId": turn_id, "result": "already_settled" }))
+                        .unwrap_or(self.main_thread_id.as_str());
+                    let thread_id = ThreadId::new(thread_str)
+                        .map_err(|_| RemoteRpcError::new("invalid_params"))?;
+                    let tv = self
+                        .views
+                        .thread(&self.tenant, &self.owner_id, &thread_id)
+                        .await
+                        .map_err(|_| RemoteRpcError::new("not_found"))?;
+                    let target_turn = match params.get("turnId").and_then(Value::as_str) {
+                        Some(raw) => BotTurnId::new(raw)
+                            .map_err(|_| RemoteRpcError::new("invalid_params"))?,
+                        None => match tv
+                            .thread
+                            .running()
+                            .map(|r| r.turn.clone())
+                            .or_else(|| tv.thread.next().map(|q| q.turn.clone()))
+                        {
+                            Some(t) => t,
+                            None => return Ok(json!({ "result": "already_settled" })),
+                        },
+                    };
+                    let turn_label = target_turn.as_str().to_owned();
+                    let now_ms = self.app.environment.now();
+                    let call = BotCall::of_host(Intent::CancelTurn {
+                        thread: thread_id,
+                        turn: target_turn,
+                    });
+                    match self
+                        .turns
+                        .command(&self.tenant, &self.owner_id, &call, now_ms)
+                        .await
+                    {
+                        Ok(_) => {
+                            let _ = self.turns.advance(now_ms).await;
+                            self.wake_tx.notify_one();
+                            self.bump_and_notify();
+                            Ok(json!({ "turnId": turn_label, "result": "cancelled" }))
+                        }
+                        Err(BotStoreError::Refused(_)) => {
+                            Ok(json!({ "turnId": turn_label, "result": "already_settled" }))
+                        }
+                        Err(_) => Err(RemoteRpcError::new("store_unavailable")),
+                    }
                 }
                 PhoneRemoteMethod::ThreadReport => Ok(json!({
                     "rev": 1,
@@ -1610,18 +2145,114 @@ impl RemoteBridgeHandler for HostRemoteHandler {
                     "items": [],
                 })),
                 PhoneRemoteMethod::ThreadMarkViewed => {
-                    if let Some(tid) = params.get("threadId").and_then(Value::as_str)
-                        && let Ok(mut ws) = self.workspace.lock()
-                        && let Some(thread) = ws.threads.iter_mut().find(|t| t.id == tid)
+                    let thread_str = params
+                        .get("threadId")
+                        .and_then(Value::as_str)
+                        .unwrap_or(self.main_thread_id.as_str());
+                    if let Ok(thread_id) = ThreadId::new(thread_str)
+                        && let Ok(tv) = self
+                            .views
+                            .thread(&self.tenant, &self.owner_id, &thread_id)
+                            .await
+                        && let Some(last) = tv.thread.last()
+                        && !last.seen
                     {
-                        thread.unread = false;
-                        let rev = ws.bump_revision();
-                        drop(ws);
-                        self.notify_changed(rev);
+                        let now_ms = self.app.environment.now();
+                        let call = BotCall::of_host(Intent::ViewThread {
+                            thread: thread_id,
+                            result: last.turn.clone(),
+                        });
+                        if self
+                            .turns
+                            .command(&self.tenant, &self.owner_id, &call, now_ms)
+                            .await
+                            .is_ok()
+                        {
+                            self.bump_and_notify();
+                        }
                     }
                     Ok(Value::Null)
                 }
-                PhoneRemoteMethod::ThreadDecideCard | PhoneRemoteMethod::ThreadAct => {
+                PhoneRemoteMethod::ThreadDecideCard => {
+                    let card_str = params
+                        .get("cardId")
+                        .and_then(Value::as_str)
+                        .ok_or(RemoteRpcError::new("invalid_params"))?;
+                    let card_id =
+                        CardId::new(card_str).map_err(|_| RemoteRpcError::new("invalid_params"))?;
+                    let verdict_str = params
+                        .get("verdict")
+                        .and_then(Value::as_str)
+                        .ok_or(RemoteRpcError::new("invalid_params"))?;
+                    let verdict = match verdict_str {
+                        "approve" => CardVerdict::Approve,
+                        "reject" => CardVerdict::Reject,
+                        // AlwaysAllow rules are desktop-only.
+                        "approve_always" => return Err(RemoteRpcError::new("desktop_only")),
+                        _ => return Err(RemoteRpcError::new("invalid_params")),
+                    };
+                    let shown = params
+                        .get("digest")
+                        .and_then(Value::as_str)
+                        .ok_or(RemoteRpcError::new("invalid_params"))?
+                        .to_owned();
+                    let now_ms = self.app.environment.now();
+                    let new_turn = BotTurnId::new(self.alloc_id("turn", now_ms))
+                        .map_err(|_| RemoteRpcError::new("internal_error"))?;
+                    let call = BotCall::of_host(Intent::DecideCard {
+                        card: card_id,
+                        new: new_turn,
+                        by: self.owner_id.clone(),
+                        shown,
+                        verdict,
+                    });
+                    self.turns
+                        .command(&self.tenant, &self.owner_id, &call, now_ms)
+                        .await
+                        .map_err(|err| match err {
+                            BotStoreError::NotFound => RemoteRpcError::new("not_found"),
+                            BotStoreError::Refused(_) => RemoteRpcError::new("refused"),
+                            _ => RemoteRpcError::new("store_unavailable"),
+                        })?;
+                    let _ = self.turns.advance(now_ms).await;
+                    self.wake_tx.notify_one();
+                    self.bump_and_notify();
+                    Ok(Value::Null)
+                }
+                PhoneRemoteMethod::ThreadAct => {
+                    let question_str = params
+                        .get("questionId")
+                        .and_then(Value::as_str)
+                        .ok_or(RemoteRpcError::new("invalid_params"))?;
+                    let question_id = QuestionId::new(question_str)
+                        .map_err(|_| RemoteRpcError::new("invalid_params"))?;
+                    let answer = params
+                        .get("answer")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or(RemoteRpcError::new("invalid_params"))?
+                        .to_owned();
+                    let now_ms = self.app.environment.now();
+                    let new_turn = BotTurnId::new(self.alloc_id("turn", now_ms))
+                        .map_err(|_| RemoteRpcError::new("internal_error"))?;
+                    let call = BotCall::of_host(Intent::Answer {
+                        question: question_id,
+                        new: new_turn,
+                        by: self.owner_id.clone(),
+                        answer,
+                    });
+                    self.turns
+                        .command(&self.tenant, &self.owner_id, &call, now_ms)
+                        .await
+                        .map_err(|err| match err {
+                            BotStoreError::NotFound => RemoteRpcError::new("not_found"),
+                            BotStoreError::Refused(_) => RemoteRpcError::new("refused"),
+                            _ => RemoteRpcError::new("store_unavailable"),
+                        })?;
+                    let _ = self.turns.advance(now_ms).await;
+                    self.wake_tx.notify_one();
+                    self.bump_and_notify();
                     Ok(Value::Null)
                 }
             }
@@ -1629,14 +2260,38 @@ impl RemoteBridgeHandler for HostRemoteHandler {
     }
 }
 
-/// Complete in-process Desktop Personal Host paired with default-off `MobileRemoteService`.
+struct DeviceHandles {
+    exchange: JoinHandle<byok_device::mailbox::Halt>,
+    executions: Executions,
+    mailbox: SqliteMailbox,
+}
+
+struct RuntimeHandles {
+    shutdown_tx: watch::Sender<bool>,
+    turns_pump: JoinHandle<()>,
+    store_watcher: JoinHandle<()>,
+    watched_runs: Arc<Mutex<HashMap<RunId, JoinHandle<()>>>>,
+    device: Option<DeviceHandles>,
+}
+
+/// Complete in-process Desktop Personal Host paired with default-off `MobileRemoteService`,
+/// SQLite-backed `Turns`/`Views`, and optional embedded `byok-device` runtime.
 pub struct PersonalHostBridge {
     config: PersonalHostConfig,
+    device_dir: PathBuf,
     app: App,
+    store: Arc<SqliteStore>,
+    turns: Turns,
+    views: Views,
+    seat: Arc<BokiSeat>,
+    bot_id: BotId,
+    owner_id: PersonId,
+    main_thread_id: ThreadId,
     client: Client,
     identity: Arc<Identity>,
-    accounts: Accounts,
-    providers: Providers,
+    device_root: Mutex<Option<DeviceRoot>>,
+    accounts: Arc<Accounts>,
+    providers: Arc<Providers>,
     skills: Skills,
     pinned_skills: PinnedSkillsStore,
     remote_mcp: RemoteMcpStore,
@@ -1647,6 +2302,13 @@ pub struct PersonalHostBridge {
     phones: Arc<FilePhoneStore>,
     host_keys: Arc<HostKeys>,
     host_sign_key: P256PrivateKey,
+    consent_tx: watch::Sender<bool>,
+    wake_tx: Arc<Notify>,
+    retry_notify: Arc<Notify>,
+    needs_retry: Arc<AtomicBool>,
+    bootstrap_lock: tokio::sync::Mutex<()>,
+    bootstrapped: AtomicBool,
+    runtime_handles: Mutex<Option<RuntimeHandles>>,
     relay_active: AtomicBool,
     lan_direct_active: AtomicBool,
 }
@@ -1683,17 +2345,62 @@ impl PersonalHostBridge {
         let mut address_secret = [0u8; 32];
         getrandom::fill(&mut address_secret).map_err(|e| BridgeError::Random(e.to_string()))?;
 
+        let shared_secrets = SharedSecrets::new(Arc::from(secrets));
+        let device_root = DeviceRoot::open(&device_dir)?;
+        Directory::open(&device_dir)?.create_dir_all(Path::new("skills"))?;
+        let accounts = Arc::new(Accounts::open(&device_root, &config.account_descriptors)?);
+        let providers = Arc::new(Providers::open(
+            &device_root,
+            Box::new(shared_secrets.clone()),
+        )?);
+        let pinned_skills = PinnedSkillsStore::open(&device_dir)?;
+        let skills = Skills::from_root(&device_dir.join("skills"))?;
+        for (id, path) in pinned_skills.entries()? {
+            let skill_id = SkillId::new(id.as_str()).map_err(|e| {
+                BridgeError::InvalidInput(format!("invalid pinned skill id `{id}`: {e}"))
+            })?;
+            skills.pin(skill_id, &path)?;
+        }
+        let remote_mcp = RemoteMcpStore::open(&device_root, Box::new(shared_secrets.clone()))?;
+        let plugins = Plugins::open(&device_root, skills.clone(), remote_mcp.clone())?;
+
+        let bot_id =
+            BotId::new(DEFAULT_BOT_ID).map_err(|e| BridgeError::Bootstrap(e.to_string()))?;
+        let owner_id =
+            PersonId::new(DEFAULT_OWNER_ID).map_err(|e| BridgeError::Bootstrap(e.to_string()))?;
+        let main_thread_id = ThreadId::new(DEFAULT_MAIN_THREAD_ID)
+            .map_err(|e| BridgeError::Bootstrap(e.to_string()))?;
+
+        let seat = Arc::new(BokiSeat {
+            installation: Mutex::new(None),
+            providers: Arc::clone(&providers),
+            accounts: Arc::clone(&accounts),
+            skills: skills.clone(),
+            default_harness_id: config.device_default_harness.clone(),
+            fallback_selection: config.fallback_selection.clone(),
+        });
+
         let store = Arc::new(SqliteStore::open(&host_dir.join("byok.sqlite"))?);
         let blobs = Arc::new(FileBlobs::open(
             &host_dir.join("blobs"),
             DEFAULT_BLOB_LIMITS,
         )?);
+        let turns = Turns::new(TurnParts {
+            store: store.clone(),
+            actions: store.clone(),
+            blobs,
+            registry: Arc::new(ExtensionRegistry::default()),
+            environment: Arc::new(HostClock),
+            product: seat.clone(),
+            keep: Keep::DEFAULT,
+        });
+        let views = Views::new(store.clone());
         let settings = Settings {
             live_snapshot_bytes: config.live_snapshot_bytes,
             ..Settings::default()
         };
         let app = App {
-            runs: Runs::alone(store, blobs),
+            runs: turns.runs().clone(),
             results: Arc::new(InMemoryResults::default()),
             address_key: AddressKey::new(address_secret),
             live: Live::with_snapshot_bytes(config.live_snapshot_bytes),
@@ -1708,34 +2415,32 @@ impl PersonalHostBridge {
             let app = app_for_client.clone();
             async move { app.handle(req).await }
         });
-        let shared_secrets = SharedSecrets::new(Arc::from(secrets));
-        let device_root = DeviceRoot::open(&device_dir)?;
-        Directory::open(&device_dir)?.create_dir_all(Path::new("skills"))?;
         let identity = Arc::new(Identity::open_with_client(
             &device_root,
             config.product_id.clone(),
             client.clone(),
-            Box::new(shared_secrets.clone()),
+            Box::new(shared_secrets),
         )?);
-        let accounts = Accounts::open(&device_root, &config.account_descriptors)?;
-        let providers = Providers::open(&device_root, Box::new(shared_secrets.clone()))?;
-        let pinned_skills = PinnedSkillsStore::open(&device_dir)?;
-        let skills = Skills::from_root(&device_dir.join("skills"))?;
-        for (id, path) in pinned_skills.entries()? {
-            let skill_id = SkillId::new(id.as_str()).map_err(|e| {
-                BridgeError::InvalidInput(format!("invalid pinned skill id `{id}`: {e}"))
-            })?;
-            skills.pin(skill_id, &path)?;
-        }
-        let remote_mcp = RemoteMcpStore::open(&device_root, Box::new(shared_secrets))?;
-        let plugins = Plugins::open(&device_root, skills.clone(), remote_mcp.clone())?;
 
         let revocations =
             RevocationStore::open(&config.storage_root).map_err(ListenerError::from)?;
         let phones = Arc::new(FilePhoneStore::open(&config.storage_root, &revocations)?);
+        let wake_tx = Arc::new(Notify::new());
+        let retry_notify = Arc::new(Notify::new());
+        let needs_retry = Arc::new(AtomicBool::new(false));
+        let (consent_tx, _) = watch::channel(false);
+
         let remote_handler = Arc::new(HostRemoteHandler::new(
             app.clone(),
+            turns.clone(),
+            views.clone(),
             config.tenant_id.clone(),
+            bot_id.clone(),
+            owner_id.clone(),
+            main_thread_id.clone(),
+            config.device_default_harness.clone(),
+            config.host_approves,
+            Arc::clone(&wake_tx),
         ));
         let listener_config = ListenerConfig {
             bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -1753,9 +2458,18 @@ impl PersonalHostBridge {
 
         Ok(Self {
             config,
+            device_dir,
             app,
+            store,
+            turns,
+            views,
+            seat,
+            bot_id,
+            owner_id,
+            main_thread_id,
             client,
             identity,
+            device_root: Mutex::new(Some(device_root)),
             accounts,
             providers,
             skills,
@@ -1768,296 +2482,383 @@ impl PersonalHostBridge {
             phones,
             host_keys,
             host_sign_key,
+            consent_tx,
+            wake_tx,
+            retry_notify,
+            needs_retry,
+            bootstrap_lock: tokio::sync::Mutex::new(()),
+            bootstrapped: AtomicBool::new(false),
+            runtime_handles: Mutex::new(None),
             relay_active: AtomicBool::new(false),
             lan_direct_active: AtomicBool::new(false),
         })
     }
 
-    /// Seeds the default Personal Host workspace backed by real SQLite `Runs::submit`,
-    /// `task.progress`, `task.await_approval`, and `byok_bot_collaboration` state.
-    pub async fn bootstrap_default_workspace(&self) -> Result<(), BridgeError> {
-        {
-            let ws = self
-                .remote_handler
-                .workspace
-                .lock()
-                .map_err(|_| BridgeError::Bootstrap("workspace lock poisoned".to_owned()))?;
-            if ws.seeded {
-                return Ok(());
-            }
+    /// Updates local desktop unattended-execution consent (`Always allow (Desktop)`).
+    pub fn set_unattended_consent(&self, allow_without_asking: bool) {
+        self.consent_tx.send_replace(allow_without_asking);
+    }
+
+    /// Durably pairs the embedded device (idempotent across restarts), ensures the `boki` bot
+    /// and main thread exist in SQLite, starts the embedded `byok-device` runtime when enabled,
+    /// and spawns the `Turns::advance` pump and live progress watcher.
+    pub async fn bootstrap_host(&self) -> Result<(), BridgeError> {
+        let _guard = self.bootstrap_lock.lock().await;
+        if self.bootstrapped.load(Ordering::Acquire) {
+            return Ok(());
         }
 
-        let issued = self
-            .app
-            .issue_pairing_code(Owner {
-                tenant: self.config.tenant_id.clone(),
-                product: self.config.product_id.clone(),
-            })
-            .await
-            .map_err(|e| BridgeError::Bootstrap(e.to_string()))?;
-        let installation = self.identity.pair(&issued.code).await?;
-        let token = self
-            .identity
-            .access_token()
-            .await
-            .map_err(|e| BridgeError::Bootstrap(e.to_string()))?
-            .expose()
-            .to_owned();
-        let device_id = installation.device_id.as_str().to_owned();
-
-        let run =
-            RunId::new(DEFAULT_MAIN_RUN_ID).map_err(|e| BridgeError::Bootstrap(e.to_string()))?;
-        let attempt = AttemptId::new(format!("{DEFAULT_MAIN_RUN_ID}.1"))
-            .map_err(|e| BridgeError::Bootstrap(e.to_string()))?;
-
-        let offer_json = json!({
-            "instruction": "Schedule tomorrow's standup review at 09:00.",
-            "agentRef": { "agentId": "boki-main", "profileRevision": "1" },
-            "session": { "mode": "fresh" },
-            "target": { "lane": "harness", "harnessId": "pi", "selection": { "mode": "device-default" } },
-            "egressPolicy": {
-                "policyRevision": "default-v1",
-                "activity": {
-                    "delivery": "latest-value",
-                    "maxCoalesceMs": 250,
-                    "maxEventBytes": 262_144,
-                },
-                "reliable": {
-                    "maxPendingEventsPerAgent": 256,
-                    "maxPendingBytesPerAgent": 4_194_304,
-                    "maxPendingBytesPerTenant": 16_777_216,
-                },
-                "transfers": {
-                    "workspace": "disabled",
-                    "transcript": "disabled",
-                    "artifact": "disabled",
-                },
-            },
-        });
-        let Payload::TaskOffer(offer) =
-            Payload::decode(MessageType::TaskOffer, &offer_json.to_string())
+        // 1. Durable in-process device enrollment (reuse stored pairing across restarts).
+        let installation_id = if let Some(stored) = self.identity.pairing() {
+            let _ = self.identity.resume().await;
+            InstallationId::new(stored.installation.device_id.as_str())
                 .map_err(|e| BridgeError::Bootstrap(e.to_string()))?
-        else {
-            return Err(BridgeError::Bootstrap("expected TaskOffer".to_owned()));
+        } else {
+            let issued = self
+                .app
+                .issue_pairing_code(Owner {
+                    tenant: self.config.tenant_id.clone(),
+                    product: self.config.product_id.clone(),
+                })
+                .await
+                .map_err(|e| BridgeError::Bootstrap(e.to_string()))?;
+            let paired = self.identity.pair(&issued.code).await?;
+            InstallationId::new(paired.device_id.as_str())
+                .map_err(|e| BridgeError::Bootstrap(e.to_string()))?
         };
+        self.seat.set_installation(installation_id);
+
+        // 2. Idempotent SQLite bot & main thread creation.
         let now_ms = self.app.environment.now();
-        let applied = self
-            .app
-            .runs
-            .submit(
+        let profile = BotProfile {
+            bot: self.bot_id.clone(),
+            owner: self.owner_id.clone(),
+            name: "Boki".to_owned(),
+            instructions: self.config.bot_instructions.clone(),
+        };
+        let title = Title::new("Main").map_err(|e| BridgeError::Bootstrap(e.to_string()))?;
+        self.turns
+            .create(
                 &self.config.tenant_id,
-                Work {
-                    run: run.clone(),
-                    installation: InstallationId::new(&device_id)
-                        .map_err(|e| BridgeError::Bootstrap(e.to_string()))?,
-                    offer: *offer,
-                    home: Home::Writer,
-                    wait: 60_000,
-                    retry: Retry::default(),
-                },
+                &profile,
+                self.main_thread_id.clone(),
+                title,
                 now_ms,
             )
-            .await
-            .map_err(|e| BridgeError::Bootstrap(e.to_string()))?;
-        if applied != Applied::Committed {
-            return Err(BridgeError::Bootstrap(format!(
-                "run submit returned {applied:?}"
-            )));
-        }
+            .await?;
 
-        let messages = vec![
-            host_env_msg(
-                1,
-                "task.claim",
-                attempt.as_str(),
-                json!({
-                    "deviceId": device_id,
-                    "agentRef": { "agentId": "boki-main", "profileRevision": "1" },
-                    "executor": { "id": "pi" },
-                }),
-            ),
-            host_env_msg(2, "task.started", attempt.as_str(), json!({})),
-            host_env_msg(
-                3,
-                "task.progress",
-                attempt.as_str(),
-                json!({ "seq": 1, "events": [{ "type": "progress", "text": "Paused at ToolGate" }] }),
-            ),
-            host_env_msg(
-                4,
-                "task.await_approval",
-                attempt.as_str(),
-                json!({
-                    "approvalId": "appr-1",
-                    "summary": "Gateway MCP · calendar.create_event",
-                }),
-            ),
-        ];
-        let body = json!({ "messages": messages }).to_string();
-        let req = Request::builder()
-            .method(Method::POST)
-            .uri(format!("{IN_PROCESS_ORIGIN}/byok/messages"))
-            .header(header::CONTENT_TYPE, "application/json")
-            .header(header::AUTHORIZATION, format!("Bearer {token}"))
-            .body(http_body_util::Full::new(bytes::Bytes::from(body)))
-            .map_err(|e| BridgeError::Bootstrap(e.to_string()))?;
-        let resp = self.app.handle(req).await;
-        if resp.status() != StatusCode::OK {
-            return Err(BridgeError::Bootstrap(format!(
-                "seed messages failed with HTTP {}",
-                resp.status()
-            )));
-        }
+        // 3. Embedded in-process `byok-device` runner unless disabled or auto-worker absent.
+        let device = self.start_embedded_device().await?;
 
-        let create = BotCommand::CreateBot {
-            bot: BotId::new(DEFAULT_BOT_ID).map_err(|e| BridgeError::Bootstrap(e.to_string()))?,
-            main: ThreadId::new(DEFAULT_MAIN_THREAD_ID)
-                .map_err(|e| BridgeError::Bootstrap(e.to_string()))?,
-            title: Title::new("Boki").map_err(|e| BridgeError::Bootstrap(e.to_string()))?,
-        };
-        let BotDecision::Commit { rows, .. } =
-            bot_decide(create, now_ms).map_err(|e| BridgeError::Bootstrap(e.to_string()))?
-        else {
-            return Err(BridgeError::Bootstrap("expected bot commit".to_owned()));
-        };
-        let (BotRow::Bot(bot), BotRow::Thread(main_bot_thread)) = (&rows[0], &rows[1]) else {
-            return Err(BridgeError::Bootstrap("unexpected bot rows".to_owned()));
-        };
+        // 4. Spawn background `Turns::advance` pump + `store.listen_tenant` / `Live` watcher.
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let turns_pump = self.spawn_turns_pump(shutdown_rx.clone());
+        let watched_runs: Arc<Mutex<HashMap<RunId, JoinHandle<()>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let store_watcher = self.spawn_store_watcher(shutdown_rx, Arc::clone(&watched_runs));
 
-        let rev;
-        {
-            let mut ws = self
-                .remote_handler
-                .workspace
-                .lock()
-                .map_err(|_| BridgeError::Bootstrap("workspace lock poisoned".to_owned()))?;
-            ws.seeded = true;
-            ws.bot = Some(bot.clone());
-            ws.threads = vec![
-                WorkspaceThread {
-                    id: DEFAULT_MAIN_THREAD_ID.to_owned(),
-                    title: "Main".to_owned(),
-                    subtitle: "Tool approval required".to_owned(),
-                    is_main: true,
-                    status_slug: "needs_you".to_owned(),
-                    needs_you_reason: Some("tool_approval".to_owned()),
-                    review_seq: 0,
-                    unread: false,
-                    active_turn_id: Some(DEFAULT_MAIN_TURN_ID.to_owned()),
-                    runtime_label: "pi".to_owned(),
-                    tool_gate_supported: true,
-                    at_ms: now_ms,
-                    bot_thread: Some(main_bot_thread.clone()),
-                    joinable_turn: None,
-                    bound_run: Some((run.clone(), attempt.clone())),
-                    approval_meta: Some(ApprovalDisplayMeta {
-                        actor: "Boki Main".to_owned(),
-                        target: "Gateway MCP · calendar.create_event".to_owned(),
-                        impact: "Creates one calendar event for tomorrow at 09:00.".to_owned(),
-                        tool_name: Some("calendar.create_event".to_owned()),
-                        turn_id: DEFAULT_MAIN_TURN_ID.to_owned(),
-                    }),
-                },
-                WorkspaceThread {
-                    id: "thread-review-1".to_owned(),
-                    title: "Release notes draft".to_owned(),
-                    subtitle: "Draft ready to inspect".to_owned(),
-                    is_main: false,
-                    status_slug: "ready_for_review".to_owned(),
-                    needs_you_reason: None,
-                    review_seq: 3,
-                    unread: true,
-                    active_turn_id: None,
-                    runtime_label: "pi".to_owned(),
-                    tool_gate_supported: true,
-                    at_ms: now_ms,
-                    bot_thread: None,
-                    joinable_turn: None,
-                    bound_run: None,
-                    approval_meta: None,
-                },
-                WorkspaceThread {
-                    id: "thread-wait-1".to_owned(),
-                    title: "CI monitor".to_owned(),
-                    subtitle: "Queued behind delegated task".to_owned(),
-                    is_main: false,
-                    status_slug: "waiting".to_owned(),
-                    needs_you_reason: None,
-                    review_seq: 0,
-                    unread: false,
-                    active_turn_id: None,
-                    runtime_label: "codex".to_owned(),
-                    tool_gate_supported: false,
-                    at_ms: now_ms,
-                    bot_thread: None,
-                    joinable_turn: None,
-                    bound_run: None,
-                    approval_meta: None,
-                },
-            ];
-            ws.messages = vec![
-                WorkspaceMessage {
-                    key: "msg-seed-1".to_owned(),
-                    thread_id: DEFAULT_MAIN_THREAD_ID.to_owned(),
-                    request_key: Some("req-seed-1".to_owned()),
-                    turn_id: Some(DEFAULT_MAIN_TURN_ID.to_owned()),
-                    author_kind: "owner".to_owned(),
-                    text: "Schedule tomorrow's standup review at 09:00.".to_owned(),
-                    delivery_note: None,
-                    at_ms: now_ms,
-                    coalesced: false,
-                },
-                WorkspaceMessage {
-                    key: "msg-seed-2".to_owned(),
-                    thread_id: DEFAULT_MAIN_THREAD_ID.to_owned(),
-                    request_key: None,
-                    turn_id: Some(DEFAULT_MAIN_TURN_ID.to_owned()),
-                    author_kind: "assistant".to_owned(),
-                    text: "I prepared the calendar request and paused at ToolGate for your decision."
-                        .to_owned(),
-                    delivery_note: None,
-                    at_ms: now_ms,
-                    coalesced: false,
-                },
-                WorkspaceMessage {
-                    key: "msg-review-1".to_owned(),
-                    thread_id: "thread-review-1".to_owned(),
-                    request_key: None,
-                    turn_id: None,
-                    author_kind: "assistant".to_owned(),
-                    text: "Drafted release notes summary. Review when ready; nothing is auto-accepted."
-                        .to_owned(),
-                    delivery_note: None,
-                    at_ms: now_ms,
-                    coalesced: false,
-                },
-            ];
-            ws.live_steps = vec![HostLiveStepSnapshot {
-                seq: 1,
-                turn_id: DEFAULT_MAIN_TURN_ID.to_owned(),
-                summary: "Paused at ToolGate".to_owned(),
-                detail: Some("Waiting for explicit single-shot decision.".to_owned()),
-            }];
-            ws.todos_by_turn.insert(
-                DEFAULT_MAIN_TURN_ID.to_owned(),
-                vec![
-                    HostTodoSnapshot {
-                        id: "todo-1".to_owned(),
-                        label: "Inspect workspace status".to_owned(),
-                        done: true,
-                    },
-                    HostTodoSnapshot {
-                        id: "todo-2".to_owned(),
-                        label: "Await ToolGate approval".to_owned(),
-                        done: false,
-                    },
-                ],
-            );
-            rev = ws.bump_revision();
+        if let Ok(mut guard) = self.runtime_handles.lock() {
+            *guard = Some(RuntimeHandles {
+                shutdown_tx,
+                turns_pump,
+                store_watcher,
+                watched_runs,
+                device,
+            });
         }
-        self.remote_handler.set_active_run(Some(run));
-        self.remote_handler.notify_changed(rev);
+        self.bootstrapped.store(true, Ordering::Release);
+        self.wake_tx.notify_one();
+        self.remote_handler.bump_and_notify();
         Ok(())
+    }
+
+    async fn start_embedded_device(&self) -> Result<Option<DeviceHandles>, BridgeError> {
+        let candidates_or_worker = match &self.config.runtime_source {
+            RuntimeSource::Disabled => return Ok(None),
+            RuntimeSource::AutoWorker => match resolve_auto_worker_bin() {
+                Some(path) => ResolvedRuntime::Worker(path),
+                None => {
+                    log::warn!(
+                        "No boki-worker binary found (checked {WORKER_BIN_ENV}, sibling, parent); skipping embedded device loop."
+                    );
+                    return Ok(None);
+                }
+            },
+            RuntimeSource::WorkerBinary(path) => {
+                if !path.is_file() {
+                    return Err(BridgeError::Bootstrap(format!(
+                        "worker binary does not exist: {}",
+                        path.display()
+                    )));
+                }
+                let canonical = path.canonicalize().map_err(|e| {
+                    BridgeError::Bootstrap(format!(
+                        "failed to canonicalize worker binary {}: {e}",
+                        path.display()
+                    ))
+                })?;
+                ResolvedRuntime::Worker(canonical)
+            }
+            RuntimeSource::Candidates(candidates) => {
+                ResolvedRuntime::Candidates(candidates.clone())
+            }
+        };
+
+        let device_root = self
+            .device_root
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+            .ok_or_else(|| BridgeError::Bootstrap("device root already consumed".to_owned()))?;
+        let homes = device_root.recover().await;
+        let env = device_env::of_agents(std::env::vars_os());
+        let candidates = match candidates_or_worker {
+            ResolvedRuntime::Candidates(list) => list,
+            ResolvedRuntime::Worker(worker_bin) => {
+                let workers = homes.workers(worker_bin);
+                let known = workers
+                    .runtimes(env.clone())
+                    .await
+                    .map_err(|e| BridgeError::Bootstrap(format!("worker probe failed: {e}")))?;
+                known
+                    .into_iter()
+                    .map(|rt| Candidate {
+                        runtime: Arc::new(rt),
+                        executable: None,
+                    })
+                    .collect()
+            }
+        };
+
+        let runtimes = Runtimes::new(candidates, Arc::clone(&self.providers))
+            .with_accounts(Arc::clone(&self.accounts));
+        let scan = runtimes
+            .scan(&homes, env.clone(), self.config.host_approves)
+            .await
+            .map_err(|e| BridgeError::Bootstrap(format!("runtime scan failed: {e}")))?;
+        let introduction = Introduction::of_tasks(env!("CARGO_PKG_VERSION"), scan)
+            .map_err(|e| BridgeError::Bootstrap(format!("device introduction failed: {e}")))?
+            .with_skills()
+            .map_err(|e| BridgeError::Bootstrap(format!("skill capability failed: {e}")))?;
+        let transport = Arc::new(HttpTransport::new(
+            Arc::clone(&self.identity),
+            introduction,
+        )?);
+        let mailbox = SqliteMailbox::open(&self.device_dir.join(transport.mailbox_file()))?;
+        let journal = SqliteJournal::open(&self.device_dir.join(transport.journal_file()))?;
+        let (post, connection) = Connection::open(Arc::new(mailbox.clone())).await?;
+        let profile_store =
+            SqliteProfileStore::open(&self.device_dir.join(transport.profiles_file()))?;
+        let profiles = Arc::new(transport.profiles(Arc::new(profile_store)));
+        let blobs = Arc::new(transport.blobs());
+        let outbox = Arc::new(TaskOutbox::new(
+            post,
+            transport.speaker(),
+            Some(blobs.clone()),
+            profiles,
+        ));
+        let admission = TaskAdmission::new(
+            runtimes,
+            env,
+            self.config.host_approves,
+            blobs,
+            outbox.clone(),
+        )
+        .with_consent(self.consent_tx.subscribe())
+        .with_skills(self.skills.clone());
+        let workspaces = Arc::new(AgentWorkspaces::new(&homes, Arc::new(admission)));
+        let executions =
+            Executions::open(homes, Arc::new(journal), workspaces, outbox.clone()).await?;
+        let tasks = Arc::new(Tasks::new(executions.clone(), outbox));
+        let exchange = tokio::spawn(async move {
+            let halt = connection.run(&*transport, tasks).await;
+            log::warn!("embedded device connection halted: {halt:?}");
+            halt
+        });
+        Ok(Some(DeviceHandles {
+            exchange,
+            executions,
+            mailbox,
+        }))
+    }
+
+    fn spawn_turns_pump(&self, mut shutdown_rx: watch::Receiver<bool>) -> JoinHandle<()> {
+        let turns = self.turns.clone();
+        let tenant = self.config.tenant_id.clone();
+        let bot_id = self.bot_id.clone();
+        let wake_tx = Arc::clone(&self.wake_tx);
+        let retry_notify = Arc::clone(&self.retry_notify);
+        let needs_retry = Arc::clone(&self.needs_retry);
+        let env = self.app.environment.clone();
+
+        tokio::spawn(async move {
+            loop {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                let now_ms = env.now();
+                if needs_retry.swap(false, Ordering::AcqRel)
+                    && let Err(err) = turns.retry(&tenant, &bot_id, now_ms).await
+                {
+                    log::warn!("Turns::retry failed: {err}");
+                }
+                match turns.advance(now_ms).await {
+                    Ok(round) => {
+                        for trouble in round.failed {
+                            log::warn!("Turns::advance trouble: {trouble}");
+                        }
+                    }
+                    Err(err) => {
+                        log::warn!("Turns::advance failed: {err}");
+                    }
+                }
+                let sleep_for = match turns.next_wake().await {
+                    Ok(Some(wake_at)) => {
+                        let now_after = env.now();
+                        let delta_ms = wake_at.saturating_sub(now_after);
+                        Duration::from_millis(delta_ms).clamp(PUMP_MIN_WAIT, PUMP_MAX_WAIT)
+                    }
+                    Ok(None) | Err(_) => PUMP_MAX_WAIT,
+                };
+                tokio::select! {
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    () = wake_tx.notified() => {}
+                    () = retry_notify.notified() => {}
+                    () = sleep(sleep_for) => {}
+                }
+            }
+        })
+    }
+
+    fn spawn_store_watcher(
+        &self,
+        mut shutdown_rx: watch::Receiver<bool>,
+        watched_runs: Arc<Mutex<HashMap<RunId, JoinHandle<()>>>>,
+    ) -> JoinHandle<()> {
+        let handler = Arc::clone(&self.remote_handler);
+        let store = Arc::clone(&self.store);
+        let tenant = self.config.tenant_id.clone();
+
+        tokio::spawn(async move {
+            loop {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                // Subscribe before reading so no concurrent SQLite commit is missed.
+                let news = match store.listen_tenant(&tenant).await {
+                    Ok(news) => Some(news),
+                    Err(err) => {
+                        log::warn!("listen_tenant failed: {err}");
+                        None
+                    }
+                };
+                let now_ms = handler.app.environment.now();
+                if let Ok(Some((_, threads))) = handler.load_bot_and_threads(now_ms).await {
+                    let active: Vec<(RunId, String)> = threads
+                        .iter()
+                        .filter_map(|tv| {
+                            tv.thread
+                                .running()
+                                .map(|r| (r.run.clone(), r.turn.as_str().to_owned()))
+                        })
+                        .collect();
+                    // Reap completed watchers before spawning new ones.
+                    if let Ok(mut map) = watched_runs.lock() {
+                        map.retain(|_, handle| !handle.is_finished());
+                    }
+                    for (run_id, turn_id) in active {
+                        let already = watched_runs
+                            .lock()
+                            .ok()
+                            .is_some_and(|map| map.contains_key(&run_id));
+                        if already {
+                            continue;
+                        }
+                        if let Ok(Some(watch)) = handler.app.watch(&tenant, &run_id).await {
+                            let h = Arc::clone(&handler);
+                            let task = tokio::spawn(run_live_watch(h, watch, turn_id));
+                            if let Ok(mut map) = watched_runs.lock() {
+                                map.insert(run_id, task);
+                            } else {
+                                task.abort();
+                            }
+                        }
+                    }
+                }
+                handler.bump_and_notify();
+                tokio::select! {
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    () = async {
+                        if let Some(news) = news {
+                            news.await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {}
+                    () = sleep(PUMP_MAX_WAIT) => {}
+                }
+            }
+        })
+    }
+
+    fn trigger_retry(&self) {
+        self.needs_retry.store(true, Ordering::Release);
+        self.retry_notify.notify_one();
+    }
+
+    /// Cleanly stops background `Turns` and `Live` tasks, disables remote listeners, halts the
+    /// embedded `byok-device` runner, stops active executions (bounded to 10s), and briefly
+    /// flushes the device mailbox (bounded to 1s).
+    pub async fn shutdown(&self) {
+        let handles = self.runtime_handles.lock().ok().and_then(|mut g| g.take());
+        self.disable_remote().await;
+        if let Some(handles) = handles {
+            let _ = handles.shutdown_tx.send(true);
+            handles.turns_pump.abort();
+            let _ = handles.turns_pump.await;
+            handles.store_watcher.abort();
+            let _ = handles.store_watcher.await;
+            let live_handles: Vec<JoinHandle<()>> = handles
+                .watched_runs
+                .lock()
+                .ok()
+                .map(|mut map| map.drain().map(|(_, h)| h).collect())
+                .unwrap_or_default();
+            for handle in live_handles {
+                handle.abort();
+                let _ = handle.await;
+            }
+            if let Some(device) = handles.device {
+                device.exchange.abort();
+                let _ = device.exchange.await;
+                if timeout(STOP_TIMEOUT, device.executions.stop())
+                    .await
+                    .is_err()
+                {
+                    log::warn!("embedded executions did not stop within {STOP_TIMEOUT:?}");
+                }
+                let mailbox = device.mailbox;
+                let flush = async move {
+                    let empty = BTreeSet::new();
+                    loop {
+                        match mailbox.waiting(&empty, 1, 1).await {
+                            Ok(waiting) if waiting.is_empty() => return,
+                            Ok(_) => sleep(Duration::from_millis(50)).await,
+                            Err(_) => return,
+                        }
+                    }
+                };
+                let _ = timeout(MAILBOX_FLUSH_TIMEOUT, flush).await;
+            }
+        }
     }
 
     /// Fixed virtual origin used by the in-process transport (`https://byok.internal`).
@@ -2067,6 +2868,14 @@ impl PersonalHostBridge {
 
     pub fn app(&self) -> &App {
         &self.app
+    }
+
+    pub fn turns(&self) -> &Turns {
+        &self.turns
+    }
+
+    pub fn views(&self) -> &Views {
+        &self.views
     }
 
     pub fn client(&self) -> &Client {
@@ -2174,6 +2983,7 @@ impl PersonalHostBridge {
             Capabilities::new(Vec::new()).map_err(|e| BridgeError::InvalidInput(e.to_string()))?;
         self.providers
             .put(&profile_ref, provider, &capabilities, key_change)?;
+        self.trigger_retry();
         Ok(())
     }
 
@@ -2205,6 +3015,7 @@ impl PersonalHostBridge {
             self.skills.remove(&skill_id);
             return Err(err);
         }
+        self.trigger_retry();
         Ok(())
     }
 
@@ -2411,22 +3222,18 @@ impl PersonalHostBridge {
         self.remote.revoke_phone(phone_id).await
     }
 
-    /// Submits an owner message through `byok_bot_collaboration::rules::decide_once`.
-    pub fn submit_owner_message(
+    /// Submits an owner message durably through `Turns::say` and triggers `Turns::advance`.
+    pub async fn submit_owner_message(
         &self,
         thread_id: &str,
         request_key: &str,
         message_key: Option<&str>,
         text: &str,
         now_ms: u64,
-    ) -> Result<String, String> {
-        self.remote_handler.submit_owner_message_inner(
-            thread_id,
-            request_key,
-            message_key,
-            text,
-            now_ms,
-        )
+    ) -> Result<String, BridgeError> {
+        self.remote_handler
+            .submit_owner_message_inner(thread_id, request_key, message_key, text, now_ms)
+            .await
     }
 
     /// Queries the Host-side `0..=1` head [`PendingApproval`] for `run`.
@@ -2460,7 +3267,8 @@ impl PersonalHostBridge {
             .await
     }
 
-    /// Resolves a thread-bound approval atomically in SQLite and updates workspace state.
+    /// Resolves a thread-bound approval atomically in SQLite via `Views::attempt` and
+    /// `Runs::decide_approval`.
     pub async fn decide_thread_approval(
         &self,
         thread_id: &str,
@@ -2468,18 +3276,14 @@ impl PersonalHostBridge {
         approve: bool,
         choice_label: &str,
     ) -> Result<(), BridgeError> {
+        let tid = ThreadId::new(thread_id).map_err(|e| {
+            BridgeError::InvalidInput(format!("invalid thread id `{thread_id}`: {e}"))
+        })?;
         let attempt = self
-            .remote_handler
-            .workspace
-            .lock()
-            .ok()
-            .and_then(|ws| {
-                ws.threads
-                    .iter()
-                    .find(|t| t.id == thread_id)
-                    .and_then(|t| t.bound_run.as_ref().map(|(_, a)| a.clone()))
-            })
-            .ok_or_else(|| BridgeError::Bootstrap("thread has no bound run".to_owned()))?;
+            .views
+            .attempt(&self.config.tenant_id, &self.owner_id, &tid)
+            .await?
+            .ok_or_else(|| BridgeError::Bootstrap("thread has no active attempt".to_owned()))?;
         let verdict = if approve {
             ApprovalVerdict::Approve
         } else {
@@ -2489,59 +3293,69 @@ impl PersonalHostBridge {
         let _applied = self
             .decide_approval(&attempt, approval_id, verdict, now_ms)
             .await?;
-        self.remote_handler.apply_approval_outcome_to_workspace(
-            &attempt,
-            approval_id,
-            approve,
-            choice_label,
-            Some(thread_id),
-        );
+        let turn_id = self
+            .views
+            .thread(&self.config.tenant_id, &self.owner_id, &tid)
+            .await
+            .ok()
+            .and_then(|tv| tv.thread.running().map(|r| r.turn.as_str().to_owned()));
+        if let Some(turn_id) = turn_id {
+            self.remote_handler.record_live_step(
+                &turn_id,
+                if approve {
+                    "Approval granted".to_owned()
+                } else {
+                    "Approval rejected".to_owned()
+                },
+                Some(format!("{approval_id} -> {choice_label}")),
+            );
+        } else {
+            self.remote_handler.bump_and_notify();
+        }
         Ok(())
     }
 
-    /// Returns a complete snapshot combining workspace state, SQLite approvals, and remote view.
+    /// Returns a complete snapshot combining SQLite `Views`, `Runs` approvals, live progress,
+    /// and remote service status.
     pub async fn snapshot(&self) -> Result<HostUiSnapshot, StoreError> {
-        let approvals = self.remote_handler.collect_bound_approvals().await?;
-        let (threads, messages, live_steps, todos_by_turn) = self
+        let ws = self.remote_handler.project_workspace(true).await?;
+        let threads = ws
+            .threads
+            .into_iter()
+            .map(|t| HostThreadSnapshot {
+                id: t.id,
+                title: t.title,
+                subtitle: t.subtitle,
+                is_main: t.is_main,
+                status_slug: t.status_slug,
+                needs_you_reason: t.needs_you_reason,
+                review_seq: t.review_seq,
+                unread: t.unread,
+                active_turn_id: t.active_turn_id,
+                runtime_label: t.runtime_label,
+                tool_gate_supported: t.tool_gate_supported,
+            })
+            .collect();
+        let messages = ws
+            .messages
+            .into_iter()
+            .map(|m| HostMessageSnapshot {
+                key: m.key,
+                thread_id: m.thread_id,
+                request_key: m.request_key,
+                turn_id: m.turn_id,
+                author_kind: m.author_kind,
+                text: m.text,
+                delivery_note: m.delivery_note,
+                coalesced: m.coalesced,
+            })
+            .collect();
+        let (live_steps, todos_by_turn) = self
             .remote_handler
-            .workspace
+            .live_cache
             .lock()
             .ok()
-            .map(|ws| {
-                (
-                    ws.threads
-                        .iter()
-                        .map(|t| HostThreadSnapshot {
-                            id: t.id.clone(),
-                            title: t.title.clone(),
-                            subtitle: t.subtitle.clone(),
-                            is_main: t.is_main,
-                            status_slug: t.status_slug.clone(),
-                            needs_you_reason: t.needs_you_reason.clone(),
-                            review_seq: t.review_seq,
-                            unread: t.unread,
-                            active_turn_id: t.active_turn_id.clone(),
-                            runtime_label: t.runtime_label.clone(),
-                            tool_gate_supported: t.tool_gate_supported,
-                        })
-                        .collect(),
-                    ws.messages
-                        .iter()
-                        .map(|m| HostMessageSnapshot {
-                            key: m.key.clone(),
-                            thread_id: m.thread_id.clone(),
-                            request_key: m.request_key.clone(),
-                            turn_id: m.turn_id.clone(),
-                            author_kind: m.author_kind.clone(),
-                            text: m.text.clone(),
-                            delivery_note: m.delivery_note.clone(),
-                            coalesced: m.coalesced,
-                        })
-                        .collect(),
-                    ws.live_steps.clone(),
-                    ws.todos_by_turn.clone(),
-                )
-            })
+            .map(|cache| (cache.steps.clone(), cache.todos_by_turn.clone()))
             .unwrap_or_default();
 
         let view = self.remote.view();
@@ -2604,7 +3418,7 @@ impl PersonalHostBridge {
         Ok(HostUiSnapshot {
             threads,
             messages,
-            pending_approvals: approvals,
+            pending_approvals: ws.approvals,
             live_steps,
             todos_by_turn,
             pairing,
@@ -2768,15 +3582,179 @@ impl PersonalHostBridge {
     }
 }
 
-fn host_env_msg(num: u8, kind: &str, task_id: &str, payload: Value) -> Value {
-    json!({
-        "v": 9,
-        "type": kind,
-        "id": format!("00000000-0000-4000-8000-{num:012}"),
-        "ts": "2027-01-15T08:00:00.000Z",
-        "task_id": task_id,
-        "payload": payload,
-    })
+enum ResolvedRuntime {
+    Worker(PathBuf),
+    Candidates(Vec<Candidate>),
+}
+
+fn resolve_auto_worker_bin() -> Option<PathBuf> {
+    let exe_name = format!("{WORKER_BIN_NAME}{EXE_SUFFIX}");
+    if let Some(raw) = std::env::var_os(WORKER_BIN_ENV)
+        && !raw.is_empty()
+    {
+        let p = PathBuf::from(raw);
+        if p.is_file() {
+            return Some(p.canonicalize().unwrap_or(p));
+        }
+        log::warn!("{WORKER_BIN_ENV} points to missing file: {}", p.display());
+    }
+    let current = std::env::current_exe().ok()?.canonicalize().ok()?;
+    let sibling = current.with_file_name(&exe_name);
+    if sibling.is_file() {
+        return Some(sibling);
+    }
+    let parent_bin = current.parent()?.parent()?.join(&exe_name);
+    if parent_bin.is_file() {
+        return Some(parent_bin);
+    }
+    None
+}
+
+async fn run_live_watch(handler: Arc<HostRemoteHandler>, mut watch: Watch, turn_id: String) {
+    let mut pending_todos: HashMap<String, AgentEvent> = HashMap::new();
+    let mut last_unnamed_todo: HashMap<String, AgentEvent> = HashMap::new();
+    loop {
+        match watch.next().await {
+            Ok(Some(Seen::Step(step))) => {
+                if let Progress::Plain(plain) = &step.progress {
+                    for ev in &plain.events {
+                        let ReceivedEvent::Known(event) = ev else {
+                            continue;
+                        };
+                        match event.as_ref() {
+                            AgentEvent::Progress { text, .. } => {
+                                handler.record_live_step(&turn_id, text.clone(), None);
+                            }
+                            AgentEvent::ToolUse {
+                                tool,
+                                tool_call_id,
+                                input,
+                                ..
+                            } => {
+                                if HARNESS_TODO_TOOLS.contains(&tool.as_str()) {
+                                    if let Some(id) = tool_call_id.as_ref() {
+                                        pending_todos
+                                            .insert(id.as_str().to_owned(), (**event).clone());
+                                    } else {
+                                        last_unnamed_todo.insert(tool.clone(), (**event).clone());
+                                    }
+                                }
+                                let detail = input.as_ref().map(|_| format!("tool={tool}"));
+                                handler.record_live_step(&turn_id, format!("Using {tool}"), detail);
+                            }
+                            AgentEvent::ToolResult {
+                                tool,
+                                tool_call_id,
+                                is_error,
+                                ..
+                            } => {
+                                if HARNESS_TODO_TOOLS.contains(&tool.as_str()) {
+                                    let matched_use = match tool_call_id.as_ref() {
+                                        Some(id) => pending_todos.remove(id.as_str()),
+                                        None => last_unnamed_todo.remove(tool.as_str()),
+                                    };
+                                    if is_readable_todo_result(event, matched_use.as_ref())
+                                        && let Some(todos) =
+                                            extract_todos(event, matched_use.as_ref())
+                                    {
+                                        handler.record_todos(&turn_id, todos);
+                                    }
+                                }
+                                let summary = if *is_error == Some(true) {
+                                    format!("Tool error: {tool}")
+                                } else {
+                                    format!("Finished {tool}")
+                                };
+                                handler.record_live_step(&turn_id, summary, None);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Ok(Some(Seen::Run(_))) => {
+                handler.bump_and_notify();
+            }
+            Ok(Some(Seen::Missed(_))) => {}
+            Ok(None) | Err(_) => break,
+        }
+    }
+}
+
+fn tool_value_to_json(value: &ToolValue) -> Option<Value> {
+    serde_json::from_str(&value.json().to_text()).ok()
+}
+
+fn extract_todos(
+    result: &AgentEvent,
+    tool_use: Option<&AgentEvent>,
+) -> Option<Vec<HostTodoSnapshot>> {
+    let AgentEvent::ToolResult { tool, output, .. } = result else {
+        return None;
+    };
+    match tool.as_str() {
+        "TodoWrite" => {
+            let Some(AgentEvent::ToolUse {
+                input: Some(input), ..
+            }) = tool_use
+            else {
+                return None;
+            };
+            let val = tool_value_to_json(input)?;
+            let arr = val.get("todos")?.as_array()?;
+            Some(parse_todo_items(arr, "content", false))
+        }
+        "update_plan" => {
+            let Some(AgentEvent::ToolUse {
+                input: Some(input), ..
+            }) = tool_use
+            else {
+                return None;
+            };
+            let val = tool_value_to_json(input)?;
+            let arr = val.get("plan")?.as_array()?;
+            Some(parse_todo_items(arr, "step", false))
+        }
+        "todo" => {
+            let val = tool_value_to_json(output.as_ref()?)?;
+            let arr = val
+                .get("result")?
+                .get("details")?
+                .get("tasks")?
+                .as_array()?;
+            Some(parse_todo_items(arr, "content", true))
+        }
+        _ => None,
+    }
+}
+
+fn parse_todo_items(arr: &[Value], label_key: &str, skip_deleted: bool) -> Vec<HostTodoSnapshot> {
+    let mut out = Vec::new();
+    for (idx, item) in arr.iter().enumerate() {
+        let status = item.get("status").and_then(Value::as_str).unwrap_or("");
+        if skip_deleted && status == "deleted" {
+            continue;
+        }
+        let label = item
+            .get(label_key)
+            .or_else(|| item.get("title"))
+            .or_else(|| item.get("label"))
+            .or_else(|| item.get("text"))
+            .and_then(Value::as_str)
+            .unwrap_or("Task")
+            .to_owned();
+        let id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("todo-{}", idx + 1));
+        out.push(HostTodoSnapshot {
+            id,
+            label,
+            done: status == "completed",
+        });
+    }
+    out
 }
 
 /// Evaluates `byok_bot_collaboration::rules::decide_once` for a message send so two distinct
