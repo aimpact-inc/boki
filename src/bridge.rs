@@ -3680,7 +3680,10 @@ fn resolve_runtime_bin(
     if let Some(path) = configured.get(runtime_id) {
         return Some(path.canonicalize().unwrap_or_else(|_| path.to_path_buf()));
     }
-    let env_key = format!("BOKI_{}_RUNTIME_BIN", runtime_id.to_ascii_uppercase());
+    let env_key = format!(
+        "BOKI_{}_RUNTIME_BIN",
+        runtime_id.replace('-', "_").to_ascii_uppercase()
+    );
     if let Some(raw) = std::env::var_os(env_key).filter(|v| !v.is_empty()) {
         let p = PathBuf::from(raw);
         return Some(p.canonicalize().unwrap_or(p));
@@ -3868,6 +3871,7 @@ pub fn decide_send_once(
         joinable,
         new: candidate_turn,
         sender: "owner".into(),
+        audience: byok_bot_collaboration::rules::Audience::DirectOwner,
         message: BotMessage {
             id: message_id.into(),
             text: text.into(),

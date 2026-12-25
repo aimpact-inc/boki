@@ -1655,10 +1655,10 @@ fn find_pi_runtime_binary() -> std::path::PathBuf {
     }
     let home = std::env::var_os("HOME").expect("HOME env var required to locate pi-runtime");
     let candidate = std::path::PathBuf::from(home)
-        .join(".cache/boki/pi-runtime-0.1.1-aarch64-apple-darwin/pi-runtime");
+        .join(".cache/boki/pi-runtime-0.1.2-aarch64-apple-darwin/pi-runtime");
     assert!(
         candidate.is_file(),
-        "pinned pi-runtime v0.1.1 not found at {} (set BOKI_PI_RUNTIME_BIN)",
+        "pinned pi-runtime v0.1.2 not found at {} (set BOKI_PI_RUNTIME_BIN)",
         candidate.display()
     );
     candidate.canonicalize().unwrap_or(candidate)
