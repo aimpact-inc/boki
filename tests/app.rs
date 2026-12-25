@@ -679,3 +679,443 @@ fn desktop_relay_superseded_banner_and_mobile_route_badge_render() -> Result<(),
     mobile.wait_for("Tailnet")?;
     Ok(())
 }
+
+#[test]
+fn desktop_initializing_state_has_no_demo_placeholders_and_mobile_toast_is_top_anchored() {
+    let init = BokiState::new_desktop_initializing();
+    assert!(init.accounts.is_empty());
+    assert!(init.providers.is_empty());
+    assert!(init.skills.is_empty());
+    assert!(init.plugins.is_empty());
+    assert!(init.mcp_servers.is_empty());
+    assert!(init.mcp_allowlist.is_empty());
+
+    let mobile_classes = nsh_design::toaster_overlay_classes(nsh_base::Anchor::TopCenter);
+    assert!(mobile_classes.contains("top-0"));
+    assert!(!mobile_classes.contains("bottom-0"));
+    let desktop_classes = nsh_design::toaster_overlay_classes(nsh_base::Anchor::BottomRight);
+    assert!(desktop_classes.contains("bottom-0"));
+}
+
+#[test]
+fn file_secrets_permissions_symlink_and_host_key_persistence() -> Result<(), String> {
+    use boki_app::bridge::{FileSecrets, load_or_generate_host_keys};
+    use byok_device::identity::Secrets;
+    use byok_platform::key_store::KeyStoreError;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::TempDir::new().map_err(|e| e.to_string())?;
+    let root = tmp.path().canonicalize().map_err(|e| e.to_string())?;
+    let secrets_dir = root.join("secrets");
+
+    let secrets = FileSecrets::open(&secrets_dir).map_err(|e| e.to_string())?;
+    assert_eq!(secrets.file(), Some(secrets_dir.as_path()));
+    let dir_mode = std::fs::metadata(&secrets_dir)
+        .map_err(|e| e.to_string())?
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(dir_mode, 0o700);
+
+    secrets
+        .write("api.key.test", b"secret-one")
+        .map_err(|e| e.to_string())?;
+    for entry in std::fs::read_dir(&secrets_dir).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let mode = entry
+            .metadata()
+            .map_err(|e| e.to_string())?
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    assert_eq!(
+        secrets.read("api.key.test").map_err(|e| e.to_string())?,
+        Some(b"secret-one".to_vec())
+    );
+    secrets
+        .write("api.key.test", b"secret-two")
+        .map_err(|e| e.to_string())?;
+    let (_, keys_first) = load_or_generate_host_keys(&secrets).map_err(|e| e.to_string())?;
+    let host_id_first = keys_first.identity().id();
+    drop(secrets);
+
+    // Reopen and confirm atomic persistence of secrets and exact HostKeyId.
+    let reopened = FileSecrets::open(&secrets_dir).map_err(|e| e.to_string())?;
+    assert_eq!(
+        reopened.read("api.key.test").map_err(|e| e.to_string())?,
+        Some(b"secret-two".to_vec())
+    );
+    let (_, keys_second) = load_or_generate_host_keys(&reopened).map_err(|e| e.to_string())?;
+    assert_eq!(keys_second.identity().id(), host_id_first);
+
+    reopened.delete("api.key.test").map_err(|e| e.to_string())?;
+    assert_eq!(
+        reopened.read("api.key.test").map_err(|e| e.to_string())?,
+        None
+    );
+
+    // Planted symlink must fail closed.
+    let target = root.join("outside.txt");
+    std::fs::write(&target, b"do-not-read").map_err(|e| e.to_string())?;
+    let mut hex = String::from("s-");
+    for byte in "symlink.key".as_bytes() {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    std::os::unix::fs::symlink(&target, secrets_dir.join(hex)).map_err(|e| e.to_string())?;
+    let err = reopened
+        .read("symlink.key")
+        .expect_err("symlink secret must fail closed");
+    assert!(matches!(err, KeyStoreError::Refused(_)));
+
+    // Corrupt Host key material fails closed instead of silently regenerating.
+    let bad_dir = root.join("bad-secrets");
+    let bad_secrets = FileSecrets::open(&bad_dir).map_err(|e| e.to_string())?;
+    bad_secrets
+        .write(boki_app::bridge::HOST_KEYS_SECRET_NAME, b"too-short")
+        .map_err(|e| e.to_string())?;
+    assert!(load_or_generate_host_keys(&bad_secrets).is_err());
+    Ok(())
+}
+
+fn write_sample_skill(dir: &std::path::Path, name: &str, description: &str) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let skill_md = format!("---\nname: {name}\ndescription: {description}\n---\n\n# {name}\n");
+    std::fs::write(dir.join("SKILL.md"), skill_md).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn write_sample_plugin(dir: &std::path::Path, name: &str, version: &str) -> Result<(), String> {
+    use byok_device::plugins::{MCP_SCHEMA_1_1_0, PLUGIN_SCHEMA_1_1_0};
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let manifest = serde_json::json!({
+        "$schema": PLUGIN_SCHEMA_1_1_0,
+        "name": name,
+        "version": version,
+        "description": "Sample plugin for round-trip verification",
+    });
+    std::fs::write(dir.join("plugin.json"), manifest.to_string()).map_err(|e| e.to_string())?;
+    write_sample_skill(&dir.join("skills/hello"), "hello", "Hello plugin skill")?;
+    let mcp = serde_json::json!({
+        "$schema": MCP_SCHEMA_1_1_0,
+        "mcpServers": {
+            "plugin-docs": {
+                "type": "streamable-http",
+                "url": "https://plugin-docs.example/mcp"
+            }
+        }
+    });
+    std::fs::write(dir.join("mcp.json"), mcp.to_string()).map_err(|e| e.to_string())?;
+    std::fs::write(dir.join("hooks.json"), "{}").map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[test]
+fn device_subsystems_round_trip_and_restart_persistence() -> Result<(), String> {
+    use boki_app::bridge::{
+        FileSecrets, PersonalHostBridge, PersonalHostConfig, SharedSecrets,
+        load_or_generate_host_keys,
+    };
+    use boki_app::store::ProviderKeyState;
+    use byok_kernel::{Executor, TenantId};
+    use byok_runtime::{AccountConfig, AccountIdentity, Descriptor};
+    use std::sync::Arc;
+
+    let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+    let tmp = tempfile::TempDir::new().map_err(|e| e.to_string())?;
+    let root = tmp.path().canonicalize().map_err(|e| e.to_string())?;
+    let secrets_dir = root.join("secrets");
+
+    let ext_skill = root.join("ext-skill");
+    write_sample_skill(&ext_skill, "daily-notes", "Summarize daily notes")?;
+    let boot_skill = root.join("device/skills/boot-skill");
+    write_sample_skill(&boot_skill, "boot-skill", "Loaded at boot")?;
+    let plugin_dir = root.join("sample-plugin-src");
+    write_sample_plugin(&plugin_dir, "sample-plugin", "1.2.3")?;
+
+    let descriptor = Descriptor {
+        id: Executor::new("demo-rt").map_err(|e| e.to_string())?,
+        steer: false,
+        resume: false,
+        mcp_servers: true,
+        tool_gate: true,
+        provider_key: true,
+        effort: false,
+        instructions: true,
+        file_scope: true,
+        read_only: true,
+        provider: true,
+        usage_per_request: false,
+        subscription: false,
+        images: false,
+        skills: true,
+        search: false,
+        accounts: Some(AccountConfig {
+            config_dir_env: "DEMO_RT_HOME".to_owned(),
+            keychain_service_prefix: None,
+            login_args: vec!["login".to_owned()],
+            login_origins: vec!["https://auth.example".to_owned()],
+            usage_probe: false,
+        }),
+    };
+
+    let open_bridge = || -> Result<(PersonalHostBridge, boki_remote::HostKeyId), String> {
+        let file_secrets = Arc::new(FileSecrets::open(&secrets_dir).map_err(|e| e.to_string())?);
+        let shared = SharedSecrets::new(file_secrets);
+        let (sign, host_keys) = load_or_generate_host_keys(&shared).map_err(|e| e.to_string())?;
+        let host_id = host_keys.identity().id();
+        let tenant = TenantId::new("tenant-boki-device").map_err(|e| e.to_string())?;
+        let cfg = PersonalHostConfig::new(root.clone(), "boki-desktop", tenant)
+            .with_account_descriptors(vec![descriptor.clone()]);
+        let bridge = PersonalHostBridge::open(cfg, host_keys, sign, Box::new(shared))
+            .map_err(|e| e.to_string())?;
+        Ok((bridge, host_id))
+    };
+
+    let (bridge, host_id_1) = open_bridge()?;
+
+    // Accounts: allocate, commit, pause, verify projection.
+    let pending = bridge
+        .accounts()
+        .allocate("demo-rt")
+        .map_err(|e| e.to_string())?;
+    let managed = bridge
+        .accounts()
+        .commit(
+            &pending,
+            AccountIdentity {
+                email: Some("owner@example.com".to_owned()),
+                ..AccountIdentity::default()
+            },
+            Some("Work Account"),
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+    bridge
+        .set_account_paused("demo-rt", &managed.id, true)
+        .map_err(|e| e.to_string())?;
+
+    // Providers: save with key, verify secret is never projected.
+    let provider_secret = "sk-boki-never-expose-987654";
+    bridge
+        .save_provider(
+            "openai-main",
+            "https://api.openai.com/v1",
+            "gpt-4.1",
+            provider_secret,
+        )
+        .map_err(|e| e.to_string())?;
+
+    // Skills: pin external skill.
+    bridge
+        .pin_skill("daily-notes", &ext_skill)
+        .map_err(|e| e.to_string())?;
+
+    // RemoteMcpStore: register with bearer token + allowlist tool.
+    let mcp_secret = "mcp-bearer-never-expose-456";
+    bridge
+        .add_remote_mcp("docs", "https://mcp.example/mcp", Some(mcp_secret))
+        .map_err(|e| e.to_string())?;
+    bridge
+        .allow_mcp_tool("https://mcp.example/mcp", "search_docs")
+        .map_err(|e| e.to_string())?;
+
+    // Plugins: install package and capture diagnostics (hooks.json).
+    let diagnostics = bridge
+        .install_plugin(&plugin_dir)
+        .map_err(|e| e.to_string())?;
+    assert!(diagnostics.iter().any(|d| d.contains("hooks.json")));
+
+    let snap1 = rt.block_on(bridge.snapshot()).map_err(|e| e.to_string())?;
+    let debug_dump = format!("{snap1:?}");
+    assert!(!debug_dump.contains(provider_secret));
+    assert!(!debug_dump.contains(mcp_secret));
+    assert!(
+        snap1
+            .accounts
+            .iter()
+            .any(|a| a.id == managed.id && a.paused && !a.active)
+    );
+    assert!(
+        snap1
+            .providers
+            .iter()
+            .any(|p| p.name == "openai-main" && p.key_state == ProviderKeyState::Stored)
+    );
+    assert!(snap1.skills.iter().any(|s| s.id == "boot-skill"));
+    assert!(snap1.skills.iter().any(|s| s.id == "daily-notes"));
+    assert!(snap1.skills.iter().any(|s| s.id == "hello"));
+    assert!(
+        snap1
+            .mcp_servers
+            .iter()
+            .any(|s| s.name == "docs" && s.has_secret)
+    );
+    assert!(
+        snap1
+            .mcp_allowlist
+            .iter()
+            .any(|e| e.server_url == "https://mcp.example/mcp" && e.tool_name == "search_docs")
+    );
+    assert!(
+        snap1
+            .plugins
+            .iter()
+            .any(|p| p.name == "sample-plugin" && p.skill_count == 1 && p.mcp_count == 1)
+    );
+    drop(bridge);
+
+    // Restart on the same root + FileSecrets: verify durable state survives!
+    let (reopened, host_id_2) = open_bridge()?;
+    assert_eq!(host_id_2, host_id_1);
+
+    // Update model without retyping key keeps Stored key on same URL/protocol.
+    reopened
+        .save_provider(
+            "openai-main",
+            "https://api.openai.com/v1",
+            "gpt-4.1-mini",
+            "",
+        )
+        .map_err(|e| e.to_string())?;
+
+    let snap2 = rt
+        .block_on(reopened.snapshot())
+        .map_err(|e| e.to_string())?;
+    assert!(
+        snap2
+            .accounts
+            .iter()
+            .any(|a| a.id == managed.id && a.paused)
+    );
+    assert!(snap2.providers.iter().any(|p| {
+        p.name == "openai-main"
+            && p.model == "gpt-4.1-mini"
+            && p.key_state == ProviderKeyState::Stored
+    }));
+    assert!(snap2.skills.iter().any(|s| s.id == "boot-skill"));
+    assert!(snap2.plugins.iter().any(|p| p.name == "sample-plugin"));
+    assert!(
+        snap2
+            .mcp_servers
+            .iter()
+            .any(|s| s.name == "docs" && s.has_secret)
+    );
+    assert!(
+        snap2
+            .mcp_allowlist
+            .iter()
+            .any(|e| e.tool_name == "search_docs")
+    );
+
+    // Clean removals.
+    reopened
+        .delete_account("demo-rt", &managed.id)
+        .map_err(|e| e.to_string())?;
+    assert!(
+        reopened
+            .remove_provider("openai-main")
+            .map_err(|e| e.to_string())?
+    );
+    assert!(
+        reopened
+            .revoke_mcp_tool("https://mcp.example/mcp", "search_docs")
+            .map_err(|e| e.to_string())?
+    );
+    assert!(
+        reopened
+            .remove_remote_mcp("docs")
+            .map_err(|e| e.to_string())?
+    );
+    assert!(
+        reopened
+            .remove_plugin("sample-plugin")
+            .map_err(|e| e.to_string())?
+    );
+    let snap3 = rt
+        .block_on(reopened.snapshot())
+        .map_err(|e| e.to_string())?;
+    assert!(snap3.accounts.iter().all(|a| a.is_default));
+    assert!(snap3.providers.is_empty());
+    assert!(snap3.plugins.is_empty());
+    assert!(snap3.mcp_servers.is_empty());
+    assert!(snap3.mcp_allowlist.is_empty());
+    Ok(())
+}
+
+#[test]
+fn desktop_workbench_device_panels_end_to_end() -> Result<(), String> {
+    let tmp = tempfile::TempDir::new().map_err(|e| e.to_string())?;
+    let root = tmp.path().canonicalize().map_err(|e| e.to_string())?;
+    let skill_dir = root.join("ui-skill");
+    write_sample_skill(&skill_dir, "ui-skill", "UI pinned skill")?;
+    let plugin_dir = root.join("ui-plugin");
+    write_sample_plugin(&plugin_dir, "ui-plugin", "0.9.0")?;
+
+    let mut app = desktop_engine(ColorScheme::Light, false);
+    app.wait_for("id:desktop-shell")?;
+    app.wait_for("Host · 0 TCP ports")?;
+
+    // Accounts: real default Personal Host entry shown.
+    app.press("id:nav-tab-accounts")?;
+    app.wait_for("id:desktop-accounts-panel")?;
+    app.wait_for("Personal Host")?;
+    app.wait_for("System default")?;
+
+    // Providers: save with secret key, confirm Key stored shown and key never leaks in UI text.
+    app.press("id:nav-tab-providers")?;
+    app.wait_for("id:desktop-providers-panel")?;
+    app.type_text("id:desktop-provider-name-input", "openai-ui")?;
+    app.type_text("id:desktop-provider-url-input", "https://api.openai.com/v1")?;
+    app.type_text("id:desktop-provider-model-input", "gpt-4.1")?;
+    app.type_text("id:desktop-provider-key-input", "sk-ui-secret-42")?;
+    app.press("id:desktop-provider-save-btn")?;
+    app.wait_for_within("openai-ui", Duration::from_secs(5))?;
+    app.wait_for_within("Key stored", Duration::from_secs(5))?;
+    assert!(
+        !app.screen()
+            .texts()
+            .iter()
+            .any(|t| t.contains("sk-ui-secret-42"))
+    );
+
+    // Skills: pin real local SKILL.md directory.
+    app.press("id:nav-tab-skills")?;
+    app.wait_for("id:desktop-skills-panel")?;
+    app.type_text("id:desktop-skill-id-input", "ui-skill")?;
+    app.type_text(
+        "id:desktop-skill-path-input",
+        &skill_dir.display().to_string(),
+    )?;
+    app.press("id:desktop-skill-pin-btn")?;
+    app.wait_for_within("ui-skill · UI pinned skill", Duration::from_secs(5))?;
+
+    // Plugins: install real Agent Plugins 1.1.0 directory.
+    app.press("id:nav-tab-plugins")?;
+    app.wait_for("id:desktop-plugins-panel")?;
+    app.type_text(
+        "id:desktop-plugin-path-input",
+        &plugin_dir.display().to_string(),
+    )?;
+    app.press("id:desktop-plugin-install-btn")?;
+    app.wait_for_within("ui-plugin", Duration::from_secs(5))?;
+    app.wait_for_within(
+        "Version 0.9.0 · 1 skills · 1 MCP servers",
+        Duration::from_secs(5),
+    )?;
+
+    // MCP: register server and allowlist a tool (defaults to first server URL).
+    app.press("id:nav-tab-mcp")?;
+    app.wait_for("id:desktop-mcp-panel")?;
+    app.type_text("id:desktop-mcp-name-input", "docs")?;
+    app.type_text("id:desktop-mcp-url-input", "https://mcp.example/mcp")?;
+    app.press("id:desktop-mcp-add-btn")?;
+    app.wait_for_within("docs", Duration::from_secs(5))?;
+    app.type_text("id:desktop-mcp-allow-tool-input", "search_docs")?;
+    app.press("id:desktop-mcp-allow-btn")?;
+    app.wait_for_within("search_docs", Duration::from_secs(5))?;
+
+    Ok(())
+}

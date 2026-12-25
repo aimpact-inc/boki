@@ -17,7 +17,8 @@ use std::time::Duration;
 use boki_app::bridge::{MemorySecrets, PersonalHostBridge, PersonalHostConfig, decide_send_once};
 use boki_app::store::{BokiState, HostReceipt, MessageAuthor, ReceiptReply, TurnId};
 use boki_remote::{
-    HostKeys, PhoneClient, PhoneKeys, QrPayload, RemoteEndpoint, pair_with_host, revocations_path,
+    HostKeys, P256PrivateKey, PhoneClient, PhoneKeys, QrPayload, RemoteEndpoint, pair_with_host,
+    revocations_path,
 };
 use byok_bot_collaboration::rules::{
     Coalesce, Command as BotCommand, Decision as BotDecision, Reply as BotReply, Row as BotRow,
@@ -30,7 +31,6 @@ use byok_host::runs::{ApprovalVerdict, Work};
 use byok_kernel::run::{Home, Retry};
 use byok_kernel::{AttemptId, InstallationId, RunId, TenantId};
 use byok_store::Applied;
-use byok_wire::hpke::P256PrivateKey;
 use byok_wire::v9::{MessageType, Payload};
 use bytes::Bytes;
 use http::{Method, Request, StatusCode, header};

@@ -177,20 +177,45 @@ impl MaintenanceLockState {
     }
 }
 
+/// Key custody status projected to Desktop UI without exposing secret key bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProviderKeyState {
+    Stored,
+    Missing,
+    NotNeeded,
+}
+
+impl ProviderKeyState {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Stored => "Key stored",
+            Self::Missing => "Key missing",
+            Self::NotNeeded => "No key needed",
+        }
+    }
+}
+
 /// Desktop multi-account entry (M4-13).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountRecord {
     pub id: SharedString,
+    pub runtime: SharedString,
     pub display_name: SharedString,
     pub active: bool,
+    pub paused: bool,
+    pub is_default: bool,
     pub host_state: SharedString,
 }
 
-/// Desktop model provider entry.
+/// Desktop model provider entry (never holds raw API keys).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderRecord {
     pub id: SharedString,
     pub name: SharedString,
+    pub protocol: SharedString,
+    pub base_url: SharedString,
+    pub model: SharedString,
+    pub key_state: ProviderKeyState,
     pub enabled: bool,
     pub model_hint: SharedString,
 }
@@ -200,6 +225,9 @@ pub struct ProviderRecord {
 pub struct SkillRecord {
     pub id: SharedString,
     pub name: SharedString,
+    pub description: SharedString,
+    pub files: usize,
+    pub digest: SharedString,
     pub enabled: bool,
     pub scope: SharedString,
 }
@@ -211,6 +239,16 @@ pub struct PluginRecord {
     pub name: SharedString,
     pub enabled: bool,
     pub version: SharedString,
+    pub skill_count: usize,
+    pub mcp_count: usize,
+    pub diagnostics: Vec<SharedString>,
+}
+
+/// URL-bound remote MCP tool allowlist entry (ADR-0013; desktop-only).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpAllowlistEntry {
+    pub server_url: SharedString,
+    pub tool_name: SharedString,
 }
 
 /// Desktop MCP server entry carrying desktop-only `RemoteApprover` `AlwaysAllow` policy.
@@ -218,6 +256,9 @@ pub struct PluginRecord {
 pub struct McpServerRecord {
     pub id: SharedString,
     pub name: SharedString,
+    pub url: SharedString,
+    pub auth_summary: SharedString,
+    pub has_secret: bool,
     pub enabled: bool,
     pub always_allow_desktop_only: bool,
     pub transport_note: SharedString,

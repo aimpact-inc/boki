@@ -23,9 +23,10 @@ pub use identities::{
 };
 pub use types::{
     AccountRecord, ApprovalChoice, ApprovalTier, DesktopTab, LiveStep, MaintenanceLockState,
-    McpServerRecord, MessageAuthor, MessageItem, MobileConnectionState, MobileScreen,
-    NeedsYouReason, PairedPhone, PairingInfo, PendingApproval, PluginRecord, ProviderRecord,
-    RelayUiState, SkillRecord, ThreadKind, ThreadStatus, ThreadSummary, TodoItem,
+    McpAllowlistEntry, McpServerRecord, MessageAuthor, MessageItem, MobileConnectionState,
+    MobileScreen, NeedsYouReason, PairedPhone, PairingInfo, PendingApproval, PluginRecord,
+    ProviderKeyState, ProviderRecord, RelayUiState, SkillRecord, ThreadKind, ThreadStatus,
+    ThreadSummary, TodoItem,
 };
 
 /// Engine-thread backend trait decoupling [`BokiStore`] from desktop Host IPC and mobile remote
@@ -73,6 +74,30 @@ pub trait StoreBackend: 'static {
 
     fn revoke_phone(&self, _phone_id: &str) {}
 
+    fn set_account_paused(&self, _runtime: &str, _id: &str, _paused: bool) {}
+
+    fn delete_account(&self, _runtime: &str, _id: &str) {}
+
+    fn save_provider(&self, _name: &str, _base_url: &str, _model: &str, _api_key: &str) {}
+
+    fn remove_provider(&self, _name: &str) {}
+
+    fn pin_skill(&self, _id: &str, _path: &str) {}
+
+    fn remove_skill(&self, _id: &str) {}
+
+    fn install_plugin(&self, _path: &str) {}
+
+    fn remove_plugin(&self, _name: &str) {}
+
+    fn add_remote_mcp(&self, _name: &str, _url: &str, _bearer_token: Option<&str>) {}
+
+    fn remove_remote_mcp(&self, _name: &str) {}
+
+    fn allow_mcp_tool(&self, _server_url: &str, _tool_name: &str) {}
+
+    fn revoke_mcp_tool(&self, _server_url: &str, _tool_name: &str) {}
+
     fn pair_mobile(&self, _tunnel_url: &str, _qr_uri: &str) -> Result<(), SharedString> {
         Err("Mobile transport unavailable".into())
     }
@@ -103,6 +128,7 @@ pub struct BokiState {
     pub skills: Vec<SkillRecord>,
     pub plugins: Vec<PluginRecord>,
     pub mcp_servers: Vec<McpServerRecord>,
+    pub mcp_allowlist: Vec<McpAllowlistEntry>,
     pub pairing: PairingInfo,
     pub relay_url: SharedString,
     pub relay_enabled: bool,
@@ -276,20 +302,31 @@ impl Default for BokiState {
             tray_ready: true,
             accounts: vec![AccountRecord {
                 id: "acct-personal".into(),
+                runtime: "personal-host".into(),
                 display_name: "Personal Host".into(),
                 active: true,
+                paused: false,
+                is_default: true,
                 host_state: "In-process · 0 TCP ports".into(),
             }],
             providers: vec![
                 ProviderRecord {
                     id: "prov-primary".into(),
                     name: "Primary Provider".into(),
+                    protocol: "openai-chat".into(),
+                    base_url: "https://api.openai.com/v1".into(),
+                    model: "default".into(),
+                    key_state: ProviderKeyState::Stored,
                     enabled: true,
                     model_hint: "Configured in Personal Host".into(),
                 },
                 ProviderRecord {
                     id: "prov-backup".into(),
                     name: "Backup Provider".into(),
+                    protocol: "openai-chat".into(),
+                    base_url: "https://api.openai.com/v1".into(),
+                    model: "backup".into(),
+                    key_state: ProviderKeyState::Missing,
                     enabled: false,
                     model_hint: "Disabled".into(),
                 },
@@ -297,6 +334,9 @@ impl Default for BokiState {
             skills: vec![SkillRecord {
                 id: "skill-summary".into(),
                 name: "Daily Summary".into(),
+                description: "Local summary skill".into(),
+                files: 1,
+                digest: "".into(),
                 enabled: true,
                 scope: "Local workspace".into(),
             }],
@@ -305,14 +345,21 @@ impl Default for BokiState {
                 name: "Calendar Connector".into(),
                 enabled: true,
                 version: "0.1.0".into(),
+                skill_count: 1,
+                mcp_count: 1,
+                diagnostics: Vec::new(),
             }],
             mcp_servers: vec![McpServerRecord {
                 id: "mcp-gateway".into(),
                 name: "Gateway MCP".into(),
+                url: "https://gateway.example/mcp".into(),
+                auth_summary: "none".into(),
+                has_secret: false,
                 enabled: true,
                 always_allow_desktop_only: false,
                 transport_note: "ToolGate enforced".into(),
             }],
+            mcp_allowlist: Vec::new(),
             pairing: PairingInfo {
                 listener_enabled: false,
                 bind_addr: "127.0.0.1:0".into(),
@@ -340,7 +387,8 @@ impl Default for BokiState {
 }
 
 impl BokiState {
-    /// Empty initial state for Desktop while `PersonalHostBridge` opens and hydrates from SQLite.
+    /// Empty initial state for Desktop while `PersonalHostBridge` opens and hydrates from SQLite
+    /// and `DeviceRoot`.
     pub fn new_desktop_initializing() -> Self {
         Self {
             threads: Vec::new(),
@@ -349,6 +397,12 @@ impl BokiState {
             todos_by_turn: HashMap::new(),
             pending_approvals: HashMap::new(),
             approval_in_flight: None,
+            accounts: Vec::new(),
+            providers: Vec::new(),
+            skills: Vec::new(),
+            plugins: Vec::new(),
+            mcp_servers: Vec::new(),
+            mcp_allowlist: Vec::new(),
             tray_ready: false,
             host_port_count: 0,
             ..Self::default()
@@ -370,6 +424,7 @@ impl BokiState {
             skills: Vec::new(),
             plugins: Vec::new(),
             mcp_servers: Vec::new(),
+            mcp_allowlist: Vec::new(),
             paired_phones: Vec::new(),
             mobile_screen: MobileScreen::Pairing,
             mobile_connection: MobileConnectionState::Unpaired,
@@ -749,6 +804,78 @@ impl BokiStore {
 
     pub fn set_maintenance_lock(&self, next: MaintenanceLockState) {
         self.state.update(|s| s.maintenance_lock = next);
+    }
+
+    pub fn set_account_paused(&self, runtime: &str, id: &str, paused: bool) {
+        if let Some(backend) = self.backend.with(|b| b.clone()) {
+            backend.set_account_paused(runtime, id, paused);
+        }
+    }
+
+    pub fn delete_account(&self, runtime: &str, id: &str) {
+        if let Some(backend) = self.backend.with(|b| b.clone()) {
+            backend.delete_account(runtime, id);
+        }
+    }
+
+    pub fn save_provider(&self, name: &str, base_url: &str, model: &str, api_key: &str) {
+        if let Some(backend) = self.backend.with(|b| b.clone()) {
+            backend.save_provider(name, base_url, model, api_key);
+        }
+    }
+
+    pub fn remove_provider(&self, name: &str) {
+        if let Some(backend) = self.backend.with(|b| b.clone()) {
+            backend.remove_provider(name);
+        }
+    }
+
+    pub fn pin_skill(&self, id: &str, path: &str) {
+        if let Some(backend) = self.backend.with(|b| b.clone()) {
+            backend.pin_skill(id, path);
+        }
+    }
+
+    pub fn remove_skill(&self, id: &str) {
+        if let Some(backend) = self.backend.with(|b| b.clone()) {
+            backend.remove_skill(id);
+        }
+    }
+
+    pub fn install_plugin(&self, path: &str) {
+        if let Some(backend) = self.backend.with(|b| b.clone()) {
+            backend.install_plugin(path);
+        }
+    }
+
+    pub fn remove_plugin(&self, name: &str) {
+        if let Some(backend) = self.backend.with(|b| b.clone()) {
+            backend.remove_plugin(name);
+        }
+    }
+
+    pub fn add_remote_mcp(&self, name: &str, url: &str, bearer_token: Option<&str>) {
+        if let Some(backend) = self.backend.with(|b| b.clone()) {
+            backend.add_remote_mcp(name, url, bearer_token);
+        }
+    }
+
+    pub fn remove_remote_mcp(&self, name: &str) {
+        if let Some(backend) = self.backend.with(|b| b.clone()) {
+            backend.remove_remote_mcp(name);
+        }
+    }
+
+    pub fn allow_mcp_tool(&self, server_url: &str, tool_name: &str) {
+        if let Some(backend) = self.backend.with(|b| b.clone()) {
+            backend.allow_mcp_tool(server_url, tool_name);
+        }
+    }
+
+    pub fn revoke_mcp_tool(&self, server_url: &str, tool_name: &str) {
+        if let Some(backend) = self.backend.with(|b| b.clone()) {
+            backend.revoke_mcp_tool(server_url, tool_name);
+        }
     }
 
     pub fn toggle_provider(&self, id: &str, enabled: bool) {
