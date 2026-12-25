@@ -1615,6 +1615,11 @@ pub(crate) async fn run_host_session_with_io<
                     || shared.revocations.is_revoked(&phone_id_str)
                     || shared.coordinator.is_fenced(&phone_id_str)
                 {
+                    scheduler.clear();
+                    let ts = (*reg_abort.borrow()).unwrap_or_else(|| (shared.config.now)());
+                    if let Some(mut s) = sink_slot.take_idle().await {
+                        send_revocation_and_close(&mut host_session, &mut s, ts).await;
+                    }
                     break;
                 }
                 let frame = json!({ "kind": "event", "event": sanitized });

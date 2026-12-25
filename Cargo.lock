@@ -223,10 +223,10 @@ dependencies = [
  "byok-device",
  "byok-host",
  "byok-kernel",
- "byok-platform 0.0.0 (git+https://github.com/aimpact-inc/byok-rust?rev=126ab8d1fadaae61d3259545cf4e010b2f2415d0)",
+ "byok-platform",
  "byok-runtime",
  "byok-store",
- "byok-wire 0.0.0 (git+https://github.com/aimpact-inc/byok-rust?rev=126ab8d1fadaae61d3259545cf4e010b2f2415d0)",
+ "byok-wire",
  "bytes",
  "futures-util",
  "getrandom 0.4.4",
@@ -276,8 +276,8 @@ version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "boki-relay",
- "byok-platform 0.0.0 (git+https://github.com/aimpact-inc/byok-rust?rev=675cdb200b41bcc01792b495271033d0196288b6)",
- "byok-wire 0.0.0 (git+https://github.com/aimpact-inc/byok-rust?rev=675cdb200b41bcc01792b495271033d0196288b6)",
+ "byok-platform",
+ "byok-wire",
  "futures-util",
  "getrandom 0.4.4",
  "if-addrs",
@@ -333,7 +333,7 @@ dependencies = [
  "byok-host",
  "byok-kernel",
  "byok-store",
- "byok-wire 0.0.0 (git+https://github.com/aimpact-inc/byok-rust?rev=126ab8d1fadaae61d3259545cf4e010b2f2415d0)",
+ "byok-wire",
  "serde",
  "serde_json",
  "sha2",
@@ -348,10 +348,10 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "byok-kernel",
- "byok-platform 0.0.0 (git+https://github.com/aimpact-inc/byok-rust?rev=126ab8d1fadaae61d3259545cf4e010b2f2415d0)",
+ "byok-platform",
  "byok-runtime",
  "byok-store",
- "byok-wire 0.0.0 (git+https://github.com/aimpact-inc/byok-rust?rev=126ab8d1fadaae61d3259545cf4e010b2f2415d0)",
+ "byok-wire",
  "bytes",
  "ed25519-dalek",
  "getrandom 0.4.4",
@@ -382,7 +382,7 @@ dependencies = [
  "base64 0.23.1",
  "byok-kernel",
  "byok-store",
- "byok-wire 0.0.0 (git+https://github.com/aimpact-inc/byok-rust?rev=126ab8d1fadaae61d3259545cf4e010b2f2415d0)",
+ "byok-wire",
  "bytes",
  "ed25519-dalek",
  "hmac",
@@ -410,18 +410,6 @@ dependencies = [
 name = "byok-platform"
 version = "0.0.0"
 source = "git+https://github.com/aimpact-inc/byok-rust?rev=126ab8d1fadaae61d3259545cf4e010b2f2415d0#126ab8d1fadaae61d3259545cf4e010b2f2415d0"
-dependencies = [
- "libc",
- "parking_lot",
- "thiserror",
- "windows-sys 0.61.2",
- "zeroize",
-]
-
-[[package]]
-name = "byok-platform"
-version = "0.0.0"
-source = "git+https://github.com/aimpact-inc/byok-rust?rev=675cdb200b41bcc01792b495271033d0196288b6#675cdb200b41bcc01792b495271033d0196288b6"
 dependencies = [
  "libc",
  "parking_lot",
@@ -463,31 +451,6 @@ dependencies = [
 name = "byok-wire"
 version = "0.0.0"
 source = "git+https://github.com/aimpact-inc/byok-rust?rev=126ab8d1fadaae61d3259545cf4e010b2f2415d0#126ab8d1fadaae61d3259545cf4e010b2f2415d0"
-dependencies = [
- "aes-gcm",
- "base64 0.23.1",
- "ed25519-dalek",
- "emojis",
- "hkdf",
- "hmac",
- "hpke",
- "indexmap",
- "jiff-tzdb",
- "p256",
- "percent-encoding",
- "regex",
- "serde",
- "serde_json",
- "sha2",
- "thiserror",
- "url",
- "zeroize",
-]
-
-[[package]]
-name = "byok-wire"
-version = "0.0.0"
-source = "git+https://github.com/aimpact-inc/byok-rust?rev=675cdb200b41bcc01792b495271033d0196288b6#675cdb200b41bcc01792b495271033d0196288b6"
 dependencies = [
  "aes-gcm",
  "base64 0.23.1",

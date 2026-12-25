@@ -16,10 +16,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use boki_remote::{
-    ActivePairingView, DirectRoute, HostKeys, InMemoryPhoneStore, LanDirectConfig, ListenerConfig,
-    ListenerError, MobileRemoteService, P256PrivateKey, PairedPhoneStore, PhoneId,
-    PhoneRemoteMethod, RelayConfig, RelayConnectionState, RemoteBridgeHandler, RemoteEventSender,
-    RemoteRpcError, RemoteRpcResult, RevocationRecord, now_unix_ms,
+    ActivePairingView, DirectRoute, FilePhoneStore, HostKeyMaterial, HostKeys, LanDirectConfig,
+    ListenerConfig, ListenerError, MobileRemoteService, P256PrivateKey, PairedPhoneStore, PhoneId,
+    PhoneRemoteMethod, PhoneStoreError, RelayConfig, RelayConnectionState, RemoteBridgeHandler,
+    RemoteEventSender, RemoteRpcError, RemoteRpcResult, RevocationRecord, RevocationStore,
+    now_unix_ms,
 };
 use byok_bot_collaboration::rules::{
     Bot, Coalesce, Command as BotCommand, Decision as BotDecision, Message as BotMessage,
@@ -294,6 +295,207 @@ fn map_secret_io_error(error: io::Error) -> KeyStoreError {
     KeyStoreError::System(error.raw_os_error().unwrap_or(-1))
 }
 
+fn write_private_atomic(
+    dir: &Directory,
+    entry: &str,
+    tmp_prefix: &str,
+    bytes: &[u8],
+) -> io::Result<()> {
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+    let (mut file, tmp_name) = loop {
+        let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+        let candidate = format!(".{tmp_prefix}-{}-{seq}.tmp", std::process::id());
+        match dir.create_new_file(Path::new(&candidate)) {
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Ok(file) => break (file, candidate),
+            Err(error) => return Err(error),
+        }
+    };
+    let tmp_path = Path::new(&tmp_name);
+    let commit = (|| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        dir.move_to(tmp_path, dir, Path::new(entry))?;
+        dir.sync()
+    })();
+    if let Err(error) = commit {
+        let _ = dir.remove_file(tmp_path);
+        return Err(error);
+    }
+    Ok(())
+}
+
+const PINNED_SKILLS_FILE: &str = "pinned-skills.json";
+const MAX_PINNED_SKILLS_BYTES: usize = 256 * 1024;
+const PINNED_SKILLS_SCHEMA_VERSION: u64 = 1;
+
+/// Durable manifest of user-pinned external skill directories (`<device>/pinned-skills.json`).
+///
+/// `byok_device::skills::Skills::pin` is in-memory only (only `<device>/skills/*` and installed
+/// plugins are scanned on open), so persisting external `(skill_id -> canonical_path)` mappings
+/// keeps user-pinned skills intact across Desktop restarts while preserving tamper detection.
+struct PinnedSkillsStore {
+    directory: Directory,
+    entries: Mutex<BTreeMap<String, PathBuf>>,
+}
+
+impl PinnedSkillsStore {
+    fn open(device_dir: &Path) -> Result<Self, BridgeError> {
+        let directory = Directory::open(device_dir)?;
+        let rel = Path::new(PINNED_SKILLS_FILE);
+        let entries = match directory.kind(rel) {
+            Err(error) if error.kind() == ErrorKind::NotFound => BTreeMap::new(),
+            Err(error) => return Err(BridgeError::Io(error)),
+            Ok(Kind::Link) => {
+                return Err(BridgeError::InvalidInput(
+                    "pinned-skills.json must not be a symlink".to_owned(),
+                ));
+            }
+            Ok(Kind::Directory | Kind::Other) => {
+                return Err(BridgeError::InvalidInput(
+                    "pinned-skills.json must be a regular file".to_owned(),
+                ));
+            }
+            Ok(Kind::File) => {
+                let mut file = directory.open_file(rel)?;
+                let len = file.metadata()?.len();
+                if len > MAX_PINNED_SKILLS_BYTES as u64 {
+                    return Err(BridgeError::InvalidInput(
+                        "pinned-skills.json exceeds size limit".to_owned(),
+                    ));
+                }
+                let mut raw = Vec::with_capacity(len as usize);
+                file.read_to_end(&mut raw)?;
+                if raw.len() > MAX_PINNED_SKILLS_BYTES {
+                    return Err(BridgeError::InvalidInput(
+                        "pinned-skills.json exceeds size limit".to_owned(),
+                    ));
+                }
+                parse_pinned_skills(&raw)?
+            }
+        };
+        Ok(Self {
+            directory,
+            entries: Mutex::new(entries),
+        })
+    }
+
+    fn entries(&self) -> Result<Vec<(String, PathBuf)>, BridgeError> {
+        let guard = self
+            .entries
+            .lock()
+            .map_err(|_| BridgeError::Bootstrap("pinned skills lock poisoned".to_owned()))?;
+        Ok(guard.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+    }
+
+    fn insert(&self, id: String, path: PathBuf) -> Result<(), BridgeError> {
+        let mut guard = self
+            .entries
+            .lock()
+            .map_err(|_| BridgeError::Bootstrap("pinned skills lock poisoned".to_owned()))?;
+        let previous = guard.insert(id.clone(), path);
+        if let Err(err) = self.persist(&guard) {
+            match previous {
+                Some(old) => {
+                    guard.insert(id, old);
+                }
+                None => {
+                    guard.remove(&id);
+                }
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn remove(&self, id: &str) -> Result<bool, BridgeError> {
+        let mut guard = self
+            .entries
+            .lock()
+            .map_err(|_| BridgeError::Bootstrap("pinned skills lock poisoned".to_owned()))?;
+        let Some(previous) = guard.remove(id) else {
+            return Ok(false);
+        };
+        if let Err(err) = self.persist(&guard) {
+            guard.insert(id.to_owned(), previous);
+            return Err(err);
+        }
+        Ok(true)
+    }
+
+    fn persist(&self, entries: &BTreeMap<String, PathBuf>) -> Result<(), BridgeError> {
+        let mut skills_map = serde_json::Map::with_capacity(entries.len());
+        for (id, path) in entries {
+            let text = path.to_str().ok_or_else(|| {
+                BridgeError::InvalidInput(format!("skill `{id}` path must be valid UTF-8"))
+            })?;
+            skills_map.insert(id.clone(), Value::String(text.to_owned()));
+        }
+        let body = json!({
+            "schemaVersion": PINNED_SKILLS_SCHEMA_VERSION,
+            "skills": skills_map,
+        });
+        let encoded = serde_json::to_vec(&body)
+            .map_err(|e| BridgeError::InvalidInput(format!("failed to encode pins: {e}")))?;
+        write_private_atomic(
+            &self.directory,
+            PINNED_SKILLS_FILE,
+            "boki-pinned-skills",
+            &encoded,
+        )?;
+        Ok(())
+    }
+}
+
+fn parse_pinned_skills(raw: &[u8]) -> Result<BTreeMap<String, PathBuf>, BridgeError> {
+    let value: Value = serde_json::from_slice(raw)
+        .map_err(|e| BridgeError::InvalidInput(format!("corrupt pinned-skills.json: {e}")))?;
+    let Some(obj) = value.as_object() else {
+        return Err(BridgeError::InvalidInput(
+            "pinned-skills.json must be a JSON object".to_owned(),
+        ));
+    };
+    for key in obj.keys() {
+        if key != "schemaVersion" && key != "skills" {
+            return Err(BridgeError::InvalidInput(format!(
+                "unknown field `{key}` in pinned-skills.json"
+            )));
+        }
+    }
+    if obj.get("schemaVersion").and_then(Value::as_u64) != Some(PINNED_SKILLS_SCHEMA_VERSION) {
+        return Err(BridgeError::InvalidInput(
+            "unsupported pinned-skills.json schemaVersion".to_owned(),
+        ));
+    }
+    let Some(skills_obj) = obj.get("skills").and_then(Value::as_object) else {
+        return Err(BridgeError::InvalidInput(
+            "pinned-skills.json `skills` must be an object".to_owned(),
+        ));
+    };
+    let mut entries = BTreeMap::new();
+    for (id, val) in skills_obj {
+        SkillId::new(id.as_str()).map_err(|e| {
+            BridgeError::InvalidInput(format!(
+                "invalid skill id `{id}` in pinned-skills.json: {e}"
+            ))
+        })?;
+        let Some(path_str) = val.as_str() else {
+            return Err(BridgeError::InvalidInput(format!(
+                "pinned skill `{id}` path must be a string"
+            )));
+        };
+        let path = PathBuf::from(path_str);
+        if !path.is_absolute() {
+            return Err(BridgeError::InvalidInput(format!(
+                "pinned skill `{id}` path must be absolute"
+            )));
+        }
+        entries.insert(id.clone(), path);
+    }
+    Ok(entries)
+}
+
 impl Secrets for FileSecrets {
     fn read(&self, name: &str) -> Result<Option<Vec<u8>>, KeyStoreError> {
         let entry = Self::entry_name(name)?;
@@ -337,30 +539,8 @@ impl Secrets for FileSecrets {
             .directory
             .lock()
             .map_err(|_| KeyStoreError::Unavailable("lock poisoned"))?;
-        static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
-        let (mut file, tmp_name) = loop {
-            let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
-            let candidate = format!(".boki-secret-{}-{seq}.tmp", std::process::id());
-            match dir.create_new_file(Path::new(&candidate)) {
-                Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
-                Ok(file) => break (file, candidate),
-                Err(error) => return Err(map_secret_io_error(error)),
-            }
-        };
-        let tmp_path = Path::new(&tmp_name);
-        let commit = (|| {
-            let buf = Zeroizing::new(secret.to_vec());
-            file.write_all(&buf)?;
-            file.sync_all()?;
-            drop(file);
-            dir.move_to(tmp_path, &dir, Path::new(&entry))?;
-            dir.sync()
-        })();
-        if let Err(error) = commit {
-            let _ = dir.remove_file(tmp_path);
-            return Err(map_secret_io_error(error));
-        }
-        Ok(())
+        let buf = Zeroizing::new(secret.to_vec());
+        write_private_atomic(&dir, &entry, "boki-secret", &buf).map_err(map_secret_io_error)
     }
 
     fn delete(&self, name: &str) -> Result<(), KeyStoreError> {
@@ -388,35 +568,14 @@ pub fn load_or_generate_host_keys(
 ) -> Result<(P256PrivateKey, Arc<HostKeys>), BridgeError> {
     if let Some(existing) = secrets.read(HOST_KEYS_SECRET_NAME)? {
         let raw = Zeroizing::new(existing);
-        return decode_host_keys(&raw);
+        let (_material, sign_key, host_keys) =
+            HostKeyMaterial::from_bytes(&raw).map_err(|e| BridgeError::HostKeys(e.to_string()))?;
+        return Ok((sign_key, host_keys));
     }
-    let mut raw = Zeroizing::new([0u8; 64]);
-    getrandom::fill(&mut raw[..]).map_err(|e| BridgeError::Random(e.to_string()))?;
-    let pair = decode_host_keys(&raw[..])?;
-    secrets.write(HOST_KEYS_SECRET_NAME, &raw[..])?;
-    Ok(pair)
-}
-
-fn decode_host_keys(raw: &[u8]) -> Result<(P256PrivateKey, Arc<HostKeys>), BridgeError> {
-    if raw.len() != 64 {
-        return Err(BridgeError::HostKeys(
-            "stored host key material must be exactly 64 bytes".to_owned(),
-        ));
-    }
-    let sign_bytes: &[u8; 32] = raw[..32]
-        .try_into()
-        .map_err(|_| BridgeError::HostKeys("invalid host signing key length".to_owned()))?;
-    let kem_bytes: &[u8; 32] = raw[32..64]
-        .try_into()
-        .map_err(|_| BridgeError::HostKeys("invalid host KEM key length".to_owned()))?;
-    let sign =
-        P256PrivateKey::from_bytes(sign_bytes).map_err(|e| BridgeError::HostKeys(e.to_string()))?;
-    let kem =
-        P256PrivateKey::from_bytes(kem_bytes).map_err(|e| BridgeError::HostKeys(e.to_string()))?;
-    let keys = HostKeys::new(sign.clone(), kem)
-        .map(Arc::new)
-        .map_err(|e| BridgeError::HostKeys(e.to_string()))?;
-    Ok((sign, keys))
+    let (material, sign_key, host_keys) =
+        HostKeyMaterial::generate().map_err(|e| BridgeError::HostKeys(e.to_string()))?;
+    secrets.write(HOST_KEYS_SECRET_NAME, material.as_bytes())?;
+    Ok((sign_key, host_keys))
 }
 
 /// Configuration for the in-process Desktop Personal Host bridge.
@@ -461,6 +620,8 @@ pub enum BridgeError {
     KeyStore(#[from] KeyStoreError),
     #[error("host key error: {0}")]
     HostKeys(String),
+    #[error("phone store error: {0}")]
+    PhoneStore(#[from] PhoneStoreError),
     #[error("account error: {0}")]
     Account(#[from] AccountError),
     #[error("provider error: {0}")]
@@ -1477,12 +1638,13 @@ pub struct PersonalHostBridge {
     accounts: Accounts,
     providers: Providers,
     skills: Skills,
+    pinned_skills: PinnedSkillsStore,
     remote_mcp: RemoteMcpStore,
     plugins: Plugins,
     plugin_diagnostics: Mutex<BTreeMap<String, Vec<String>>>,
     remote_handler: Arc<HostRemoteHandler>,
     remote: MobileRemoteService,
-    phones: Arc<InMemoryPhoneStore>,
+    phones: Arc<FilePhoneStore>,
     host_keys: Arc<HostKeys>,
     host_sign_key: P256PrivateKey,
     relay_active: AtomicBool,
@@ -1557,11 +1719,20 @@ impl PersonalHostBridge {
         )?);
         let accounts = Accounts::open(&device_root, &config.account_descriptors)?;
         let providers = Providers::open(&device_root, Box::new(shared_secrets.clone()))?;
+        let pinned_skills = PinnedSkillsStore::open(&device_dir)?;
         let skills = Skills::from_root(&device_dir.join("skills"))?;
+        for (id, path) in pinned_skills.entries()? {
+            let skill_id = SkillId::new(id.as_str()).map_err(|e| {
+                BridgeError::InvalidInput(format!("invalid pinned skill id `{id}`: {e}"))
+            })?;
+            skills.pin(skill_id, &path)?;
+        }
         let remote_mcp = RemoteMcpStore::open(&device_root, Box::new(shared_secrets))?;
         let plugins = Plugins::open(&device_root, skills.clone(), remote_mcp.clone())?;
 
-        let phones = Arc::new(InMemoryPhoneStore::new());
+        let revocations =
+            RevocationStore::open(&config.storage_root).map_err(ListenerError::from)?;
+        let phones = Arc::new(FilePhoneStore::open(&config.storage_root, &revocations)?);
         let remote_handler = Arc::new(HostRemoteHandler::new(
             app.clone(),
             config.tenant_id.clone(),
@@ -1588,6 +1759,7 @@ impl PersonalHostBridge {
             accounts,
             providers,
             skills,
+            pinned_skills,
             remote_mcp,
             plugins,
             plugin_diagnostics: Mutex::new(BTreeMap::new()),
@@ -2018,7 +2190,21 @@ impl PersonalHostBridge {
         let skill_id = SkillId::new(id.trim()).map_err(|e| {
             BridgeError::InvalidInput(format!("invalid skill id `{}`: {e}", id.trim()))
         })?;
-        self.skills.pin(skill_id, path)?;
+        self.skills.pin(skill_id.clone(), path)?;
+        let canonical = match path.canonicalize() {
+            Ok(p) => p,
+            Err(err) => {
+                self.skills.remove(&skill_id);
+                return Err(BridgeError::Io(err));
+            }
+        };
+        if let Err(err) = self
+            .pinned_skills
+            .insert(skill_id.as_str().to_owned(), canonical)
+        {
+            self.skills.remove(&skill_id);
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -2027,7 +2213,9 @@ impl PersonalHostBridge {
         let skill_id = SkillId::new(id.trim()).map_err(|e| {
             BridgeError::InvalidInput(format!("invalid skill id `{}`: {e}", id.trim()))
         })?;
-        Ok(self.skills.remove(&skill_id))
+        let removed_mem = self.skills.remove(&skill_id);
+        let removed_disk = self.pinned_skills.remove(skill_id.as_str())?;
+        Ok(removed_mem || removed_disk)
     }
 
     /// Previews and atomically installs an Agent Plugins 1.1.0 directory using digest verification.
