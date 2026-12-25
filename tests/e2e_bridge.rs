@@ -2741,3 +2741,385 @@ async fn macos_app_bundle_sidecars_discovered_by_auto_worker_without_env_or_cach
         "leaked bundled pi-runtime processes"
     );
 }
+
+#[tokio::test]
+#[cfg(unix)]
+async fn m4_13_interactive_account_login_and_quota_probe_end_to_end() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    use boki_app::bridge::{HostAccountLoginSnapshot, PersonalHostBridge};
+    use byok_device::runtimes::Candidate;
+    use byok_kernel::Executor;
+    use byok_runtime::{
+        AccountConfig, AccountIdentity, AccountStatus, AccountUsage, AccountUsageWindow,
+        Descriptor, Found, Launch, OpenError, Runtime, Session,
+    };
+
+    struct DemoAccountRuntime {
+        descriptor: Descriptor,
+        cli_path: PathBuf,
+    }
+
+    #[async_trait::async_trait]
+    impl Runtime for DemoAccountRuntime {
+        fn descriptor(&self) -> &Descriptor {
+            &self.descriptor
+        }
+
+        async fn probe(&self, _launch: Launch) -> Result<Found, OpenError> {
+            Ok(Found {
+                executable: self.cli_path.clone(),
+                version: Some("1.0.0".to_owned()),
+            })
+        }
+
+        async fn start(&self, _launch: Launch) -> Result<Session, OpenError> {
+            Err(OpenError::Unsupported("start".to_owned()))
+        }
+
+        async fn account_status(&self, launch: Launch) -> Result<AccountStatus, OpenError> {
+            let Some(home) = launch.env.get(std::ffi::OsStr::new("DEMO_RT_HOME")) else {
+                return Ok(AccountStatus::SignedOut {
+                    reason: Some("default profile signed out".to_owned()),
+                });
+            };
+            let marker = PathBuf::from(home).join("who.txt");
+            match std::fs::read_to_string(&marker) {
+                Ok(email) if !email.trim().is_empty() => Ok(AccountStatus::SignedIn {
+                    subscription: true,
+                    identity: Some(AccountIdentity {
+                        email: Some(email.trim().to_owned()),
+                        plan: Some("Pro".to_owned()),
+                        ..AccountIdentity::default()
+                    }),
+                }),
+                _ => Ok(AccountStatus::SignedOut {
+                    reason: Some("missing login marker".to_owned()),
+                }),
+            }
+        }
+
+        async fn account_usage(&self, launch: Launch) -> Result<AccountUsage, OpenError> {
+            let Some(home) = launch.env.get(std::ffi::OsStr::new("DEMO_RT_HOME")) else {
+                return Ok(AccountUsage::ReauthRequired {
+                    reason: Some("default session expired".to_owned()),
+                });
+            };
+            let marker = PathBuf::from(home).join("who.txt");
+            if marker.is_file() {
+                Ok(AccountUsage::Available {
+                    plan: Some("Pro".to_owned()),
+                    email: std::fs::read_to_string(&marker)
+                        .ok()
+                        .map(|s| s.trim().to_owned()),
+                    display_name: None,
+                    rate_limited: false,
+                    windows: vec![AccountUsageWindow {
+                        label: "5h window".to_owned(),
+                        used_ratio: 0.42,
+                        resets_at: Some("2026-12-26T10:00:00Z".to_owned()),
+                        id: Some("5h".to_owned()),
+                        duration_ms: Some(18_000_000),
+                        scope: None,
+                    }],
+                    credits: None,
+                })
+            } else {
+                Ok(AccountUsage::ReauthRequired {
+                    reason: Some("not signed in".to_owned()),
+                })
+            }
+        }
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path().canonicalize().expect("canonicalize tempdir");
+    let cli_path = root.join("fake-demo-cli.sh");
+    let script = r#"#!/bin/sh
+set -eu
+if [ "${1:-}" = "auth" ] && [ "${2:-}" = "login" ]; then
+  echo "Untrusted link: https://evil.attacker.invalid/phish"
+  echo "Open https://auth.demo.example/oauth/authorize?state=1"
+  echo "One-time code: ABCD-EFGH"
+  echo "Paste the authorization code:"
+  if [ "${DEMO_LOGIN_HANG:-0}" = "1" ]; then
+    sleep 30
+    exit 1
+  fi
+  IFS= read -r CODE || exit 1
+  mkdir -p "${DEMO_RT_HOME}"
+  case "$CODE" in
+    SECRET-AUTH-CODE-777|CODE-DUP|CODE-REAUTH)
+      printf "work@demo.example" > "${DEMO_RT_HOME}/who.txt"
+      exit 0
+      ;;
+    *)
+      exit 2
+      ;;
+  esac
+fi
+exit 1
+"#;
+    std::fs::write(&cli_path, script).expect("write fake cli");
+    let mut perms = std::fs::metadata(&cli_path).expect("stat").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&cli_path, perms).expect("chmod 0755");
+
+    let descriptor = Descriptor {
+        id: Executor::new("demo-rt").expect("executor"),
+        steer: false,
+        resume: false,
+        mcp_servers: false,
+        tool_gate: false,
+        provider_key: false,
+        effort: false,
+        instructions: false,
+        file_scope: false,
+        read_only: false,
+        provider: false,
+        usage_per_request: false,
+        subscription: true,
+        images: false,
+        skills: false,
+        search: false,
+        search_capability: None,
+        accounts: Some(AccountConfig {
+            config_dir_env: "DEMO_RT_HOME".to_owned(),
+            keychain_service_prefix: None,
+            login_args: vec!["auth".to_owned(), "login".to_owned()],
+            login_origins: vec!["https://auth.demo.example".to_owned()],
+            usage_probe: true,
+        }),
+        prepare_input: false,
+    };
+
+    let (sign, host_keys) = generate_host_keys();
+    let tenant = TenantId::new("tenant-m4-13-interactive").expect("tenant");
+    let cfg = PersonalHostConfig::new(root.clone(), "boki-desktop", tenant)
+        .with_account_descriptors(vec![descriptor.clone()])
+        .with_runtime_source(RuntimeSource::Candidates(vec![Candidate {
+            runtime: Arc::new(DemoAccountRuntime {
+                descriptor,
+                cli_path: cli_path.clone(),
+            }),
+            executable: Some(cli_path),
+        }]));
+    let bridge = PersonalHostBridge::open(cfg, host_keys, sign, Box::new(MemorySecrets::default()))
+        .expect("open bridge");
+    let mut desktop_rx = bridge.subscribe_desktop_changes();
+
+    // 1. Start interactive login and verify untrusted link is dropped while allowlisted link + code appear.
+    bridge
+        .start_account_login("demo-rt", None, Some("Work Team"))
+        .await
+        .expect("start login");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let snap = bridge.snapshot().await.expect("snapshot");
+            if let HostAccountLoginSnapshot::Running {
+                url,
+                user_code,
+                needs_code,
+                ..
+            } = &snap.account_login
+                && url.is_some()
+                && user_code.is_some()
+                && *needs_code
+            {
+                assert_eq!(
+                    url.as_deref(),
+                    Some("https://auth.demo.example/oauth/authorize?state=1")
+                );
+                assert_eq!(user_code.as_deref(), Some("ABCD-EFGH"));
+                return;
+            }
+            desktop_rx.changed().await.expect("desktop change");
+        }
+    })
+    .await
+    .expect("challenge should be surfaced");
+
+    // 2. Submit one-time code, confirm zero leakage, and verify committed account + label.
+    bridge
+        .submit_account_login_code("SECRET-AUTH-CODE-777")
+        .expect("submit code");
+    let acct_id = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let snap = bridge.snapshot().await.expect("snapshot");
+            assert!(
+                !format!("{snap:?}").contains("SECRET-AUTH-CODE-777"),
+                "raw authorization code leaked into HostUiSnapshot"
+            );
+            if let HostAccountLoginSnapshot::Completed { account_id, .. } = &snap.account_login {
+                let managed = snap
+                    .accounts
+                    .iter()
+                    .find(|a| !a.is_default && a.id == *account_id)
+                    .expect("registered managed account");
+                assert_eq!(managed.display_name, "Work Team");
+                assert!(managed.active);
+                assert!(!managed.verification_required);
+                return account_id.clone();
+            }
+            desktop_rx.changed().await.expect("desktop change");
+        }
+    })
+    .await
+    .expect("login should complete and register account");
+
+    // 3. Probe quota on managed account and system default.
+    let managed_quota = bridge
+        .probe_account_quota("demo-rt", Some(&acct_id))
+        .await
+        .expect("managed quota");
+    assert!(managed_quota.quota_summary.contains("Subscription active"));
+    assert!(managed_quota.quota_summary.contains("Plan: Pro"));
+    assert!(managed_quota.quota_summary.contains("5h window: 42% used"));
+    assert!(!managed_quota.verification_required);
+
+    let default_quota = bridge
+        .probe_account_quota("demo-rt", None)
+        .await
+        .expect("default quota");
+    assert!(default_quota.quota_summary.contains("Signed out"));
+    assert!(default_quota.quota_summary.contains("Re-auth required"));
+    assert!(default_quota.verification_required);
+
+    let quota_snap = bridge.snapshot().await.expect("quota snapshot");
+    assert!(quota_snap.accounts.iter().any(|a| {
+        a.is_default
+            && a.runtime == "demo-rt"
+            && a.verification_required
+            && a.quota_summary
+                .as_deref()
+                .is_some_and(|s| s.contains("Re-auth required"))
+    }));
+
+    // 4. Duplicate account login fails closed and cleans up its pending directory.
+    bridge
+        .start_account_login("demo-rt", None, Some("Duplicate"))
+        .await
+        .expect("start dup login");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let snap = bridge.snapshot().await.expect("snapshot");
+            if let HostAccountLoginSnapshot::Running { needs_code, .. } = &snap.account_login
+                && *needs_code
+            {
+                return;
+            }
+            desktop_rx.changed().await.expect("desktop change");
+        }
+    })
+    .await
+    .expect("dup challenge");
+    bridge
+        .submit_account_login_code("CODE-DUP")
+        .expect("submit dup code");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let snap = bridge.snapshot().await.expect("snapshot");
+            if let HostAccountLoginSnapshot::Failed { message, .. } = &snap.account_login {
+                assert!(message.contains("already registered"), "got: {message}");
+                assert_eq!(
+                    snap.accounts.iter().filter(|a| !a.is_default).count(),
+                    1,
+                    "duplicate login must not leave a second managed account"
+                );
+                return;
+            }
+            desktop_rx.changed().await.expect("desktop change");
+        }
+    })
+    .await
+    .expect("duplicate login should fail");
+    let demo_dirs = std::fs::read_dir(root.join("device/accounts/demo-rt"))
+        .expect("read demo-rt dir")
+        .count();
+    assert_eq!(
+        demo_dirs, 1,
+        "pending duplicate directory must be discarded"
+    );
+
+    // 5. Cancel an in-flight login and confirm state resets to Idle.
+    bridge
+        .start_account_login("demo-rt", None, None)
+        .await
+        .expect("start cancel login");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let snap = bridge.snapshot().await.expect("snapshot");
+            if matches!(
+                snap.account_login,
+                HostAccountLoginSnapshot::Running { url: Some(_), .. }
+            ) {
+                return;
+            }
+            desktop_rx.changed().await.expect("desktop change");
+        }
+    })
+    .await
+    .expect("cancel login challenge");
+    assert!(bridge.cancel_account_login());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let snap = bridge.snapshot().await.expect("snapshot");
+            if snap.account_login == HostAccountLoginSnapshot::Idle {
+                return;
+            }
+            desktop_rx.changed().await.expect("desktop change");
+        }
+    })
+    .await
+    .expect("cancelled login should reset to Idle");
+
+    // 6. Re-authenticate the existing account -> Updated, active & verified.
+    bridge
+        .start_account_login("demo-rt", Some(&acct_id), None)
+        .await
+        .expect("start reauth");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let snap = bridge.snapshot().await.expect("snapshot");
+            if let HostAccountLoginSnapshot::Running { needs_code, .. } = &snap.account_login
+                && *needs_code
+            {
+                return;
+            }
+            desktop_rx.changed().await.expect("desktop change");
+        }
+    })
+    .await
+    .expect("reauth challenge");
+    bridge
+        .submit_account_login_code("CODE-REAUTH")
+        .expect("submit reauth code");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let snap = bridge.snapshot().await.expect("snapshot");
+            if let HostAccountLoginSnapshot::Completed {
+                account_id,
+                summary,
+                ..
+            } = &snap.account_login
+            {
+                assert_eq!(account_id, &acct_id);
+                assert!(summary.contains("Re-authenticated"), "got: {summary}");
+                let managed = snap
+                    .accounts
+                    .iter()
+                    .find(|a| a.id == acct_id)
+                    .expect("reauthenticated account");
+                assert!(managed.active);
+                assert!(!managed.verification_required);
+                return;
+            }
+            desktop_rx.changed().await.expect("desktop change");
+        }
+    })
+    .await
+    .expect("reauth should complete");
+
+    bridge.shutdown().await;
+}

@@ -22,11 +22,11 @@ pub use identities::{
     RequestKey, TurnId,
 };
 pub use types::{
-    AccountRecord, ApprovalChoice, ApprovalTier, DesktopTab, LiveStep, MaintenanceLockState,
-    McpAllowlistEntry, McpServerRecord, MessageAuthor, MessageItem, MobileConnectionState,
-    MobileScreen, NeedsYouReason, PairedPhone, PairingInfo, PendingApproval, PluginRecord,
-    ProviderKeyState, ProviderRecord, RelayUiState, SkillRecord, ThreadKind, ThreadStatus,
-    ThreadSummary, TodoItem,
+    AccountLoginUiState, AccountRecord, ApprovalChoice, ApprovalTier, DesktopTab, LiveStep,
+    MaintenanceLockState, McpAllowlistEntry, McpServerRecord, MessageAuthor, MessageItem,
+    MobileConnectionState, MobileScreen, NeedsYouReason, PairedPhone, PairingInfo, PendingApproval,
+    PluginRecord, ProviderKeyState, ProviderRecord, RelayUiState, SkillRecord, ThreadKind,
+    ThreadStatus, ThreadSummary, TodoItem,
 };
 
 /// Engine-thread backend trait decoupling [`BokiStore`] from desktop Host IPC and mobile remote
@@ -79,6 +79,15 @@ pub trait StoreBackend: 'static {
     fn rename_account(&self, _runtime: &str, _id: &str, _label: &str) {}
 
     fn delete_account(&self, _runtime: &str, _id: &str) {}
+
+    fn start_account_login(&self, _runtime: &str, _account_id: Option<&str>, _label: Option<&str>) {
+    }
+
+    fn submit_account_login_code(&self, _code: &str) {}
+
+    fn cancel_account_login(&self) {}
+
+    fn refresh_account_quota(&self, _runtime: &str, _account_id: Option<&str>) {}
 
     fn save_provider(
         &self,
@@ -137,6 +146,7 @@ pub struct BokiState {
     pub tray_ready: bool,
     pub accounts: Vec<AccountRecord>,
     pub supported_account_runtimes: Vec<SharedString>,
+    pub account_login: AccountLoginUiState,
     pub providers: Vec<ProviderRecord>,
     pub skills: Vec<SkillRecord>,
     pub plugins: Vec<PluginRecord>,
@@ -177,6 +187,7 @@ impl Default for BokiState {
             tray_ready: false,
             accounts: Vec::new(),
             supported_account_runtimes: Vec::new(),
+            account_login: AccountLoginUiState::Idle,
             providers: Vec::new(),
             skills: Vec::new(),
             plugins: Vec::new(),
@@ -624,6 +635,103 @@ impl BokiStore {
     pub fn delete_account(&self, runtime: &str, id: &str) {
         if let Some(backend) = self.backend.with(|b| b.clone()) {
             backend.delete_account(runtime, id);
+        }
+    }
+
+    pub fn start_account_login(
+        &self,
+        runtime: &str,
+        account_id: Option<&str>,
+        label: Option<&str>,
+    ) {
+        let runtime_trimmed = runtime.trim().to_owned();
+        if runtime_trimmed.is_empty()
+            || self.state.with_untracked(|s| {
+                s.maintenance_lock.blocks_mutations()
+                    || matches!(s.account_login, AccountLoginUiState::Running { .. })
+            })
+        {
+            return;
+        }
+        let account_owned = account_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        let label_owned = label
+            .map(str::trim)
+            .filter(|lbl| !lbl.is_empty())
+            .map(str::to_owned);
+        let running = AccountLoginUiState::Running {
+            runtime: SharedString::from(runtime_trimmed.clone()),
+            account_id: account_owned.clone().map(SharedString::from),
+            url: None,
+            user_code: None,
+            needs_code: false,
+            code_submitted: false,
+        };
+        self.state.update(|s| s.account_login = running);
+        if let Some(backend) = self.backend.with(|b| b.clone()) {
+            backend.start_account_login(
+                &runtime_trimmed,
+                account_owned.as_deref(),
+                label_owned.as_deref(),
+            );
+        }
+    }
+
+    pub fn submit_account_login_code(&self, code: &str) {
+        let trimmed = code.trim();
+        if trimmed.is_empty()
+            || self
+                .state
+                .with_untracked(|s| s.maintenance_lock.blocks_mutations())
+        {
+            return;
+        }
+        self.state.update(|s| {
+            if let AccountLoginUiState::Running { code_submitted, .. } = &mut s.account_login {
+                *code_submitted = true;
+            }
+        });
+        if let Some(backend) = self.backend.with(|b| b.clone()) {
+            backend.submit_account_login_code(trimmed);
+        }
+    }
+
+    pub fn cancel_account_login(&self) {
+        let not_running = self
+            .state
+            .with_untracked(|s| !matches!(s.account_login, AccountLoginUiState::Running { .. }));
+        if not_running || self.backend.with(|b| b.is_none()) {
+            self.state
+                .update(|s| s.account_login = AccountLoginUiState::Idle);
+        }
+        if let Some(backend) = self.backend.with(|b| b.clone()) {
+            backend.cancel_account_login();
+        }
+    }
+
+    pub fn refresh_account_quota(&self, runtime: &str, account_id: Option<&str>) {
+        let runtime_trimmed = runtime.trim().to_owned();
+        if runtime_trimmed.is_empty() {
+            return;
+        }
+        let target_id = account_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty() && *id != "default")
+            .unwrap_or("default")
+            .to_owned();
+        self.state.update(|s| {
+            if let Some(acct) = s.accounts.iter_mut().find(|a| {
+                a.runtime.as_ref() == runtime_trimmed.as_str()
+                    && a.id.as_ref() == target_id.as_str()
+            }) {
+                acct.quota_summary = Some("Checking quota…".into());
+            }
+        });
+        if let Some(backend) = self.backend.with(|b| b.clone()) {
+            let opt = (target_id != "default").then_some(target_id.as_str());
+            backend.refresh_account_quota(&runtime_trimmed, opt);
         }
     }
 
