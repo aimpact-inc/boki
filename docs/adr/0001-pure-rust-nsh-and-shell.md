@@ -26,7 +26,7 @@ TS 版 `desktop-bot-app` 为复用 JS 包 `@byok-sdk/keys/model-route` 与 `zod`
 - Boki 桌面端与移动端外壳均采用**纯 Rust NSH `0.11.0`**（`nsh-core`、`nsh-base`、`nsh-engine`、`nsh-testing` 对齐 `0.11`），主应用不再引入 QuickJS TSX 运行时、Node SEA Host 或 `bridge-contract.json` stdio 协议。
 - UI 组件库与语义主题底座锁定 [`aimpact-inc/nsh-design`](https://github.com/aimpact-inc/nsh-design) **`0.6.0` 的精确 40 位 git commit**：
   ```toml
-  nsh-design = { git = "https://github.com/aimpact-inc/nsh-design", rev = "2980cc07aa91d6987e32f3e00c4d4d6ed15ecf18" }
+  nsh-design = { git = "https://github.com/aimpact-inc/nsh-design", rev = "22dcaf0445b73869fd0e636e1b1347ce28493636" }
   ```
   严禁使用浮动分支名或可变 tag，升级 pin 须在同一提交中同步更新 `Cargo.toml`、`Cargo.lock` 与 `DESIGN.md` 中的版本说明及许可证核对记录（canonical Apache-2.0）。
 - UI 无关的业务编排、持久化、更新状态机、远程监听与协议校验继续与 `nsh-*` 解耦，保持后续需要时可在同一核心层上替换 UI 壳层的接缝。

@@ -1,6 +1,6 @@
 # Boki 设计系统（`DESIGN.md`）
 
-本文件定义 Boki（波奇）桌面端与移动端的唯一设计系统规范，基于纯 Rust NSH **`0.11.0`** 与精确 git rev 锁定的 **`nsh-design` `0.6.0`**（commit `2980cc07aa91d6987e32f3e00c4d4d6ed15ecf18`，canonical Apache-2.0），遵循 `nsh-design-guides` 规范。
+本文件定义 Boki（波奇）桌面端与移动端的唯一设计系统规范，基于纯 Rust NSH **`0.11.0`** 与精确 git rev 锁定的 **`nsh-design` `0.6.0`**（commit `22dcaf0445b73869fd0e636e1b1347ce28493636`，canonical Apache-2.0），遵循 `nsh-design-guides` 规范。
 
 - **UI 资产来源**：[`brand/boki/`](brand/boki/README.md)（`manifest.json` v0.1）
 - **架构约束**：[ADR-0001](docs/adr/0001-pure-rust-nsh-and-shell.md)、[ADR-0002](docs/adr/0002-client-identities-and-testing.md)、[ADR-0003](docs/adr/0003-mobile-remote-security-boundary.md)
