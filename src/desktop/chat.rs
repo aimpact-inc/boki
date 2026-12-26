@@ -366,10 +366,14 @@ pub fn chat_view(store: BokiStore) -> impl IntoElement {
                             .justify_between()
                             .child(caption_text(move || {
                                 store.read(|s| {
-                                    if s.pending_requests
-                                        .iter()
-                                        .any(|p| p.thread_id == s.active_thread_id)
-                                    {
+                                    if s.pending_requests.iter().any(|p| {
+                                        p.thread_id == s.active_thread_id
+                                            && matches!(
+                                                p.status,
+                                                crate::store::PendingRequestStatus::InFlight
+                                                    | crate::store::PendingRequestStatus::Retrying
+                                            )
+                                    }) {
                                         SharedString::from("Sending…")
                                     } else {
                                         SharedString::default()

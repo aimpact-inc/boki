@@ -207,3 +207,13 @@ test("desktop model setup, memory, routines and device diagnostics use the live 
   await app.press("id:routine-end");
   await app.waitFor("id:routine-open", { state: "gone" });
 });
+
+test("desktop send indicator stops when the Host accepts an offline message", async () => {
+  const app = await open(".", { width: 1280, height: 820, platform: "macos" });
+  await app.waitFor("Main");
+  await app.type("id:desktop-composer-input", "Queue my first task");
+  await app.press("id:desktop-send-btn");
+  await app.waitFor("Queue my first task");
+  await app.waitFor("Sending…", { state: "gone" });
+  expect(app.texts()).toContain("Queue my first task");
+});
