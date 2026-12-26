@@ -150,6 +150,9 @@ impl Voice {
             }
         }));
     }
+    pub(super) fn listening(self) -> bool {
+        self.listening.get()
+    }
     pub fn controls(self, locked: Memo<bool>) -> impl IntoElement {
         when(
             move || self.available.get(),

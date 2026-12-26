@@ -1841,3 +1841,63 @@ fn desktop_voice_edits_only_current_draft() -> Result<(), String> {
     assert!(app.screen().enabled("id:desktop-send-btn")?);
     Ok(())
 }
+
+#[test]
+fn desktop_accepts_model_suggestion_after_receipt() -> Result<(), String> {
+    #[component]
+    fn SuggestionHarness() -> impl IntoElement {
+        use boki_app::store::{MessageItem, MessageKey};
+        ensure_boki_theme();
+        let mut initial = BokiState {
+            active_thread_id: "thread-main".into(),
+            threads: vec![test_thread(
+                "thread-main",
+                ThreadKind::Main,
+                ThreadStatus::Idle,
+            )],
+            tray_ready: true,
+            ..BokiState::default()
+        };
+        let (request_key, _) = initial
+            .send_owner_message("thread-main", "Review", 1, false)
+            .unwrap();
+        initial.apply_receipt(HostReceipt {
+            request_key,
+            reply: ReceiptReply::Turn(TurnId::new("answer")),
+        });
+        let mut items = initial.messages.to_vec();
+        items.push(MessageItem {
+            key: MessageKey::new("reply"),
+            thread_id: "thread-main".into(),
+            request_key: None,
+            turn_id: Some(TurnId::new("answer")),
+            author: MessageAuthor::Assistant,
+            text: "Ready.\n<!-- next: Check the totals -->".into(),
+            delivery_note: None,
+            entry_animated: false,
+            coalesced: false,
+        });
+        initial.messages = items.into();
+        provide_context(BokiStore::new_with_state(initial));
+        nsh_core::element::desktop::window()
+            .id("main")
+            .content(boki_app::desktop::desktop_shell)
+    }
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(Points(1280.), Points(820.)),
+        environment: Environment {
+            os: desktop_os(),
+            ..Environment::default()
+        },
+        ..EngineConfig::new(Root::of::<SuggestionHarness>())
+    })
+    .map_err(|e| e.to_string())?;
+    app.wait_for("id:accept-next-prompt")?;
+    app.press("id:accept-next-prompt")?;
+    assert_eq!(
+        app.screen().input_text("id:desktop-composer-input")?,
+        Some("Check the totals")
+    );
+    assert!(app.screen().enabled("id:desktop-send-btn")?);
+    Ok(())
+}

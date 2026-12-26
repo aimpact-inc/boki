@@ -798,6 +798,12 @@ fn personal_wechat(store: BokiStore) -> impl IntoElement {
                 panel=panel.test_id("wechat-signin").child(auth).child(control("wechat-signin-cancel","Cancel",||Command::Cancel));
             }
             State::WaitingHello=>panel=panel.child(body_text("Send a message to the bot in WeChat to complete the connection.")),
+            State::Locked|State::Removing=>{
+                panel=panel.child(body_text(if status==State::Removing{"WeChat disconnected. Unlock the key store to finish cleanup."}else{"Unlock the key store to restore WeChat."}))
+                  .child(control("wechat-unlock-retry","Retry",||Command::Retry));
+                #[cfg(target_os="macos")]
+                {panel=panel.child(control("wechat-authorize","Request WeChat Keychain access",||Command::Authorize));}
+            }
             State::Problem(reason)=>panel=panel.child(body_text(*reason)).child(control("wechat-retry","Try again",||Command::Retry)),
             State::Connected|State::Sent|State::Sending=>{
                 panel=panel.child(caption_text(if status==State::Sent{"Sent to your WeChat."}else{"Connected"}))

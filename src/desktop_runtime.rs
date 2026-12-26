@@ -104,6 +104,7 @@ enum DesktopCmd {
         tool_name: String,
     },
     SendMessage {
+        suggest: bool,
         thread_id: String,
         request_key: RequestKey,
         message_key: MessageKey,
@@ -558,6 +559,7 @@ impl StoreBackend for DesktopHostBackend {
         if self
             .tx
             .send(DesktopCmd::SendMessage {
+                suggest: crate::desktop::settings::suggests(),
                 thread_id: thread_id.to_owned(),
                 request_key: request_key.clone(),
                 message_key: message_key.clone(),
@@ -920,7 +922,7 @@ pub(crate) fn attach_backend(
             if let Some(keys) = startup {
                 keys.finish();
             }
-            let mut wechat = crate::wechat::Service::start(shared_secrets);
+            let mut wechat = crate::wechat::Service::start(shared_secrets, root.clone());
             let mut wechat_open = true;
             let mut prepared = None::<crate::updates::Prepared>;
             let mut maintenance = None;
@@ -1402,15 +1404,15 @@ pub(crate) fn attach_backend(
                                 request_key,
                                 message_key,
                                 text,
-                                now_ms,
+                                now_ms,suggest,
                             } => {
                                 let reply = match bridge
-                                    .submit_owner_message(
+                                    .submit_desktop_message(
                                         &thread_id,
                                         request_key.as_str(),
                                         Some(message_key.as_str()),
                                         &text,
-                                        now_ms,
+                                        now_ms,suggest,
                                     )
                                     .await
                                 {

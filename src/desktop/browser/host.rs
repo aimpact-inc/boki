@@ -135,7 +135,10 @@ async fn launch() -> Result<Process> {
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()?;
-    let endpoint = timeout(Duration::from_secs(10), endpoint(dir.path())).await??;
+    let endpoint = tokio::select! {
+        status=child.wait()=>return Err(format!("Browser exited during startup ({})",status?).into()),
+        result=timeout(Duration::from_secs(10),endpoint(dir.path()))=>result.map_err(|_|"Browser did not publish its private endpoint in 10 seconds")??,
+    };
     let (mut ws, _) = connect_async(&endpoint).await?;
     request(
         &mut ws,
@@ -212,7 +215,9 @@ impl Tab {
     }
 
     pub async fn open(self) -> Result<Viewer> {
-        let (ws, session) = timeout(Duration::from_secs(15), self.attach()).await??;
+        let (ws, session) = timeout(Duration::from_secs(15), self.attach())
+            .await
+            .map_err(|_| "Could not attach the private tab")??;
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let addr = listener.local_addr()?.to_string();
         let origin = format!("http://{addr}");
@@ -487,13 +492,18 @@ mod tests {
             json!({"type":"watch","width":640,"height":480}).to_string(),
         ))
         .await?;
-        let frame = timeout(Duration::from_secs(8), ws.next()).await?.unwrap()?;
+        let frame = timeout(Duration::from_secs(8), ws.next())
+            .await
+            .map_err(|_| "No browser frame within 8 seconds")?
+            .ok_or("Viewer closed")??;
         let data: Value = serde_json::from_str(frame.to_text()?)?;
         assert_eq!(data["type"], "frame");
         assert!(data["data"].as_str().unwrap().len() > 64);
         let tx = page.tx.clone();
         drop(page);
-        timeout(Duration::from_secs(5), tx.closed()).await?;
+        timeout(Duration::from_secs(5), tx.closed())
+            .await
+            .map_err(|_| "Viewer did not release the tab")?;
         Ok(())
     }
 }

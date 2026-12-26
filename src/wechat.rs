@@ -16,6 +16,8 @@ const SERVER: &str = "https://ilinkai.weixin.qq.com/ilink/bot";
 pub enum State {
     #[default]
     Off,
+    Locked,
+    Removing,
     Starting,
     Challenge(String),
     Scanned,
@@ -34,6 +36,8 @@ impl std::fmt::Debug for State {
 pub enum Command {
     Connect,
     Retry,
+    #[cfg(target_os = "macos")]
+    Authorize,
     Cancel,
     Disconnect,
     Send(String),
@@ -195,8 +199,37 @@ fn required(v: &Value, key: &str) -> Result<String, State> {
         .map(str::to_owned)
         .ok_or(INVALID)
 }
+use byok_platform::directory::Directory;
+use std::path::{Path, PathBuf};
+const REMOVAL: &str = "wechat.disconnect";
+fn remove(keys: &SharedSecrets, root: &Path) -> Result<(), State> {
+    let directory = Directory::open(root).map_err(|_| STORE_ERROR)?;
+    let marker = Path::new(REMOVAL);
+    match directory.open_file(marker) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            directory
+                .replace_file(marker, b"disconnect", None)
+                .map_err(|_| STORE_ERROR)?;
+        }
+        Err(_) => return Err(STORE_ERROR),
+    }
+    keys.delete(SLOT).map_err(|_| State::Removing)?;
+    directory.remove_file(marker).map_err(|_| State::Removing)
+}
+fn reopen(keys: &SharedSecrets, root: &Path) -> Result<Option<Session>, State> {
+    if root.join(REMOVAL).try_exists().map_err(|_| STORE_ERROR)? {
+        remove(keys, root)?;
+        return Ok(None);
+    }
+    restore(keys)
+}
 fn restore(keys: &SharedSecrets) -> Result<Option<Session>, State> {
-    let Some(bytes) = keys.read(SLOT).map_err(|_| STORE_ERROR)? else {
+    let Some(bytes) = keys.read(SLOT).map_err(|e| match e {
+        byok_platform::key_store::KeyStoreError::NeedsUser => State::Locked,
+        _ => STORE_ERROR,
+    })?
+    else {
         return Ok(None);
     };
     let s: Session = serde_json::from_slice(&Zeroizing::new(bytes)).map_err(|_| STORE_ERROR)?;
@@ -216,10 +249,10 @@ impl Drop for Service {
     }
 }
 impl Service {
-    pub fn start(keys: SharedSecrets) -> Self {
-        Self::run(keys, Ilink::new())
+    pub fn start(keys: SharedSecrets, root: PathBuf) -> Self {
+        Self::run(keys, root, Ilink::new())
     }
-    fn run(keys: SharedSecrets, client: Result<Ilink, State>) -> Self {
+    fn run(keys: SharedSecrets, root: PathBuf, client: Result<Ilink, State>) -> Self {
         let (tx, mut rx) = mpsc::channel(4);
         let (view, state) = watch::channel(State::Off);
         let task = tokio::spawn(async move {
@@ -230,7 +263,7 @@ impl Service {
                     return;
                 }
             };
-            let mut session = match restore(&keys) {
+            let mut session = match reopen(&keys, &root) {
                 Ok(Some(s)) => {
                     view.send_replace(s.state());
                     Some(s)
@@ -248,19 +281,29 @@ impl Service {
                     biased;
                     cmd=rx.recv()=>match cmd{
                         None=>break,
+                        #[cfg(target_os="macos")]
+                        Some(Command::Authorize) if matches!(*view.borrow(),State::Locked|State::Removing)=>{
+                            if crate::keychain::request_access(SLOT).is_ok(){
+                                match reopen(&keys,&root){
+                                    Ok(Some(s))=>{view.send_replace(s.state());session=Some(s);delay=Duration::ZERO;}
+                                    Ok(None)=>{view.send_replace(State::Off);}
+                                    Err(e)=>{view.send_replace(e);}
+                                }
+                            }
+                        }
                         Some(Command::Retry)=>{
-                            match restore(&keys){
+                            match reopen(&keys,&root){
                                 Ok(Some(s))=>{view.send_replace(s.state());session=Some(s);delay=Duration::ZERO;}
-                                Ok(None)=>signing=true,
+                                Ok(None)=>{view.send_replace(State::Off);},
                                 Err(e)=>{view.send_replace(e);}
                             }
                         }
-                        Some(Command::Connect) if session.is_none()&&!signing=>signing=true,
+                        Some(Command::Connect) if session.is_none()&&!signing&&matches!(*view.borrow(),State::Off|State::Expired)=>signing=true,
                         Some(Command::Cancel) if signing=>{signing=false;view.send_replace(State::Off);},
                         Some(Command::Disconnect)=>{
                             signing=false;
                             session=None;
-                            view.send_replace(if keys.delete(SLOT).is_ok(){State::Off}else{STORE_ERROR});
+                            view.send_replace(match remove(&keys,&root){Ok(())=>State::Off,Err(e)=>e});
                         },
                         Some(Command::Send(text)) if !text.trim().is_empty()=>{
                             if let Some(s)=&session{
@@ -398,7 +441,8 @@ mod tests {
                 }
             }
         });
-        let mut service = Service::run(keys.clone(), client());
+        let temp = tempfile::tempdir().unwrap();
+        let mut service = Service::run(keys.clone(), temp.path().canonicalize().unwrap(), client());
         service.tx.send(Command::Connect).await.unwrap();
         expect(
             &mut service,
@@ -412,7 +456,7 @@ mod tests {
         expect(&mut service, State::Scanned).await;
         expect(&mut service, State::Connected).await;
         drop(service);
-        let mut service = Service::run(keys.clone(), client());
+        let mut service = Service::run(keys.clone(), temp.path().canonicalize().unwrap(), client());
         expect(&mut service, State::Connected).await;
         service
             .tx
@@ -424,5 +468,61 @@ mod tests {
         service.tx.send(Command::Disconnect).await.unwrap();
         expect(&mut service, State::Off).await;
         assert!(restore(&keys).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn interrupted_disconnect_never_resumes_polling() {
+        use byok_platform::key_store::KeyStoreError;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        #[derive(Default)]
+        struct Restricted {
+            data: crate::bridge::MemorySecrets,
+            locked: AtomicBool,
+        }
+        impl Secrets for Restricted {
+            fn read(&self, n: &str) -> Result<Option<Vec<u8>>, KeyStoreError> {
+                self.data.read(n)
+            }
+            fn write(&self, n: &str, data: &[u8]) -> Result<(), KeyStoreError> {
+                self.data.write(n, data)
+            }
+            fn delete(&self, n: &str) -> Result<(), KeyStoreError> {
+                if self.locked.load(Ordering::SeqCst) {
+                    return Err(KeyStoreError::NeedsUser);
+                }
+                self.data.delete(n)
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let inner = Arc::new(Restricted::default());
+        let keys = SharedSecrets::new(inner.clone());
+        Session {
+            bot_token: "fixture".into(),
+            ilink_bot_id: "local".into(),
+            ilink_user_id: "owner".into(),
+            cursor: String::new(),
+            context: Some("context".into()),
+        }
+        .save(&keys)
+        .unwrap();
+        inner.locked.store(true, Ordering::SeqCst);
+        assert_eq!(remove(&keys, &root), Err(State::Removing));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = Ilink {
+            client: Client::builder().no_proxy().build().unwrap(),
+            base: format!("http://{}", listener.local_addr().unwrap()),
+        };
+        let mut service = Service::run(keys.clone(), root.clone(), Ok(client));
+        expect(&mut service, State::Removing).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), listener.accept())
+                .await
+                .is_err()
+        );
+        inner.locked.store(false, Ordering::SeqCst);
+        service.tx.send(Command::Retry).await.unwrap();
+        expect(&mut service, State::Off).await;
+        assert!(reopen(&keys, &root).unwrap().is_none());
     }
 }

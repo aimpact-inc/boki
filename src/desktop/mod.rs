@@ -6,7 +6,7 @@ mod chat;
 mod groups;
 mod inbox;
 mod remote;
-mod settings;
+pub(crate) mod settings;
 mod team;
 pub(crate) mod voice;
 mod workbench;

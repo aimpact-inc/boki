@@ -125,7 +125,7 @@ pub(super) fn init() {
 pub(super) fn tr(key: &str) -> SharedString {
     nsh_core::i18n::translate(key, None, &[]).into()
 }
-pub(super) fn suggests() -> bool {
+pub(crate) fn suggests() -> bool {
     use_context::<Signal<Preferences>>().is_some_and(|p| p.get().suggest)
 }
 fn save(file: &str, value: &impl Serialize) -> Result<(), Box<dyn std::error::Error>> {

@@ -113,17 +113,34 @@ pub fn chat_view(store: BokiStore) -> impl IntoElement {
             })
         })
     });
+    let dismissed = signal(None::<crate::store::MessageKey>);
+    let latest = computed(move || {
+        store.read(|s| {
+            let index = s.messages.index(&s.active_thread_id);
+            let row = s.messages.get(index.last()?.0)?;
+            (row.author == MessageAuthor::Assistant).then(|| row.key.clone())
+        })
+    });
     let offered = computed(move || {
-        if !super::settings::suggests() || !draft.get().is_empty() {
+        if voice.listening()
+            || !super::settings::suggests()
+            || !draft.get().is_empty()
+            || dismissed.get() == latest.get()
+        {
             return None;
         }
         store.read(|s| {
             let index = s.messages.index(&s.active_thread_id);
             let row = s.messages.get(index.last()?.0)?;
             if row.author != MessageAuthor::Assistant
-                || s.pending_requests
-                    .iter()
-                    .any(|p| p.thread_id == s.active_thread_id)
+                || s.pending_requests.iter().any(|p| {
+                    p.thread_id == s.active_thread_id
+                        && matches!(
+                            p.status,
+                            crate::store::PendingRequestStatus::InFlight
+                                | crate::store::PendingRequestStatus::Retrying
+                        )
+                })
             {
                 return None;
             }
@@ -134,6 +151,7 @@ pub fn chat_view(store: BokiStore) -> impl IntoElement {
     });
     let accept = move || {
         if let Some(suggestion) = offered.get_untracked() {
+            dismissed.set(latest.get_untracked());
             voice.release(false);
             store.update(|s| {
                 s.drafts.insert(s.active_thread_id.clone(), suggestion);
@@ -380,104 +398,108 @@ pub fn chat_view(store: BokiStore) -> impl IntoElement {
             })
         }))
         .child(
-            view()
-                .on_key_down(move |event: &KeyEvent| {
-                    if !lock_blocks.get_untracked()
-                        && matches!(event.key.as_ref(), "ArrowRight" | "Tab")
-                    {
-                        accept()
-                    }
-                })
-                .child(
-                    nsh_design::input_group()
-                        .app_class("rounded-2xl")
-                        .child(
-                            nsh_design::input_group_textarea()
-                                .test_id("desktop-composer-input")
-                                .accessibility_label("Message")
-                                .placeholder(move || {
-                                    offered.get().unwrap_or_else(|| "Write a message…".into())
-                                })
-                                .value(move || Some(draft.get()))
-                                .disabled(lock_blocks)
-                                .on_change(move |s: &SharedString| {
-                                    voice.release(false);
-                                    store.update(|state| {
-                                        state
-                                            .drafts
-                                            .insert(state.active_thread_id.clone(), s.clone());
+            view().child(
+                nsh_design::input_group()
+                    .app_class("rounded-2xl")
+                    .child(
+                        view()
+                            .flex_1()
+                            .on_key_down(move |e: &KeyEvent| {
+                                if !lock_blocks.get_untracked()
+                                    && matches!(e.key.as_ref(), "Tab" | "ArrowRight")
+                                {
+                                    accept()
+                                }
+                            })
+                            .child(
+                                nsh_design::input_group_textarea()
+                                    .test_id("desktop-composer-input")
+                                    .accessibility_label("Message")
+                                    .placeholder(move || {
+                                        offered.get().unwrap_or_else(|| "Write a message…".into())
                                     })
-                                }),
-                        )
-                        .child(
-                            nsh_design::input_group_addon().child(
-                                view()
-                                    .flex_1()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(caption_text(move || {
-                                        store.read(|s| {
-                                            if s.pending_requests.iter().any(|p| {
-                                                p.thread_id == s.active_thread_id
-                                                    && matches!(
+                                    .value(move || Some(draft.get()))
+                                    .disabled(lock_blocks)
+                                    .on_change(move |s: &SharedString| {
+                                        dismissed.set(latest.get_untracked());
+                                        voice.release(false);
+                                        store.update(|state| {
+                                            state
+                                                .drafts
+                                                .insert(state.active_thread_id.clone(), s.clone());
+                                        })
+                                    }),
+                            ),
+                    )
+                    .child(
+                        nsh_design::input_group_addon().child(
+                            view()
+                                .flex_1()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(caption_text(move || {
+                                    store.read(|s| {
+                                        if s.pending_requests.iter().any(|p| {
+                                            p.thread_id == s.active_thread_id
+                                                && matches!(
                                                 p.status,
                                                 crate::store::PendingRequestStatus::InFlight
                                                     | crate::store::PendingRequestStatus::Retrying
                                             )
-                                            }) {
-                                                SharedString::from("Sending…")
-                                            } else {
-                                                SharedString::default()
+                                        }) {
+                                            SharedString::from("Sending…")
+                                        } else {
+                                            SharedString::default()
+                                        }
+                                    })
+                                }))
+                                .child(when(
+                                    move || offered.get().is_some(),
+                                    move || {
+                                        action_button(
+                                            "accept-next-prompt",
+                                            "Use suggestion",
+                                            ButtonVariant::Ghost,
+                                            ButtonSize::Sm,
+                                            None,
+                                            lock_blocks,
+                                            accept,
+                                        )
+                                    },
+                                ))
+                                .child(voice.controls(lock_blocks))
+                                .child(action_button(
+                                    "desktop-send-btn",
+                                    "Send",
+                                    ButtonVariant::Default,
+                                    ButtonSize::Sm,
+                                    Some("arrow-up"),
+                                    move || {
+                                        lock_blocks.get() || draft.with(|s| s.trim().is_empty())
+                                    },
+                                    move || {
+                                        voice.release(false);
+                                        let id =
+                                            store.read_untracked(|s| s.active_thread_id.clone());
+                                        match store.send_owner_message(
+                                            &id,
+                                            &draft.get_untracked(),
+                                            unix_ms() as u64,
+                                            false,
+                                        ) {
+                                            Ok(_) => store.update(|state| {
+                                                state.drafts.remove(&id);
+                                            }),
+                                            Err(e) => {
+                                                toast_error(e);
                                             }
-                                        })
-                                    }))
-                                    .child(when(
-                                        move || offered.get().is_some(),
-                                        move || {
-                                            action_button(
-                                                "accept-next-prompt",
-                                                "Use suggestion",
-                                                ButtonVariant::Ghost,
-                                                ButtonSize::Sm,
-                                                None,
-                                                lock_blocks,
-                                                accept,
-                                            )
-                                        },
-                                    ))
-                                    .child(voice.controls(lock_blocks))
-                                    .child(action_button(
-                                        "desktop-send-btn",
-                                        "Send",
-                                        ButtonVariant::Default,
-                                        ButtonSize::Sm,
-                                        Some("arrow-up"),
-                                        move || {
-                                            lock_blocks.get() || draft.with(|s| s.trim().is_empty())
-                                        },
-                                        move || {
-                                            voice.release(false);
-                                            let id = store
-                                                .read_untracked(|s| s.active_thread_id.clone());
-                                            match store.send_owner_message(
-                                                &id,
-                                                &draft.get_untracked(),
-                                                unix_ms() as u64,
-                                                false,
-                                            ) {
-                                                Ok(_) => store.update(|state| {
-                                                    state.drafts.remove(&id);
-                                                }),
-                                                Err(e) => {
-                                                    toast_error(e);
-                                                }
-                                            }
-                                        },
-                                    )),
-                            ),
+                                        }
+                                    },
+                                )),
                         ),
-                ),
+                    ),
+            ),
         )
 }
 

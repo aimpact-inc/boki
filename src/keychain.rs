@@ -62,11 +62,7 @@ impl Secrets for StartupKeys {
                 if !self.interactive.load(Ordering::Acquire) {
                     return Err(KeyStoreError::NeedsUser);
                 }
-                let keychain = SecKeychain::default().map_err(|_| KeyStoreError::NeedsUser)?;
-                let item = keychain
-                    .find_generic_password(name, "byok")
-                    .map_err(|_| KeyStoreError::NeedsUser)?;
-                drop(item);
+                request_access(name)?;
                 // A one-time grant is insufficient for an unattended tray restart.
                 self.inner
                     .read(name)?
@@ -82,4 +78,13 @@ impl Secrets for StartupKeys {
     fn delete(&self, name: &str) -> Result<(), KeyStoreError> {
         self.inner.delete(name)
     }
+}
+
+pub(crate) fn request_access(service: &str) -> Result<(), KeyStoreError> {
+    let keychain = SecKeychain::default().map_err(|_| KeyStoreError::NeedsUser)?;
+    let item = keychain
+        .find_generic_password(service, "byok")
+        .map_err(|_| KeyStoreError::NeedsUser)?;
+    drop(item);
+    Ok(())
 }

@@ -2025,6 +2025,7 @@ impl HostRemoteHandler {
         message_key: Option<&str>,
         text: &str,
         now_ms: u64,
+        suggest: bool,
     ) -> Result<String, BridgeError> {
         let trimmed = text.trim();
         if trimmed.is_empty() {
@@ -2052,11 +2053,14 @@ impl HostRemoteHandler {
             .views
             .thread(&self.tenant, &self.owner_id, &thread)
             .await?;
-        let delta = self
+        let mut delta = self
             .board
             .prepare_chief_delta(tv.thread.bot(), tv.thread.is_main(), &new, now_ms)
             .await
             .map_err(|e| BridgeError::Bootstrap(e.to_string()))?;
+        if suggest {
+            delta.quoted.push("Desktop composer preference: only if there is an obvious next message the owner might type, put it on the final line as <!-- next: message --> in their language, under 60 characters. Omit it when uncertain, when waiting for their answer, or when finished.".into());
+        }
         let message = BotMessage {
             id: msg_id,
             text: text.to_owned(),
@@ -2469,7 +2473,9 @@ impl RemoteBridgeHandler for HostRemoteHandler {
                         .unwrap_or_else(|| self.alloc_id("phone", now_ms));
                     let msg_key = params.get("messageKey").and_then(Value::as_str);
                     let turn_id = self
-                        .submit_owner_message_inner(thread_id, &req_key, msg_key, text, now_ms)
+                        .submit_owner_message_inner(
+                            thread_id, &req_key, msg_key, text, now_ms, false,
+                        )
                         .await
                         .map_err(|err| match err {
                             BridgeError::InvalidInput(_) => RemoteRpcError::new("invalid_params"),
@@ -4413,13 +4419,25 @@ impl PersonalHostBridge {
         text: &str,
         now_ms: u64,
     ) -> Result<String, BridgeError> {
+        self.submit_desktop_message(thread_id, request_key, message_key, text, now_ms, false)
+            .await
+    }
+    pub(crate) async fn submit_desktop_message(
+        &self,
+        thread_id: &str,
+        request_key: &str,
+        message_key: Option<&str>,
+        text: &str,
+        now_ms: u64,
+        suggest: bool,
+    ) -> Result<String, BridgeError> {
         let _permit = self
             .remote_handler
             .admission
             .try_read()
             .map_err(|_| BridgeError::Bootstrap("Maintenance in progress".into()))?;
         self.remote_handler
-            .submit_owner_message_inner(thread_id, request_key, message_key, text, now_ms)
+            .submit_owner_message_inner(thread_id, request_key, message_key, text, now_ms, suggest)
             .await
     }
 
