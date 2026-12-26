@@ -263,19 +263,46 @@ async fn offer_and_start_run(
     (run, attempt)
 }
 
+#[cfg(windows)]
+fn process_listening_tcp_ports() -> usize {
+    let out = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command",
+            "$ErrorActionPreference='Stop'; @(Get-NetTCPConnection | Where-Object { $_.State -eq 'Listen' -and $_.OwningProcess -eq [int]$env:BOKI_TEST_PID }).Count"])
+        .env("BOKI_TEST_PID", std::process::id().to_string())
+        .output().expect("inspect TCP listeners");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .trim()
+        .parse::<usize>()
+        .unwrap()
+}
+
+#[cfg(unix)]
 fn process_listening_tcp_ports() -> usize {
     let pid = std::process::id().to_string();
-    let output = Command::new("lsof")
-        .args(["-nP", "-a", "-p", &pid, "-iTCP", "-sTCP:LISTEN"])
-        .output();
-    match output {
-        Ok(out) => String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .skip(1)
-            .filter(|l| !l.trim().is_empty())
-            .count(),
-        Err(_) => 0,
+    let out = Command::new("lsof")
+        .args(["-nP", "-a", "-p", &pid, "-iTCP", "-sTCP:LISTEN", "-Fn"])
+        .output()
+        .expect("inspect TCP listeners with lsof");
+    // lsof exits 1 with no output when no descriptors match.
+    if out.status.code() == Some(1) && out.stdout.is_empty() && out.stderr.is_empty() {
+        return 0;
     }
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .filter(|line| line.starts_with('n'))
+        .count()
 }
 
 static TCP_PORT_TEST_GUARD: std::sync::OnceLock<tokio::sync::Mutex<()>> =
@@ -310,7 +337,6 @@ async fn end_to_end_inproc_live_approval_coalesce_and_remote_revocation() {
     // 1. Desktop in-process Personal Host opens ZERO TCP listener ports while Mobile Remote is off.
     assert_eq!(bridge.identity_origin(), IN_PROCESS_ORIGIN);
     assert_eq!(bridge.listening_port_count(), 0);
-    #[cfg(target_os = "macos")]
     assert_eq!(
         process_listening_tcp_ports(),
         0,
@@ -547,6 +573,7 @@ async fn end_to_end_inproc_live_approval_coalesce_and_remote_revocation() {
     // 5. Mobile `PhoneSession` over `boki-remote` pairing, approving, and mid-flight revocation.
     let addr = bridge.enable_remote().await.expect("enable remote");
     assert_eq!(bridge.listening_port_count(), 1);
+    assert_eq!(process_listening_tcp_ports(), 1);
     let endpoint = RemoteEndpoint::LoopbackWs { port: addr.port() };
     let pairing = bridge
         .start_pairing("https://boki-tunnel.example")
@@ -717,6 +744,7 @@ async fn end_to_end_inproc_live_approval_coalesce_and_remote_revocation() {
 
     bridge.shutdown().await;
     assert_eq!(bridge.listening_port_count(), 0);
+    assert_eq!(process_listening_tcp_ports(), 0);
 }
 
 struct CloudflaredGuard(std::process::Child);
@@ -1668,26 +1696,14 @@ fn pi_runtime_manifest_entry() -> (String, String, String) {
 }
 
 fn sha256_file_hex(path: &std::path::Path) -> String {
-    let out = if cfg!(target_os = "macos") {
-        Command::new("shasum")
-            .args(["-a", "256"])
-            .arg(path)
-            .output()
-    } else {
-        Command::new("sha256sum").arg(path).output()
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(std::fs::read(path).expect("read pinned pi-runtime"));
+    use std::fmt::Write as _;
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        write!(&mut hex, "{byte:02x}").unwrap();
     }
-    .expect("run sha256 tool");
-    assert!(
-        out.status.success(),
-        "sha256 tool failed on {}: {}",
-        path.display(),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout)
-        .split_whitespace()
-        .next()
-        .expect("sha256 digest")
-        .to_owned()
+    hex
 }
 
 fn find_pi_runtime_binary() -> std::path::PathBuf {
@@ -2009,6 +2025,27 @@ fn serve_mock_openai_chat(
     stream.flush()
 }
 
+#[cfg(windows)]
+fn live_matching_pids(bin: &std::path::Path) -> Vec<String> {
+    let path = bin.to_str().unwrap().trim_start_matches(r"\\?\");
+    let out = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command",
+            "$ErrorActionPreference='Stop'; Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -eq $env:BOKI_TEST_BIN } | ForEach-Object { $_.ProcessId }"])
+        .env("BOKI_TEST_BIN", path)
+        .output().expect("inspect runtime processes");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+#[cfg(unix)]
 fn live_matching_pids(bin: &std::path::Path) -> Vec<String> {
     let needle = bin.to_string_lossy();
     let out = Command::new("ps")
@@ -2022,7 +2059,15 @@ fn live_matching_pids(bin: &std::path::Path) -> Vec<String> {
             let mut parts = line.split_whitespace();
             let pid = parts.next()?;
             let stat = parts.next()?;
-            if stat.starts_with('Z') || !line.contains(needle.as_ref()) {
+            // A wrapper may mention the binary in its script or arguments.
+            let command = line
+                .trim_start()
+                .strip_prefix(pid)?
+                .trim_start()
+                .strip_prefix(stat)?
+                .trim_start();
+            let rest = command.strip_prefix(needle.as_ref())?;
+            if stat.starts_with('Z') || !(rest.is_empty() || rest.starts_with(' ')) {
                 return None;
             }
             (!pid.is_empty()).then(|| line.trim().to_owned())
@@ -2132,10 +2177,10 @@ async fn wait_for_tool_gate(bridge: &PersonalHostBridge) -> boki_app::bridge::Ho
     .expect("real pi-runtime ToolGate approval should arrive")
 }
 
-#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn killed_personal_host_recovers_the_interrupted_attempt_without_reexecution() {
     use byok_kernel::attempt::{Phase, Report, Settlement};
+    #[cfg(unix)]
     use std::os::unix::process::ExitStatusExt as _;
 
     const MOCK_PORT: &str = "BOKI_TEST_CRASH_PROVIDER_PORT";
@@ -2143,7 +2188,7 @@ async fn killed_personal_host_recovers_the_interrupted_attempt_without_reexecuti
     let _guard = lock_tcp_port_test().await;
     if let Ok(port) = std::env::var(MOCK_PORT) {
         let port: u16 = port.parse().unwrap();
-        let root = std::env::current_dir().unwrap();
+        let root = std::env::current_dir().unwrap().canonicalize().unwrap();
         let host = Arc::new(open_real_host(real_host_config(&root).await));
         host.bootstrap_host().await.unwrap();
         host.save_provider(
@@ -2171,7 +2216,7 @@ async fn killed_personal_host_recovers_the_interrupted_attempt_without_reexecuti
         // The parent owns the write end. EOF also releases the Host if the test runner exits.
         std::io::stdin().read_line(&mut String::new()).unwrap();
         host.shutdown().await;
-        panic!("test runner disconnected before SIGKILL");
+        panic!("test runner disconnected before hard kill");
     }
 
     let tmp = TempDir::new().unwrap();
@@ -2203,7 +2248,14 @@ async fn killed_personal_host_recovers_the_interrupted_attempt_without_reexecuti
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     child.kill().unwrap();
-    assert_eq!(child.wait().unwrap().signal(), Some(9));
+    let status = child.wait().unwrap();
+    #[cfg(unix)]
+    assert_eq!(status.signal(), Some(9));
+    #[cfg(windows)]
+    assert!(
+        !status.success(),
+        "TerminateProcess must interrupt the host"
+    );
     let attempt = AttemptId::new(std::fs::read_to_string(marker).unwrap()).unwrap();
     // A parent Bot can legitimately receive a follow-up after the delegated task fails.
     let worker_requests = || {
