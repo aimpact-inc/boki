@@ -7,7 +7,7 @@ use nsh_core::prelude::*;
 use nsh_core::time::unix_ms;
 use nsh_design::{
     AlertVariant, BadgeVariant, ButtonSize, ButtonVariant, CardSize, CardVariant,
-    SeparatorOrientation, toast_error, toast_info,
+    SeparatorOrientation, toast_error,
 };
 
 use crate::corgi::{corgi_indicator, needs_you_reason_slug, thread_status_slug};
@@ -15,13 +15,20 @@ use crate::store::{
     BokiStore, MaintenanceLockState, MessageAuthor, PendingApproval, ThreadKind, ThreadStatus,
 };
 use crate::ui::{
-    action_button, body_text, caption_text, card_section, divider, field_group_textarea,
-    inline_notice, mono_text, progress_bar, status_chip,
+    action_button, body_text, caption_text, card_section, divider, inline_notice, progress_bar,
+    status_chip,
 };
 
 /// Active thread chat screen on desktop.
 pub fn chat_view(store: BokiStore) -> impl IntoElement {
-    let draft = signal(SharedString::default());
+    let draft = computed(move || {
+        store.read(|s| {
+            s.drafts
+                .get(&s.active_thread_id)
+                .cloned()
+                .unwrap_or_default()
+        })
+    });
     let active_thread = computed(move || {
         store.read(|s| {
             s.threads
@@ -132,8 +139,7 @@ pub fn chat_view(store: BokiStore) -> impl IntoElement {
     view()
         .test_id("desktop-chat-view")
         .flex_1()
-        .p_4()
-        .gap_3()
+        .app_class("w-full max-w-3xl self-center px-5 pb-4 gap-3")
         .child(
             view()
                 .flex_row()
@@ -258,55 +264,50 @@ pub fn chat_view(store: BokiStore) -> impl IntoElement {
                     let msg = computed(move || {
                         thread_messages.with(|list| list.get(at.index()).cloned())
                     });
-                    view()
-                        .p_3()
-                        .rounded(move || theme().radius)
-                        .border_1()
-                        .border_color(move || theme().border)
-                        .bg(move || {
-                            msg.with(|m| match m.as_ref().map(|x| x.author) {
-                                Some(MessageAuthor::Owner) => {
-                                    theme().color("bubble-user").unwrap_or(theme().secondary)
-                                }
-                                Some(MessageAuthor::System) => theme().muted,
-                                _ => theme().card,
-                            })
-                        })
-                        .gap_1()
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
+                    dynamic(move || {
+                        let Some(m) = msg.get() else {
+                            return view().into_element();
+                        };
+                        let mut line = view().app_class("gap-1 py-1");
+                        if m.author == MessageAuthor::Owner {
+                            line = line.child(
+                                view()
+                                    .app_class("self-end max-w-xl rounded-xl px-4 py-3")
+                                    .bg(move || {
+                                        theme().color("bubble-user").unwrap_or(theme().secondary)
+                                    })
+                                    .child(body_text(m.text)),
+                            );
+                            if m.turn_id.is_none()
+                                && let Some(note) = m.delivery_note
+                            {
+                                line = line.child(caption_text(note))
+                            }
+                        } else {
+                            let name = if m.author == MessageAuthor::Assistant {
+                                store.read(|s| s.speaker(&m.thread_id))
+                            } else {
+                                "System".into()
+                            };
+                            line = line
                                 .child(
-                                    text(move || {
-                                        msg.with(|m| match m.as_ref().map(|x| x.author) {
-                                            Some(MessageAuthor::Owner) => SharedString::from("You"),
-                                            Some(MessageAuthor::Assistant) => {
-                                                SharedString::from("Boki")
-                                            }
-                                            Some(MessageAuthor::System) => {
-                                                SharedString::from("System")
-                                            }
-                                            None => SharedString::default(),
-                                        })
-                                    })
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(move || theme().muted_foreground),
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            nsh_design::avatar()
+                                                .size(nsh_design::AvatarSize::Xs)
+                                                .name(name.clone()),
+                                        )
+                                        .child(
+                                            text(name).text_sm().font_weight(FontWeight::MEDIUM),
+                                        ),
                                 )
-                                .child(mono_text(move || {
-                                    msg.with(|m| {
-                                        m.as_ref()
-                                            .and_then(|x| x.delivery_note.clone())
-                                            .unwrap_or_default()
-                                    })
-                                })),
-                        )
-                        .child(body_text(move || {
-                            msg.with(|m| m.as_ref().map(|x| x.text.clone()).unwrap_or_default())
-                        }))
+                                .child(view().pl_1().child(body_text(m.text)));
+                        }
+                        line.into_element()
+                    })
                 },
             )
             .test_id("desktop-message-list")
@@ -328,59 +329,67 @@ pub fn chat_view(store: BokiStore) -> impl IntoElement {
             })
         }))
         .child(
-            view()
-                .gap_2()
-                .child(field_group_textarea(
-                    "desktop-composer-input",
-                    "Message Boki",
-                    "Ask a question or give a task...",
-                    move || Some(draft.get()),
-                    lock_blocks,
-                    move |value: &SharedString| draft.set(value.clone()),
-                ))
+            nsh_design::input_group()
+                .app_class("rounded-2xl")
                 .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(caption_text(move || {
-                            let pending = store.read(|s| s.pending_requests.len());
-                            if pending == 0 {
-                                SharedString::from("Receipt-only ack · 15s RequestKey watchdog")
-                            } else {
-                                SharedString::from(format!(
-                                    "{pending} tracked request(s) · settled by Host Receipt only"
-                                ))
-                            }
-                        }))
-                        .child(action_button(
-                            "desktop-send-btn",
-                            "Send",
-                            ButtonVariant::Default,
-                            ButtonSize::Sm,
-                            Some("send"),
-                            move || lock_blocks.get() || draft.with(|d| d.trim().is_empty()),
-                            move || {
-                                let thread_id =
-                                    store.read_untracked(|s| s.active_thread_id.clone());
-                                let body = draft.get_untracked();
-                                match store.send_owner_message(
-                                    &thread_id,
-                                    &body,
-                                    unix_ms() as u64,
-                                    false,
-                                ) {
-                                    Ok((req, _msg)) => {
-                                        draft.set(SharedString::default());
-                                        toast_info(format!("Sent {}", req.as_str()));
+                    nsh_design::input_group_textarea()
+                        .test_id("desktop-composer-input")
+                        .accessibility_label("Message")
+                        .placeholder("Write a message…")
+                        .value(move || Some(draft.get()))
+                        .disabled(lock_blocks)
+                        .on_change(move |s: &SharedString| {
+                            store.update(|state| {
+                                state
+                                    .drafts
+                                    .insert(state.active_thread_id.clone(), s.clone());
+                            })
+                        }),
+                )
+                .child(
+                    nsh_design::input_group_addon().child(
+                        view()
+                            .flex_1()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(caption_text(move || {
+                                store.read(|s| {
+                                    if s.pending_requests
+                                        .iter()
+                                        .any(|p| p.thread_id == s.active_thread_id)
+                                    {
+                                        SharedString::from("Sending…")
+                                    } else {
+                                        SharedString::default()
                                     }
-                                    Err(err) => {
-                                        toast_error(err);
+                                })
+                            }))
+                            .child(action_button(
+                                "desktop-send-btn",
+                                "Send",
+                                ButtonVariant::Default,
+                                ButtonSize::Sm,
+                                Some("arrow-up"),
+                                move || lock_blocks.get() || draft.with(|s| s.trim().is_empty()),
+                                move || {
+                                    let id = store.read_untracked(|s| s.active_thread_id.clone());
+                                    match store.send_owner_message(
+                                        &id,
+                                        &draft.get_untracked(),
+                                        unix_ms() as u64,
+                                        false,
+                                    ) {
+                                        Ok(_) => store.update(|state| {
+                                            state.drafts.remove(&id);
+                                        }),
+                                        Err(e) => {
+                                            toast_error(e);
+                                        }
                                     }
-                                }
-                            },
-                        )),
+                                },
+                            )),
+                    ),
                 ),
         )
 }

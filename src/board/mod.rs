@@ -113,7 +113,6 @@ impl From<GroupError> for ToolError {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GroupRow {
-    pub members: Vec<BotId>,
     pub id: String,
     pub name: String,
     pub announcement: String,

@@ -411,7 +411,7 @@ impl DesktopTab {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Chat => "Chat",
-            Self::Team => "Bots & BBS",
+            Self::Team => "All bots",
             Self::Accounts => "Accounts",
             Self::Providers => "Providers",
             Self::Skills => "Skills",

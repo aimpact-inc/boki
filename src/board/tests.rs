@@ -787,7 +787,6 @@ async fn bbs_tool_and_chief_delta_binding_enforce_scope_and_i12() {
     let tenant = tenant("local");
     let gs = GroupsStore::new(store.clone(), tenant.clone());
     let g1 = GroupRow {
-        members: vec![],
         id: "g1".into(),
         name: "Macro".into(),
         announcement: String::new(),
@@ -796,7 +795,6 @@ async fn bbs_tool_and_chief_delta_binding_enforce_scope_and_i12() {
         updated_at: 1,
     };
     let g2 = GroupRow {
-        members: vec![],
         id: "g2".into(),
         name: "Private".into(),
         announcement: String::new(),

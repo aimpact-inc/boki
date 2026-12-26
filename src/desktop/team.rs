@@ -1,577 +1,918 @@
-//! Desktop-only owner controls. The paired phone keeps its existing RPC surface.
+//! Pure Rust composition of the desktop-bot-app ShellSidebar and resizable columns.
+use super::{chat, groups, inbox, remote, tab_test_id, workbench};
 use crate::{
-    board::{BoardAction as Act, BoardScope, TopicPostKind, topic_effective_status},
+    board::{Agent, Board, BoardAction as Act, BoardScope},
     store::{BokiState, BokiStore, DesktopTab},
     ui::*,
 };
-use byok_bot_collaboration::rules::{Answers, Proposal, Standing, Subject};
+use byok_bot_collaboration::rules::Standing;
+use nsh_base::theme;
 use nsh_core::prelude::*;
-use nsh_design::{ButtonSize, ButtonVariant, CardSize, CardVariant};
+use nsh_design::{
+    AvatarSize, ButtonSize, ButtonVariant, InputGroupAddonAlign, ItemSize, ItemVariant,
+    ResizableDirection, avatar, button, dialog, dialog_body, dialog_footer, dialog_header,
+    dialog_title, dropdown_menu, dropdown_menu_item, icon, input_group, input_group_addon,
+    input_group_input, item_box, resizable_panel, resizable_panel_group, toast_error,
+};
 
-type Field = Signal<SharedString>;
-fn field(
-    id: &'static str,
-    title: &'static str,
-    hint: &'static str,
-    value: Field,
-) -> impl IntoElement {
-    field_group_input(
-        id,
-        title,
-        hint,
-        None,
-        true,
-        move || Some(value.get()),
-        false,
-        move |s| value.set(s.clone()),
-    )
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum Editor {
+    Bot(Option<Agent>),
+    Group(Option<crate::board::GroupRow>),
+    Thread(String),
+    Archive(Agent),
+    Budget(Box<crate::board::TopicRow>),
 }
-fn btn(
-    id: &'static str,
-    label: impl Into<SharedString>,
-    primary: bool,
-    f: impl Fn() + 'static,
-) -> impl IntoElement {
-    action_button(
-        id,
-        label.into(),
-        if primary {
-            ButtonVariant::Default
-        } else {
-            ButtonVariant::Outline
-        },
-        ButtonSize::Sm,
-        None,
-        false,
-        f,
-    )
+#[derive(Copy, Clone)]
+pub(super) struct Nav {
+    pub store: BokiStore,
+    pub board: Memo<Board>,
+    pub group: Signal<Option<String>>,
+    pub topic: Signal<Option<String>>,
+    pub inspect: Signal<bool>,
+    pub editor: Signal<Option<Editor>>,
+    pub sidebar: Signal<bool>,
+    pub draft: Signal<SharedString>,
+    pub tag: Signal<Option<String>>,
+    pub archived: Signal<bool>,
+    pub post_id: Signal<Option<String>>,
 }
-fn item(store: BokiStore, label: impl Into<SharedString>, action: Act) -> impl IntoElement {
-    btn("team-action", label, false, move || {
-        store.board_action(action.clone())
-    })
-}
-fn chat(store: BokiStore, id: String, label: &'static str) -> impl IntoElement {
-    btn("team-source", label, false, move || {
-        store.select_thread(&id);
-        store.set_desktop_tab(DesktopTab::Chat)
-    })
-}
-fn ids(v: Field) -> Vec<String> {
-    v.get_untracked()
-        .split(|c: char| c.is_whitespace() || c == ',')
-        .filter(|s| !s.is_empty())
-        .map(|s| s.trim_start_matches('@').to_owned())
-        .collect()
-}
-fn limit(store: BokiStore, v: Field) -> Result<Option<u64>, ()> {
-    let v = v.get_untracked();
-    if v.trim().is_empty() {
-        return Ok(None);
+impl Nav {
+    pub fn open_group(self, g: Option<String>, t: Option<String>) {
+        self.group.set(g);
+        self.topic.set(t);
+        self.draft.set(SharedString::default());
+        self.post_id.set(None);
+        self.tag.set(None);
+        self.store.set_desktop_tab(DesktopTab::Team)
     }
-    v.trim()
-        .parse()
-        .map(Some)
-        .map_err(|_| store.set_notice(Some("Enter a whole number of tokens.".into())))
+    pub fn start(self, id: &str) {
+        self.store.select_thread(id);
+        self.store.set_desktop_tab(DesktopTab::Chat)
+    }
+    pub fn active(self) -> Option<Agent> {
+        let tid = self.store.read(|s| s.active_thread_id.clone());
+        self.board.with(|b| {
+            b.agents
+                .iter()
+                .find(|a| a.main == tid.as_ref() || b.thread_bots.get(tid.as_ref()) == Some(&a.id))
+                .cloned()
+        })
+    }
+    pub fn busy(self) -> bool {
+        self.store
+            .read(|s| s.board_busy || s.maintenance_lock.blocks_mutations())
+    }
 }
-pub fn panel(store: BokiStore) -> impl IntoElement {
-    let handle = signal(SharedString::default());
-    let name = signal(SharedString::default());
-    let instructions = signal(SharedString::default());
-    let editing = signal(None::<String>);
-    let group = signal(SharedString::default());
-    let group_name = signal(SharedString::default());
-    let members = signal(SharedString::default());
-    let announcement = signal(SharedString::default());
-    let selected = signal(None::<String>);
-    let topic = signal(None::<String>);
-    let targets = signal(SharedString::default());
-    let message = signal(SharedString::default());
-    let budget = signal(SharedString::default());
-    let pinned = signal(false);
-    let query = signal(SharedString::default());
-    let thread_title = signal(SharedString::default());
-    let board = computed(move || store.read(|s| s.board.clone()));
-    let edit_team = signal(false);
-    let archive = signal(None::<String>);
-    let panel = view().gap_4().test_id("team-panel");
-    let agents = dynamic(move || {
-        let b = board.get();
-        let mut panel = view().gap_2();
-        if !b.inbox.is_empty() {
-            panel = panel.child(section_heading("Needs attention", 2));
-        }
-        for entry in b.inbox {
-            let kind = match entry.subject {
-                Subject::Answer { .. } => "Answer",
-                Subject::ToolApproval { .. } => "Tool approval",
-                Subject::Failed { .. } => "Failed",
-                Subject::Question { .. } => "Question",
-                Subject::Card { .. } => "Decision",
-                Subject::Blocked { .. } => "Blocked",
-                _ => "Review",
-            };
-            let mut actions = view()
-                .flex_row()
-                .gap_2()
-                .items_center()
-                .child(body_text(format!("@{} · {kind}", entry.bot)))
-                .child(chat(store, entry.thread.to_string(), "Open"));
-            if matches!(
-                entry.subject,
-                Subject::Answer { .. } | Subject::Failed { .. }
-            ) {
-                actions = actions
-                    .child(item(
-                        store,
-                        "Mark seen",
-                        Act::Acknowledge {
-                            subject: entry.subject.clone(),
-                            resolve: false,
-                        },
-                    ))
-                    .child(item(
-                        store,
-                        "Resolve",
-                        Act::Acknowledge {
-                            subject: entry.subject,
-                            resolve: true,
-                        },
-                    ));
-            }
-            panel = panel.child(actions);
-        }
-        for question in b.questions {
-            let id = question.id;
-            let mut form = view().gap_2().child(body_text(question.text));
-            match question.answers {
-                Answers::Text => {
-                    let input = signal(SharedString::default());
-                    form = form
-                        .child(field("team-answer", "Answer", "Your reply", input))
-                        .child(btn("team-reply", "Reply", true, move || {
-                            store.board_action(Act::Answer {
-                                question: id.clone(),
-                                answer: input.get_untracked().to_string(),
-                            })
-                        }));
+pub(super) fn new_id(prefix: &str) -> Result<String, &'static str> {
+    BokiState::alloc_id(prefix).map(|s| s.to_string())
+}
+
+pub fn shell(store: BokiStore, quick: Signal<bool>) -> impl IntoElement {
+    let nav = Nav {
+        store,
+        board: computed(move || store.read(|s| s.board.clone())),
+        group: signal(None),
+        topic: signal(None),
+        inspect: signal(false),
+        editor: signal(None),
+        sidebar: signal(true),
+        draft: signal(SharedString::default()),
+        tag: signal(None),
+        archived: signal(false),
+        post_id: signal(None),
+    };
+    let tab = computed(move || store.read(|s| s.desktop_tab));
+    let settings = computed(move || !matches!(tab.get(), DesktopTab::Chat | DesktopTab::Team));
+    let receipt = computed(move || store.read(|s| s.board_reply.clone()));
+    effect(move || {
+        let Some(result) = receipt.get() else { return };
+        untracked(move || {
+            store.update(|s| s.board_reply = None);
+            let id = match result {
+                Err(e) => {
+                    toast_error(e);
+                    return;
                 }
-                Answers::Choice(choices) => {
-                    for option in choices.options() {
-                        form = form.child(item(
-                            store,
-                            option.label.clone(),
-                            Act::Answer {
-                                question: id.clone(),
-                                answer: option.id.clone(),
-                            },
-                        ));
-                        if let Some(s) = &option.consequence {
-                            form = form.child(caption_text(s.clone()));
-                        }
+                Ok(id) => id,
+            };
+            match nav.editor.get_untracked() {
+                Some(Editor::Bot(_)) => {
+                    if let Some(a) = nav.board.get_untracked().agents.iter().find(|a| a.id == id) {
+                        nav.start(&a.main)
                     }
                 }
+                Some(Editor::Thread(_)) => nav.start(&id),
+                Some(Editor::Group(_)) => nav.open_group(Some(id), None),
+                Some(Editor::Archive(_)) => nav.open_group(None, None),
+                None if nav.post_id.get_untracked().is_some()
+                    && nav.board.get_untracked().topics.iter().any(|t| t.id == id) =>
+                {
+                    nav.open_group(nav.group.get_untracked(), Some(id));
+                }
+                _ => {}
             }
-            panel = panel.child(form);
-        }
-        for card in b.cards {
-            let decide = |approve| Act::Decide {
-                card: card.id.clone(),
-                shown: card.digest.clone(),
-                approve,
-            };
-            if let Proposal::Action(a) = &card.proposal {
-                panel = panel
-                    .child(body_text(a.summary.clone()))
-                    .child(caption_text(format!(
-                        "{:?} · {:?} · {:?}",
-                        card.about.thread, a.kind, a.target
-                    )))
-                    .child(body_text(a.draft.clone()))
-                    .child(item(store, "Approve once", decide(true)));
-            } else {
-                panel = panel.child(body_text(format!("{:?}", card.proposal)));
-            }
-            panel = panel.child(item(store, "Reject", decide(false)));
-        }
-        let scope = selected.get();
-        let chief = b
-            .chiefs
-            .iter()
-            .find(|a| match &a.scope {
-                BoardScope::Global => scope.is_none(),
-                BoardScope::Group { group_id } => Some(group_id) == scope.as_ref(),
-            })
-            .and_then(|a| a.bot_id.as_ref());
-        let mut scopes = view().flex_row().flex_wrap().gap_2().child(btn(
-            "team-global",
-            "All groups",
-            scope.is_none(),
-            move || {
-                selected.set(None);
-                topic.set(None)
-            },
-        ));
-        for g in &b.groups {
-            let id = g.id.clone();
-            scopes = scopes.child(btn(
-                "team-group",
-                g.name.clone(),
-                scope.as_ref() == Some(&id),
-                move || {
-                    selected.set(Some(id.clone()));
-                    topic.set(None);
-                    targets.set(SharedString::default());
-                    budget.set(SharedString::default());
-                    pinned.set(false)
-                },
-            ));
-        }
-        let mut bots = view().gap_2();
-        for agent in &b.agents {
-            let a = agent.clone();
-            let id = a.id.clone();
-            let mut line = view()
+            nav.editor.set(None);
+        })
+    });
+    on_key("mod+b", move |_| {
+        nav.sidebar.set(!nav.sidebar.get_untracked())
+    });
+    on_key("mod+n", move |_| nav.editor.set(Some(Editor::Bot(None))));
+    let pane = dynamic(move || {
+        let current = tab.get();
+        let group = current == DesktopTab::Team && nav.group.get().is_some();
+        untracked(move || match current {
+            DesktopTab::Chat => view()
+                .flex_1()
+                .child(toolbar(nav))
+                .child(chat::chat_view(store))
+                .into_element(),
+            DesktopTab::Remote => remote::remote_panel(store).into_element(),
+            DesktopTab::Team if group => groups::screen(nav).into_element(),
+            DesktopTab::Team => overview(nav).into_element(),
+            other => workbench::workbench_view(store, other).into_element(),
+        })
+    });
+    view()
+        .flex_1()
+        .bg(move || theme().background)
+        .child(
+            resizable_panel_group()
+                .test_id("desktop-panes")
+                .direction(ResizableDirection::Horizontal)
+                .handle_accessibility_label("Resize columns")
+                .app_class("flex-1 min-h-0")
+                .child(
+                    resizable_panel()
+                        .test_id("sidebar")
+                        .size(px(240.))
+                        .min_size(px(200.))
+                        .max_size(px(400.))
+                        .visible(nav.sidebar)
+                        .child(
+                            view()
+                                .flex_1()
+                                .bg(move || theme().sidebar)
+                                .child(dynamic(move || {
+                                    if settings.get() {
+                                        settings_rail(nav).into_element()
+                                    } else {
+                                        bots(nav, quick).into_element()
+                                    }
+                                }))
+                                .child(footer(nav)),
+                        ),
+                )
+                .child(
+                    resizable_panel()
+                        .test_id("main-pane")
+                        .min_size(px(400.))
+                        .child(pane),
+                )
+                .child(
+                    resizable_panel()
+                        .test_id("inspector")
+                        .size(px(360.))
+                        .min_size(px(320.))
+                        .max_size(px(960.))
+                        .visible(move || nav.inspect.get() && !settings.get())
+                        .child(inspector(nav)),
+                ),
+        )
+        .child(dynamic(move || match nav.editor.get() {
+            Some(editor) => untracked(move || editor_dialog(nav, editor).into_element()),
+            None => view().into_element(),
+        }))
+}
+
+fn settings_rail(nav: Nav) -> impl IntoElement {
+    let store = nav.store;
+    view()
+        .flex_1()
+        .p_3()
+        .gap_2()
+        .child(action_button(
+            "nav-tab-chat",
+            "Back to bots",
+            ButtonVariant::Ghost,
+            ButtonSize::Sm,
+            Some("chevron-left"),
+            false,
+            move || store.set_desktop_tab(DesktopTab::Chat),
+        ))
+        .child(section_heading("Settings", 2))
+        .children(
+            DesktopTab::ALL
+                .into_iter()
+                .filter(|t| !matches!(t, DesktopTab::Team | DesktopTab::Chat))
+                .map(move |tab| {
+                    let active = computed(move || store.read(|s| s.desktop_tab == tab));
+                    nsh_base::button()
+                        .test_id(tab_test_id(tab))
+                        .selected(active)
+                        .accessibility_label(tab.label())
+                        .app_class(move || {
+                            Some(SharedString::from(item_box(
+                                ItemVariant::Default,
+                                ItemSize::Sm,
+                                true,
+                                active.get(),
+                                false,
+                            )))
+                        })
+                        .on_press(move || store.set_desktop_tab(tab))
+                        .child(icon().name(tab.icon()).size(16.))
+                        .child(body_text(tab.label()))
+                }),
+        )
+}
+
+fn footer(nav: Nav) -> impl IntoElement {
+    let store = nav.store;
+    view()
+        .p_2()
+        .gap_1()
+        .child(divider(nsh_design::SeparatorOrientation::Horizontal))
+        .child(
+            view()
                 .flex_row()
-                .flex_wrap()
+                .items_center()
+                .gap_1()
+                .child(icon_action(
+                    "open-settings",
+                    "settings",
+                    "Settings",
+                    false,
+                    move || store.set_desktop_tab(DesktopTab::Accounts),
+                ))
+                .child(view().flex_1().child(caption_text(move || {
+                    store.read(|s| {
+                        SharedString::from(format!("Host · {} TCP ports", s.host_port_count))
+                    })
+                })))
+                .child(icon_action(
+                    "desktop-quit",
+                    "power",
+                    "Quit Boki",
+                    false,
+                    move || {
+                        store.request_quit();
+                    },
+                )),
+        )
+}
+
+fn bots(nav: Nav, quick: Signal<bool>) -> impl IntoElement {
+    let query = signal(SharedString::default());
+    let store = nav.store;
+    let selected = computed(move || nav.active().map(|a| a.id));
+    let rows = computed(move || {
+        let q = query.get().to_lowercase();
+        nav.board.with(|b| {
+            b.agents
+                .iter()
+                .filter(|a| a.standing != Standing::Archived && a.name.to_lowercase().contains(&q))
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+    });
+    let all = computed(move || {
+        store.read(|s| s.desktop_tab == DesktopTab::Team) && nav.group.get().is_none()
+    });
+    view()
+        .test_id("desktop-sidebar")
+        .flex_1()
+        .min_h(px(0.))
+        .child(
+            view()
+                .h(px(52.))
+                .px_3()
+                .flex_row()
                 .items_center()
                 .gap_2()
-                .child(body_text(format!("{} · @{id}", a.name)));
-            if a.standing == Standing::Archived {
-                line = line.child(caption_text("Archived"))
-            } else {
-                let thread_bot = id.clone();
-                let paused = a.standing == Standing::Suspended;
-                let chief_here = chief.is_some_and(|c| c.as_str() == id);
-                line = line
-                    .child(chat(store, a.main.clone(), "Chat"))
-                    .child(btn("team-thread", "New thread", false, move || {
-                        let title = thread_title.get_untracked();
-                        if title.trim().is_empty() {
-                            store.set_notice(Some("Enter a work thread title first.".into()));
-                            return;
-                        }
-                        if let Ok(request) = BokiState::alloc_id("open") {
-                            store.board_action(Act::OpenThread {
-                                bot: thread_bot.clone(),
-                                title: title.to_string(),
-                                request: request.to_string(),
-                            })
-                        }
-                    }))
-                    .child(btn("team-edit-bot", "Edit", false, move || {
-                        editing.set(Some(a.id.clone()));
-                        handle.set(a.id.clone().into());
-                        name.set(a.name.clone().into());
-                        instructions.set(a.instructions.clone().into());
-                        edit_team.set(true);
-                    }))
-                    .child(item(
-                        store,
-                        if paused { "Resume" } else { "Pause" },
-                        Act::Standing {
-                            id: id.clone(),
-                            standing: if paused {
-                                Standing::Active
+                .child(
+                    view()
+                        .flex_1()
+                        .child(text("Boki").text_sm().font_weight(FontWeight::SEMIBOLD)),
+                )
+                .child(icon_action(
+                    "desktop-quick-switch-btn",
+                    "command",
+                    "Quick switch",
+                    false,
+                    move || quick.set(true),
+                ))
+                .child(icon_action(
+                    "bot-new",
+                    "plus",
+                    "New bot",
+                    move || nav.busy(),
+                    move || nav.editor.set(Some(Editor::Bot(None))),
+                )),
+        )
+        .child(
+            view().px_3().pb_2().child(
+                input_group()
+                    .app_class("h-8 flex-row items-center")
+                    .child(
+                        input_group_addon()
+                            .align(InputGroupAddonAlign::InlineStart)
+                            .child(icon().name("search").size(15.)),
+                    )
+                    .child(
+                        input_group_input()
+                            .test_id("bot-search")
+                            .placeholder("Search bots")
+                            .accessibility_label("Search bots")
+                            .value(move || Some(query.get()))
+                            .on_change(move |v: &SharedString| query.set(v.clone())),
+                    ),
+            ),
+        )
+        .child(
+            view().px_2().child(
+                nsh_base::button()
+                    .test_id("shell-all")
+                    .accessibility_label("All bots")
+                    .selected(all)
+                    .app_class(move || {
+                        Some(SharedString::from(item_box(
+                            ItemVariant::Default,
+                            ItemSize::Sm,
+                            true,
+                            all.get(),
+                            false,
+                        )))
+                    })
+                    .on_press(move || nav.open_group(None, None))
+                    .child(icon().name("layout-dashboard").size(16.))
+                    .child(body_text("All bots"))
+                    .child(caption_text(move || {
+                        nav.board.with(|b| {
+                            if b.inbox.is_empty() {
+                                SharedString::default()
                             } else {
-                                Standing::Suspended
-                            },
-                        },
-                    ));
-                if !paused || chief_here {
-                    line = line.child(item(
-                        store,
-                        if chief_here {
-                            "Disable Chief"
-                        } else {
-                            "Make Chief"
-                        },
-                        Act::Chief {
-                            group: scope.clone(),
-                            bot: (!chief_here).then_some(id.clone()),
-                        },
-                    ));
-                }
-                if archive.get().as_ref() == Some(&id) {
-                    line = line
-                        .child(item(
-                            store,
-                            "Archive permanently",
-                            Act::Standing {
-                                id,
-                                standing: Standing::Archived,
-                            },
-                        ))
-                        .child(btn("team-keep", "Keep", false, move || archive.set(None)));
-                } else {
-                    line = line.child(btn("team-archive", "Archive", false, move || {
-                        archive.set(Some(id.clone()))
-                    }));
-                }
-            }
-            bots = bots.child(line);
-        }
-        panel
-            .child(scopes)
-            .child(caption_text(format!(
-                "{} Chief · {}",
-                scope.as_deref().unwrap_or("Global"),
-                chief.map_or("Off", |c| c.as_str())
-            )))
-            .child(bots)
-    });
-    let manage = btn("team-manage", "Manage bots & groups", false, move || {
-        edit_team.set(!edit_team.get_untracked())
-    });
-    let editor = when(
-        move || edit_team.get(),
-        move || {
-            view().gap_3()
-        .child(card_section("team-bot-editor","Bot profile",Some("Use a unique handle for each independent agent.".into()),CardVariant::Default,CardSize::Sm,
-            view().gap_2().child(field("team-handle","Handle","research",handle)).child(field("team-name","Display name","Research",name))
-            .child(field("team-instructions","Standing instructions","Role, constraints and expected results",instructions))
-            .child(view().flex_row().gap_2().child(btn("team-save-bot","Save bot",true,move||{
-                let id=handle.get_untracked().to_string();
-                let old=editing.get_untracked();
-                if old.as_ref().is_some_and(|v|v!=&id){store.set_notice(Some("Bot handles are permanent. Use New bot for another identity.".into()));return}
-                store.board_action(Act::Bot{id,name:name.get_untracked().to_string(),instructions:instructions.get_untracked().to_string(),edit:old.is_some()});
-            })).child(btn("team-clear","New bot",false,move||{editing.set(None);for v in [handle,name,instructions]{v.set(SharedString::default())}})))))
-        .child(card_section("team-group-editor","New group",None,CardVariant::Default,CardSize::Sm,
-            view().gap_2().child(field("team-group-id","Group ID","research",group)).child(field("team-group-name","Name","Research team",group_name))
-            .child(field("team-members","Member handles","@analyst @editor",members)).child(field("team-announcement","Announcement","Shared brief",announcement))
-            .child(btn("team-create-group","Create group",true,move||store.board_action(Act::Group{id:group.get_untracked().to_string(),name:group_name.get_untracked().to_string(),announcement:announcement.get_untracked().to_string(),members:ids(members)})))))
-        },
-    );
-    let panel = panel.child(field(
-        "team-thread-title",
-        "Work thread title",
-        "Enter a title, then choose New thread beside a bot",
-        thread_title,
-    ));
-    let panel = panel
-        .child(section_heading("Bots & BBS", 1))
-        .child(agents)
-        .child(manage)
-        .child(editor)
-        .child(section_heading("Blackboard", 2))
-        .child(field(
-            "team-search",
-            "Search topics",
-            "Title, tags or post text",
-            query,
-        ));
-    let topics = dynamic(move || {
-        let b = board.get();
-        let q = query.get().to_lowercase();
-        let mut list = view().gap_3();
-        if b.groups.is_empty() {
-            list = list.child(body_text("Create bots and a group to start a topic."))
-        }
-        let mut topics = b
-            .topics
+                                format!("{} new", b.inbox.len()).into()
+                            }
+                        })
+                    })),
+            ),
+        )
+        .child(view().px_4().pt_2().pb_1().child(caption_text("Bots")))
+        .child(
+            list(
+                move || rows.with(Vec::len),
+                move |at| {
+                    let row = computed(move || rows.with(|v| v.get(at.index()).cloned()));
+                    let active = computed(move || {
+                        store.read(|s| s.desktop_tab == DesktopTab::Chat)
+                            && row.with(|v| {
+                                v.as_ref()
+                                    .is_some_and(|a| selected.get().as_ref() == Some(&a.id))
+                            })
+                    });
+                    let name = computed(move || {
+                        row.with(|v| {
+                            SharedString::from(
+                                v.as_ref().map(|a| a.name.clone()).unwrap_or_default(),
+                            )
+                        })
+                    });
+                    view().px_2().child(
+                        nsh_base::button()
+                            .test_id("conv-bot")
+                            .w_full()
+                            .selected(active)
+                            .accessibility_label(move || Some(name.get()))
+                            .app_class(move || {
+                                Some(SharedString::from(item_box(
+                                    ItemVariant::Default,
+                                    ItemSize::Sm,
+                                    true,
+                                    active.get(),
+                                    false,
+                                )))
+                            })
+                            .on_press(move || {
+                                if let Some(a) = row.get_untracked() {
+                                    nav.start(&a.main)
+                                }
+                            })
+                            .child(avatar().name(name).size(AvatarSize::Md))
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .gap_0p5()
+                                    .child(
+                                        text(name)
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .app_class("line-clamp-1"),
+                                    )
+                                    .child(
+                                        text(move || {
+                                            row.with(|a| {
+                                                let Some(a) = a else {
+                                                    return SharedString::default();
+                                                };
+                                                if a.standing == Standing::Suspended {
+                                                    return "Paused".into();
+                                                }
+                                                store.read(|s| {
+                                                    s.threads
+                                                        .iter()
+                                                        .find(|t| t.id.as_ref() == a.main)
+                                                        .map(|t| t.subtitle.clone())
+                                                        .unwrap_or_default()
+                                                })
+                                            })
+                                        })
+                                        .text_xs()
+                                        .app_class("line-clamp-1")
+                                        .text_color(move || theme().muted_foreground),
+                                    ),
+                            )
+                            .child(caption_text(move || {
+                                row.with(|a| {
+                                    nav.board.with(|b| {
+                                        let n = b
+                                            .inbox
+                                            .iter()
+                                            .filter(|i| {
+                                                a.as_ref().is_some_and(|a| i.bot.as_str() == a.id)
+                                            })
+                                            .count();
+                                        if n == 0 {
+                                            SharedString::default()
+                                        } else {
+                                            format!("! {n}").into()
+                                        }
+                                    })
+                                })
+                            })),
+                    )
+                },
+            )
+            .keys(move || rows.with(|v| v.iter().map(|a| a.id.clone()).collect::<Vec<_>>()))
+            .test_id("bot-list")
+            .estimated_item_size(px(56.))
+            .flex_1()
+            .empty(caption_text("No matching bots")),
+        )
+        .child(groups::rail(nav))
+}
+
+pub(super) fn chief_menu(nav: Nav, group: Option<String>) -> impl IntoElement {
+    dynamic(move || {
+        let b = nav.board.get();
+        let scope = group
+            .clone()
+            .map_or(BoardScope::Global, |group_id| BoardScope::Group {
+                group_id,
+            });
+        let assigned = b
+            .chiefs
             .iter()
-            .filter(|t| selected.get().as_ref().is_none_or(|g| g == &t.group_id))
-            .collect::<Vec<_>>();
-        topics.sort_by_key(|t| (!t.pinned, std::cmp::Reverse(t.changed_seq)));
-        for t in topics {
-            let posts = b
-                .posts
-                .iter()
-                .filter(|p| p.topic_id == t.id)
-                .collect::<Vec<_>>();
-            if !q.is_empty()
-                && !t.title.to_lowercase().contains(&q)
-                && !posts.iter().any(|p| p.text.to_lowercase().contains(&q))
+            .find(|c| c.scope == scope)
+            .and_then(|c| c.bot_id.as_ref());
+        let name = assigned
+            .and_then(|id| b.agents.iter().find(|a| a.id == id.as_str()))
+            .map_or("Off", |a| &a.name);
+        let off = group.clone();
+        let mut menu = dropdown_menu()
+            .trigger(
+                button()
+                    .variant(ButtonVariant::Outline)
+                    .size(ButtonSize::Sm)
+                    .test_id("chief-menu")
+                    .child(format!("Chief · {name}"))
+                    .child(icon().name("chevron-down").size(14.)),
+            )
+            .child(dropdown_menu_item().label("Off").on_select(move |_: &()| {
+                nav.store.board_action(Act::Chief {
+                    group: off.clone(),
+                    bot: None,
+                })
+            }));
+        for a in b
+            .agents
+            .into_iter()
+            .filter(|a| a.standing == Standing::Active)
+        {
+            let g = group.clone();
+            menu = menu.child(dropdown_menu_item().label(a.name).on_select(move |_: &()| {
+                nav.store.board_action(Act::Chief {
+                    group: g.clone(),
+                    bot: Some(a.id.clone()),
+                })
+            }));
+        }
+        menu
+    })
+}
+
+pub(super) fn toggle(nav: Nav) -> impl IntoElement {
+    icon_action(
+        "sidebar-toggle",
+        "panel-left",
+        "Toggle sidebar",
+        false,
+        move || nav.sidebar.set(!nav.sidebar.get_untracked()),
+    )
+}
+pub(super) fn show_inspector(nav: Nav) -> impl IntoElement {
+    icon_action(
+        "inspector-toggle",
+        "panel-right",
+        "Toggle inspector",
+        false,
+        move || nav.inspect.set(!nav.inspect.get_untracked()),
+    )
+}
+fn toolbar(nav: Nav) -> impl IntoElement {
+    view()
+        .test_id("conv-header")
+        .h(px(52.))
+        .px_3()
+        .gap_2()
+        .items_center()
+        .flex_row()
+        .child(toggle(nav))
+        .child(
+            view()
+                .flex_1()
+                .flex_row()
+                .gap_2()
+                .items_center()
+                .child(
+                    text(move || {
+                        SharedString::from(nav.active().map(|a| a.name).unwrap_or_default())
+                    })
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_sm(),
+                )
+                .child(status_chip(
+                    "current-thread-kind",
+                    move || {
+                        nav.store.read(|s| {
+                            s.threads
+                                .iter()
+                                .find(|t| t.id == s.active_thread_id)
+                                .map(|t| {
+                                    if t.kind == crate::store::ThreadKind::Main {
+                                        SharedString::from("Main")
+                                    } else {
+                                        t.title.clone()
+                                    }
+                                })
+                                .unwrap_or_default()
+                        })
+                    },
+                    nsh_design::BadgeVariant::Secondary,
+                )),
+        )
+        .child(icon_action(
+            "thread-new-start",
+            "square-pen",
+            "New thread",
+            move || nav.busy(),
+            move || {
+                if let Some(a) = nav.active() {
+                    nav.editor.set(Some(Editor::Thread(a.id)))
+                }
+            },
+        ))
+        .child(dynamic(move || match nav.active() {
+            None => view().into_element(),
+            Some(a) => {
+                let edit = a.clone();
+                let pause = a.clone();
+                let paused = a.standing == Standing::Suspended;
+                dropdown_menu()
+                    .trigger(
+                        button()
+                            .size(ButtonSize::IconSm)
+                            .variant(ButtonVariant::Ghost)
+                            .accessibility_label("Bot settings")
+                            .test_id("bot-settings")
+                            .child(icon().name("ellipsis").size(16.)),
+                    )
+                    .child(
+                        dropdown_menu_item()
+                            .label("Edit bot")
+                            .on_select(move |_: &()| {
+                                nav.editor.set(Some(Editor::Bot(Some(edit.clone()))))
+                            }),
+                    )
+                    .child(
+                        dropdown_menu_item()
+                            .label(if paused { "Resume" } else { "Pause" })
+                            .on_select(move |_: &()| {
+                                nav.store.board_action(Act::Standing {
+                                    id: pause.id.clone(),
+                                    standing: if paused {
+                                        Standing::Active
+                                    } else {
+                                        Standing::Suspended
+                                    },
+                                })
+                            }),
+                    )
+                    .child(
+                        dropdown_menu_item()
+                            .label("Archive bot…")
+                            .on_select(move |_: &()| {
+                                nav.editor.set(Some(Editor::Archive(a.clone())))
+                            }),
+                    )
+                    .into_element()
+            }
+        }))
+        .child(show_inspector(nav))
+}
+fn overview(nav: Nav) -> impl IntoElement {
+    view()
+        .flex_1()
+        .child(
+            view()
+                .h(px(52.))
+                .flex_row()
+                .items_center()
+                .px_3()
+                .gap_2()
+                .child(toggle(nav))
+                .child(view().flex_1().child(section_heading("All bots", 2)))
+                .child(chief_menu(nav, None))
+                .child(show_inspector(nav)),
+        )
+        .child(
+            scroll().flex_1().child(
+                view()
+                    .p_4()
+                    .gap_3()
+                    .child(inbox::inbox(nav.store))
+                    .child(section_heading("Threads", 2))
+                    .child(thread_rows(nav, false)),
+            ),
+        )
+}
+fn thread_rows(nav: Nav, filter: bool) -> impl IntoElement {
+    dynamic(move || {
+        let b = nav.board.get();
+        let active = nav.active();
+        let mut rows = view().gap_1();
+        for t in nav.store.read(|s| s.threads.clone()) {
+            if filter
+                && let Some(a) = &active
+                && b.thread_bots.get(t.id.as_ref()) != Some(&a.id)
             {
                 continue;
             }
-            let active = topic.get().as_ref() == Some(&t.id);
             let id = t.id.clone();
-            let g = t.group_id.clone();
-            let cap = t.budget;
-            let pin = t.pinned;
-            let mut detail = view()
-                .gap_2()
-                .child(caption_text(format!(
-                    "{} · {:?} · Lead @{} · {} tokens{}{}",
-                    g,
-                    topic_effective_status(t),
-                    t.lead_bot_id,
-                    t.budget_spent,
-                    cap.map(|v| format!(" / {v}")).unwrap_or_default(),
-                    if pin { " · Pinned" } else { "" }
-                )))
-                .child(btn(
-                    "team-select-topic",
-                    t.title.clone(),
-                    active,
-                    move || {
-                        selected.set(Some(g.clone()));
-                        topic.set(Some(id.clone()));
-                        budget.set(cap.map(|v| v.to_string()).unwrap_or_default().into());
-                        pinned.set(pin);
-                        targets.set(SharedString::default());
-                    },
-                ));
-            if active {
-                if let Some(reason) = &t.conflict_or_anomaly {
-                    detail = detail.child(body_text(reason.clone()))
-                }
-                for w in &t.workers {
-                    detail = detail.child(caption_text(format!(
-                        "@{} · {:?} · {}",
-                        w.bot_id, w.status, w.called_by
-                    )));
-                }
-                for p in posts {
-                    let role = match p.kind {
-                        TopicPostKind::Post => "Owner",
-                        TopicPostKind::Call => "Specialist",
-                        TopicPostKind::Verify => "Verification",
-                        TopicPostKind::Synthesis if p.delivered => "Lead delivery",
-                        TopicPostKind::Synthesis => "Prior lead evidence",
-                    };
-                    let mut line =
+            let selected = nav.store.read(|s| s.active_thread_id == id);
+            rows = rows.child(
+                nsh_base::button()
+                    .selected(selected)
+                    .app_class(item_box(
+                        ItemVariant::Default,
+                        ItemSize::Sm,
+                        true,
+                        selected,
+                        false,
+                    ))
+                    .on_press(move || nav.start(&id))
+                    .child(icon().name("message-square").size(16.))
+                    .child(
                         view()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .child(caption_text(format!(
-                                "#{} · {role} · @{}{}",
-                                p.seq,
-                                p.author,
-                                p.ref_seq
-                                    .map(|n| format!(" · reply to #{n}"))
-                                    .unwrap_or_default()
-                            )));
-                    if p.kind != TopicPostKind::Post
-                        && let Some(a) = b
-                            .agents
-                            .iter()
-                            .find(|a| a.id == p.author && a.standing != Standing::Archived)
-                    {
-                        line = line.child(chat(store, a.main.clone(), "Source"));
-                    }
-                    detail = detail.child(line).child(body_text(p.text.clone()));
-                }
-                let mut actions = view().flex_row().flex_wrap().gap_2();
-                let options = |archived| Act::Options {
-                    topic: t.id.clone(),
-                    archived,
-                    pinned: pin,
-                    budget: cap,
-                };
-                actions = actions.child(item(
-                    store,
-                    if t.archived {
-                        "Reopen"
-                    } else {
-                        "Archive topic"
-                    },
-                    options(!t.archived),
-                ));
-                if !t.archived
-                    && let Some(group) = b.groups.iter().find(|g| g.id == t.group_id)
-                {
-                    for who in &group.members {
-                        if who != &t.lead_bot_id {
-                            actions = actions.child(item(
-                                store,
-                                format!("Lead → @{who}"),
-                                Act::Lead {
-                                    topic: t.id.clone(),
-                                    bot: who.to_string(),
-                                    revision: t.lead_revision,
-                                },
-                            ));
-                        }
-                    }
-                }
-                detail = detail.child(actions);
-            }
-            list = list.child(detail);
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(text(t.title).text_sm().app_class("line-clamp-1"))
+                            .child(caption_text(t.status.label())),
+                    ),
+            );
         }
-        list
-    });
-    panel.child(topics).child(when(
-        move || selected.get().is_some(),
-        move || {
+        rows
+    })
+}
+fn inspector(nav: Nav) -> impl IntoElement {
+    view()
+        .flex_1()
+        .child(
             view()
-                .gap_2()
-                .child(btn("team-new-topic", "New topic", false, move || {
-                    topic.set(None);
-                    pinned.set(false);
-                    budget.set(SharedString::default())
-                }))
-                .child(field(
-                    "team-targets",
-                    "Assign to",
-                    "First handle leads a new topic. Add @experts.",
-                    targets,
-                ))
-                .child(field(
-                    "team-body",
-                    "Post",
-                    "Goal, context, constraints and acceptance criteria",
-                    message,
-                ))
-                .child(field(
-                    "team-budget",
-                    "Topic token limit",
-                    "Leave blank for no topic limit",
-                    budget,
-                ))
-                .child(
-                    view()
-                        .flex_row()
-                        .flex_wrap()
-                        .gap_2()
-                        .child(btn(
-                            "team-pin",
-                            "Toggle pin & independent check",
-                            false,
-                            move || pinned.set(!pinned.get_untracked()),
-                        ))
-                        .child(caption_text(move || {
-                            if pinned.get() { "Pinned" } else { "Standard" }
-                        }))
-                        .child(when(
-                            move || topic.get().is_some(),
-                            move || {
-                                btn("team-options", "Apply settings", false, move || {
-                                    if let Some(topic) = topic.get_untracked()
-                                        && let Ok(budget) = limit(store, budget)
-                                    {
-                                        store.board_action(Act::Options {
-                                            topic,
-                                            pinned: pinned.get_untracked(),
-                                            archived: false,
-                                            budget,
-                                        })
-                                    }
-                                })
-                            },
-                        ))
-                        .child(btn("team-post", "Post to board", true, move || {
-                            if let Some(group) = selected.get_untracked()
-                                && let Ok(budget) = limit(store, budget)
-                            {
-                                let Ok(id) = BokiState::alloc_id("post") else {
-                                    store.set_notice(Some("Could not allocate post ID".into()));
+                .h(px(52.))
+                .px_3()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(section_heading("Threads", 2))
+                .child(icon_action(
+                    "inspector-close",
+                    "x",
+                    "Close inspector",
+                    false,
+                    move || nav.inspect.set(false),
+                )),
+        )
+        .child(dynamic(move || {
+            if nav.inspect.get()
+                && nav.topic.get().is_some()
+                && nav.store.read(|s| s.desktop_tab == DesktopTab::Team)
+            {
+                return view()
+                    .flex_1()
+                    .child(chat::chat_view(nav.store))
+                    .into_element();
+            }
+            scroll()
+                .flex_1()
+                .child(view().p_2().child(thread_rows(nav, true)))
+                .into_element()
+        }))
+}
+
+fn editor_dialog(nav: Nav, editor: Editor) -> impl IntoElement {
+    let (title, initial, detail, action) = match &editor {
+        Editor::Bot(a) => (
+            if a.is_some() { "Edit bot" } else { "New bot" },
+            a.as_ref().map(|v| v.name.clone()),
+            a.as_ref().map(|v| v.instructions.clone()),
+            "Save bot",
+        ),
+        Editor::Group(g) => (
+            if g.is_some() {
+                "Edit group"
+            } else {
+                "New group"
+            },
+            g.as_ref().map(|v| v.name.clone()),
+            g.as_ref().map(|v| v.announcement.clone()),
+            "Save group",
+        ),
+        Editor::Thread(_) => ("New thread", None, None, "Create thread"),
+        Editor::Archive(_) => ("Archive bot?", None, None, "Archive permanently"),
+        Editor::Budget(t) => (
+            "Topic budget",
+            t.budget.map(|n| n.to_string()),
+            None,
+            "Save budget",
+        ),
+    };
+    let value = signal(SharedString::from(initial.unwrap_or_default()));
+    let info = signal(SharedString::from(detail.unwrap_or_default()));
+    let destructive = matches!(editor, Editor::Archive(_));
+    let mut body = view().gap_3();
+    let (field_id, label, hint, button_id) = match &editor {
+        Editor::Bot(_) => ("bot-name", "Name", "Display name", "bot-save"),
+        Editor::Group(_) => (
+            "group-dialog-name",
+            "Name",
+            "Group name",
+            "group-dialog-save",
+        ),
+        Editor::Thread(_) => ("thread-title", "Title", "Thread title", "thread-save"),
+        Editor::Archive(_) => ("archive", "Archive", "", "archive-confirm"),
+        Editor::Budget(_) => (
+            "topic-budget",
+            "Tokens",
+            "Leave blank for unlimited",
+            "budget-save",
+        ),
+    };
+    if let Editor::Archive(a) = &editor {
+        body = body.child(body_text(format!(
+            "Archive {} and stop its work? Its posts stay on the board. This cannot be undone.",
+            a.name
+        )));
+    } else {
+        body = body.child(field_group_input(
+            field_id,
+            label,
+            hint,
+            None,
+            true,
+            move || Some(value.get()),
+            false,
+            move |v: &SharedString| value.set(v.clone()),
+        ));
+    }
+    if matches!(editor, Editor::Bot(_) | Editor::Group(_)) {
+        let (key, title, hint) = if matches!(editor, Editor::Bot(_)) {
+            (
+                "bot-instructions",
+                "Instructions",
+                "Describe this bot’s role and how it should work",
+            )
+        } else {
+            (
+                "group-dialog-announcement",
+                "Announcement",
+                "What should every bot called here know?",
+            )
+        };
+        body = body.child(field_group_textarea(
+            key,
+            title,
+            hint,
+            move || Some(info.get()),
+            false,
+            move |s: &SharedString| info.set(s.clone()),
+        ));
+    }
+    let blank_ok = destructive || matches!(editor, Editor::Budget(_));
+    let identity = new_id("id");
+    dialog()
+        .dialog_test_id(if matches!(editor, Editor::Group(_)) {
+            "group-dialog"
+        } else {
+            "bot-dialog"
+        })
+        .open(true)
+        .on_open_change(move |next: &bool| {
+            if !*next && !nav.busy() {
+                nav.editor.set(None)
+            }
+        })
+        .child(dialog_header().child(dialog_title().child(title)))
+        .child(dialog_body().child(body))
+        .child(
+            dialog_footer().child(
+                view()
+                    .flex_row()
+                    .gap_2()
+                    .justify_end()
+                    .child(action_button(
+                        "editor-cancel",
+                        "Cancel",
+                        ButtonVariant::Outline,
+                        ButtonSize::Sm,
+                        None,
+                        move || nav.busy(),
+                        move || nav.editor.set(None),
+                    ))
+                    .child(action_button(
+                        button_id,
+                        action,
+                        if destructive {
+                            ButtonVariant::Destructive
+                        } else {
+                            ButtonVariant::Default
+                        },
+                        ButtonSize::Sm,
+                        None,
+                        move || nav.busy() || (!blank_ok && value.with(|v| v.trim().is_empty())),
+                        move || {
+                            let id = match &identity {
+                                Ok(id) => id.clone(),
+                                Err(e) => {
+                                    toast_error(*e);
                                     return;
-                                };
-                                store.board_action(Act::Post {
-                                    group,
-                                    topic: topic.get_untracked(),
-                                    action: id.to_string(),
-                                    text: message.get_untracked().to_string(),
-                                    targets: ids(targets),
-                                    pinned: pinned.get_untracked(),
-                                    budget,
-                                });
-                            }
-                        })),
-                )
-        },
-    ))
+                                }
+                            };
+                            let name = value.get_untracked().trim().to_owned();
+                            let details = info.get_untracked().to_string();
+                            let cmd = match &editor {
+                                Editor::Bot(a) => Act::Bot {
+                                    id: a.as_ref().map_or(id, |a| a.id.clone()),
+                                    name,
+                                    instructions: details,
+                                    edit: a.is_some(),
+                                },
+                                Editor::Group(g) => Act::Group {
+                                    id: g.as_ref().map_or(id, |g| g.id.clone()),
+                                    name,
+                                    announcement: details,
+                                },
+                                Editor::Thread(bot) => Act::OpenThread {
+                                    bot: bot.clone(),
+                                    request: id,
+                                    title: name,
+                                },
+                                Editor::Archive(a) => Act::Standing {
+                                    id: a.id.clone(),
+                                    standing: Standing::Archived,
+                                },
+                                Editor::Budget(t) => {
+                                    let budget = if name.is_empty() {
+                                        None
+                                    } else if let Ok(n) = name.parse() {
+                                        Some(n)
+                                    } else {
+                                        toast_error("Enter a whole number of tokens.");
+                                        return;
+                                    };
+                                    Act::Options {
+                                        topic: t.id.clone(),
+                                        archived: t.archived,
+                                        pinned: t.pinned,
+                                        budget,
+                                    }
+                                }
+                            };
+                            nav.store.board_action(cmd)
+                        },
+                    )),
+            ),
+        )
 }

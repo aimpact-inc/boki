@@ -111,6 +111,13 @@ pub fn apply_remote_snapshot_to_state(
         Some((tid.to_owned(), TurnId::new(turn_id.to_owned())))
     });
 
+    let names = board["bots"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|b| Some((b["id"].as_str()?, b["name"].as_str()?)))
+        .collect::<HashMap<_, _>>();
+    state.remote_speakers.clear();
     let mut threads = Vec::new();
     let mut pending_approvals = HashMap::new();
 
@@ -127,6 +134,11 @@ pub fn apply_remote_snapshot_to_state(
                 let Some(id) = t.get("id").and_then(Value::as_str) else {
                     continue;
                 };
+                if let Some(name) = t["botId"].as_str().and_then(|id| names.get(id)) {
+                    state
+                        .remote_speakers
+                        .insert(id.to_owned().into(), (*name).to_owned().into());
+                }
                 let origin = t.get("origin").and_then(Value::as_str).unwrap_or("owner");
                 let title = t.get("title").and_then(Value::as_str).unwrap_or(id);
                 let subtitle = t.get("note").and_then(Value::as_str).unwrap_or("");
@@ -1858,6 +1870,7 @@ mod tests {
     fn apply_snapshot_projects_cancellable_and_prefers_approval_card_turn() {
         let mut state = BokiState::new_mobile_unpaired();
         let board = json!({
+            "bots":[{"id":"analyst","name":"Desk analyst"}],
             "groups": [{
                 "status": "working",
                 "threads": [
@@ -1901,6 +1914,7 @@ mod tests {
 
         apply_remote_snapshot_to_state(&mut state, &json!({}), &board, &cards);
         let approval = state.pending_approvals.values().next().unwrap();
+        assert_eq!(state.speaker("thread-gated").as_ref(), "Desk analyst");
         assert_eq!(approval.actor.as_ref(), "@analyst");
         assert_eq!(approval.attempt_id.as_ref(), "attempt-1");
         let main_t = state

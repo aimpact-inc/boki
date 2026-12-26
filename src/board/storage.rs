@@ -607,9 +607,13 @@ impl GroupsStore {
             authorized_scopes.insert(scope);
         }
         if !authorized_scopes.contains(&BoardScope::Global) {
-            for group in self.list_groups().await? {
-                if group.members.contains(caller_bot_id) {
-                    authorized_scopes.insert(BoardScope::Group { group_id: group.id });
+            for topic in self.list_all_topics().await? {
+                if &topic.lead_bot_id == caller_bot_id
+                    || topic.bot_roots.contains_key(caller_bot_id)
+                {
+                    authorized_scopes.insert(BoardScope::Group {
+                        group_id: topic.group_id,
+                    });
                 }
             }
         }

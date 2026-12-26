@@ -45,11 +45,9 @@ pub fn workbench_view(store: BokiStore, tab: DesktopTab) -> impl IntoElement {
                     DesktopTab::Plugins => plugins_panel(store).into_element(),
                     DesktopTab::Mcp => mcp_panel(store).into_element(),
                     DesktopTab::Updates => updates_panel(store).into_element(),
-                    #[cfg(not(any(target_os = "ios", target_os = "android")))]
-                    DesktopTab::Team => super::team::panel(store).into_element(),
-                    #[cfg(any(target_os = "ios", target_os = "android"))]
-                    DesktopTab::Team => view().into_element(),
-                    DesktopTab::Chat | DesktopTab::Remote => view().into_element(),
+                    DesktopTab::Team | DesktopTab::Chat | DesktopTab::Remote => {
+                        view().into_element()
+                    }
                 }),
         )
 }

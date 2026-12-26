@@ -473,7 +473,9 @@ fn mobile_chat(store: BokiStore, actions_ready: Memo<bool>) -> impl IntoElement 
                         .child(caption_text(move || {
                             msg.with(|m| match m.as_ref().map(|x| x.author) {
                                 Some(MessageAuthor::Owner) => SharedString::from("You"),
-                                Some(MessageAuthor::Assistant) => SharedString::from("Boki"),
+                                Some(MessageAuthor::Assistant) => {
+                                    store.read(|s| s.speaker(s.active_thread_id.as_ref()))
+                                }
                                 Some(MessageAuthor::System) => SharedString::from("System"),
                                 None => SharedString::default(),
                             })

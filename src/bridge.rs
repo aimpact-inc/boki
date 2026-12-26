@@ -1492,13 +1492,7 @@ impl HostRemoteHandler {
                 .await
                 .map_err(StoreError::from)?;
             for v in page.items {
-                agents.push(Agent {
-                    id: v.bot.id().to_string(),
-                    name: v.profile.name,
-                    instructions: v.profile.instructions,
-                    standing: v.bot.standing(),
-                    main: v.bot.main().to_string(),
-                });
+                agents.push(Agent::from(&v));
                 if v.bot.standing() == Standing::Archived {
                     continue;
                 }
@@ -4220,6 +4214,11 @@ impl PersonalHostBridge {
 
     pub async fn snapshot(&self) -> Result<HostUiSnapshot, StoreError> {
         let ws = self.remote_handler.project_workspace(true).await?;
+        let thread_bots = ws
+            .threads
+            .iter()
+            .map(|t| (t.id.clone(), t.bot.clone()))
+            .collect();
         let threads = ws
             .threads
             .into_iter()
@@ -4328,6 +4327,7 @@ impl PersonalHostBridge {
             .snapshot(ws.agents, &self.owner_id)
             .await
             .map_err(|e| StoreError::Backend(e.into()))?;
+        board.thread_bots = thread_bots;
         for entry in &board.inbox {
             use byok_bot_collaboration::rules::Subject;
             match &entry.subject {

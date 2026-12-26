@@ -120,6 +120,7 @@ enum DesktopCmd {
 }
 
 enum DesktopUpdate {
+    Board(Result<String, String>),
     Snapshot(Box<HostUiSnapshot>),
     Receipt(HostReceipt),
     Notice(Option<String>),
@@ -1216,7 +1217,8 @@ pub fn attach_desktop_backend(store: BokiStore) {
                             },
                             DesktopCmd::Board(action)=>{
                                 let result=bridge.board_action(action).await;
-                                let _=worker_upd.send(DesktopUpdate::Notice(result.err().map(|e|e.to_string())));
+                                if result.is_ok() && let Ok(snap)=bridge.snapshot().await{let _=worker_upd.send(DesktopUpdate::Snapshot(Box::new(snap)));}
+                                let _=worker_upd.send(DesktopUpdate::Board(result.map_err(|e|e.to_string())));
                             }
                             DesktopCmd::SendMessage {
                                 thread_id,
@@ -1351,6 +1353,10 @@ pub fn attach_desktop_backend(store: BokiStore) {
                 DesktopUpdate::Snapshot(snap) => {
                     store.update(|s| apply_host_snapshot_to_state(s, *snap));
                 }
+                DesktopUpdate::Board(result) => store.update(|s| {
+                    s.board_busy = false;
+                    s.board_reply = Some(result)
+                }),
                 DesktopUpdate::Receipt(receipt) => {
                     store.apply_receipt(receipt);
                 }

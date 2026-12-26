@@ -45,7 +45,6 @@ pub enum BoardAction {
         id: String,
         name: String,
         announcement: String,
-        members: Vec<String>,
     },
     Chief {
         group: Option<String>,
@@ -80,12 +79,24 @@ pub struct Agent {
     pub standing: Standing,
     pub instructions: String,
 }
+impl From<&byok_bot_collaboration::views::BotView> for Agent {
+    fn from(v: &byok_bot_collaboration::views::BotView) -> Self {
+        Self {
+            id: v.bot.id().to_string(),
+            name: v.profile.name.clone(),
+            instructions: v.profile.instructions.clone(),
+            standing: v.bot.standing(),
+            main: v.bot.main().to_string(),
+        }
+    }
+}
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Board {
     pub questions: Vec<Question>,
     pub cards: Vec<Card>,
     pub inbox: Vec<OutboxItem>,
     pub agents: Vec<Agent>,
+    pub thread_bots: BTreeMap<String, String>,
     pub groups: Vec<GroupRow>,
     pub chiefs: Vec<ChiefAssignment>,
     pub topics: Vec<TopicRow>,
@@ -145,16 +156,36 @@ fn handle(s: &str) -> Result<BotId, GroupError> {
     validate_group_id(s)?;
     BotId::new(s).map_err(invalid)
 }
-fn mentions(text: &str) -> Vec<BotId> {
-    let mut ids = Vec::new();
-    for token in text.split(|c: char| c.is_whitespace() || ",，。:：;；!?！？()[]".contains(c))
-    {
-        if let Some(id) = token
-            .strip_prefix('@')
-            .and_then(|s| handle(s.trim_end_matches('.')).ok())
+/// The desktop-bot-app composer addresses display names, including spaces. Longest word wins.
+pub fn topic_mentions(text: &str, agents: &[Agent]) -> Vec<BotId> {
+    let text = text.to_lowercase();
+    let mut ids = vec![];
+    for (offset, _) in text.match_indices('@') {
+        if text[..offset]
+            .chars()
+            .next_back()
+            .is_some_and(|c| !c.is_whitespace() && !"(（,，".contains(c))
+        {
+            continue;
+        }
+        let tail = &text[offset + 1..];
+        let mentioned = agents
+            .iter()
+            .filter(|a| a.standing == Standing::Active && !a.name.is_empty())
+            .filter(|a| {
+                let name = a.name.to_lowercase();
+                tail.strip_prefix(&name).is_some_and(|s| {
+                    s.chars()
+                        .next()
+                        .is_none_or(|c| !c.is_alphanumeric() && c != '-' && c != '_')
+                })
+            })
+            .max_by_key(|a| a.name.len());
+        if let Some(a) = mentioned
+            && let Ok(id) = BotId::new(&a.id)
             && !ids.contains(&id)
         {
-            ids.push(id);
+            ids.push(id)
         }
     }
     ids
@@ -167,6 +198,27 @@ pub struct Coordinator<'a> {
     pub now: u64,
 }
 impl Coordinator<'_> {
+    async fn roster(&self) -> Result<Vec<Agent>, GroupError> {
+        let mut agents = Vec::new();
+        let views = Views::new(self.board.store.clone());
+        let mut cursor = None;
+        loop {
+            let page = views
+                .bots(
+                    &self.board.tenant,
+                    self.owner,
+                    self.now,
+                    cursor.as_ref(),
+                    byok_bot_collaboration::views::PAGE_MAX,
+                )
+                .await?;
+            agents.extend(page.items.into_iter().map(|v| Agent::from(&v)));
+            cursor = page.next;
+            if cursor.is_none() {
+                return Ok(agents);
+            }
+        }
+    }
     async fn active(&self, bot: &BotId) -> Result<ThreadId, GroupError> {
         let tenant = &self.board.tenant;
         if self
@@ -307,6 +359,15 @@ impl Coordinator<'_> {
                 if name.trim().is_empty() {
                     return Err(invalid("Bot name is required"));
                 }
+                if self.roster().await?.iter().any(|a| {
+                    a.id != id
+                        && a.standing != Standing::Archived
+                        && a.name.to_lowercase() == name.trim().to_lowercase()
+                }) {
+                    return Err(invalid(
+                        "Choose a unique bot name so @mentions have one recipient",
+                    ));
+                }
                 let bot = handle(&id)?;
                 let p = Profile {
                     bot,
@@ -347,32 +408,22 @@ impl Coordinator<'_> {
                 id,
                 name,
                 announcement,
-                members,
             } => {
                 let (name, announcement) = validate_group_input(&id, &name, &announcement)?;
-                let members = members
-                    .iter()
-                    .map(|s| handle(s))
-                    .collect::<Result<Vec<_>, _>>()?;
-                if members.is_empty()
-                    || members.iter().collect::<BTreeSet<_>>().len() != members.len()
-                {
-                    return Err(invalid("Choose distinct group members"));
-                }
-                for bot in &members {
-                    self.active(bot).await?;
+                let old = b.load_group(&id).await?;
+                if old.as_ref().is_some_and(|g| g.value.archived) {
+                    return Err(GroupError::NotFound);
                 }
                 b.save_group(
                     &GroupRow {
                         id: id.clone(),
                         name,
                         announcement,
-                        members,
                         archived: false,
-                        created_at: now,
+                        created_at: old.as_ref().map_or(now, |g| g.value.created_at),
                         updated_at: now,
                     },
-                    None,
+                    old.map(|g| g.revision),
                 )
                 .await?;
                 Ok(id)
@@ -412,7 +463,8 @@ impl Coordinator<'_> {
             } => {
                 let lead = handle(&bot)?;
                 let t = self.topic(&topic).await?;
-                if t.archived || !self.group(&t.group_id).await?.members.contains(&lead) {
+                self.group(&t.group_id).await?;
+                if t.archived {
                     return Err(GroupError::NotFound);
                 }
                 self.active(&lead).await?;
@@ -453,15 +505,24 @@ impl Coordinator<'_> {
                 {
                     return Err(invalid("Provide a post ID and 1–32768 bytes of text"));
                 }
-                let g = self.group(&group).await?;
+                self.group(&group).await?;
                 let mut targets = targets
                     .iter()
                     .map(|s| handle(s))
                     .collect::<Result<Vec<_>, _>>()?;
-                let mentions = mentions(&text);
+                let mentions = topic_mentions(&text, &self.roster().await?);
                 for bot in &mentions {
                     if !targets.contains(bot) {
                         targets.push(bot.clone())
+                    }
+                }
+                if targets.is_empty() && topic.is_none() {
+                    let active = self.roster().await?;
+                    if let Some(a) = active
+                        .iter()
+                        .find(|a| a.id == "boki" && a.standing == Standing::Active)
+                    {
+                        targets.push(handle(&a.id)?)
                     }
                 }
                 let t = if let Some(id) = topic {
@@ -500,12 +561,14 @@ impl Coordinator<'_> {
                 }
                 if targets.is_empty() {
                     targets.push(t.lead_bot_id.clone());
+                    for id in t.bot_roots.keys() {
+                        if !targets.contains(id) && self.active(id).await.is_ok() {
+                            targets.push(id.clone())
+                        }
+                    }
                 }
                 validate_mentions(&targets)?;
                 for bot in targets.iter().chain([&t.lead_bot_id]) {
-                    if !g.members.contains(bot) {
-                        return Err(GroupError::NotFound);
-                    }
                     self.active(bot).await?;
                 }
                 let post = TopicPostRecord {
@@ -717,7 +780,7 @@ impl Coordinator<'_> {
                     w.last_at = self.now;
                 }
                 let calls = if job.kind == TopicPostKind::Call {
-                    mentions(&text)
+                    topic_mentions(&text, &self.roster().await?)
                 } else {
                     vec![]
                 };
@@ -776,9 +839,7 @@ impl Coordinator<'_> {
                         && j.kind == TopicPostKind::Call
                         && can_forward_bot_call(post.bot_calls_used)
                         && let Some(id) = reply.mentions.iter().find(|id| {
-                            g.members.contains(id)
-                                && **id != t.lead_bot_id
-                                && !work.jobs.iter().any(|job| job.bot == **id)
+                            **id != t.lead_bot_id && !work.jobs.iter().any(|job| job.bot == **id)
                         })
                     {
                         post.bot_calls_used += 1;
@@ -804,12 +865,13 @@ impl Coordinator<'_> {
                         .map(|j| j.bot.clone())
                         .chain([t.lead_bot_id.clone()])
                         .collect();
-                    let mut available = vec![];
-                    for id in &g.members {
-                        if self.active(id).await.is_ok() {
-                            available.push(id.clone())
-                        }
-                    }
+                    let available = self
+                        .roster()
+                        .await?
+                        .iter()
+                        .filter(|a| a.standing == Standing::Active)
+                        .map(|a| handle(&a.id))
+                        .collect::<Result<Vec<_>, _>>()?;
                     if let Some(id) = pick_verifier(&available, None, &worked) {
                         plan = Some((id, TopicPostKind::Verify, None))
                     }
@@ -1011,6 +1073,7 @@ impl GroupsStore {
             .open(&self.tenant, owner, 50)
             .await?;
         Ok(Board {
+            thread_bots: BTreeMap::new(),
             cards: vec![],
             questions: vec![],
             agents,

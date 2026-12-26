@@ -2275,7 +2275,6 @@ async fn killed_personal_host_recovers_the_interrupted_attempt_without_reexecuti
             id: "checkpoint".into(),
             name: "Checkpoints".into(),
             announcement: String::new(),
-            members: vec!["boki".into(), "reviewer".into()],
         })
         .await
         .unwrap();
@@ -2316,7 +2315,6 @@ async fn killed_personal_host_recovers_the_interrupted_attempt_without_reexecuti
                 id: "review".into(),
                 name: "Review".into(),
                 announcement: String::new(),
-                members: vec!["previous".into(), "replacement".into()],
             })
             .await
             .unwrap();
@@ -3522,7 +3520,7 @@ async fn bbs_independent_bot_delivery_and_chief() {
         "bbs-local",
     )
     .unwrap();
-    let mut members = vec![];
+
     for (id, name) in [
         ("old", "Previous"),
         ("new", "New"),
@@ -3537,13 +3535,11 @@ async fn bbs_independent_bot_delivery_and_chief() {
         })
         .await
         .unwrap();
-        members.push(id.to_string());
     }
     host.board_action(Group {
         id: "team".into(),
         name: "Team".into(),
         announcement: "Profit analysis".into(),
-        members,
     })
     .await
     .unwrap();
@@ -3791,7 +3787,6 @@ async fn local_model_team() {
         id: "team".into(),
         name: "Analysis".into(),
         announcement: String::new(),
-        members: members.clone(),
     })
     .await
     .unwrap();

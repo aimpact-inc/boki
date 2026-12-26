@@ -139,6 +139,12 @@ pub trait StoreBackend: 'static {
 pub struct BokiState {
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     pub board: crate::board::Board,
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    pub board_reply: Option<Result<String, String>>,
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    pub board_busy: bool,
+    pub drafts: HashMap<SharedString, SharedString>,
+    pub remote_speakers: HashMap<SharedString, SharedString>,
     pub desktop_tab: DesktopTab,
     pub mobile_screen: MobileScreen,
     pub active_thread_id: SharedString,
@@ -181,6 +187,12 @@ impl Default for BokiState {
         Self {
             #[cfg(not(any(target_os = "ios", target_os = "android")))]
             board: Default::default(),
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            board_reply: None,
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            board_busy: false,
+            drafts: HashMap::new(),
+            remote_speakers: HashMap::new(),
             desktop_tab: DesktopTab::Chat,
             mobile_screen: MobileScreen::Pairing,
             active_thread_id: SharedString::default(),
@@ -228,6 +240,20 @@ impl Default for BokiState {
 }
 
 impl BokiState {
+    pub fn speaker(&self, id: &str) -> SharedString {
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        if let Some(bot) = self.board.thread_bots.get(id)
+            && let Some(a) = self.board.agents.iter().find(|a| a.id == *bot)
+        {
+            return a.name.clone().into();
+        }
+        self.remote_speakers
+            .iter()
+            .find(|(tid, _)| tid.as_ref() == id)
+            .map(|(_, name)| name.clone())
+            .unwrap_or_else(|| "Assistant".into())
+    }
+
     /// Empty initial state for Desktop while `PersonalHostBridge` opens and hydrates from SQLite
     /// and `DeviceRoot`.
     pub fn new_desktop_initializing() -> Self {
@@ -568,7 +594,14 @@ impl BokiStore {
             self.set_notice(Some("An update is in progress.".into()));
             return;
         }
+        if self.read_untracked(|s| s.board_busy) {
+            return;
+        }
         if let Some(backend) = self.backend.with(|b| b.clone()) {
+            self.update(|s| {
+                s.board_reply = None;
+                s.board_busy = true;
+            });
             backend.board_action(action)
         }
     }
