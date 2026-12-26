@@ -11,6 +11,11 @@
   "capabilities": {
     "application": true,
     "clipboard": true,
+    "speech": true,
+    "webview": {
+      "hosts": [],
+      "runtimeOrigin": true
+    },
     "windows": {
       "max": 1
     }

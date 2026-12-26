@@ -1,5 +1,6 @@
-//! Owner operations are issued to SDK services. The only product setting here is a model preference.
+//! Owner operations are issued to SDK services. Channel delivery state comes from the SDK outbox.
 use super::*;
+use byok_bot_collaboration::channel::{Allowed, Channels, Content, Shown};
 use byok_bot_collaboration::{
     dream::{Dream, Dreaming, Nightly},
     routine::{New, Routines},
@@ -13,6 +14,15 @@ const MODEL: &str = "boki.preferred_provider";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Control {
+    Robot {
+        bot: String,
+        config: channel::Robot,
+    },
+    Feishu {
+        bot: String,
+        recipient: Option<String>,
+    },
+    Resend(String),
     Tool {
         bot: String,
         id: String,
@@ -60,11 +70,21 @@ pub enum ThreadOp {
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Automation {
+    pub routes: BTreeMap<String, Allowed>,
+    pub deliveries: BTreeMap<String, Vec<DeliveryRow>>,
     pub tools: BTreeMap<String, BTreeMap<String, String>>,
     pub routines: Vec<Routine>,
     pub dreams: BTreeMap<BotId, Dream>,
     pub rules: Vec<Rule>,
     pub models: BTreeMap<String, String>,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeliveryRow {
+    pub id: String,
+    pub channel: String,
+    pub at: u64,
+    pub state: &'static str,
+    pub resend: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThreadInfo {
@@ -109,13 +129,15 @@ impl GroupsStore {
 }
 
 pub struct Timers {
+    pub(crate) channels: Channels,
     routines: Routines,
     dreams: Dreaming,
 }
 impl Timers {
-    pub fn new(turns: &Turns) -> Self {
+    pub fn new(turns: &Turns, board: &GroupsStore) -> Self {
         let bots = Bots::new(turns.runs().clone());
         Self {
+            channels: Channels::new(board.store.clone(), turns.actions().clone()),
             routines: Routines::new(bots.clone()),
             dreams: Dreaming::new(bots),
         }
@@ -144,6 +166,7 @@ impl Timers {
             turns.actions().next_wake().await,
             self.routines.next_wake().await,
             self.dreams.next_wake().await,
+            self.channels.next_wake().await,
         ]
         .into_iter()
         .filter_map(|v| v.ok().flatten())
@@ -154,11 +177,40 @@ impl Timers {
 impl Coordinator<'_> {
     pub async fn automation(&self, agents: &[Agent]) -> Result<Automation, GroupError> {
         let views = Views::new(self.board.store.clone());
-        let timers = Timers::new(self.turns);
+        let timers = Timers::new(self.turns, self.board);
         let tenant = &self.board.tenant;
         let mut out = Automation::default();
         for a in agents.iter().filter(|a| a.standing != Standing::Archived) {
             let id = BotId::new(a.id.clone()).map_err(problem)?;
+            if let Some(route) = timers.channels.allowed(tenant, &id).await? {
+                out.routes.insert(a.id.clone(), route);
+            }
+            let rows = timers
+                .channels
+                .deliveries(tenant, &id, 12)
+                .await?
+                .into_iter()
+                .filter(|d| matches!(d.content, Content::Answer { .. }))
+                .map(|d| {
+                    let (state, resend) = match d.shown(self.now) {
+                        Shown::Arrived => ("Delivered", false),
+                        Shown::OnItsWay => ("Sending", false),
+                        Shown::Superseded => ("Replaced", false),
+                        Shown::Refused(_) => ("Not delivered", true),
+                        Shown::Unknown => ("Unconfirmed · check before resending", true),
+                    };
+                    DeliveryRow {
+                        id: d.id,
+                        channel: d.channel,
+                        at: d.created_at,
+                        state,
+                        resend,
+                    }
+                })
+                .collect::<Vec<_>>();
+            if !rows.is_empty() {
+                out.deliveries.insert(a.id.clone(), rows);
+            }
             if let Some(v) = self.board.tool_choices(&id).await? {
                 out.tools.insert(a.id.clone(), v.value);
             }
@@ -199,8 +251,31 @@ impl Coordinator<'_> {
         let t = &self.board.tenant;
         let now = self.now;
         let owner = self.owner;
-        let timers = Timers::new(self.turns);
+        let timers = Timers::new(self.turns, self.board);
         let intent = match action {
+            Control::Robot { .. } => {
+                return Err(problem("Robot connections require the desktop host."));
+            }
+            Control::Feishu { bot, recipient } => {
+                let id = BotId::new(&bot).map_err(problem)?;
+                match recipient {
+                    Some(target) if channel::valid_recipient(&target) => timers
+                        .channels
+                        .allow(t, owner, &id, "feishu".into(), target)
+                        .await
+                        .map_err(problem)?,
+                    Some(_) => return Err(problem("Enter a Feishu Open ID starting with ou_.")),
+                    None => timers
+                        .channels
+                        .disallow(t, owner, &id)
+                        .await
+                        .map_err(problem)?,
+                }
+                return Ok(bot);
+            }
+            Control::Resend(id) => {
+                return timers.channels.again(t, owner, &id).await.map_err(problem);
+            }
             Control::Tool {
                 bot,
                 id,

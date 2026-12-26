@@ -39,6 +39,8 @@ pub fn workbench_view(store: BokiStore, tab: DesktopTab) -> impl IntoElement {
                     },
                 ))
                 .child(match tab {
+                    DesktopTab::General => super::settings::general(store).into_element(),
+                    DesktopTab::Channels => super::actions::channels(store).into_element(),
                     DesktopTab::Device => super::actions::device(store).into_element(),
                     DesktopTab::Automation => super::actions::automation(store).into_element(),
                     DesktopTab::Accounts => accounts_panel(store).into_element(),
@@ -54,7 +56,7 @@ pub fn workbench_view(store: BokiStore, tab: DesktopTab) -> impl IntoElement {
         )
 }
 
-fn secret_field_input(
+pub(super) fn secret_field_input(
     test_id: &'static str,
     label_text: &'static str,
     placeholder_text: &'static str,

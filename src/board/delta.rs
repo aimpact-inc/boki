@@ -269,7 +269,9 @@ pub fn build_bbs_delta(
 /// byte-for-byte unchanged (`I12`).
 pub fn render_trailing_data_block(page: &BbsDeltaPage) -> String {
     let payload = serde_json::to_string(page).unwrap_or_else(|_| "{}".into());
-    format!("<bbs_delta>\n{DATA_BOUNDARY_NOTICE}\n{payload}\n</bbs_delta>")
+    format!(
+        "<bbs_delta>\n{DATA_BOUNDARY_NOTICE}\nTopic Lead reports are in items[].summary. For a direct status question, quote the relevant result briefly. Inspect a topic only for missing evidence.\n{payload}\n</bbs_delta>"
+    )
 }
 
 /// Appends the trailing delta block to the model-bound turn input without mutating `message_text`.

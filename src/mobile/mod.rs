@@ -365,15 +365,7 @@ fn mobile_chat(store: BokiStore, actions_ready: Memo<bool>) -> impl IntoElement 
             None => SharedString::from("No thread"),
         })
     });
-    let thread_messages = computed(move || {
-        store.read(|s| {
-            s.messages
-                .iter()
-                .filter(|m| m.thread_id == s.active_thread_id)
-                .cloned()
-                .collect::<Vec<_>>()
-        })
-    });
+    let thread_messages = computed(move || store.read(|s| s.messages.index(&s.active_thread_id)));
     let active_approval =
         computed(move || store.read(|s| s.pending_approvals.get(&s.active_thread_id).cloned()));
     let cancellable_turn = computed(move || {
@@ -451,10 +443,20 @@ fn mobile_chat(store: BokiStore, actions_ready: Memo<bool>) -> impl IntoElement 
         )
         .child(
             list(
-                move || thread_messages.with(Vec::len),
+                move || thread_messages.with(|rows| rows.len()),
                 move |at| {
                     let msg = computed(move || {
-                        thread_messages.with(|list| list.get(at.index()).cloned())
+                        thread_messages.with(|list| {
+                            let (index, key) = list.get(at.index())?;
+                            store.read(|s| {
+                                s.messages
+                                    .get(*index)
+                                    .filter(|m| {
+                                        m.key.0 == *key && m.thread_id == s.active_thread_id
+                                    })
+                                    .cloned()
+                            })
+                        })
                     });
                     view()
                         .p_3()
@@ -489,7 +491,7 @@ fn mobile_chat(store: BokiStore, actions_ready: Memo<bool>) -> impl IntoElement 
             .keyboard_taps(KeyboardTaps::Handled)
             .keys(move || {
                 thread_messages
-                    .with(|list| list.iter().map(|m| m.key.0.clone()).collect::<Vec<_>>())
+                    .with(|list| list.iter().map(|(_, key)| key.clone()).collect::<Vec<_>>())
             })
             .estimated_item_size(px(72.0))
             .row_gap(px(8.0))

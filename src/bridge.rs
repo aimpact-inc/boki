@@ -648,16 +648,64 @@ impl Secrets for FileSecrets {
 pub fn load_or_generate_host_keys(
     secrets: &dyn Secrets,
 ) -> Result<(P256PrivateKey, Arc<HostKeys>), BridgeError> {
-    if let Some(existing) = secrets.read(HOST_KEYS_SECRET_NAME)? {
+    open_identity(secrets, None)
+}
+
+pub(crate) fn desktop_identity(
+    secrets: &dyn Secrets,
+    root: &Path,
+) -> Result<(P256PrivateKey, Arc<HostKeys>), BridgeError> {
+    let dir = Directory::open(root)?;
+    let _lock = dir
+        .try_lock()
+        .map_err(|e| BridgeError::HostKeys(format!("Profile in use: {e}")))?;
+    open_identity(secrets, Some((root, &dir)))
+}
+
+fn open_identity(
+    secrets: &dyn Secrets,
+    profile: Option<(&Path, &Directory)>,
+) -> Result<(P256PrivateKey, Arc<HostKeys>), BridgeError> {
+    const ID: &str = "host-identity.v1";
+    let mut pinned = None;
+    if let Some((_, dir)) = profile {
+        match dir.open_file(Path::new(ID)) {
+            Ok(mut f) => {
+                let mut id = String::new();
+                std::io::Read::read_to_string(&mut f, &mut id)?;
+                pinned = Some(id);
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let pair = if let Some(existing) = secrets.read(HOST_KEYS_SECRET_NAME)? {
         let raw = Zeroizing::new(existing);
         let (_material, sign_key, host_keys) =
             HostKeyMaterial::from_bytes(&raw).map_err(|e| BridgeError::HostKeys(e.to_string()))?;
-        return Ok((sign_key, host_keys));
+        (sign_key, host_keys)
+    } else {
+        if let Some((root, _)) = profile
+            && (pinned.is_some()
+                || root.join("host/byok.sqlite").try_exists()?
+                || boki_remote::phones_path(root).try_exists()?)
+        {
+            return Err(BridgeError::HostKeys("This profile already has a host. Restore access to the original system key store and reopen Boki. No new identity was created.".into()));
+        }
+        let (material, sign_key, host_keys) =
+            HostKeyMaterial::generate().map_err(|e| BridgeError::HostKeys(e.to_string()))?;
+        secrets.write(HOST_KEYS_SECRET_NAME, material.as_bytes())?;
+        (sign_key, host_keys)
+    };
+    if let Some((_, dir)) = profile {
+        let id = pair.1.identity().id().to_string();
+        match pinned {
+            Some(previous) if previous!=id=> return Err(BridgeError::HostKeys("System key store identity differs from this profile. Reopen the original installation with its key store.".into())),
+            Some(_)=>{},
+            None=>dir.replace_file(Path::new(ID),id.as_bytes(),None).map_err(|e|BridgeError::HostKeys(format!("Cannot save the host identity: {e}")))?,
+        }
     }
-    let (material, sign_key, host_keys) =
-        HostKeyMaterial::generate().map_err(|e| BridgeError::HostKeys(e.to_string()))?;
-    secrets.write(HOST_KEYS_SECRET_NAME, material.as_bytes())?;
-    Ok((sign_key, host_keys))
+    Ok(pair)
 }
 
 /// How the embedded in-process `byok-device` runner discovers agent runtimes.
@@ -1349,6 +1397,10 @@ impl LiveCache {
     }
 }
 
+pub(crate) struct HostProgress {
+    pub steps: Vec<HostLiveStepSnapshot>,
+    pub todos: BTreeMap<String, Vec<HostTodoSnapshot>>,
+}
 struct ProjectedThread {
     info: board::ThreadInfo,
     bot: String,
@@ -1407,6 +1459,8 @@ pub struct HostRemoteHandler {
     live_cache: Mutex<LiveCache>,
     wake_tx: Arc<Notify>,
     changes_tx: watch::Sender<u64>,
+    workspace_tx: watch::Sender<u64>,
+    progress_tx: watch::Sender<u64>,
     events: Mutex<Option<RemoteEventSender>>,
     seq_counter: AtomicU64,
 }
@@ -1450,6 +1504,8 @@ impl HostRemoteHandler {
             live_cache: Mutex::new(LiveCache::default()),
             wake_tx,
             changes_tx,
+            workspace_tx: watch::channel(0).0,
+            progress_tx: watch::channel(0).0,
             events: Mutex::new(None),
             seq_counter: AtomicU64::new(0),
         }
@@ -1501,7 +1557,22 @@ impl HostRemoteHandler {
             .ok()
             .map(|mut cache| cache.bump_revision());
         if let Some(rev) = rev {
+            self.workspace_tx.send_replace(rev);
             self.notify_changed(rev);
+        }
+    }
+
+    pub(crate) fn workspace_events(&self) -> watch::Receiver<u64> {
+        self.workspace_tx.subscribe()
+    }
+    pub(crate) fn progress_events(&self) -> watch::Receiver<u64> {
+        self.progress_tx.subscribe()
+    }
+    pub(crate) fn progress(&self) -> HostProgress {
+        let cache = self.live_cache.lock().expect("progress cache");
+        HostProgress {
+            steps: cache.steps.clone(),
+            todos: cache.todos_by_turn.clone(),
         }
     }
 
@@ -1521,6 +1592,7 @@ impl HostRemoteHandler {
             .ok()
             .map(|mut cache| cache.push_step(turn_id, summary, detail));
         if let Some(rev) = rev {
+            self.progress_tx.send_replace(rev);
             self.notify_changed(rev);
         }
     }
@@ -1532,6 +1604,7 @@ impl HostRemoteHandler {
             .ok()
             .map(|mut cache| cache.set_todos(turn_id, todos));
         if let Some(rev) = rev {
+            self.progress_tx.send_replace(rev);
             self.notify_changed(rev);
         }
     }
@@ -2590,6 +2663,7 @@ struct RuntimeHandles {
 /// Complete in-process Desktop Personal Host paired with default-off `MobileRemoteService`,
 /// SQLite-backed `Turns`/`Views`, and optional embedded `byok-device` runtime.
 pub struct PersonalHostBridge {
+    channel_keys: SharedSecrets,
     config: PersonalHostConfig,
     device_dir: PathBuf,
     app: App,
@@ -2648,6 +2722,24 @@ impl PersonalHostBridge {
         host_keys: Arc<HostKeys>,
         host_sign_key: P256PrivateKey,
         secrets: Box<dyn Secrets>,
+    ) -> Result<Self, BridgeError> {
+        let keys = SharedSecrets::new(Arc::from(secrets));
+        Self::open_with_channel(
+            config,
+            host_keys,
+            host_sign_key,
+            Box::new(keys.clone()),
+            Arc::new(board::channel::Platforms(keys)),
+        )
+    }
+
+    /// Embedding entry point for a platform-specific delivery adapter.
+    pub fn open_with_channel(
+        config: PersonalHostConfig,
+        host_keys: Arc<HostKeys>,
+        host_sign_key: P256PrivateKey,
+        secrets: Box<dyn Secrets>,
+        channel: Arc<dyn byok_bot_collaboration::channel::Channel>,
     ) -> Result<Self, BridgeError> {
         if host_sign_key.public_key() != *host_keys.identity().signing_key() {
             return Err(BridgeError::Remote(ListenerError::InvalidPairing(
@@ -2709,6 +2801,12 @@ impl PersonalHostBridge {
         let store = Arc::new(SqliteStore::open(&host_dir.join("byok.sqlite"))?);
         let board = GroupsStore::new(store.clone(), config.tenant_id.clone());
         let mut registry = ExtensionRegistry::default();
+        registry
+            .add_action(byok_bot_collaboration::channel::send_action(
+                store.clone(),
+                channel,
+            ))
+            .map_err(|e| BridgeError::Bootstrap(e.to_string()))?;
         registry
             .add_toolset(board::TOOLSET, None, board::tools(&board))
             .map_err(|e| BridgeError::Bootstrap(e.to_string()))?;
@@ -2779,7 +2877,7 @@ impl PersonalHostBridge {
             &device_root,
             config.product_id.clone(),
             client.clone(),
-            Box::new(shared_secrets),
+            Box::new(shared_secrets.clone()),
         )?);
 
         let revocations =
@@ -2823,6 +2921,7 @@ impl PersonalHostBridge {
         let (desktop_changes_tx, _) = watch::channel(0_u64);
 
         Ok(Self {
+            channel_keys: shared_secrets,
             config,
             device_dir,
             app,
@@ -3131,7 +3230,7 @@ impl PersonalHostBridge {
         let retry_notify = Arc::clone(&self.retry_notify);
         let needs_retry = Arc::clone(&self.needs_retry);
         let env = self.app.environment.clone();
-        let timers = board::Timers::new(&turns);
+        let timers = board::Timers::new(&turns, &handler.board);
         tokio::spawn(async move {
             loop {
                 if *shutdown_rx.borrow() {
@@ -3170,6 +3269,31 @@ impl PersonalHostBridge {
                 }
                 if let Err(e) = turns.actions().advance().await {
                     log::warn!("action recovery: {e}")
+                }
+                match timers.channels.advance().await {
+                    Ok(errors) => {
+                        for (_, err) in errors {
+                            log::warn!("Channel recovery: {err}")
+                        }
+                    }
+                    Err(err) => log::warn!("Channel recovery: {err}"),
+                }
+                match timers.channels.due().await {
+                    Ok(due) => {
+                        for row in due {
+                            let channels = timers.channels.clone();
+                            let wake = wake_tx.clone();
+                            let acting = admission.clone();
+                            tokio::spawn(async move {
+                                let _permit = acting;
+                                if let Err(err) = channels.send(&row).await {
+                                    log::warn!("Channel delivery: {err}")
+                                }
+                                wake.notify_one();
+                            });
+                        }
+                    }
+                    Err(err) => log::warn!("Channel queue: {err}"),
                 }
                 match turns.advance(now_ms).await {
                     Ok(round) => {
@@ -3273,19 +3397,19 @@ impl PersonalHostBridge {
                     }
                 }
                 handler.bump_and_notify();
+                if let Some(news) = news {
+                    tokio::select! {
+                        _=shutdown_rx.changed()=>break,
+                        ()=news=>{}
+                    }
+                    continue;
+                }
                 tokio::select! {
                     changed = shutdown_rx.changed() => {
                         if changed.is_err() || *shutdown_rx.borrow() {
                             break;
                         }
                     }
-                    () = async {
-                        if let Some(news) = news {
-                            news.await;
-                        } else {
-                            std::future::pending::<()>().await;
-                        }
-                    } => {}
                     () = sleep(PUMP_MAX_WAIT) => {}
                 }
             }
@@ -3369,6 +3493,13 @@ impl PersonalHostBridge {
 
     pub fn turns(&self) -> &Turns {
         &self.turns
+    }
+
+    pub fn channels(&self) -> byok_bot_collaboration::channel::Channels {
+        byok_bot_collaboration::channel::Channels::new(
+            self.store.clone(),
+            self.turns.actions().clone(),
+        )
     }
 
     pub fn views(&self) -> &Views {
@@ -4437,6 +4568,34 @@ impl PersonalHostBridge {
             .admission
             .try_read()
             .map_err(|_| board::GroupError::Conflict("Maintenance in progress".into()))?;
+        if let BoardAction::Manage(board::Control::Robot { bot, config }) = &action {
+            let id = BotId::new(bot).map_err(|_| board::GroupError::NotFound)?;
+            if self
+                .turns
+                .profile(self.tenant_id(), &id)
+                .await?
+                .is_none_or(|p| p.owner != self.owner_id)
+            {
+                return Err(board::GroupError::NotFound);
+            }
+            config
+                .connect(
+                    &self.channel_keys,
+                    &self.channels(),
+                    self.tenant_id(),
+                    &self.owner_id,
+                    &id,
+                )
+                .await?;
+            self.remote_handler.bump_and_notify();
+            return Ok(bot.clone());
+        }
+        let old_route = if let BoardAction::Manage(board::Control::Feishu { bot, .. }) = &action {
+            let id = BotId::new(bot).map_err(|_| board::GroupError::NotFound)?;
+            self.channels().allowed(self.tenant_id(), &id).await?
+        } else {
+            None
+        };
         if let BoardAction::Manage(board::Control::Tool {
             id,
             url,
@@ -4477,6 +4636,9 @@ impl PersonalHostBridge {
         }
         .apply(action)
         .await?;
+        if let Some(route) = old_route {
+            board::channel::forget(&self.channel_keys, &route)?;
+        }
         if retry {
             self.trigger_retry()
         }
@@ -4528,14 +4690,10 @@ impl PersonalHostBridge {
                 coalesced: m.coalesced,
             })
             .collect();
-        let (live_steps, todos_by_turn) = self
-            .remote_handler
-            .live_cache
-            .lock()
-            .ok()
-            .map(|cache| (cache.steps.clone(), cache.todos_by_turn.clone()))
-            .unwrap_or_default();
-
+        let HostProgress {
+            steps: live_steps,
+            todos: todos_by_turn,
+        } = self.remote_handler.progress();
         let view = self.remote.view();
         let now_ms = now_unix_ms();
         let (pairing_uri, qr_expires_in_secs) = match view.active_pairing {
@@ -5305,4 +5463,98 @@ pub fn decide_send_once(
         BotDecision::Commit { reply, .. } | BotDecision::Unchanged(reply) => reply.clone(),
     };
     Ok((decision, reply))
+}
+
+#[cfg(test)]
+mod profile_identity {
+    use super::*;
+
+    #[test]
+    fn existing_profile_never_regenerates_or_switches_identity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("host")).unwrap();
+        std::fs::File::create(root.join("host/byok.sqlite")).unwrap();
+        let empty = MemorySecrets::default();
+        assert!(desktop_identity(&empty, &root).is_err());
+        assert!(empty.read(HOST_KEYS_SECRET_NAME).unwrap().is_none());
+        let original = MemorySecrets::default();
+        let expected = load_or_generate_host_keys(&original)
+            .unwrap()
+            .1
+            .identity()
+            .id();
+        assert_eq!(
+            desktop_identity(&original, &root)
+                .unwrap()
+                .1
+                .identity()
+                .id(),
+            expected
+        );
+        let other = MemorySecrets::default();
+        load_or_generate_host_keys(&other).unwrap();
+        assert!(desktop_identity(&other, &root).is_err());
+        assert_eq!(
+            desktop_identity(&original, &root)
+                .unwrap()
+                .1
+                .identity()
+                .id(),
+            expected
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn existing_keychain_reopens_in_fresh_process() {
+        use byok_platform::key_store::KeyStore;
+        use std::process::Command;
+        if let Some(path) = std::env::var_os("BOKI_TEST_IDENTITY_DIRECTORY") {
+            let root = PathBuf::from(path);
+            let store = KeyStore::open_keychain(&root.join("test.keychain-db")).unwrap();
+            let id = desktop_identity(&store, &root).unwrap().1.identity().id();
+            assert_eq!(
+                id.to_string(),
+                std::env::var("BOKI_TEST_EXPECTED_PUBLIC_ID").unwrap()
+            );
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let path = root.join("test.keychain-db");
+        assert!(
+            Command::new("/usr/bin/security")
+                .env("HOME", &root)
+                .args(["create-keychain", "-p", "test"])
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let store = KeyStore::open_keychain(&path).unwrap();
+        let public = load_or_generate_host_keys(&store)
+            .unwrap()
+            .1
+            .identity()
+            .id();
+        for _ in 0..2 {
+            let result = Command::new(std::env::current_exe().unwrap())
+                .env("HOME", &root)
+                .env("BOKI_TEST_IDENTITY_DIRECTORY", &root)
+                .env("BOKI_TEST_EXPECTED_PUBLIC_ID", public.to_string())
+                .args([
+                    "bridge::profile_identity::existing_keychain_reopens_in_fresh_process",
+                    "--exact",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success()
+                    && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                "{}",
+                String::from_utf8_lossy(&result.stdout)
+            );
+        }
+    }
 }

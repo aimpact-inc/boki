@@ -30,6 +30,7 @@ pub(super) struct Nav {
     pub group: Signal<Option<String>>,
     pub topic: Signal<Option<String>>,
     pub inspect: Signal<bool>,
+    pub browser: Signal<bool>,
     pub editor: Signal<Option<Editor>>,
     pub sidebar: Signal<bool>,
     pub draft: Signal<SharedString>,
@@ -75,6 +76,7 @@ pub fn shell(store: BokiStore, quick: Signal<bool>) -> impl IntoElement {
         group: signal(None),
         topic: signal(None),
         inspect: signal(false),
+        browser: signal(false),
         editor: signal(None),
         sidebar: signal(true),
         draft: signal(SharedString::default()),
@@ -166,7 +168,7 @@ pub fn shell(store: BokiStore, quick: Signal<bool>) -> impl IntoElement {
                                 .bg(move || theme().sidebar)
                                 .child(dynamic(move || {
                                     if settings.get() {
-                                        settings_rail(nav).into_element()
+                                        scroll().flex_1().child(settings_rail(nav)).into_element()
                                     } else {
                                         bots(nav, quick).into_element()
                                     }
@@ -186,8 +188,8 @@ pub fn shell(store: BokiStore, quick: Signal<bool>) -> impl IntoElement {
                         .size(px(360.))
                         .min_size(px(320.))
                         .max_size(px(960.))
-                        .visible(move || nav.inspect.get() && !settings.get())
-                        .child(inspector(nav)),
+                        .visible(move || (nav.inspect.get() || nav.browser.get()) && !settings.get())
+                        .child(dynamic(move|| if nav.browser.get() && tab.get()==DesktopTab::Chat {super::browser::pane(nav).into_element()}else{inspector(nav).into_element()})),
                 ),
         ))
         .child(super::quick_switcher_dialog(nav,quick))
@@ -200,7 +202,6 @@ pub fn shell(store: BokiStore, quick: Signal<bool>) -> impl IntoElement {
 fn settings_rail(nav: Nav) -> impl IntoElement {
     let store = nav.store;
     view()
-        .flex_1()
         .p_3()
         .gap_2()
         .child(action_button(
@@ -255,7 +256,7 @@ fn footer(nav: Nav) -> impl IntoElement {
                     "settings",
                     "Settings",
                     false,
-                    move || store.set_desktop_tab(DesktopTab::Accounts),
+                    move || store.set_desktop_tab(DesktopTab::General),
                 ))
                 .child(view().flex_1().child(caption_text(move || {
                     store.read(|s| {
@@ -585,6 +586,13 @@ fn toolbar(nav: Nav) -> impl IntoElement {
                 )),
         )
         .child(super::actions::conversation(nav))
+        .child(icon_action(
+            "browser-open",
+            "globe",
+            "Browser",
+            false,
+            move || nav.browser.set(!nav.browser.get_untracked()),
+        ))
         .child(icon_action(
             "thread-new-start",
             "square-pen",

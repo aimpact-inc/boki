@@ -4043,23 +4043,27 @@ async fn local_model_team() {
     host.board_action(Post{group:"team".into(),topic:None,action:"earnings".into(),text:"What figures do you know for this quarter? Specialists, give only your own figure. Lead, give revenue minus cost from both reports. One line from memory, no other tasks or tools. /no_think".into(),targets:members,pinned:false,budget:None}).await.unwrap();
     let mut n = 0;
     let mut asked = false;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(210);
+    let start = tokio::time::Instant::now();
+    let deadline = start + Duration::from_secs(210);
     loop {
         tokio::time::sleep(Duration::from_millis(400)).await;
         let snap = host.snapshot().await.unwrap();
         let board = &snap.board;
         for p in board.posts.iter().skip(n) {
             eprintln!(
-                "{} {} {:?} published={} {}",
-                p.seq, p.author, p.kind, p.delivered, p.text
+                "{} {} {:?} published={} elapsed={:.2}s",
+                p.seq,
+                p.author,
+                p.kind,
+                p.delivered,
+                start.elapsed().as_secs_f32()
             );
         }
         n = board.posts.len();
         assert!(
             tokio::time::Instant::now() < deadline,
-            "timeout {:?} {:?}",
-            snap.threads,
-            snap.messages
+            "210s deadline reached, waiting for {}, posts={n}",
+            if asked { "Chief" } else { "team synthesis" }
         );
         if !asked
             && let Some(p) = board
@@ -4089,10 +4093,105 @@ async fn local_model_team() {
                 .iter()
                 .find(|m| m.thread_id == "thread-main" && m.author_kind == "assistant")
         {
-            eprintln!("Chief {}", answer.text);
+            eprintln!("Chief answered in {:.2}s", start.elapsed().as_secs_f32());
             assert!(answer.text.contains("44"));
             break;
         }
     }
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn channel_local_owner_roundtrip() {
+    use boki_app::board::{BoardAction, Control};
+    use boki_app::bridge::MemorySecrets;
+    use byok_bot_collaboration::{PersonId, ThreadId, channel::*, rules::Coalesce};
+    struct Sink(tokio::sync::mpsc::UnboundedSender<String>);
+    #[async_trait::async_trait]
+    impl Channel for Sink {
+        async fn send(&self, m: Outgoing<'_>) -> Sent {
+            assert!(matches!(
+                m.to,
+                To::Push {
+                    target: "ou_isolated"
+                }
+            ));
+            let Content::Answer { text } = m.content else {
+                panic!("not a final answer")
+            };
+            self.0.send(text.to_string()).unwrap();
+            Sent::Taken {
+                message: "local-message".into(),
+            }
+        }
+        async fn find(&self, _: &byok_kernel::TenantId, _: &str, _: &str) -> Found {
+            Found::Unknown
+        }
+    }
+    let _guard = lock_tcp_port_test().await;
+    let tmp = TempDir::new().unwrap();
+    let cfg = real_host_config(&tmp.path().canonicalize().unwrap())
+        .await
+        .with_bot_instructions("Cost desk");
+    let (key, keys) = generate_host_keys();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let host = PersonalHostBridge::open_with_channel(
+        cfg,
+        keys,
+        key,
+        Box::new(MemorySecrets::default()),
+        Arc::new(Sink(tx)),
+    )
+    .unwrap();
+    host.bootstrap_host().await.unwrap();
+    let mock = MockOpenAiServer::start("bbs-local");
+    host.save_provider(
+        "local-openai",
+        "openai-chat",
+        &format!("http://127.0.0.1:{}/v1", mock.port),
+        "gpt-4.1-mini",
+        "bbs-local",
+    )
+    .unwrap();
+    let route = |recipient| {
+        BoardAction::Manage(Control::Feishu {
+            bot: "boki".into(),
+            recipient,
+        })
+    };
+    host.board_action(route(Some("ou_isolated".into())))
+        .await
+        .unwrap();
+    let channels = host.channels();
+    let incoming = Incoming {
+        channel: "feishu".into(),
+        message: "question01".into(),
+        thread: ThreadId::new("thread-main").unwrap(),
+        group: None,
+        sender: Sender::Person(PersonId::new("owner").unwrap()),
+        text: "What is the cost?".into(),
+        quoted: vec![],
+        reply: None,
+    };
+    let receive = || {
+        channels.receive(
+            host.turns(),
+            host.tenant_id(),
+            incoming.clone(),
+            Coalesce::new(10_000, 8, 1024, 32_768).unwrap(),
+        )
+    };
+    let first = receive().await.unwrap();
+    assert!(matches!(first, Heard::Turn(_)));
+    assert_eq!(first, receive().await.unwrap());
+    let delivered = tokio::time::timeout(Duration::from_secs(30), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(delivered.contains("Cost is 17."));
+    host.board_action(route(None)).await.unwrap();
+    let snapshot = host.snapshot().await.unwrap();
+    assert!(snapshot.board.automation.routes.is_empty());
+    assert_eq!(snapshot.board.automation.deliveries["boki"].len(), 1);
     host.shutdown().await;
 }

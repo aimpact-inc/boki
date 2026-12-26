@@ -1,11 +1,14 @@
 //! Boki desktop. The rail, reading pane and inspector follow the desktop-bot-app shell.
 #![cfg(not(any(target_os = "ios", target_os = "android")))]
 mod actions;
+mod browser;
 mod chat;
 mod groups;
 mod inbox;
 mod remote;
+mod settings;
 mod team;
+mod voice;
 mod workbench;
 use crate::store::{DesktopTab, boki_store};
 use nsh_core::prelude::*;
@@ -13,11 +16,10 @@ use nsh_design::{CommandItem, command_dialog};
 
 pub fn desktop_shell() -> impl IntoElement {
     let store = boki_store();
+    settings::init();
     let quick = signal(false);
     on_key("mod+k", move |_| quick.set(!quick.get_untracked()));
-    on_key("mod+,", move |_| {
-        store.set_desktop_tab(DesktopTab::Accounts)
-    });
+    on_key("mod+,", move |_| store.set_desktop_tab(DesktopTab::General));
     on_key("escape", move |_| quick.set(false));
     view()
         .test_id("desktop-shell")
@@ -92,6 +94,8 @@ fn quick_switcher_dialog(nav: team::Nav, open: Signal<bool>) -> impl IntoElement
 
 fn tab_test_id(tab: DesktopTab) -> &'static str {
     match tab {
+        DesktopTab::Channels => "nav-tab-channels",
+        DesktopTab::General => "nav-tab-general",
         DesktopTab::Chat => "nav-tab-chat",
         DesktopTab::Device => "nav-tab-device",
         DesktopTab::Automation => "nav-tab-automation",

@@ -10,6 +10,45 @@
 //! - Desktop-only `RemoteApprover` `AlwaysAllow` policy mutation.
 
 pub mod identities;
+
+/// Only appends or wholesale host projections change row membership. Receipts
+/// mutate delivery state in place and never invalidate unrelated thread keys.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Transcript {
+    rows: Vec<MessageItem>,
+    by_thread: HashMap<SharedString, ThreadIndex>,
+}
+pub type ThreadIndex = Rc<Vec<(usize, SharedString)>>;
+impl std::ops::Deref for Transcript {
+    type Target = [MessageItem];
+    fn deref(&self) -> &Self::Target {
+        &self.rows
+    }
+}
+impl Transcript {
+    fn push(&mut self, item: MessageItem) {
+        Rc::make_mut(self.by_thread.entry(item.thread_id.clone()).or_default())
+            .push((self.rows.len(), item.key.0.clone()));
+        self.rows.push(item)
+    }
+    pub fn index(&self, id: &SharedString) -> ThreadIndex {
+        self.by_thread.get(id).cloned().unwrap_or_default()
+    }
+}
+impl FromIterator<MessageItem> for Transcript {
+    fn from_iter<T: IntoIterator<Item = MessageItem>>(items: T) -> Self {
+        let mut this = Self::default();
+        for item in items {
+            this.push(item)
+        }
+        this
+    }
+}
+impl From<Vec<MessageItem>> for Transcript {
+    fn from(items: Vec<MessageItem>) -> Self {
+        items.into_iter().collect()
+    }
+}
 pub mod types;
 
 use std::collections::HashMap;
@@ -153,7 +192,7 @@ pub struct BokiState {
     pub mobile_screen: MobileScreen,
     pub active_thread_id: SharedString,
     pub threads: Vec<ThreadSummary>,
-    pub messages: Vec<MessageItem>,
+    pub messages: Transcript,
     pub pending_requests: Vec<PendingRequest>,
     pub live_steps: Vec<LiveStep>,
     pub todos_by_turn: HashMap<TurnId, Vec<TodoItem>>,
@@ -202,7 +241,7 @@ impl Default for BokiState {
             mobile_screen: MobileScreen::Pairing,
             active_thread_id: SharedString::default(),
             threads: Vec::new(),
-            messages: Vec::new(),
+            messages: Transcript::default(),
             pending_requests: Vec::new(),
             live_steps: Vec::new(),
             todos_by_turn: HashMap::new(),
@@ -349,7 +388,12 @@ impl BokiState {
                 req.retry_count += 1;
                 req.status = PendingRequestStatus::Retrying;
                 to_retry.push(req.request_key.clone());
-                if let Some(msg) = self.messages.iter_mut().find(|m| m.key == req.message_key) {
+                if let Some(msg) = self
+                    .messages
+                    .rows
+                    .iter_mut()
+                    .find(|m| m.key == req.message_key)
+                {
                     msg.delivery_note = Some(SharedString::from(format!(
                         "Retrying {} (#{})",
                         req.request_key.as_str(),
@@ -384,7 +428,7 @@ impl BokiState {
                 });
                 self.pending_requests[req_idx].status =
                     PendingRequestStatus::Settled(turn_id.clone());
-                if let Some(msg) = self.messages.iter_mut().find(|m| m.key == message_key) {
+                if let Some(msg) = self.messages.rows.iter_mut().find(|m| m.key == message_key) {
                     msg.turn_id = Some(turn_id.clone());
                     msg.coalesced = already_has_turn;
                     msg.delivery_note = Some(if already_has_turn {
@@ -401,7 +445,7 @@ impl BokiState {
                 self.pending_requests[req_idx].status = PendingRequestStatus::Rejected {
                     reason: reason.clone(),
                 };
-                if let Some(msg) = self.messages.iter_mut().find(|m| m.key == message_key) {
+                if let Some(msg) = self.messages.rows.iter_mut().find(|m| m.key == message_key) {
                     msg.delivery_note = Some(SharedString::from(format!("Rejected: {reason}")));
                 }
             }
@@ -526,7 +570,7 @@ impl BokiState {
     /// Marks the active message list entries as having played their single entry animation so
     /// subsequent updates or coalesced turns never replay entry motion.
     pub fn mark_message_animated(&mut self, key: &MessageKey) {
-        if let Some(msg) = self.messages.iter_mut().find(|m| m.key == *key) {
+        if let Some(msg) = self.messages.rows.iter_mut().find(|m| m.key == *key) {
             msg.entry_animated = true;
         }
     }
