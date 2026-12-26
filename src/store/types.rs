@@ -154,6 +154,7 @@ pub struct ThreadSummary {
 /// Three-state native full-package update handover guard (`ADR-0052`; zero `.nshpkg` OTA).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MaintenanceLockState {
+    Installing,
     Unlocked,
     Draining { reason: SharedString },
     ReadyForHandover { version: SharedString },
@@ -162,12 +163,16 @@ pub enum MaintenanceLockState {
 
 impl MaintenanceLockState {
     pub const fn blocks_mutations(&self) -> bool {
-        matches!(self, Self::Draining { .. } | Self::ReadyForHandover { .. })
+        matches!(
+            self,
+            Self::Draining { .. } | Self::ReadyForHandover { .. } | Self::Installing
+        )
     }
 
     pub fn label(&self) -> SharedString {
         match self {
             Self::Unlocked => SharedString::from("Unlocked"),
+            Self::Installing => SharedString::from("Installing verified update…"),
             Self::Draining { reason } => SharedString::from(format!("Draining: {reason}")),
             Self::ReadyForHandover { version } => {
                 SharedString::from(format!("Ready to install {version}"))
@@ -370,6 +375,8 @@ impl MobileConnectionState {
 /// Primary desktop workbench navigation sections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DesktopTab {
+    Automation,
+    Device,
     Team,
     Chat,
     Accounts,
@@ -382,9 +389,11 @@ pub enum DesktopTab {
 }
 
 impl DesktopTab {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 11] = [
         Self::Chat,
         Self::Team,
+        Self::Device,
+        Self::Automation,
         Self::Accounts,
         Self::Providers,
         Self::Skills,
@@ -397,6 +406,8 @@ impl DesktopTab {
     pub const fn id(self) -> &'static str {
         match self {
             Self::Chat => "chat",
+            Self::Automation => "automation",
+            Self::Device => "device",
             Self::Team => "team",
             Self::Accounts => "accounts",
             Self::Providers => "providers",
@@ -411,6 +422,8 @@ impl DesktopTab {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Chat => "Chat",
+            Self::Automation => "Routines",
+            Self::Device => "Device",
             Self::Team => "All bots",
             Self::Accounts => "Accounts",
             Self::Providers => "Providers",
@@ -425,6 +438,8 @@ impl DesktopTab {
     pub const fn icon(self) -> &'static str {
         match self {
             Self::Chat => "message-square",
+            Self::Automation => "calendar-clock",
+            Self::Device => "cpu",
             Self::Team => "users-round",
             Self::Accounts => "users-round",
             Self::Providers => "cpu",
@@ -443,4 +458,11 @@ pub enum MobileScreen {
     Pairing,
     Threads,
     Chat,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryView {
+    pub bot: String,
+    pub query: String,
+    pub result: Option<Result<Vec<(String, String)>, String>>,
 }

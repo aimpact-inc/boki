@@ -382,7 +382,8 @@ impl GroupsStore {
                 return Err(GroupError::NotFound);
             }
             next_topic.updated_at = next_topic.updated_at.max(post.at);
-            next_topic.summary = truncate_utf8_chars(&post.text, 768).to_string();
+            next_topic.summary = excerpt(&post.text, 768);
+            next_topic.last_delivery_id = None;
             let mut changes = self.topic_changes(scope, &mut next_topic, expected).await?;
             // Check after reading the head: a concurrent post with the same action
             // either has a receipt now or will conflict on that head.
@@ -461,6 +462,7 @@ impl GroupsStore {
         &self,
         root: &TurnId,
         bot: &BotId,
+        answer: &str,
         made: &[byok_bot_collaboration::rules::Row],
         at: u64,
     ) -> Result<LeadAnswer, GroupError> {
@@ -497,6 +499,9 @@ impl GroupsStore {
             return Ok(LeadAnswer::EvidenceOnly);
         }
         dispatch.value.published = true;
+        // The Outbox can become visible before the coordinator materializes the reply post.
+        // Commit exactly the SDK's authorized answer with the delivery marker.
+        current.value.summary = excerpt(answer, 1600);
         current.value.last_delivery_id = Some(dispatch.value.delivery_id.clone());
         current.value.updated_at = current.value.updated_at.max(at);
         let mut changes = self

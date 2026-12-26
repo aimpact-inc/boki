@@ -1,18 +1,15 @@
 //! Boki desktop. The rail, reading pane and inspector follow the desktop-bot-app shell.
 #![cfg(not(any(target_os = "ios", target_os = "android")))]
+mod actions;
 mod chat;
 mod groups;
 mod inbox;
 mod remote;
 mod team;
 mod workbench;
-use crate::store::{BokiStore, DesktopTab, boki_store};
-use crate::ui::action_button;
+use crate::store::{DesktopTab, boki_store};
 use nsh_core::prelude::*;
-use nsh_design::{
-    ButtonSize, ButtonVariant, dialog, dialog_body, dialog_description, dialog_footer,
-    dialog_header, dialog_title, toast_info,
-};
+use nsh_design::{CommandItem, command_dialog};
 
 pub fn desktop_shell() -> impl IntoElement {
     let store = boki_store();
@@ -26,56 +23,78 @@ pub fn desktop_shell() -> impl IntoElement {
         .test_id("desktop-shell")
         .flex_1()
         .child(team::shell(store, quick))
-        .child(quick_switcher_dialog(store, quick))
 }
 
-fn quick_switcher_dialog(store: BokiStore, open: Signal<bool>) -> impl IntoElement {
-    dialog()
-        .dialog_test_id("desktop-quick-dialog")
+fn quick_switcher_dialog(nav: team::Nav, open: Signal<bool>) -> impl IntoElement {
+    use byok_bot_collaboration::rules::Standing;
+    let store = nav.store;
+    let commands = computed(move || {
+        let mut items = Vec::new();
+        if !open.get() {
+            return items;
+        }
+        let b = nav.board.get();
+        for a in b.agents.iter().filter(|a| a.standing != Standing::Archived) {
+            items.push(CommandItem::new(format!("bot/{}", a.main), a.name.clone()).group("Bots"));
+        }
+        for g in &b.groups {
+            items.push(CommandItem::new(format!("group/{}", g.id), g.name.clone()).group("Groups"));
+        }
+        for t in b.topics.iter().filter(|t| !t.archived) {
+            items.push(
+                CommandItem::new(format!("topic/{}", t.id), t.title.clone())
+                    .group("Topics")
+                    .keywords(t.tags.clone()),
+            );
+        }
+        for t in store
+            .read(|s| s.threads.clone())
+            .into_iter()
+            .filter(|t| t.kind != crate::store::ThreadKind::Main)
+        {
+            items.push(CommandItem::new(format!("thread/{}", t.id), t.title).group("Threads"));
+        }
+        items.extend(
+            DesktopTab::ALL.map(|t| CommandItem::new(t.id(), t.label()).group("Workspace")),
+        );
+        items
+    });
+    command_dialog()
         .open(open)
+        .items(commands)
+        .dialog_test_id("desktop-quick-dialog")
+        .placeholder("Search bots, groups, topics and threads…")
         .on_open_change(move |next: &bool| open.set(*next))
-        .dismissible(true)
-        .child(
-            dialog_header()
-                .child(dialog_title().child("Quick switch"))
-                .child(
-                    dialog_description()
-                        .child("Jump to a workbench section with keyboard or click."),
-                ),
-        )
-        .child(
-            dialog_body().child(view().gap_2().children(DesktopTab::ALL.iter().copied().map(
-                move |tab| {
-                    action_button(
-                        quick_tab_test_id(tab),
-                        tab.label(),
-                        ButtonVariant::Outline,
-                        ButtonSize::Sm,
-                        Some(tab.icon()),
-                        false,
-                        move || {
-                            store.set_desktop_tab(tab);
-                            open.set(false);
-                            toast_info(format!("Opened {}", tab.label()));
-                        },
-                    )
-                },
-            ))),
-        )
-        .child(dialog_footer().child(action_button(
-            "desktop-quick-close",
-            "Close",
-            ButtonVariant::Ghost,
-            ButtonSize::Sm,
-            None,
-            false,
-            move || open.set(false),
-        )))
+        .on_select(move |key: &SharedString| {
+            if let Some(tab) = DesktopTab::ALL.into_iter().find(|t| t.id() == key.as_ref()) {
+                if tab == DesktopTab::Team {
+                    nav.open_group(None, None)
+                } else {
+                    store.set_desktop_tab(tab)
+                }
+            } else if let Some((kind, id)) = key.split_once('/') {
+                match kind {
+                    "thread" | "bot" => nav.start(id),
+                    "group" => nav.open_group(Some(id.into()), None),
+                    "topic" => {
+                        if let Some(t) =
+                            nav.board.get_untracked().topics.iter().find(|t| t.id == id)
+                        {
+                            nav.open_group(Some(t.group_id.clone()), Some(t.id.clone()))
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            open.set(false);
+        })
 }
 
 fn tab_test_id(tab: DesktopTab) -> &'static str {
     match tab {
         DesktopTab::Chat => "nav-tab-chat",
+        DesktopTab::Device => "nav-tab-device",
+        DesktopTab::Automation => "nav-tab-automation",
         DesktopTab::Team => "nav-tab-team",
         DesktopTab::Accounts => "nav-tab-accounts",
         DesktopTab::Providers => "nav-tab-providers",
@@ -84,19 +103,5 @@ fn tab_test_id(tab: DesktopTab) -> &'static str {
         DesktopTab::Mcp => "nav-tab-mcp",
         DesktopTab::Remote => "nav-tab-remote",
         DesktopTab::Updates => "nav-tab-updates",
-    }
-}
-
-fn quick_tab_test_id(tab: DesktopTab) -> &'static str {
-    match tab {
-        DesktopTab::Chat => "quick-tab-chat",
-        DesktopTab::Team => "quick-tab-team",
-        DesktopTab::Accounts => "quick-tab-accounts",
-        DesktopTab::Providers => "quick-tab-providers",
-        DesktopTab::Skills => "quick-tab-skills",
-        DesktopTab::Plugins => "quick-tab-plugins",
-        DesktopTab::Mcp => "quick-tab-mcp",
-        DesktopTab::Remote => "quick-tab-remote",
-        DesktopTab::Updates => "quick-tab-updates",
     }
 }

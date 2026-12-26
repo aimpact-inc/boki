@@ -121,6 +121,13 @@ impl byok_host::http::Accounts for BoardAccounts {
         Ok(None)
     }
 }
+fn remote_tool(name: &str) -> Result<byok_device::toolsets::RemoteToolset, BridgeError> {
+    Ok(byok_device::toolsets::RemoteToolset {
+        id: ToolsetId::new(name).map_err(|e| BridgeError::InvalidInput(e.to_string()))?,
+        approver: None,
+        gate: None,
+    })
+}
 fn toolset_id() -> ToolsetId {
     ToolsetId::new(board::TOOLSET).expect("fixed BBS id")
 }
@@ -994,6 +1001,7 @@ pub struct HostUiSnapshot {
 }
 
 struct BokiSeat {
+    remote_mcp: RemoteMcpStore,
     board: GroupsStore,
     installation: Mutex<Option<InstallationId>>,
     providers: Arc<Providers>,
@@ -1067,8 +1075,25 @@ impl TurnProduct for BokiSeat {
         ended: byok_bot_collaboration::store::Ended<'_>,
         made: &[byok_bot_collaboration::rules::Row],
     ) -> Result<byok_bot_collaboration::store::LeadAnswer, StoreError> {
+        use byok_wire::v9::terminal::Complete;
+        let Some(Payload::TaskComplete(payload)) = ended.step.said else {
+            return Ok(byok_bot_collaboration::store::LeadAnswer::EvidenceOnly);
+        };
+        let Complete::Plain(completion) = &**payload else {
+            return Ok(byok_bot_collaboration::store::LeadAnswer::EvidenceOnly);
+        };
+        let answer = completion
+            .final_message
+            .as_ref()
+            .unwrap_or(&completion.summary);
         self.board
-            .lead_answer(&ended.turn.root, ended.bot.id(), made, ended.step.now)
+            .lead_answer(
+                &ended.turn.root,
+                ended.bot.id(),
+                answer,
+                made,
+                ended.step.now,
+            )
             .await
             .map_err(|e| StoreError::Backend(e.into()))
     }
@@ -1085,10 +1110,49 @@ impl TurnProduct for BokiSeat {
             .load_auth_for_caller(&self.board.tenant, thread.bot())
             .await
             .map_err(|e| StoreError::Backend(e.into()))?;
-        let toolsets = (!auth.authorized_scopes.is_empty())
-            .then(|| UniqueList::new(vec![toolset_id()]).expect("one BBS toolset"));
+        let mut ids = Vec::new();
+        if !auth.authorized_scopes.is_empty() {
+            ids.push(toolset_id());
+        }
         let ready = self.ready_profiles()?;
-        let wanted = thread.provider();
+        let (preferred, mut basis) = self
+            .board
+            .model_and_basis(thread.bot())
+            .await
+            .map_err(|e| StoreError::Backend(e.into()))?;
+        if let Some(selected) = self
+            .board
+            .tool_choices(thread.bot())
+            .await
+            .map_err(|e| StoreError::Backend(e.into()))?
+        {
+            basis.push(byok_store::runs::RowCheck {
+                area: board::TOOLS.into(),
+                key: thread.bot().to_string(),
+                revision: selected.revision,
+            });
+            for (id, url) in selected.value {
+                let server = self
+                    .remote_mcp
+                    .get_server(&id)
+                    .map_err(|e| StoreError::Backend(e.into()))?;
+                if !server.is_some_and(|v| v.url == url) {
+                    return Ok(Placed::Nowhere {
+                        reason: format!(
+                            "MCP server {id} changed or is missing. Review the bot’s tools."
+                        ),
+                        basis,
+                    });
+                }
+                ids.push(ToolsetId::new(id).map_err(|e| StoreError::Backend(e.into()))?);
+            }
+        }
+        let toolsets = if ids.is_empty() {
+            None
+        } else {
+            Some(UniqueList::new(ids).map_err(|e| StoreError::Backend(e.into()))?)
+        };
+        let wanted = thread.provider().or(preferred.as_deref());
         let matched = match wanted {
             Some(ref_id) => ready
                 .iter()
@@ -1102,10 +1166,7 @@ impl TurnProduct for BokiSeat {
                 match self.resolve_account_for_runtime(&runtime, thread) {
                     Ok(pair) => pair,
                     Err(reason) => {
-                        return Ok(Placed::Nowhere {
-                            reason,
-                            basis: Vec::new(),
-                        });
+                        return Ok(Placed::Nowhere { reason, basis });
                     }
                 };
             let harness_id =
@@ -1139,7 +1200,7 @@ impl TurnProduct for BokiSeat {
                 egress: default_egress_policy(),
                 limits: Limits::DEFAULT,
                 wait: TURN_WAIT_MS,
-                basis: Vec::new(),
+                basis,
             })));
         }
         if let Some(fallback) = self.fallback_selection.clone()
@@ -1153,10 +1214,7 @@ impl TurnProduct for BokiSeat {
                 match self.resolve_account_for_runtime(&runtime, thread) {
                     Ok(pair) => pair,
                     Err(reason) => {
-                        return Ok(Placed::Nowhere {
-                            reason,
-                            basis: Vec::new(),
-                        });
+                        return Ok(Placed::Nowhere { reason, basis });
                     }
                 };
             let target = match (fallback, wire_account) {
@@ -1184,7 +1242,7 @@ impl TurnProduct for BokiSeat {
                 egress: default_egress_policy(),
                 limits: Limits::DEFAULT,
                 wait: TURN_WAIT_MS,
-                basis: Vec::new(),
+                basis,
             })));
         }
         let reason = match wanted {
@@ -1193,10 +1251,7 @@ impl TurnProduct for BokiSeat {
             ),
             None => "Configure a model provider in Providers before sending messages.".to_owned(),
         };
-        Ok(Placed::Nowhere {
-            reason,
-            basis: Vec::new(),
-        })
+        Ok(Placed::Nowhere { reason, basis })
     }
 
     async fn choice(&self, _tenant: &TenantId, _bot: &BotId) -> Result<SeatChoice, StoreError> {
@@ -1295,6 +1350,7 @@ impl LiveCache {
 }
 
 struct ProjectedThread {
+    info: board::ThreadInfo,
     bot: String,
     id: String,
     title: String,
@@ -1604,6 +1660,12 @@ impl HostRemoteHandler {
                 .unwrap_or_else(|| self.default_harness_id.clone());
 
             threads.push(ProjectedThread {
+                info: board::ThreadInfo {
+                    open: thread.is_open(),
+                    model: thread.provider().map(str::to_owned),
+                    last: thread.last().map(|v| v.turn.clone()),
+                    review: thread.review(&live).map(|r| r.result),
+                },
                 bot: thread.bot().to_string(),
                 id: tid_str.clone(),
                 title: if agents.len() > 1 {
@@ -2498,6 +2560,9 @@ struct ActiveAccountLoginState {
 }
 
 struct DeviceHandles {
+    toolsets: Toolsets,
+    introduction: Introduction,
+    transport: Arc<HttpTransport>,
     exchange: JoinHandle<byok_device::mailbox::Halt>,
     executions: Executions,
     mailbox: SqliteMailbox,
@@ -2638,6 +2703,7 @@ impl PersonalHostBridge {
             .map_err(|e| BridgeError::Bootstrap(e.to_string()))?;
         let registry = Arc::new(registry);
         let seat = Arc::new(BokiSeat {
+            remote_mcp: remote_mcp.clone(),
             board: board.clone(),
             installation: Mutex::new(None),
             providers: Arc::clone(&providers),
@@ -2975,6 +3041,24 @@ impl PersonalHostBridge {
             }],
         )
         .map_err(|e| BridgeError::Bootstrap(e.to_string()))?;
+        let plugin_ids = self
+            .plugins
+            .list()
+            .into_iter()
+            .flat_map(|p| p.mcp_servers)
+            .map(|s| s.id.as_str().to_owned())
+            .collect::<BTreeSet<_>>();
+        let remotes = self
+            .remote_mcp
+            .list_servers()?
+            .into_iter()
+            .filter(|s| !plugin_ids.contains(&s.id))
+            .map(|s| remote_tool(&s.id))
+            .collect::<Result<Vec<_>, _>>()?;
+        let toolsets = toolsets
+            .with_remote(self.remote_mcp.clone(), remotes)
+            .map_err(|e| BridgeError::Bootstrap(e.to_string()))?
+            .with_plugins(self.plugins.clone(), None, None);
         let introduction = Introduction::of_tasks(env!("CARGO_PKG_VERSION"), scan)
             .map_err(|e| BridgeError::Bootstrap(format!("device introduction failed: {e}")))?
             .with_toolsets(&toolsets)
@@ -2983,7 +3067,7 @@ impl PersonalHostBridge {
             .map_err(|e| BridgeError::Bootstrap(format!("skill capability failed: {e}")))?;
         let transport = Arc::new(HttpTransport::new(
             Arc::clone(&self.identity),
-            introduction,
+            introduction.clone(),
         )?);
         let mailbox = SqliteMailbox::open(&self.device_dir.join(transport.mailbox_file()))?;
         let journal = SqliteJournal::open(&self.device_dir.join(transport.journal_file()))?;
@@ -3005,19 +3089,23 @@ impl PersonalHostBridge {
             blobs,
             outbox.clone(),
         )
-        .with_toolsets(toolsets)
+        .with_toolsets(toolsets.clone())
         .with_consent(self.consent_tx.subscribe())
         .with_skills(self.skills.clone());
         let workspaces = Arc::new(AgentWorkspaces::new(&homes, Arc::new(admission)));
         let executions =
             Executions::open(homes, Arc::new(journal), workspaces, outbox.clone()).await?;
         let tasks = Arc::new(Tasks::new(executions.clone(), outbox));
+        let channel = transport.clone();
         let exchange = tokio::spawn(async move {
-            let halt = connection.run(&*transport, tasks).await;
+            let halt = connection.run(&*channel, tasks).await;
             log::warn!("embedded device connection halted: {halt:?}");
             halt
         });
         Ok(Some(DeviceHandles {
+            introduction,
+            transport,
+            toolsets,
             exchange,
             executions,
             mailbox,
@@ -3032,7 +3120,7 @@ impl PersonalHostBridge {
         let retry_notify = Arc::clone(&self.retry_notify);
         let needs_retry = Arc::clone(&self.needs_retry);
         let env = self.app.environment.clone();
-
+        let timers = board::Timers::new(&turns);
         tokio::spawn(async move {
             loop {
                 if *shutdown_rx.borrow() {
@@ -3057,6 +3145,7 @@ impl PersonalHostBridge {
                     owner: &handler.owner_id,
                     now: now_ms,
                 };
+                timers.advance(now_ms).await;
                 match coordinator.advance().await {
                     Ok(true) => wake_tx.notify_one(),
                     Ok(false) => {}
@@ -3090,13 +3179,13 @@ impl PersonalHostBridge {
                         log::warn!("Turns::advance failed: {err}");
                     }
                 }
-                let sleep_for = match turns.next_wake().await {
-                    Ok(Some(wake_at)) => {
+                let sleep_for = match timers.next(&turns).await {
+                    Some(wake_at) => {
                         let now_after = env.now();
                         let delta_ms = wake_at.saturating_sub(now_after);
                         Duration::from_millis(delta_ms).clamp(PUMP_MIN_WAIT, PUMP_MAX_WAIT)
                     }
-                    Ok(None) | Err(_) => PUMP_MAX_WAIT,
+                    None => PUMP_MAX_WAIT,
                 };
                 tokio::select! {
                     changed = shutdown_rx.changed() => {
@@ -3900,10 +3989,41 @@ impl PersonalHostBridge {
         Ok(removed_mem || removed_disk)
     }
 
+    fn announce_tools(&self, changed: Option<(&str, bool)>) -> Result<(), BridgeError> {
+        let handles = self
+            .runtime_handles
+            .lock()
+            .map_err(|_| BridgeError::Bootstrap("Device unavailable".into()))?;
+        if let Some(device) = handles.as_ref().and_then(|r| r.device.as_ref()) {
+            if let Some((id, add)) = changed {
+                if add {
+                    device
+                        .toolsets
+                        .add_remote(self.remote_mcp.clone(), remote_tool(id)?)
+                        .map_err(|e| BridgeError::Bootstrap(e.to_string()))?;
+                } else {
+                    device
+                        .toolsets
+                        .remove(id)
+                        .map_err(|e| BridgeError::Bootstrap(e.to_string()))?;
+                }
+            }
+            let intro = device
+                .introduction
+                .clone()
+                .with_toolsets(&device.toolsets)
+                .map_err(|e| BridgeError::Bootstrap(e.to_string()))?;
+            device.transport.introduce(intro);
+        }
+        self.trigger_retry();
+        Ok(())
+    }
+
     /// Previews and atomically installs an Agent Plugins 1.1.0 directory using digest verification.
     pub fn install_plugin(&self, path: &Path) -> Result<Vec<String>, BridgeError> {
         let preview = self.plugins.preview(path)?;
         let outcome = self.plugins.install(path, &preview.digest)?;
+        self.announce_tools(None)?;
         let diagnostics: Vec<String> = outcome
             .diagnostics
             .into_iter()
@@ -3919,6 +4039,7 @@ impl PersonalHostBridge {
     pub fn remove_plugin(&self, name: &str) -> Result<bool, BridgeError> {
         let trimmed = name.trim();
         let removed = self.plugins.remove(trimmed)?;
+        self.announce_tools(None)?;
         if removed && let Ok(mut map) = self.plugin_diagnostics.lock() {
             map.remove(trimmed);
         }
@@ -3957,13 +4078,44 @@ impl PersonalHostBridge {
             auth,
             headers: BTreeMap::new(),
         };
+        remote_tool(id)?;
+        if id == board::TOOLSET
+            || self
+                .plugins
+                .list()
+                .iter()
+                .any(|p| p.mcp_servers.iter().any(|m| m.id.as_str() == id))
+        {
+            return Err(BridgeError::InvalidInput("Toolset ID is reserved".into()));
+        }
+        let new = self.remote_mcp.get_server(id)?.is_none();
         self.remote_mcp.put_server(id, spec, secret_change)?;
+        if let Err(e) = self.announce_tools(new.then_some((id, true))) {
+            if new {
+                self.remote_mcp.remove_server(id)?;
+            }
+            return Err(e);
+        }
         Ok(())
     }
 
     /// Removes a remote MCP server, its secret, and its URL-bound allowlist entries.
     pub fn remove_remote_mcp(&self, name: &str) -> Result<bool, BridgeError> {
-        Ok(self.remote_mcp.remove_server(name.trim())?)
+        if self
+            .plugins
+            .list()
+            .iter()
+            .any(|p| p.mcp_servers.iter().any(|m| m.id.as_str() == name.trim()))
+        {
+            return Err(BridgeError::InvalidInput(
+                "Remove the owning plugin in Plugins".into(),
+            ));
+        }
+        let removed = self.remote_mcp.remove_server(name.trim())?;
+        if removed {
+            self.announce_tools(Some((name.trim(), false)))?;
+        }
+        Ok(removed)
     }
 
     /// Adds `(canonical_server_url, tool_name)` to the device-local ADR-0013 allowlist.
@@ -4198,7 +4350,92 @@ impl PersonalHostBridge {
 
     /// Returns a complete snapshot combining SQLite `Views`, `Runs` approvals, live progress,
     /// and remote service status.
+    pub async fn memory(
+        &self,
+        bot: &str,
+        query: &str,
+    ) -> Result<Vec<(String, String)>, BridgeError> {
+        use byok_device::memory::{MOST_RESIDENT_BYTES, MemoryIndex};
+        let id = BotId::new(bot).map_err(|e| BridgeError::InvalidInput(e.to_string()))?;
+        if self
+            .turns
+            .profile(self.tenant_id(), &id)
+            .await?
+            .is_none_or(|p| p.owner != self.owner_id)
+        {
+            return Err(BridgeError::InvalidInput("Unknown bot".into()));
+        }
+        let agent = byok_kernel::AgentId::new(id.as_str())
+            .map_err(|e| BridgeError::InvalidInput(e.to_string()))?;
+        let path = self.device_dir.join("agents").join(agent.as_str());
+        let index = MemoryIndex::new(
+            self.device_dir.join("memory-index").join(agent.as_str()),
+            self.tenant_id().to_string(),
+            agent.to_string(),
+        );
+        let query = query.to_owned();
+        let base = self.device_dir.clone();
+        tokio::task::spawn_blocking(move || -> io::Result<_> {
+            let home = match Directory::open(&base)?
+                .open_dir(Path::new("agents"))
+                .and_then(|d| d.open_dir(Path::new(agent.as_str())))
+            {
+                Ok(home) => home,
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(vec![]),
+                Err(e) => return Err(e),
+            };
+            if query.trim().is_empty() {
+                let mut text = String::new();
+                match home.open_file(Path::new("MEMORY.md")) {
+                    Ok(file) => file
+                        .take(MOST_RESIDENT_BYTES as u64 + 1)
+                        .read_to_string(&mut text)?,
+                    Err(e) if e.kind() == ErrorKind::NotFound => return Ok(vec![]),
+                    Err(e) => return Err(e),
+                };
+                if text.len() > MOST_RESIDENT_BYTES {
+                    return Err(ErrorKind::FileTooLarge.into());
+                }
+                return Ok(vec![("MEMORY.md".to_string(), text)]);
+            }
+            let hits = index.search(&home, &path, None, &query, 20)?;
+            Ok(hits.into_iter().map(|h| (h.path, h.snippet)).collect())
+        })
+        .await
+        .map_err(|e| BridgeError::Bootstrap(e.to_string()))?
+        .map_err(Into::into)
+    }
+
     pub async fn board_action(&self, action: BoardAction) -> Result<String, board::GroupError> {
+        if let BoardAction::Manage(board::Control::Tool {
+            id,
+            url,
+            attach: true,
+            ..
+        }) = &action
+            && !self
+                .remote_mcp
+                .get_server(id)
+                .map_err(|e| board::GroupError::InvalidParams(e.to_string()))?
+                .is_some_and(|s| s.url == *url)
+        {
+            return Err(board::GroupError::NotFound);
+        }
+        if let BoardAction::Manage(board::Control::Model {
+            provider: Some(value),
+            ..
+        }) = &action
+            && !self
+                .seat
+                .ready_profiles()?
+                .iter()
+                .any(|p| p.binding.profile_ref.as_str() == value)
+        {
+            return Err(board::GroupError::InvalidParams(
+                "Select an available provider".into(),
+            ));
+        }
+        let retry = matches!(action, BoardAction::Manage(board::Control::Model { .. }));
         let id = Coordinator {
             board: &self.seat.board,
             turns: &self.turns,
@@ -4207,6 +4444,9 @@ impl PersonalHostBridge {
         }
         .apply(action)
         .await?;
+        if retry {
+            self.trigger_retry()
+        }
         self.wake_tx.notify_one();
         self.remote_handler.bump_and_notify();
         Ok(id)
@@ -4214,6 +4454,11 @@ impl PersonalHostBridge {
 
     pub async fn snapshot(&self) -> Result<HostUiSnapshot, StoreError> {
         let ws = self.remote_handler.project_workspace(true).await?;
+        let thread_info = ws
+            .threads
+            .iter()
+            .map(|t| (t.id.clone(), t.info.clone()))
+            .collect();
         let thread_bots = ws
             .threads
             .iter()
@@ -4327,6 +4572,16 @@ impl PersonalHostBridge {
             .snapshot(ws.agents, &self.owner_id)
             .await
             .map_err(|e| StoreError::Backend(e.into()))?;
+        board.thread_info = thread_info;
+        board.automation = Coordinator {
+            board: &self.seat.board,
+            turns: &self.turns,
+            owner: &self.owner_id,
+            now: now_ms,
+        }
+        .automation(&board.agents)
+        .await
+        .map_err(|e| StoreError::Backend(e.into()))?;
         board.thread_bots = thread_bots;
         for entry in &board.inbox {
             use byok_bot_collaboration::rules::Subject;
@@ -4384,7 +4639,7 @@ impl PersonalHostBridge {
             paused: false,
             verification_required: false,
             is_default: true,
-            host_state: format!("In-process · {host_port_count} TCP ports"),
+            host_state: format!("In-process · {host_port_count} remote listeners"),
             supports_login: false,
             supports_quota_probe: false,
             quota_summary: None,

@@ -10,7 +10,7 @@ test("desktop workbench boots clean SQLite Main thread, saves provider, and pair
   await app.waitFor("id:desktop-shell");
   await app.waitFor("id:boki-corgi-header");
   await app.waitFor("Main");
-  expect(app.texts()).toContain("Host · 0 TCP ports");
+  expect(app.texts()).toContain("Remote listeners · 0");
   expect(app.texts().join("\n")).not.toContain("calendar.create_event");
   expect(app.texts().join("\n")).not.toContain(
     "Creates one calendar event for tomorrow at 09:00.",
@@ -33,7 +33,7 @@ test("desktop workbench boots clean SQLite Main thread, saves provider, and pair
   await app.type("id:desktop-remote-tunnel-input", "https://boki-tunnel.example");
   await app.press("id:desktop-remote-enable-switch");
   await app.waitFor("id:desktop-pairing-qr-card");
-  await app.waitFor("Host · 1 TCP ports");
+  await app.waitFor("Remote listeners · 1");
   await app.waitFor("QR Pairing Ready");
   expect(
     app.texts().some((t) => t.startsWith("byok-remote://v1/pair?")),
@@ -126,7 +126,7 @@ test("desktop relay and LAN direct controls default off and blank URL pairing fa
   await desktop.waitFor("id:desktop-lan-direct-card");
   await desktop.waitFor("id:desktop-relay-status-badge");
   expect(desktop.texts()).toContain("Disabled");
-  expect(desktop.texts()).toContain("Host · 0 TCP ports");
+  expect(desktop.texts()).toContain("Remote listeners · 0");
   expect(desktop.texts()).toContain("No direct routes advertised.");
 
   await desktop.type("id:desktop-remote-relay-input", "https://relay.example");
@@ -178,4 +178,36 @@ test("desktop creates an independent bot and posts to a group from the board", a
   await app.waitFor("id:topic-row");
   await app.press("id:shell-all");
   await app.waitFor("id:chief-menu");
+});
+
+test("desktop model setup, memory, routines and device diagnostics use the live Host", async () => {
+  const app = await open(".", { width: 1280, height: 900, colorScheme: "light", platform: "macos" });
+  await app.waitFor("id:onboarding");
+  await app.press("id:onboarding-model");
+  await app.waitFor("id:desktop-provider-model-input");
+  await app.press("id:nav-tab-chat");
+  await app.press("id:thread-menu");
+  await app.press("id:bot-memory");
+  await app.waitFor("No matching memory.");
+  await app.press("id:memory-close");
+  await app.press("id:open-settings");
+  await app.press("id:nav-tab-device");
+  await app.waitFor("Personal Host running");
+  await app.press("id:nav-tab-automation");
+  await app.waitFor("id:automation-panel");
+  await app.type("id:schedule-prompt", "Check the weekly docket");
+  await app.press("id:schedule-create");
+  await app.waitFor("id:routine-pause");
+  await app.wait(100);
+  await app.press("id:routine-pause");
+  await app.waitFor("Resume");
+  await app.wait(100);
+  await app.press("id:dream-enable");
+  await app.waitFor("id:dream-disable");
+  await app.wait(100);
+  await app.press("id:dream-disable");
+  await app.waitFor("Off");
+  await app.wait(100);
+  await app.press("id:routine-end");
+  await app.waitFor("id:routine-open", { state: "gone" });
 });

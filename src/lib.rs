@@ -13,6 +13,8 @@ pub mod remote_client;
 pub mod shell;
 pub mod store;
 pub mod ui;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub mod updates;
 
 use nsh_base::theme;
 use nsh_core::{
@@ -92,9 +94,9 @@ fn install_desktop_lifecycle(store: BokiStore) {
         let status_line = if !tray_ready {
             "Host initializing…".to_owned()
         } else if pending_count > 0 {
-            format!("In-process Host · {host_port_count} TCP ports · {pending_count} pending")
+            format!("Remote listeners · {host_port_count} · {pending_count} pending")
         } else {
-            format!("In-process Host · {host_port_count} TCP ports")
+            format!("Remote listeners · {host_port_count}")
         };
         let tooltip = if lock_label == "Unlocked" {
             format!("Boki · {status_line}")

@@ -715,6 +715,7 @@ async fn sqlite_store_allocates_bbs_seq_and_enforces_lead_and_cursor_cas() {
         gs.lead_answer(
             &first,
             &lead,
+            "interim",
             &[byok_bot_collaboration::rules::Row::Turn(follow_up)],
             29
         )
@@ -722,18 +723,28 @@ async fn sqlite_store_allocates_bbs_seq_and_enforces_lead_and_cursor_cas() {
         .unwrap(),
         LeadAnswer::EvidenceOnly
     ));
-    let LeadAnswer::Publish(changes) = gs.lead_answer(&first, &lead, &[], 30).await.unwrap() else {
+    let LeadAnswer::Publish(changes) = gs
+        .lead_answer(&first, &lead, "delivered", &[], 30)
+        .await
+        .unwrap()
+    else {
         panic!()
     };
     write_rows(&*gs.store, &gs.tenant, vec![], changes)
         .await
         .unwrap();
     assert!(matches!(
-        gs.lead_answer(&first, &lead, &[], 31).await.unwrap(),
+        gs.lead_answer(&first, &lead, "delivered", &[], 31)
+            .await
+            .unwrap(),
         LeadAnswer::EvidenceOnly
     ));
 
-    let LeadAnswer::Publish(stale) = gs.lead_answer(&late, &lead, &[], 32).await.unwrap() else {
+    let LeadAnswer::Publish(stale) = gs
+        .lead_answer(&late, &lead, "delivered", &[], 32)
+        .await
+        .unwrap()
+    else {
         panic!()
     };
     let reassigned = gs
@@ -741,6 +752,7 @@ async fn sqlite_store_allocates_bbs_seq_and_enforces_lead_and_cursor_cas() {
         .await
         .unwrap();
     assert_eq!(reassigned.lead_revision, 2);
+    assert_eq!(reassigned.summary, "delivered");
     assert_eq!(reassigned.last_delivery_id.as_deref(), Some("first"));
     assert!(matches!(
         write_rows(&*gs.store, &gs.tenant, vec![], stale).await,
@@ -751,7 +763,9 @@ async fn sqlite_store_allocates_bbs_seq_and_enforces_lead_and_cursor_cas() {
         .await
         .unwrap();
     assert!(matches!(
-        gs.lead_answer(&late, &lead, &[], 51).await.unwrap(),
+        gs.lead_answer(&late, &lead, "delivered", &[], 51)
+            .await
+            .unwrap(),
         LeadAnswer::EvidenceOnly
     ));
 

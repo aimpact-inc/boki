@@ -304,7 +304,7 @@ pub fn chat_view(store: BokiStore) -> impl IntoElement {
                                             text(name).text_sm().font_weight(FontWeight::MEDIUM),
                                         ),
                                 )
-                                .child(view().pl_1().child(body_text(m.text)));
+                                .child(view().pl_1().child(markdown(m.text)));
                         }
                         line.into_element()
                     })
@@ -455,4 +455,25 @@ fn desktop_approval_bar(
                     })),
             ),
     )
+}
+
+pub(super) fn markdown(value: SharedString) -> impl IntoElement {
+    let copy = value.clone();
+    view()
+        .gap_1()
+        .child(
+            nsh_base::text_view()
+                .markdown(move || Some(value.clone()))
+                .selectable(true)
+                .gap_2()
+                .text_sm(),
+        )
+        .child(
+            view().flex_row().child(
+                nsh_design::copy_button()
+                    .compact(true)
+                    .value(copy)
+                    .label("Copy message"),
+            ),
+        )
 }

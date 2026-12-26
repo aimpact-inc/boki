@@ -119,25 +119,35 @@ pub fn shell(store: BokiStore, quick: Signal<bool>) -> impl IntoElement {
         nav.sidebar.set(!nav.sidebar.get_untracked())
     });
     on_key("mod+n", move |_| nav.editor.set(Some(Editor::Bot(None))));
-    let pane = dynamic(move || {
-        let current = tab.get();
-        let group = current == DesktopTab::Team && nav.group.get().is_some();
-        untracked(move || match current {
-            DesktopTab::Chat => view()
-                .flex_1()
-                .child(toolbar(nav))
-                .child(chat::chat_view(store))
-                .into_element(),
-            DesktopTab::Remote => remote::remote_panel(store).into_element(),
-            DesktopTab::Team if group => groups::screen(nav).into_element(),
-            DesktopTab::Team => overview(nav).into_element(),
-            other => workbench::workbench_view(store, other).into_element(),
+    let pane = move || {
+        dynamic(move || {
+            let current = tab.get();
+            let group = current == DesktopTab::Team && nav.group.get().is_some();
+            untracked(move || match current {
+                DesktopTab::Chat => view()
+                    .flex_1()
+                    .child(toolbar(nav))
+                    .child(super::actions::onboarding(store))
+                    .child(chat::chat_view(store))
+                    .into_element(),
+                DesktopTab::Remote => remote::remote_panel(store).into_element(),
+                DesktopTab::Team if group => groups::screen(nav).into_element(),
+                DesktopTab::Team => overview(nav).into_element(),
+                other => workbench::workbench_view(store, other).into_element(),
+            })
         })
-    });
+    };
     view()
         .flex_1()
         .bg(move || theme().background)
-        .child(
+        .child(when(move||store.read(|s|!s.tray_ready && s.last_notice.is_some()),move||{
+            view().test_id("host-startup-error").p_4().gap_3()
+              .child(section_heading("Personal Host unavailable",1))
+              .child(body_text(move||store.read(|s|s.last_notice.clone().unwrap_or_default())))
+              .child(caption_text("Quit and reopen the original installation. If your system key store is locked, unlock it first. Keep the existing profile and pairing data."))
+              .child(action_button("host-exit","Quit Boki",ButtonVariant::Outline,ButtonSize::Sm,None,false,move||{store.request_quit();}))
+        }))
+        .child(when(move||store.read(|s|s.tray_ready||s.last_notice.is_none()),move||
             resizable_panel_group()
                 .test_id("desktop-panes")
                 .direction(ResizableDirection::Horizontal)
@@ -168,7 +178,7 @@ pub fn shell(store: BokiStore, quick: Signal<bool>) -> impl IntoElement {
                     resizable_panel()
                         .test_id("main-pane")
                         .min_size(px(400.))
-                        .child(pane),
+                        .child(pane()),
                 )
                 .child(
                     resizable_panel()
@@ -179,7 +189,8 @@ pub fn shell(store: BokiStore, quick: Signal<bool>) -> impl IntoElement {
                         .visible(move || nav.inspect.get() && !settings.get())
                         .child(inspector(nav)),
                 ),
-        )
+        ))
+        .child(super::quick_switcher_dialog(nav,quick))
         .child(dynamic(move || match nav.editor.get() {
             Some(editor) => untracked(move || editor_dialog(nav, editor).into_element()),
             None => view().into_element(),
@@ -248,7 +259,7 @@ fn footer(nav: Nav) -> impl IntoElement {
                 ))
                 .child(view().flex_1().child(caption_text(move || {
                     store.read(|s| {
-                        SharedString::from(format!("Host · {} TCP ports", s.host_port_count))
+                        SharedString::from(format!("Remote listeners · {}", s.host_port_count))
                     })
                 })))
                 .child(icon_action(
@@ -573,6 +584,7 @@ fn toolbar(nav: Nav) -> impl IntoElement {
                     nsh_design::BadgeVariant::Secondary,
                 )),
         )
+        .child(super::actions::conversation(nav))
         .child(icon_action(
             "thread-new-start",
             "square-pen",
@@ -653,6 +665,7 @@ fn overview(nav: Nav) -> impl IntoElement {
                     .p_4()
                     .gap_3()
                     .child(inbox::inbox(nav.store))
+                    .child(super::actions::upcoming(nav))
                     .child(section_heading("Threads", 2))
                     .child(thread_rows(nav, false)),
             ),

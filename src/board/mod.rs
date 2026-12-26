@@ -652,6 +652,23 @@ mod query;
 pub use query::*;
 mod storage;
 pub use storage::*;
+/// Keep both opening context and the conclusion of long model output. Never
+/// reinterpret numbers, instruction text, or domain-specific fields.
+fn excerpt(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
+        return text.to_owned();
+    }
+    const GAP: &str = "\n[… abridged …]\n";
+    let room = limit.saturating_sub(GAP.len());
+    let head = truncate_utf8_chars(text, room / 3);
+    let mut start = text.len().saturating_sub(room - head.len());
+    while !text.is_char_boundary(start) {
+        start += 1
+    }
+    format!("{head}{GAP}{}", &text[start..])
+}
+mod controls;
+pub use controls::*;
 mod coordination;
 pub use coordination::*;
 #[cfg(test)]

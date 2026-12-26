@@ -1471,6 +1471,11 @@ async fn desktop_restart_preserves_host_identity_phones_revocation_and_device_st
     .await
     .expect("restart test assistant answer");
 
+    use boki_app::board::{BoardAction as Action, Control, ThreadOp};
+    use byok_bot_collaboration::{
+        dream::Nightly,
+        rules::{Edit, Lifecycle, Mode},
+    };
     let provider_secret = "sk-boki-restart-never-expose-741";
     bridge
         .save_provider(
@@ -1481,6 +1486,96 @@ async fn desktop_restart_preserves_host_identity_phones_revocation_and_device_st
             provider_secret,
         )
         .expect("save provider");
+    let bot = "boki".to_string();
+    let command = |op| bridge.board_action(Action::Manage(op));
+    assert!(
+        command(Control::Model {
+            bot: bot.clone(),
+            provider: Some("missing".into())
+        })
+        .await
+        .is_err()
+    );
+    command(Control::Model {
+        bot: bot.clone(),
+        provider: Some("openai-main".into()),
+    })
+    .await
+    .unwrap();
+    let thread = bridge
+        .board_action(Action::OpenThread {
+            bot: bot.clone(),
+            request: "test-edit".into(),
+            title: "Original".into(),
+        })
+        .await
+        .unwrap();
+    for op in [
+        ThreadOp::Rename("Edited".into()),
+        ThreadOp::Close,
+        ThreadOp::Reopen,
+    ] {
+        command(Control::Thread {
+            thread: thread.clone(),
+            op,
+        })
+        .await
+        .unwrap();
+    }
+    command(Control::Thread {
+        thread: "thread-main".into(),
+        op: ThreadOp::Clear,
+    })
+    .await
+    .unwrap();
+    let now = boki_remote::now_unix_ms();
+    let hour = (((now / 3600000) + 3) % 24) as i8;
+    let schedule = Control::Schedule {
+        bot: bot.clone(),
+        id: "routine-weekly".into(),
+        prompt: "Compile yesterday’s notes".into(),
+        hour,
+        minute: 17,
+        zone: "UTC".into(),
+    };
+    for _ in 0..2 {
+        command(schedule.clone()).await.unwrap();
+    }
+    let routine = |edit| {
+        Action::Manage(Control::Routine {
+            id: "routine-weekly".into(),
+            edit,
+        })
+    };
+    bridge.board_action(routine(Edit::Pause)).await.unwrap();
+    command(Control::Dream {
+        bot: bot.clone(),
+        night: Some(Nightly::new(hour, 18, "UTC").unwrap()),
+    })
+    .await
+    .unwrap();
+    command(Control::Mode {
+        bot: bot.clone(),
+        mode: Mode::Observe,
+    })
+    .await
+    .unwrap();
+    assert!(bridge.memory("unknown", "").await.is_err());
+    let home = root.join("device/agents/boki");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("MEMORY.md"), "Quarterly research source").unwrap();
+    assert_eq!(
+        bridge.memory("boki", "").await.unwrap()[0].1,
+        "Quarterly research source"
+    );
+    assert!(
+        bridge
+            .memory("boki", "quarterly")
+            .await
+            .unwrap()
+            .iter()
+            .any(|(path, _)| path == "MEMORY.md")
+    );
     bridge
         .pin_skill("daily-notes", &ext_skill)
         .expect("pin skill");
@@ -1493,6 +1588,18 @@ async fn desktop_restart_preserves_host_identity_phones_revocation_and_device_st
     bridge
         .allow_mcp_tool("https://mcp.example/mcp", "search_docs")
         .expect("allow mcp tool");
+    let tool = |url: &str| Control::Tool {
+        bot: bot.clone(),
+        id: "docs".into(),
+        url: url.into(),
+        attach: true,
+    };
+    assert!(
+        command(tool("https://different.example/mcp"))
+            .await
+            .is_err()
+    );
+    command(tool("https://mcp.example/mcp")).await.unwrap();
 
     let addr1 = bridge.enable_remote().await.expect("enable remote 1");
     let endpoint1 = RemoteEndpoint::LoopbackWs { port: addr1.port() };
@@ -1553,6 +1660,48 @@ async fn desktop_restart_preserves_host_identity_phones_revocation_and_device_st
     assert!(!phones_after_reopen.contains(&revoked_id));
 
     let snap = reopened.snapshot().await.expect("snapshot after restart");
+    let automation = &snap.board.automation;
+    assert_eq!(automation.models["boki"], "openai-main");
+    assert_eq!(automation.tools["boki"]["docs"], "https://mcp.example/mcp");
+    assert_eq!(snap.board.agents[0].mode, Mode::Observe);
+    assert!(snap.board.thread_info[&thread].open);
+    assert!(
+        snap.threads
+            .iter()
+            .any(|t| t.id == thread && t.title == "Edited")
+    );
+    assert_eq!(automation.routines.len(), 1);
+    assert_eq!(automation.routines[0].lifecycle, Lifecycle::Paused);
+    assert!(automation.dreams.values().any(|d| d.is_enabled()));
+    reopened
+        .board_action(Action::Manage(Control::Mode {
+            bot: bot.clone(),
+            mode: Mode::Auto,
+        }))
+        .await
+        .unwrap();
+    reopened.board_action(routine(Edit::Resume)).await.unwrap();
+    assert!(
+        reopened.snapshot().await.unwrap().board.automation.routines[0]
+            .next
+            .is_some()
+    );
+    reopened.board_action(routine(Edit::End)).await.unwrap();
+    reopened
+        .board_action(Action::Manage(Control::Dream { bot, night: None }))
+        .await
+        .unwrap();
+    assert!(
+        !reopened
+            .snapshot()
+            .await
+            .unwrap()
+            .board
+            .automation
+            .dreams
+            .values()
+            .any(|d| d.is_enabled())
+    );
     let snap_debug = format!("{snap:?}");
     assert!(!snap_debug.contains(provider_secret));
     assert!(!snap_debug.contains("mcp-secret-951"));
