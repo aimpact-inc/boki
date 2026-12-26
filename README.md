@@ -11,6 +11,8 @@ Boki（波奇）是基于 [byok-rust](https://github.com/aimpact-inc/byok-rust) 
 - **`crates/boki-worker`**：独立 Worker 二进制，拉起经 `codeSha256` 校验的 `pi-runtime` `v0.1.3` 及其他 CLI runtime。
 - **`crates/boki-relay` & `workers/boki-relay`**：可选的不存明文加密转发中继（Rust 服务端与 Cloudflare Workers + Durable Objects 版本）。
 
+[公版方案与 P0–P5 验收](docs/plan.md) · [能力矩阵](docs/research/p0-capability-baseline.md)
+
 设计规范见 [DESIGN.md](DESIGN.md)，架构决策记录见 [docs/adr/](docs/adr/)。
 
 ## 任务状态动效
