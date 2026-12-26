@@ -1451,10 +1451,9 @@ fn desktop_workbench_device_panels_end_to_end() -> Result<(), String> {
     app.press("id:nav-tab-channels")?;
     app.wait_for("id:channel-address")?;
     app.type_text("id:channel-address", "ou_isolated")?;
-    app.press("id:channel-enable")?;
-    app.wait_for("id:channel-disable")?;
-    app.press("id:channel-disable")?;
-    app.wait_for("id:channel-address")?;
+    assert!(!app.screen().enabled("id:channel-enable")?);
+    app.press("id:channel-connect-account")?;
+    app.wait_for("id:connections-page")?;
     // Accounts: real default Personal Host entry shown.
     app.press("id:nav-tab-accounts")?;
     app.wait_for("id:desktop-accounts-panel")?;

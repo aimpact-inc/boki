@@ -18,6 +18,36 @@ use zeroize::Zeroizing;
 
 pub(crate) struct Platforms(pub SharedSecrets, pub std::path::PathBuf);
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FeishuRoute {
+    pub app_id: String,
+    pub owner: String,
+    pub recipient: String,
+}
+impl FeishuRoute {
+    pub(super) fn encode(&self) -> Result<String, GroupError> {
+        if !valid_recipient(&self.recipient)
+            || !valid_recipient(&self.owner)
+            || self.app_id.is_empty()
+        {
+            return Err(problem("Check the connected Feishu account and recipient."));
+        }
+        serde_json::to_string(self).map_err(|_| problem("Invalid Feishu route."))
+    }
+    pub(crate) async fn verified_command(
+        &self,
+        cli: &crate::connectors::cli::Cli,
+    ) -> Option<Command> {
+        let Ok(crate::connectors::State::Connected { account, profile }) = cli.status().await
+        else {
+            return None;
+        };
+        if profile != self.app_id || account != self.owner || !valid_recipient(&self.recipient) {
+            return None;
+        }
+        cli.command().ok()
+    }
+}
 pub(super) fn valid_recipient(id: &str) -> bool {
     id.strip_prefix("ou_").is_some_and(|s| {
         !s.is_empty()
@@ -87,16 +117,16 @@ impl Channel for Platforms {
         if message.channel != "feishu" {
             return robot_send(&self.0, message.channel, target, text, message.delivery).await;
         }
-        if !valid_recipient(target) {
-            return refused("Invalid Feishu Open ID.");
-        }
-        let Ok(cli) =
-            crate::connectors::cli::Cli::new(&self.1, crate::connectors::Provider::Feishu)
-                .command()
-        else {
-            return refused("Connect Feishu in Settings first.");
+        let Ok(route) = serde_json::from_str::<FeishuRoute>(target) else {
+            return refused("Reconnect Feishu and authorize the recipient again.");
         };
-        feishu(cli, target, text, message.delivery).await
+        let _guard = crate::connectors::FEISHU.lock().await;
+        let service =
+            crate::connectors::cli::Cli::new(&self.1, crate::connectors::Provider::Feishu);
+        let Some(cli) = route.verified_command(&service).await else {
+            return refused("The Feishu identity changed. Review the forwarding route.");
+        };
+        feishu(cli, &route.recipient, text, message.delivery).await
     }
     async fn find(&self, _: &TenantId, _: &str, _: &str) -> Found {
         Found::Unknown
@@ -244,7 +274,10 @@ impl Robot {
 
 pub(crate) fn label(route: &Allowed) -> String {
     if route.channel == "feishu" {
-        return format!("Feishu · {}", route.target);
+        return match serde_json::from_str::<FeishuRoute>(&route.target) {
+            Ok(bound) => format!("{} · {}", crate::ui::locale::l("Feishu"), bound.recipient),
+            Err(_) => crate::ui::locale::l("Needs re-auth").into(),
+        };
     }
     serde_json::from_str::<Target>(&route.target)
         .map(|t| format!("{} · {}", t.service.name(), t.recipient))

@@ -12,6 +12,7 @@ use tokio::sync::{mpsc, watch};
 
 type Result<T> = std::result::Result<T, Problem>;
 type Updates = watch::Sender<State>;
+pub(crate) static FEISHU: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const NOTION: &str = "notion";
 const NOTION_URL: &str = "https://mcp.notion.com/mcp";
 
@@ -223,6 +224,18 @@ impl Desktop {
         if provider.cloud() {
             return cloud::run(provider, action, before, &self.keys, events).await;
         }
+        let _guard = if provider == Provider::Feishu {
+            let lock = FEISHU.lock().await;
+            if matches!(action, Action::Logout) {
+                self.host
+                    .stop_feishu_routes()
+                    .await
+                    .map_err(|_| Problem::Storage)?;
+            }
+            Some(lock)
+        } else {
+            None
+        };
         let cli = cli::Cli::new(&self.root, provider);
         match action {
             Action::Check => cli.status().await,
@@ -284,14 +297,14 @@ impl Service {
                     tokio::select! {
                         result=&mut operation=>{
                             break match result.unwrap_or(Err(Problem::Timeout)){
-                                Ok(s)=>(s,save),Err(Problem::Setup)=>(State::Off,false),
+                                Ok(s) if save && !matches!(s,State::Connected{..})=>(s,false),Ok(s)=>(s,save),Err(Problem::Setup)=>(State::Off,false),
                                 Err(e)=>(State::Failed(e),false)
                             };
                         }
                         Ok(())=updates.changed()=>{let _=out.send((provider,updates.borrow_and_update().clone(),false));}
                         request=requests.recv(),if can_cancel=>{
                             let Some((p,command))=request else{return};
-                            if p==provider&&matches!(command,Action::Cancel){break (before.clone(),false)}
+                            if p==provider&&matches!(command,Action::Cancel){let state=if p==Provider::Notion{notion_state(&desktop.host).unwrap_or_else(State::Failed)}else{before.clone()};break (state,false)}
                         }
                     }
                 };

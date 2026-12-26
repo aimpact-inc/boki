@@ -1016,7 +1016,7 @@ pub(crate) fn attach_backend(
                             break;
                         };
                         use crate::store::MaintenanceLockState as Lock;
-                        if maintenance.is_some() && !matches!(cmd,DesktopCmd::Shutdown(_)|DesktopCmd::Maintenance(_)){
+                        if maintenance.is_some() && !matches!(cmd,DesktopCmd::Shutdown(_)|DesktopCmd::Maintenance(_)|DesktopCmd::Suggestions(_)){
                             let notice=crate::ui::locale::l("Finish maintenance before changing this workspace.");
                             let response=match cmd{
                                 DesktopCmd::Board(_)=>DesktopUpdate::Board(Err(notice.to_owned())),

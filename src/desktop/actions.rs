@@ -765,26 +765,34 @@ pub fn channels(store: BokiStore) -> impl IntoElement {
                   panel=panel.child(field("channel-account",title,title,account))
                     .child(super::workbench::secret_field_input("channel-secret",crate::ui::locale::l("Secret"),crate::ui::locale::l("Robot secret"),password));
               }
-              if service.is_none() && let Some(crate::connectors::State::Connected{account,..})=store.read(|s|s.connections.get(&crate::connectors::Provider::Feishu).cloned()){
+              let identity=store.read(|s|s.connections.get(&crate::connectors::Provider::Feishu).cloned());
+              let unlinked=service.is_none()&&!matches!(identity,Some(crate::connectors::State::Connected{..}));
+              if unlinked{
+                  panel=panel.child(action_button("channel-connect-account",crate::ui::locale::l("Connections"),ButtonVariant::Outline,ButtonSize::Sm,None,false,move||store.set_desktop_tab(DesktopTab::Connections)));
+              }
+              if service.is_none() && let Some(crate::connectors::State::Connected{account,..})=identity.clone(){
                     panel=panel.child(action_button("channel-use-account",crate::ui::locale::l("Use connected account"),ButtonVariant::Outline,ButtonSize::Sm,None,false,move||target.set(account.clone().into())));
               }
               panel=panel.child(field("channel-address",recipient,recipient,target))
                 .child(action_button("channel-enable",crate::ui::locale::l("Enable forwarding"),ButtonVariant::Default,ButtonSize::Sm,None,
-                    move||target.get().trim().is_empty()||(service.is_some()&&(account.get().trim().is_empty()||password.get().is_empty()))||store.read(|s|s.board_busy||s.maintenance_lock.blocks_mutations()),
+                    move||unlinked||target.get().trim().is_empty()||(service.is_some()&&(account.get().trim().is_empty()||password.get().is_empty()))||store.read(|s|s.board_busy||s.maintenance_lock.blocks_mutations()),
                     move||{
                         let recipient=target.get_untracked().trim().to_owned();
                         let action=if let Some(service)=service{
                             let secret=zeroize::Zeroizing::new(password.get_untracked().to_string());
                             password.set(SharedString::default());
                             Control::Robot{bot:id.clone(),config:Robot{service,account:account.get_untracked().trim().to_owned(),recipient,secret}}
-                        }else{Control::Feishu{bot:id.clone(),recipient:Some(recipient)}};
+                        }else{
+                            let Some(crate::connectors::State::Connected{account,profile})=identity.clone() else{return};
+                            Control::Feishu{bot:id.clone(),recipient:Some(crate::board::channel::FeishuRoute{owner:account,app_id:profile,recipient})}
+                        };
                         send(store,action);
                     }));
           }
           panel=panel.child(section_heading(crate::ui::locale::l("Recent deliveries"),2));
           if let Some(rows)=current.deliveries.get(&a.id){
               for d in rows{
-                  let mut row=view().flex_row().gap_2().child(caption_text(format!("{} · {} · {}",d.channel,d.id,d.state)));
+                  let mut row=view().flex_row().gap_2().child(caption_text(format!("{} · {} · {}",d.channel,d.id,crate::ui::locale::l(d.state))));
                   if d.resend && current.routes.contains_key(&a.id){
                       row=row.child(manage(store,"channel-resend",crate::ui::locale::l("Send again"),Control::Resend(d.id.clone())))
                   }

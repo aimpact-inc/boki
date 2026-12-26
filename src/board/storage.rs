@@ -2,7 +2,8 @@ use super::*;
 /// Product-namespace SQLite persistence over `byok-store` `extension_rows` (`Format::version = 8`).
 #[derive(Clone)]
 pub struct GroupsStore {
-    pub(super) suggest: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) profile_lock: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) suggest: Arc<std::sync::atomic::AtomicBool>,
     pub store: Arc<SqliteStore>,
     pub tenant: TenantId,
 }
@@ -13,6 +14,7 @@ impl GroupsStore {
             store,
             tenant,
             suggest: Arc::default(),
+            profile_lock: Arc::default(),
         }
     }
 

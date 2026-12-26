@@ -4110,12 +4110,14 @@ async fn channel_local_owner_roundtrip() {
     #[async_trait::async_trait]
     impl Channel for Sink {
         async fn send(&self, m: Outgoing<'_>) -> Sent {
-            assert!(matches!(
-                m.to,
-                To::Push {
-                    target: "ou_isolated"
-                }
-            ));
+            let To::Push { target } = m.to else {
+                panic!("Expected push")
+            };
+            let route: boki_app::board::channel::FeishuRoute =
+                serde_json::from_str(target).unwrap();
+            assert_eq!(route.recipient, "ou_isolated");
+            assert_eq!(route.owner, "ou_local");
+            assert_eq!(route.app_id, "fixture");
             let Content::Answer { text } = m.content else {
                 panic!("not a final answer")
             };
@@ -4186,9 +4188,13 @@ async fn channel_local_owner_roundtrip() {
             recipient,
         })
     };
-    host.board_action(route(Some("ou_isolated".into())))
-        .await
-        .unwrap();
+    host.board_action(route(Some(boki_app::board::channel::FeishuRoute {
+        recipient: "ou_isolated".into(),
+        owner: "ou_local".into(),
+        app_id: "fixture".into(),
+    })))
+    .await
+    .unwrap();
     let channels = host.channels();
     let incoming = Incoming {
         channel: "feishu".into(),
@@ -4321,6 +4327,36 @@ async fn next_prompt_preference_only_changes_trusted_instructions() {
         })
         .await
         .unwrap();
+        if enabled {
+            let profile = host
+                .turns()
+                .profile(
+                    host.tenant_id(),
+                    &byok_bot_collaboration::BotId::new("boki").unwrap(),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            let verbatim = profile.instructions;
+            let edit = boki_app::board::BoardAction::Bot {
+                id: "verbatim".into(),
+                name: "Keeper".into(),
+                instructions: verbatim.clone(),
+                edit: false,
+            };
+            host.board_action(edit).await.unwrap();
+            let snapshot = host.snapshot().await.unwrap();
+            assert_eq!(
+                snapshot
+                    .board
+                    .agents
+                    .iter()
+                    .find(|a| a.id == "verbatim")
+                    .unwrap()
+                    .instructions,
+                verbatim
+            );
+        }
         let requests = mock.requests.lock().unwrap();
         let messages = requests[start]["messages"].as_array().unwrap();
         let system = messages

@@ -302,7 +302,7 @@ pub fn general(store: BokiStore) -> impl IntoElement {
                     "next-prompt-switch",
                     crate::ui::locale::l("Suggest next message"),
                     move || prefs.get().suggest,
-                    false,
+                    move || store.read(|s| s.maintenance_lock.blocks_mutations()),
                     move |value| change(prefs, |p| p.suggest = *value),
                 )),
         )

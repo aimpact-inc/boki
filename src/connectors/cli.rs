@@ -473,8 +473,25 @@ fi
                 cli.document(&account, "Sample", "Example").await.unwrap(),
                 account
             );
+            let mut route = crate::board::channel::FeishuRoute {
+                app_id: "app".into(),
+                owner: "ou_fixture".into(),
+                recipient: "ou_test".into(),
+            };
+            if kind == Provider::Feishu {
+                assert!(route.verified_command(&cli).await.is_some());
+                route.app_id = "another-app".into();
+                assert!(route.verified_command(&cli).await.is_none());
+                route.app_id = "app".into();
+                route.owner = "ou_different".into();
+                assert!(route.verified_command(&cli).await.is_none());
+                route.owner = "ou_fixture".into();
+            }
             cli.logout().await.unwrap();
             assert_eq!(cli.status().await.unwrap(), State::Off);
+            if kind == Provider::Feishu {
+                assert!(route.verified_command(&cli).await.is_none());
+            }
         }
     }
 }

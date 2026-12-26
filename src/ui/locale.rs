@@ -849,6 +849,20 @@ pub(crate) fn l(key: &'static str) -> &'static str {
         "No actions" => ["没有可用操作", "沒有可用操作"],
         "Search or enter an address" => ["搜索或输入网址", "搜索或輸入網址"],
         "Microsoft 365" => ["Microsoft 365", "Microsoft 365"],
+        "Bot name is required" => ["请填写机器人名称", "請填寫機器人名稱"],
+        "Choose a unique bot name so @mentions have one recipient" => [
+            "请使用唯一的机器人名称，确保每次 @ 只提及一个人。",
+            "請使用唯一的機器人名稱，確保每次 @ 只提及一個人。",
+        ],
+        "Select a Topic Lead or @mention one" => [
+            "请选择话题负责人或用 @ 提及一位机器人。",
+            "請選擇話題負責人或用 @ 提及一位機器人。",
+        ],
+        "Provide a post ID and 1–32768 bytes of text" => [
+            "请填写帖子标识及 1 到 32768 字节的正文。",
+            "請填寫貼文識別碼及 1 到 32768 位元組的內文。",
+        ],
+        "request ID required" => ["缺少请求标识", "缺少請求識別碼"],
         _ => return key,
     };
     pair[(lang - 1) as usize]

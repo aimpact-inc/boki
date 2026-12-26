@@ -1623,7 +1623,12 @@ impl HostRemoteHandler {
                 .await
                 .map_err(StoreError::from)?;
             for v in page.items {
-                agents.push(Agent::from(&v));
+                agents.push(
+                    self.board
+                        .agent(&v)
+                        .await
+                        .map_err(|e| StoreError::Backend(e.into()))?,
+                );
                 if v.bot.standing() == Standing::Archived {
                     continue;
                 }
@@ -2052,6 +2057,11 @@ impl HostRemoteHandler {
             .views
             .thread(&self.tenant, &self.owner_id, &thread)
             .await?;
+        let _profile = self.board.profile_lock.lock().await;
+        self.board
+            .prepare_composer(&self.turns, &self.owner_id, tv.thread.bot())
+            .await
+            .map_err(|e| BridgeError::Bootstrap(e.to_string()))?;
         let delta = self
             .board
             .prepare_chief_delta(tv.thread.bot(), tv.thread.is_main(), &new, now_ms)
@@ -4590,17 +4600,39 @@ impl PersonalHostBridge {
         self.remote_handler.admission.clone().write_owned().await
     }
 
-    pub async fn set_suggestions(&self, enabled: bool) -> Result<(), board::GroupError> {
-        let _guard = self.route_lock.lock().await;
-        Coordinator {
+    pub(crate) async fn stop_feishu_routes(&self) -> Result<(), board::GroupError> {
+        let _lock = self.route_lock.lock().await;
+        let channels = self.channels();
+        let owner = &self.owner_id;
+        let list = Coordinator {
             board: &self.seat.board,
             turns: &self.turns,
-            owner: &self.owner_id,
+            owner,
             now: self.app.environment.now(),
         }
-        .set_suggestions(enabled)
+        .roster()
         .await?;
-        self.wake_tx.notify_one();
+        for bot in list {
+            let id = BotId::new(bot.id).map_err(|_| board::GroupError::NotFound)?;
+            if channels
+                .allowed(self.tenant_id(), &id)
+                .await?
+                .is_some_and(|r| r.channel == "feishu")
+            {
+                channels
+                    .disallow(self.tenant_id(), owner, &id)
+                    .await
+                    .map_err(|_| {
+                        board::GroupError::Conflict("Could not revoke forwarding".into())
+                    })?;
+            }
+        }
+        self.remote_handler.bump_and_notify();
+        Ok(())
+    }
+
+    pub async fn set_suggestions(&self, enabled: bool) -> Result<(), board::GroupError> {
+        self.seat.board.suggest.store(enabled, Ordering::Release);
         Ok(())
     }
     pub async fn board_action(&self, action: BoardAction) -> Result<String, board::GroupError> {
@@ -4609,6 +4641,11 @@ impl PersonalHostBridge {
             .admission
             .try_read()
             .map_err(|_| board::GroupError::Conflict("Maintenance in progress".into()))?;
+        let _profile = if matches!(action, BoardAction::Bot { .. }) {
+            Some(self.seat.board.profile_lock.lock().await)
+        } else {
+            None
+        };
         let _route = if matches!(
             action,
             BoardAction::Manage(board::Control::Feishu { .. } | board::Control::Robot { .. })

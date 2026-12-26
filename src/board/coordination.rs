@@ -91,15 +91,67 @@ fn instructions(owner: &str, suggest: bool) -> String {
         owner.to_owned()
     }
 }
-fn original(text: &str) -> &str {
-    text.strip_suffix(COMPOSER).unwrap_or(text)
-}
+const PROMPT_BINDING: &str = "boki.composer.binding";
 impl GroupsStore {
-    fn render_instructions(&self, owner: &str) -> String {
-        instructions(
-            owner,
-            self.suggest.load(std::sync::atomic::Ordering::Acquire),
-        )
+    async fn binding(&self, id: &BotId) -> Result<Option<Versioned<Option<String>>>, GroupError> {
+        load_json(&*self.store, &self.tenant, PROMPT_BINDING, id.as_str()).await
+    }
+    async fn mark_prompt(&self, id: &BotId, digest: Option<String>) -> Result<(), GroupError> {
+        let revision = self.binding(id).await?.map(|v| v.revision);
+        let change = json_change(PROMPT_BINDING, id.to_string(), revision, &digest, vec![])?;
+        write_rows(&*self.store, &self.tenant, vec![], vec![change]).await?;
+        Ok(())
+    }
+    async fn owner_instructions(&self, id: &BotId, text: &str) -> Result<String, GroupError> {
+        if let Some(original) = text.strip_suffix(COMPOSER)
+            && let Some(record) = self.binding(id).await?
+            && record.value == Some(sha256_hex(text.as_bytes()))
+        {
+            return Ok(original.to_owned());
+        }
+        Ok(text.to_owned())
+    }
+    pub(crate) async fn agent(
+        &self,
+        v: &byok_bot_collaboration::views::BotView,
+    ) -> Result<Agent, GroupError> {
+        let mut a = Agent::from(v);
+        a.instructions = self
+            .owner_instructions(v.bot.id(), &v.profile.instructions)
+            .await?;
+        Ok(a)
+    }
+    // Resolve only the addressed Bot, under the same writer as profile edits. A rejected
+    // introduction prevents this send without partially rewriting the rest of the team.
+    pub(crate) async fn prepare_composer(
+        &self,
+        turns: &Turns,
+        owner: &PersonId,
+        id: &BotId,
+    ) -> Result<(), GroupError> {
+        let mut p = turns
+            .profile(&self.tenant, id)
+            .await?
+            .ok_or(GroupError::NotFound)?;
+        if p.owner != *owner {
+            return Err(GroupError::NotFound);
+        }
+        let original = self.owner_instructions(id, &p.instructions).await?;
+        let enabled = self.suggest.load(std::sync::atomic::Ordering::Acquire);
+        let rendered = instructions(&original, enabled);
+        if rendered == p.instructions {
+            return Ok(());
+        }
+        if enabled {
+            self.mark_prompt(id, Some(sha256_hex(rendered.as_bytes())))
+                .await?;
+        }
+        p.instructions = rendered;
+        turns.describe(&self.tenant, owner, &p).await?;
+        if !enabled {
+            self.mark_prompt(id, None).await?;
+        }
+        Ok(())
     }
 }
 impl From<&byok_bot_collaboration::views::BotView> for Agent {
@@ -107,7 +159,7 @@ impl From<&byok_bot_collaboration::views::BotView> for Agent {
         Self {
             id: v.bot.id().to_string(),
             name: v.profile.name.clone(),
-            instructions: original(&v.profile.instructions).to_owned(),
+            instructions: v.profile.instructions.clone(),
             standing: v.bot.standing(),
             mode: v.bot.mode(),
             main: v.bot.main().to_string(),
@@ -224,28 +276,7 @@ pub struct Coordinator<'a> {
     pub now: u64,
 }
 impl Coordinator<'_> {
-    pub(crate) async fn set_suggestions(&self, enabled: bool) -> Result<(), GroupError> {
-        for a in self.roster().await? {
-            let bot = handle(&a.id)?;
-            let mut profile = self
-                .turns
-                .profile(&self.board.tenant, &bot)
-                .await?
-                .ok_or(GroupError::NotFound)?;
-            let rendered = instructions(original(&profile.instructions), enabled);
-            if profile.instructions != rendered {
-                profile.instructions = rendered;
-                self.turns
-                    .describe(&self.board.tenant, self.owner, &profile)
-                    .await?;
-            }
-        }
-        self.board
-            .suggest
-            .store(enabled, std::sync::atomic::Ordering::Release);
-        Ok(())
-    }
-    async fn roster(&self) -> Result<Vec<Agent>, GroupError> {
+    pub(crate) async fn roster(&self) -> Result<Vec<Agent>, GroupError> {
         let mut agents = Vec::new();
         let views = Views::new(self.board.store.clone());
         let mut cursor = None;
@@ -259,7 +290,9 @@ impl Coordinator<'_> {
                     byok_bot_collaboration::views::PAGE_MAX,
                 )
                 .await?;
-            agents.extend(page.items.into_iter().map(|v| Agent::from(&v)));
+            for v in page.items {
+                agents.push(self.board.agent(&v).await?);
+            }
             cursor = page.next;
             if cursor.is_none() {
                 return Ok(agents);
@@ -326,7 +359,7 @@ impl Coordinator<'_> {
                 let bot = handle(&bot)?;
                 self.active(&bot).await?;
                 if request.trim().is_empty() {
-                    return Err(invalid("request ID required"));
+                    return Err(invalid(crate::ui::locale::l("request ID required")));
                 }
                 let id = ThreadId::new(format!("owned-{}", &sha256_hex(request.as_bytes())[..32]))
                     .map_err(invalid)?;
@@ -405,26 +438,27 @@ impl Coordinator<'_> {
                 edit,
             } => {
                 if name.trim().is_empty() {
-                    return Err(invalid("Bot name is required"));
+                    return Err(invalid(crate::ui::locale::l("Bot name is required")));
                 }
                 if self.roster().await?.iter().any(|a| {
                     a.id != id
                         && a.standing != Standing::Archived
                         && a.name.to_lowercase() == name.trim().to_lowercase()
                 }) {
-                    return Err(invalid(
+                    return Err(invalid(crate::ui::locale::l(
                         "Choose a unique bot name so @mentions have one recipient",
-                    ));
+                    )));
                 }
                 let bot = handle(&id)?;
                 let p = Profile {
                     bot,
                     owner: self.owner.clone(),
                     name,
-                    instructions: self.board.render_instructions(&instructions),
+                    instructions,
                 };
                 if edit {
                     self.turns.describe(tenant, self.owner, &p).await?;
+                    self.board.mark_prompt(&p.bot, None).await?;
                 } else {
                     self.turns
                         .create(
@@ -551,7 +585,9 @@ impl Coordinator<'_> {
                     || action.is_empty()
                     || action.len() > 128
                 {
-                    return Err(invalid("Provide a post ID and 1–32768 bytes of text"));
+                    return Err(invalid(crate::ui::locale::l(
+                        "Provide a post ID and 1–32768 bytes of text",
+                    )));
                 }
                 self.group(&group).await?;
                 let mut targets = targets
@@ -578,7 +614,9 @@ impl Coordinator<'_> {
                 } else {
                     let lead = targets
                         .first()
-                        .ok_or_else(|| invalid("Select a Topic Lead or @mention one"))?
+                        .ok_or_else(|| {
+                            invalid(crate::ui::locale::l("Select a Topic Lead or @mention one"))
+                        })?
                         .clone();
                     TopicRow {
                         id: format!("tp-{}", &sha256_hex(action.as_bytes())[..24]),
