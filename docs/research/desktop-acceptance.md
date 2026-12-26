@@ -24,6 +24,16 @@ cargo test --locked -p boki-app --test app -- --test-threads=1
 | 取消 | `bridge_cancel_turn_stops_held_gated_runtime_and_returns_idle` | 测试 Runtime 停止，线程不再保留活跃回合。真实模型端取消另验 |
 | 工作台 | `tests/app.rs` | 以构建平台的桌面环境运行 Headless。覆盖明暗主题、维护锁、账号交互、插件和设备状态。Unix 文件模式和符号链接检查仅在 Unix 上适用 |
 
+### macOS 本地临时签名包
+
+`BOKI_PI_RUNTIME_BIN` 用于校验未重签的上游文件。测本地 ad-hoc 安装包时，指定已解压的 .app 和其中的 Worker，并保留上游清单对应的原始 Pi 缓存。测试先校验缓存文件，按打包脚本的规则重签临时副本，验证完整应用签名和包内 Pi 的字节一致性，再执行包内程序。此入口只用于本地 ad-hoc，不能验证 Developer ID 证书或公证。
+
+```sh
+export BOKI_TEST_ADHOC_APP="$PWD/.nsh/out/Boki.app"
+export BOKI_WORKER_BIN="$BOKI_TEST_ADHOC_APP/Contents/MacOS/boki-worker"
+cargo test --locked -p boki-app --test e2e_bridge -- bbs_ killed_personal real_boki_worker_pi_provider --test-threads=1
+```
+
 ## P2　原生桌面产品
 
 打包入口见 [README](../../README.md)。每个平台在新目录里验证归档，不能把开发目录的副本手工补入。Windows 另安装最终的 Setup，并将安装文件与 ZIP 内的三个可执行文件逐个核对。macOS 的临时签名只证明文件完整性，不能保证重签后旧 Keychain 条目可读。

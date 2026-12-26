@@ -2184,6 +2184,43 @@ impl Drop for MockOpenAiServer {
     }
 }
 
+// The download manifest binds the original Mach-O. Local ad-hoc bundles sign it again.
+// Reproduce the packaging step on a verified copy and compare the entire resulting file.
+fn runtime_for_real_host() -> std::path::PathBuf {
+    let pinned = find_pi_runtime_binary();
+    #[cfg(target_os = "macos")]
+    if let Some(app) = std::env::var_os("BOKI_TEST_ADHOC_APP") {
+        let app = std::path::PathBuf::from(app)
+            .canonicalize()
+            .expect("test .app");
+        let bin = app.join("Contents/MacOS");
+        assert_eq!(find_boki_worker_binary(), bin.join("boki-worker"));
+        assert!(
+            Command::new("codesign")
+                .args(["--verify", "--deep", "--strict"])
+                .arg(&app)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let scratch = TempDir::new().unwrap();
+        let reference = scratch.path().join("pi-runtime");
+        std::fs::copy(pinned, &reference).unwrap();
+        assert!(
+            Command::new("codesign")
+                .args(["--force", "--options", "runtime", "--sign", "-"])
+                .arg(&reference)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let bundled = bin.join("pi-runtime");
+        assert_eq!(sha256_file_hex(&bundled), sha256_file_hex(&reference));
+        return bundled;
+    }
+    pinned
+}
+
 async fn real_host_config(root: &std::path::Path) -> PersonalHostConfig {
     let worker_bin = find_boki_worker_binary();
     let discovered = boki_app::bridge::discover_worker_descriptors(
@@ -2196,7 +2233,7 @@ async fn real_host_config(root: &std::path::Path) -> PersonalHostConfig {
     PersonalHostConfig::new(root, "boki-desktop", tenant)
         .with_account_descriptors(discovered)
         .with_runtime_source(RuntimeSource::WorkerBinary(worker_bin))
-        .with_runtime_executable("pi", find_pi_runtime_binary())
+        .with_runtime_executable("pi", runtime_for_real_host())
 }
 
 fn open_real_host(cfg: PersonalHostConfig) -> PersonalHostBridge {
@@ -2691,7 +2728,7 @@ async fn real_boki_worker_pi_provider_live_toolgate_and_sqlite_restart_persisten
     drop(bridge1);
 
     let worker_bin = find_boki_worker_binary();
-    let pi_bin = find_pi_runtime_binary();
+    let pi_bin = runtime_for_real_host();
     let leak_deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
         let leaked_workers = live_matching_pids(&worker_bin);
