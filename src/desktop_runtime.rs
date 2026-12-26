@@ -34,6 +34,7 @@ impl Drop for TempRootGuard {
 }
 
 enum DesktopCmd {
+    Shutdown(tokio::sync::oneshot::Sender<()>),
     SetRemoteEnabled(bool),
     SetTunnelUrl(String),
     SetRelayUrl(String),
@@ -484,6 +485,12 @@ struct DesktopHostBackend {
 }
 
 impl StoreBackend for DesktopHostBackend {
+    fn shutdown(&self) -> Option<tokio::sync::oneshot::Receiver<()>> {
+        let (done, stopped) = tokio::sync::oneshot::channel();
+        self.tx.send(DesktopCmd::Shutdown(done)).ok()?;
+        Some(stopped)
+    }
+
     fn send_owner_message(
         &self,
         thread_id: &str,
@@ -833,6 +840,11 @@ pub fn attach_desktop_backend(store: BokiStore) {
                             break;
                         };
                         match cmd {
+                            DesktopCmd::Shutdown(done) => {
+                                bridge.shutdown().await;
+                                let _ = done.send(());
+                                break;
+                            }
                             DesktopCmd::SetRemoteEnabled(true) => {
                                 if let Err(err) = bridge.enable_remote().await {
                                     let _ = worker_upd.send(DesktopUpdate::Notice(Some(err.to_string())));

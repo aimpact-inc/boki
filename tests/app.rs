@@ -263,6 +263,13 @@ fn three_identity_reply_turn_coalescing_and_receipt_watchdog() {
     assert_ne!(req1, req2);
     assert_ne!(msg1, msg2);
 
+    // A new process can submit identical text while the first receipt still exists.
+    let (reopened_request, reopened_message) = BokiState::default()
+        .send_owner_message(tid, "First note", 1_000, false)
+        .expect("first send after restart");
+    assert_ne!(req1, reopened_request);
+    assert_ne!(msg1, reopened_message);
+
     // Before 15s watchdog threshold: no retry.
     assert!(
         state
@@ -350,10 +357,19 @@ fn desktop_workbench_light_dark_and_maintenance_lock() -> Result<(), String> {
         // Toggle MaintenanceLock drain blocks mutating actions in chat.
         app.type_text("id:desktop-composer-input", "Draft message")?;
         assert!(app.screen().enabled("id:desktop-send-btn")?);
+        app.press_window_close("main")?;
+        assert!(!app.quit());
+        assert!(!app.window_state("main")?.unwrap().visible);
+        app.reopen()?;
+        assert!(app.window_state("main")?.unwrap().visible);
+        assert_eq!(app.window_ids()?, ["main"]);
+        assert!(app.screen().enabled("id:desktop-send-btn")?);
         app.press("id:nav-tab-updates")?;
         app.wait_for("id:desktop-updates-panel")?;
         app.press("id:desktop-lock-drain")?;
         app.wait_for("text:Draining: Preparing native package handover")?;
+        app.press("id:desktop-quit")?;
+        assert!(!app.quit());
         app.press("id:nav-tab-chat")?;
         app.wait_for("id:desktop-maintenance-banner")?;
         assert!(!app.screen().enabled("id:desktop-send-btn")?);
@@ -386,6 +402,15 @@ fn desktop_workbench_light_dark_and_maintenance_lock() -> Result<(), String> {
                 .iter()
                 .any(|t| t.starts_with("byok-remote://v1/pair?"))
         );
+        app.press("id:desktop-quit")?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        while !app.quit() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Host did not finish quitting"
+            );
+            app.wait(Duration::from_millis(25))?;
+        }
     }
     Ok(())
 }
@@ -964,6 +989,7 @@ fn write_sample_plugin(dir: &std::path::Path, name: &str, version: &str) -> Resu
 fn nsh_json_enforces_adr_0001_zero_network_and_no_ota_capabilities() {
     let raw = include_str!("../nsh.json");
     let cfg: serde_json::Value = serde_json::from_str(raw).expect("parse nsh.json");
+    assert_eq!(cfg["singleInstance"], true);
     assert_eq!(cfg["icon"].as_str(), Some("brand/boki/icon.svg"));
     let icon_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("brand/boki/icon.svg");
     let svg = std::fs::read_to_string(&icon_path).expect("read brand/boki/icon.svg");
@@ -1073,6 +1099,33 @@ fn device_subsystems_round_trip_and_restart_persistence() -> Result<(), String> 
             None,
         )
         .map_err(|e| e.to_string())?;
+    let pending_personal = bridge
+        .accounts()
+        .allocate("demo-rt")
+        .map_err(|e| e.to_string())?;
+    let personal = bridge
+        .accounts()
+        .commit(
+            &pending_personal,
+            AccountIdentity {
+                email: Some("personal@example.com".to_owned()),
+                ..AccountIdentity::default()
+            },
+            Some("Personal Account"),
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+    let work_home = bridge
+        .accounts()
+        .resolve_for_launch("demo-rt", &managed.id)
+        .unwrap();
+    let personal_home = bridge
+        .accounts()
+        .resolve_for_launch("demo-rt", &personal.id)
+        .unwrap();
+    assert_ne!(work_home, personal_home);
+    std::fs::write(work_home.join("fixture"), "work").map_err(|e| e.to_string())?;
+    assert!(!personal_home.join("fixture").exists());
     bridge
         .set_account_paused("demo-rt", &managed.id, true)
         .map_err(|e| e.to_string())?;
@@ -1204,6 +1257,10 @@ fn device_subsystems_round_trip_and_restart_persistence() -> Result<(), String> 
             .iter()
             .any(|p| p.name == "sample-plugin" && p.skill_count == 1 && p.mcp_count == 1)
     );
+    write_sample_plugin(&plugin_dir, "sample-plugin", "1.3.0")?;
+    bridge
+        .install_plugin(&plugin_dir)
+        .map_err(|e| e.to_string())?;
     drop(bridge);
 
     // Restart on the same root + FileSecrets: verify durable state survives!
@@ -1242,7 +1299,26 @@ fn device_subsystems_round_trip_and_restart_persistence() -> Result<(), String> 
             && p.key_state == ProviderKeyState::Stored
     }));
     assert!(snap2.skills.iter().any(|s| s.id == "boot-skill"));
-    assert!(snap2.plugins.iter().any(|p| p.name == "sample-plugin"));
+    assert!(
+        snap2
+            .plugins
+            .iter()
+            .any(|p| p.name == "sample-plugin" && p.version == "1.3.0")
+    );
+    assert_eq!(
+        snap2
+            .plugins
+            .iter()
+            .filter(|p| p.name == "sample-plugin")
+            .count(),
+        1
+    );
+    assert!(
+        !snap2
+            .mcp_allowlist
+            .iter()
+            .any(|e| e.server_url == "https://plugin-docs.example/mcp")
+    );
     assert!(
         snap2
             .mcp_servers
@@ -1256,10 +1332,49 @@ fn device_subsystems_round_trip_and_restart_persistence() -> Result<(), String> 
             .any(|e| e.tool_name == "search_docs")
     );
 
+    assert!(
+        reopened
+            .accounts()
+            .resolve_for_launch("demo-rt", &managed.id)
+            .is_err()
+    );
+    assert_eq!(
+        reopened
+            .accounts()
+            .resolve_for_launch("demo-rt", &personal.id)
+            .unwrap(),
+        personal_home
+    );
+    reopened
+        .set_account_paused("demo-rt", &managed.id, false)
+        .map_err(|e| e.to_string())?;
+    assert_eq!(
+        reopened
+            .accounts()
+            .resolve_for_launch("demo-rt", &managed.id)
+            .unwrap(),
+        work_home
+    );
     // Clean removals.
     reopened
         .delete_account("demo-rt", &managed.id)
         .map_err(|e| e.to_string())?;
+    assert!(
+        reopened
+            .accounts()
+            .resolve_for_launch("demo-rt", &managed.id)
+            .is_err()
+    );
+    assert!(!work_home.exists());
+    assert!(personal_home.is_dir());
+    reopened
+        .delete_account("demo-rt", &personal.id)
+        .map_err(|e| e.to_string())?;
+    assert!(
+        reopened
+            .remove_skill("daily-notes")
+            .map_err(|e| e.to_string())?
+    );
     assert!(
         reopened
             .remove_provider("openai-main")
@@ -1289,6 +1404,12 @@ fn device_subsystems_round_trip_and_restart_persistence() -> Result<(), String> 
     assert!(snap3.accounts.iter().all(|a| a.is_default));
     assert!(snap3.providers.is_empty());
     assert!(snap3.plugins.is_empty());
+    assert!(
+        !snap3
+            .skills
+            .iter()
+            .any(|s| s.id == "hello" || s.id == "daily-notes")
+    );
     assert!(snap3.mcp_servers.is_empty());
     assert!(snap3.mcp_allowlist.is_empty());
     Ok(())

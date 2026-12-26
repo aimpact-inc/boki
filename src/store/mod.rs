@@ -32,6 +32,10 @@ pub use types::{
 /// Engine-thread backend trait decoupling [`BokiStore`] from desktop Host IPC and mobile remote
 /// WebSocket transport.
 pub trait StoreBackend: 'static {
+    fn shutdown(&self) -> Option<tokio::sync::oneshot::Receiver<()>> {
+        None
+    }
+
     fn select_thread(&self, _thread_id: &str) {}
 
     fn send_owner_message(
@@ -166,7 +170,6 @@ pub struct BokiState {
     pub mobile_tunnel_url: SharedString,
     pub mobile_pairing_code: SharedString,
     pub last_notice: Option<SharedString>,
-    pub next_seq: u64,
 }
 
 impl Default for BokiState {
@@ -214,7 +217,6 @@ impl Default for BokiState {
             mobile_tunnel_url: "".into(),
             mobile_pairing_code: "".into(),
             last_notice: None,
-            next_seq: 1,
         }
     }
 }
@@ -231,10 +233,11 @@ impl BokiState {
         Self::default()
     }
 
-    fn alloc_id(&mut self, prefix: &str) -> SharedString {
-        let seq = self.next_seq;
-        self.next_seq += 1;
-        SharedString::from(format!("{prefix}-{seq}"))
+    // The Host retains request keys beyond the lifetime of this store.
+    fn alloc_id(prefix: &str) -> Result<SharedString, &'static str> {
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce).map_err(|_| "Cannot allocate a message identity")?;
+        Ok(format!("{prefix}-{:032x}", u128::from_be_bytes(nonce)).into())
     }
 
     /// Selects a thread without auto-marking `ready-for-review` read/accepted/closed.
@@ -266,8 +269,8 @@ impl BokiState {
             return Err("mobile host state not reconciled");
         }
 
-        let request_key = RequestKey(self.alloc_id("req"));
-        let message_key = MessageKey(self.alloc_id("msg"));
+        let request_key = RequestKey(Self::alloc_id("req")?);
+        let message_key = MessageKey(Self::alloc_id("msg")?);
         let thread = SharedString::from(thread_id.to_owned());
         let text = SharedString::from(trimmed.to_owned());
 
@@ -396,6 +399,7 @@ impl BokiState {
             return Err("AlwaysAllow is desktop-only");
         }
 
+        let key = MessageKey(Self::alloc_id("msg")?);
         let actor = approval.actor.clone();
         let target = approval.target.clone();
         let label = choice.label.clone();
@@ -420,7 +424,6 @@ impl BokiState {
                 "Rejected by owner".into()
             };
         }
-        let key = MessageKey(self.alloc_id("msg"));
         self.messages.push(MessageItem {
             key,
             thread_id: SharedString::from(thread_id.to_owned()),
@@ -531,6 +534,26 @@ impl BokiStore {
 
     pub fn update(&self, f: impl FnOnce(&mut BokiState)) {
         self.state.update(f);
+    }
+
+    pub(crate) fn request_quit(&self) -> bool {
+        if self.read_untracked(|s| s.maintenance_lock.blocks_mutations()) {
+            self.set_notice(Some(
+                "An update is in progress. Finish it before quitting.".into(),
+            ));
+            return false;
+        }
+        let stopped = self
+            .backend
+            .with(|backend| backend.as_ref().and_then(|b| b.shutdown()));
+        // The platform's final quit callback gives the worker too little time to drain.
+        spawn(async move {
+            if let Some(stopped) = stopped {
+                let _ = stopped.await;
+            }
+            nsh_core::element::desktop::quit();
+        });
+        true
     }
 
     pub fn set_desktop_tab(&self, tab: DesktopTab) {

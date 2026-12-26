@@ -34,6 +34,19 @@ cargo build -p boki-worker --locked && cargo test --workspace --locked
 nsh test
 ```
 
+## 三端完整打包
+
+使用目标平台的 NSH 0.11、Rust 和 Cargo。Windows x64 和 Linux x86_64 还需要 Python 3.11 以上，Windows 需要 Inno Setup 6 的 `ISCC.exe` 在 PATH 中。按 [Pi 清单](scripts/pi-runtime-manifest.json) 取得对应平台的原始可执行文件。输出目录必须是新路径。
+
+```sh
+# Linux
+python3 scripts/package-desktop.py --offline --pi /path/to/pi-runtime --out dist/linux
+# Windows
+python scripts/package-desktop.py --offline --pi C:\tools\pi-runtime.exe --out dist/windows
+```
+
+也可以用 `BOKI_PI_RUNTIME_BIN` 指定 Pi。首次构建需要获取依赖时去掉 `--offline`。打包脚本从 Cargo 取得 release Worker，验证 Pi 的 SHA-256，生成完整归档再回读三个可执行文件。Windows 用最终目录重新编译安装程序。只运行 `nsh package` 不能生成完整的 Boki 包。
+
 ## macOS 打包与签名
 
 ```bash

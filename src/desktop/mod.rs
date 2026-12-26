@@ -86,7 +86,7 @@ fn desktop_sidebar(store: BokiStore, quick_open: Signal<bool>) -> impl IntoEleme
                     "desktop-tray-badge",
                     move || {
                         if store.read(|s| s.tray_ready) {
-                            SharedString::from("Tray ready")
+                            SharedString::from("Host ready")
                         } else {
                             SharedString::from("Starting")
                         }
@@ -263,6 +263,17 @@ fn desktop_sidebar(store: BokiStore, quick_open: Signal<bool>) -> impl IntoEleme
             .estimated_item_size(px(56.0))
             .flex_1(),
         )
+        .child(action_button(
+            "desktop-quit",
+            "Quit Boki",
+            ButtonVariant::Ghost,
+            ButtonSize::Sm,
+            None,
+            false,
+            move || {
+                store.request_quit();
+            },
+        ))
 }
 
 fn quick_switcher_dialog(store: BokiStore, open: Signal<bool>) -> impl IntoElement {
