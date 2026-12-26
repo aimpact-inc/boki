@@ -26,9 +26,9 @@ def file_hash(path):
         return digest(stream)
 
 
-def build_worker(flags):
+def build_worker(target, flags):
     result = subprocess.run(
-        ["cargo", "build", "--release", "--locked", "-p", "boki-worker",
+        ["cargo", "build", "--release", "--locked", "--target", target, "-p", "boki-worker",
          "--message-format=json-render-diagnostics", *flags],
         check=True, cwd=ROOT, stdout=subprocess.PIPE,
     )
@@ -77,7 +77,7 @@ def main():
     if windows and not shutil.which("iscc"):
         parser.error("Install Inno Setup 6 and put ISCC.exe on PATH")
     flags = ["--offline"] if args.offline else []
-    worker = build_worker(flags)
+    worker = build_worker(target, flags)
     out.parent.mkdir(parents=True, exist_ok=True)
     # Never publish NSH's intermediate shell-only archive or installer.
     with tempfile.TemporaryDirectory(dir=out.parent) as scratch:
