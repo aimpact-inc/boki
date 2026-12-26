@@ -30,6 +30,35 @@ pub(crate) fn l(key: &'static str) -> &'static str {
         return key;
     }
     let pair = match key {
+        "Save sync setting" => ["保存同步设置", "儲存同步設定"],
+        "Sync future reports from this Lead" => [
+            "同步此负责人在本话题的后续汇报",
+            "同步此負責人在本話題的後續匯報",
+        ],
+        "A newer report has already been synced." => ["已同步更新的汇报。", "已同步較新的匯報。"],
+        "Create email drafts with approval and read calendar events. No mail sending." => [
+            "经确认后创建邮件草稿，读取日程。不会发送邮件。",
+            "經確認後建立郵件草稿，讀取行程。不會寄出郵件。",
+        ],
+        "Choose a valid supported file up to 64 MiB." => [
+            "请选择有效的受支持文件，最大 64 MiB。",
+            "請選擇有效的支援檔案，最大 64 MiB。",
+        ],
+        "An earlier upload is unconfirmed. Check the destination before creating another copy." => {
+            [
+                "上次上传结果未知，请先检查目标位置。",
+                "上次上傳結果未知，請先檢查目標位置。",
+            ]
+        }
+        "Already synced" => ["已同步", "已同步"],
+        "Overwrite existing file" => ["覆盖已有文件", "覆寫現有檔案"],
+        "This replaces the linked file in this account." => [
+            "将替换此账号中已关联的文件。",
+            "將取代此帳號中已關聯的檔案。",
+        ],
+        "Upload attachment" => ["上传附件", "上傳附件"],
+        "Choose attachment" => ["选择附件", "選擇附件"],
+        "Report attachments" => ["报告附件", "報告附件"],
         "Device" => ["设备", "裝置"],
         "Personal Host running" => ["本机服务运行中", "本機服務運行中"],
         "Personal Host unavailable" => ["本机服务不可用", "本機服務不可用"],

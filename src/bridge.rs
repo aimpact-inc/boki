@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::connectors::outlook;
 use async_trait::async_trait;
 use boki_remote::{
     ActivePairingView, DirectRoute, FilePhoneStore, HostKeyMaterial, HostKeys, LanDirectConfig,
@@ -127,6 +128,10 @@ fn remote_tool(name: &str) -> Result<byok_device::toolsets::RemoteToolset, Bridg
         approver: None,
         gate: None,
     })
+}
+fn reserved_toolset(id: &str) -> bool {
+    let normalized = id.replace('_', "-");
+    matches!(normalized.as_str(), board::TOOLSET | outlook::ID)
 }
 fn toolset_id() -> ToolsetId {
     ToolsetId::new(board::TOOLSET).expect("fixed BBS id")
@@ -1049,6 +1054,7 @@ pub struct HostUiSnapshot {
 }
 
 struct BokiSeat {
+    keys: SharedSecrets,
     remote_mcp: RemoteMcpStore,
     board: GroupsStore,
     installation: Mutex<Option<InstallationId>>,
@@ -1159,6 +1165,7 @@ impl TurnProduct for BokiSeat {
             .await
             .map_err(|e| StoreError::Backend(e.into()))?;
         let mut ids = Vec::new();
+        let mut actions = Vec::new();
         if !auth.authorized_scopes.is_empty() {
             ids.push(toolset_id());
         }
@@ -1180,6 +1187,13 @@ impl TurnProduct for BokiSeat {
                 revision: selected.revision,
             });
             for (id, url) in selected.value {
+                if id == outlook::ID {
+                    if outlook::enabled(&self.keys, &url) {
+                        ids.push(ToolsetId::new(outlook::ID).expect("reserved Outlook id"));
+                        actions.push(outlook::DRAFT.to_owned());
+                    }
+                    continue;
+                }
                 let server = self
                     .remote_mcp
                     .get_server(&id)
@@ -1244,7 +1258,7 @@ impl TurnProduct for BokiSeat {
                 toolsets,
                 skills: self.pinned_skills(),
                 tools_version: "1".to_owned(),
-                actions: Vec::new(),
+                actions,
                 egress: default_egress_policy(),
                 limits: Limits::DEFAULT,
                 wait: TURN_WAIT_MS,
@@ -1286,7 +1300,7 @@ impl TurnProduct for BokiSeat {
                 toolsets,
                 skills: self.pinned_skills(),
                 tools_version: "1".to_owned(),
-                actions: Vec::new(),
+                actions,
                 egress: default_egress_policy(),
                 limits: Limits::DEFAULT,
                 wait: TURN_WAIT_MS,
@@ -1302,7 +1316,7 @@ impl TurnProduct for BokiSeat {
         Ok(Placed::Nowhere { reason, basis })
     }
 
-    async fn choice(&self, _tenant: &TenantId, _bot: &BotId) -> Result<SeatChoice, StoreError> {
+    async fn choice(&self, _tenant: &TenantId, bot: &BotId) -> Result<SeatChoice, StoreError> {
         let models = self
             .ready_profiles()?
             .into_iter()
@@ -1311,8 +1325,13 @@ impl TurnProduct for BokiSeat {
                 note: Some(p.provider.model),
             })
             .collect();
+        let accounts = outlook::account(&self.board, &self.keys, bot)
+            .await
+            .into_iter()
+            .collect();
         Ok(SeatChoice {
             models,
+            accounts,
             ..SeatChoice::default()
         })
     }
@@ -2837,8 +2856,22 @@ impl PersonalHostBridge {
         registry
             .add_toolset(board::TOOLSET, None, board::tools(&board))
             .map_err(|e| BridgeError::Bootstrap(e.to_string()))?;
+        let outlook = outlook::Outlook {
+            board: board.clone(),
+            keys: shared_secrets.clone(),
+        };
+        registry
+            .add_connector(outlook::ID, Arc::new(outlook.clone()))
+            .map_err(|e| BridgeError::Bootstrap(e.to_string()))?;
+        registry
+            .add_toolset(outlook::ID, None, vec![Box::new(outlook.clone())])
+            .map_err(|e| BridgeError::Bootstrap(e.to_string()))?;
+        registry
+            .add_action(Box::new(outlook))
+            .map_err(|e| BridgeError::Bootstrap(e.to_string()))?;
         let registry = Arc::new(registry);
         let seat = Arc::new(BokiSeat {
+            keys: shared_secrets.clone(),
             remote_mcp: remote_mcp.clone(),
             board: board.clone(),
             installation: Mutex::new(None),
@@ -3180,14 +3213,35 @@ impl PersonalHostBridge {
                 is_harmless: true,
             })
             .collect();
+        let calendar = outlook::definition();
         let toolsets = Toolsets::new(
             assertions,
-            vec![Toolset {
-                id: toolset_id(),
-                listed: gateway::Listed::new(board::TOOLSET, definitions),
-                audience: TOOL_AUDIENCE.into(),
-                path: TOOL_PATH.into(),
-            }],
+            vec![
+                Toolset {
+                    id: toolset_id(),
+                    listed: gateway::Listed::new(board::TOOLSET, definitions),
+                    audience: TOOL_AUDIENCE.into(),
+                    path: TOOL_PATH.into(),
+                },
+                Toolset {
+                    id: ToolsetId::new(outlook::ID).expect("reserved Outlook id"),
+                    listed: gateway::Listed::new(
+                        outlook::ID,
+                        vec![gateway::Definition {
+                            name: calendar.name,
+                            description: calendar.description,
+                            input_schema: serde_json::value::RawValue::from_string(
+                                calendar.input_schema,
+                            )
+                            .expect("calendar schema"),
+                            only_reads: true,
+                            is_harmless: false,
+                        }],
+                    ),
+                    audience: TOOL_AUDIENCE.into(),
+                    path: TOOL_PATH.into(),
+                },
+            ],
         )
         .map_err(|e| BridgeError::Bootstrap(e.to_string()))?;
         let plugin_ids = self
@@ -4207,6 +4261,13 @@ impl PersonalHostBridge {
     /// Previews and atomically installs an Agent Plugins 1.1.0 directory using digest verification.
     pub fn install_plugin(&self, path: &Path) -> Result<Vec<String>, BridgeError> {
         let preview = self.plugins.preview(path)?;
+        if preview
+            .mcp_servers
+            .iter()
+            .any(|m| reserved_toolset(m.id.as_str()))
+        {
+            return Err(BridgeError::InvalidInput("Toolset ID is reserved".into()));
+        }
         let outcome = self.plugins.install(path, &preview.digest)?;
         self.announce_tools(None)?;
         let diagnostics: Vec<String> = outcome
@@ -4264,7 +4325,7 @@ impl PersonalHostBridge {
             headers: BTreeMap::new(),
         };
         remote_tool(id)?;
-        if id == board::TOOLSET
+        if reserved_toolset(id)
             || self
                 .plugins
                 .list()
@@ -4696,11 +4757,16 @@ impl PersonalHostBridge {
             attach: true,
             ..
         }) = &action
-            && !self
-                .remote_mcp
-                .get_server(id)
-                .map_err(|e| board::GroupError::InvalidParams(e.to_string()))?
-                .is_some_and(|s| s.url == *url)
+            && !(if id == outlook::ID {
+                outlook::enabled(&self.channel_keys, url)
+            } else {
+                !reserved_toolset(id)
+                    && self
+                        .remote_mcp
+                        .get_server(id)
+                        .map_err(|e| board::GroupError::InvalidParams(e.to_string()))?
+                        .is_some_and(|s| s.url == *url)
+            })
         {
             return Err(board::GroupError::NotFound);
         }

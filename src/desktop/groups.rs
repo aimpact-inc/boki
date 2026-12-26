@@ -348,7 +348,9 @@ fn topic(nav: Nav, g: GroupRow, id: String) -> impl IntoElement {
                             let main=a.main.clone();
                             head=head.child(icon_action("topic-source","arrow-up-right",crate::ui::locale::l("Open source thread"),false,move||{nav.store.select_thread(&main);nav.inspect.set(true)}));
                         }
-                        stream=stream.child(view().gap_2().child(head).child(super::chat::markdown(if p.text.is_empty(){crate::ui::locale::l("No answer. Check the source thread.").to_owned()}else{p.text.clone()}.into())));
+                        let report=p.kind==TopicPostKind::Synthesis && p.delivered;
+                        let key=if report {crate::connectors::documents::report_id(&t.id,&p.author)} else {format!("board/{}/{}/{}",t.id,p.author,p.seq)};
+                        stream=stream.child(view().gap_2().child(head).child(super::chat::markdown(key,report.then_some(p.seq),if p.text.is_empty(){crate::ui::locale::l("No answer. Check the source thread.").to_owned()}else{p.text.clone()}.into())));
                     }
                 }
                 stream

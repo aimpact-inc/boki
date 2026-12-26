@@ -347,7 +347,12 @@ impl Cli {
         }
         Ok(State::Off)
     }
-    pub async fn document(&self, expected: &State, title: &str, body: &str) -> Result<State> {
+    pub(super) async fn document(
+        &self,
+        expected: &State,
+        title: &str,
+        doc: &super::documents::Preview,
+    ) -> Result<String> {
         let actual = self.status().await?;
         let State::Connected { profile, .. } = &actual else {
             return Err(Problem::Changed);
@@ -355,56 +360,87 @@ impl Cli {
         if &actual != expected {
             return Err(Problem::Changed);
         }
-        if self.kind == Provider::Feishu {
-            let v = self
-                .run(
-                    &[
-                        "docs",
-                        "+create",
-                        "--title",
-                        title,
-                        "--as",
-                        "user",
-                        "--doc-format",
-                        "markdown",
-                        "--content",
-                        "-",
-                    ],
-                    None,
-                    Some(body),
-                )
-                .await?;
-            if v["ok"] != true {
-                return Err(Problem::Cli);
+        let old = doc.remote();
+        let feishu = self.kind == Provider::Feishu;
+        let name = format!("{title}.{}", doc.ext);
+        let dws = ["--profile", profile, "--format", "json"];
+        if doc.ext != "md" {
+            let tmp = tempfile::Builder::new()
+                .prefix("export-")
+                .tempdir_in(&self.home)
+                .map_err(|_| Problem::Storage)?;
+            let filename = format!("artifact.{}", doc.ext);
+            let dir = byok_platform::directory::Directory::open(tmp.path())
+                .map_err(|_| Problem::Storage)?;
+            let mut file = dir
+                .create_new_file(Path::new(&filename))
+                .map_err(|_| Problem::Storage)?;
+            std::io::Write::write_all(&mut file, &doc.bytes).map_err(|_| Problem::Storage)?;
+            drop(file);
+            let relative = tmp
+                .path()
+                .strip_prefix(&self.home)
+                .map_err(|_| Problem::Storage)?
+                .join(filename);
+            let path = relative.to_str().ok_or(Problem::Storage)?;
+            let mut args = if feishu {
+                vec![
+                    "drive", "+upload", "--as", "user", "--file", path, "--name", &name,
+                ]
+            } else {
+                vec!["drive", "+upload", "--file", path, "--file-name", &name]
+            };
+            if let Some(id) = old {
+                args.extend([if feishu { "--file-token" } else { "--node" }, id]);
             }
-            super::required(&v["data"]["document"], "document_id")?;
-        } else {
-            let v = self
-                .run(
-                    &[
-                        "doc",
-                        "+create",
-                        "--name",
-                        title,
-                        "--doc-format",
-                        "markdown",
-                        "--content",
-                        "-",
-                        "--profile",
-                        profile,
-                        "--format",
-                        "json",
-                    ],
-                    None,
-                    Some(body),
-                )
-                .await?;
-            if v["ok"] != true || v["complete"] != true {
-                return Err(Problem::Cli);
+            if !feishu {
+                args.push("--yes");
+                args.extend(dws);
             }
-            super::required(&v["data"], "nodeId")?;
+            let v = self.run(&args, None, None).await?;
+            return if feishu && v["ok"] == true {
+                super::required(&v["data"], "file_token")
+            } else if !feishu && v["success"] == true {
+                super::required(&v, "nodeId")
+            } else {
+                Err(Problem::Save)
+            };
         }
-        Ok(actual)
+        let mut args = vec![if feishu { "docs" } else { "doc" }];
+        if let Some(id) = old {
+            args.extend([
+                "+update",
+                if feishu { "--doc" } else { "--node" },
+                id,
+                "--command",
+                "overwrite",
+            ]);
+            if !feishu {
+                args.push("--yes");
+            }
+        } else {
+            args.extend(["+create", if feishu { "--title" } else { "--name" }, title]);
+        }
+        if feishu {
+            args.extend(["--as", "user"]);
+        }
+        args.extend(["--doc-format", "markdown", "--content", "-"]);
+        if !feishu {
+            args.extend(dws);
+        }
+        let body = std::str::from_utf8(&doc.bytes).map_err(|_| Problem::Invalid)?;
+        let v = self.run(&args, None, Some(body)).await?;
+        if v["ok"] != true || !feishu && v["complete"] != true {
+            return Err(Problem::Cli);
+        }
+        if let Some(id) = old {
+            return Ok(id.to_owned());
+        }
+        if feishu {
+            super::required(&v["data"]["document"], "document_id")
+        } else {
+            super::required(&v["data"], "nodeId")
+        }
     }
 }
 
@@ -441,6 +477,9 @@ if [ -n "${LARKSUITE_CLI_CONFIG_DIR:-}" ]; then
     "auth login --domain docs,drive --no-wait --json") echo '{"device_code":"fixture","verification_url":"https://example.invalid/login","expires_in":15}';;
     "auth login --device-code fixture --json") touch connected;echo '{"ok":true}';;
     "docs +create --title Sample --as user --doc-format markdown --content -") test "$(cat)" = "Example";echo '{"ok":true,"data":{"document":{"document_id":"local"}}}';;
+    "docs +update --doc local --command overwrite --as user --doc-format markdown --content -") test "$(cat)" = "Updated"; echo '{"ok":true}';;
+    "drive +upload --as user --file "*" --name Sample.pdf") test "$(cat "$6")" = '%PDF-test';echo '{"ok":true,"data":{"file_token":"pdfA"}}';;
+    "drive +upload --as user --file "*" --name Sample.pdf --file-token pdfA") test "$(cat "$6")" = '%PDF-next';echo '{"ok":true,"data":{"file_token":"pdfA"}}';;
     "auth logout --json") rm connected;echo '{"ok":true}';;
     *) exit 1;;
   esac
@@ -453,6 +492,9 @@ else
     "profile list --format json") echo '{"success":true,"profiles":[]}';;
     "auth login --device --no-browser --format json") touch connected;echo '{"success":true}';;
     "doc +create --name Sample --doc-format markdown --content - --profile org:local --format json") test "$(cat)" = "Example";echo '{"ok":true,"complete":true,"data":{"nodeId":"local"}}';;
+    "doc +update --node local --command overwrite --yes --doc-format markdown --content - --profile org:local --format json") test "$(cat)" = "Updated";echo '{"ok":true,"complete":true}';;
+    "drive +upload --file "*" --file-name Sample.pdf --yes --profile org:local --format json") test "$(cat "$4")" = '%PDF-test';echo '{"success":true,"nodeId":"pdfA"}';;
+    "drive +upload --file "*" --file-name Sample.pdf --node pdfA --yes --profile org:local --format json") test "$(cat "$4")" = '%PDF-next';echo '{"success":true,"nodeId":"pdfA"}';;
     "auth logout") rm connected;;
     *) exit 1;;
   esac
@@ -465,14 +507,71 @@ fi
                 .await
                 .unwrap_or_else(|e| panic!("{kind:?}: {e:?}"));
             assert!(matches!(account, State::Connected { .. }));
+            use crate::connectors::documents::{Source, inspect, save};
+            let dir = root.path().canonicalize().unwrap();
+            let preview = |text: &str, attachment: Option<PathBuf>| {
+                inspect(
+                    &dir,
+                    kind,
+                    &account,
+                    Source {
+                        revision: None,
+                        identity: "thread/one/message".into(),
+                        text: text.into(),
+                        attachment,
+                    },
+                )
+                .unwrap()
+            };
+            let doc = preview("Example", None);
             assert_eq!(
-                cli.document(&State::Off, "Sample", "Example").await,
+                cli.document(&State::Off, "Sample", &doc).await,
                 Err(Problem::Changed)
             );
+            let send = async |d: &crate::connectors::documents::Preview| {
+                save(&dir, kind, &account, "Sample", d, async || {
+                    cli.document(&account, "Sample", d).await
+                })
+                .await
+            };
+            send(&doc).await.unwrap();
+            assert_eq!(send(&doc).await, Err(Problem::Changed));
+            let same = preview("Example", None);
+            assert_eq!(same.remote(), Some("local"));
+            assert!(same.unchanged());
+            save(&dir, kind, &account, "Sample", &same, async || {
+                panic!("duplicate write")
+            })
+            .await
+            .unwrap();
+            let changed = preview("Updated", None);
+            send(&changed).await.unwrap();
+            assert!(preview("Updated", None).unchanged());
+            let pdf = dir.join("Report.pdf");
+            std::fs::write(&pdf, b"%PDF-test").unwrap();
+            let first = preview("", Some(pdf.clone()));
+            assert!(first.remote().is_none());
+            std::fs::write(&pdf, b"%PDF-next").unwrap();
+            send(&first).await.unwrap();
+            let second = preview("", Some(pdf));
+            assert_eq!(second.remote(), Some("pdfA"));
+            send(&second).await.unwrap();
             assert_eq!(
-                cli.document(&account, "Sample", "Example").await.unwrap(),
-                account
+                save(
+                    &dir,
+                    kind,
+                    &State::Connected {
+                        profile: "wrong".into(),
+                        account: "other".into()
+                    },
+                    "Sample",
+                    &second,
+                    async || panic!("account changed")
+                )
+                .await,
+                Err(Problem::Changed)
             );
+            assert_eq!(cli.status().await.unwrap(), account);
             let mut route = crate::board::channel::FeishuRoute {
                 app_id: "app".into(),
                 owner: "ou_fixture".into(),
