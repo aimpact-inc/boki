@@ -220,3 +220,32 @@ test("desktop send indicator stops when the Host accepts an offline message", as
   await app.waitFor("Sending…", { state: "gone" });
   expect(app.texts()).toContain("Queue my first task");
 });
+
+test("desktop private tabs and searchable settings retain the active workspace", async () => {
+  const app = await open(".", { width: 1280, height: 900, colorScheme: "light", platform: "macos" });
+  await app.waitFor("Remote listeners · 0");
+  await app.press("id:browser-open");
+  await app.waitFor("id:browser-tab-1");
+  await app.press("id:browser-add");
+  await app.waitFor("id:browser-tab-2");
+  await app.press("id:browser-tab-1");
+  await app.press("id:browser-more-close");
+  await app.waitUntil(() => !app.shows("id:browser-tab-1"));
+  await app.waitFor("id:browser-tab-2");
+  await app.press("id:browser-more-close");
+  await app.waitFor("id:browser-tab-3");
+  await app.press("id:browser-close-pane");
+  await app.press("id:open-settings");
+  await app.press("id:language-zh-hans");
+  await app.waitFor("通用");
+  await app.press("id:language-en");
+  await app.waitFor("General");
+  await app.press("id:nav-tab-abilities");
+  await app.waitFor("id:abilities-page");
+  await app.press("id:nav-tab-connections");
+  await app.waitFor("id:connections-page");
+  await app.type("id:settings-search", "WeChat");
+  await app.waitUntil(() => !app.shows("id:nav-tab-updates"));
+  await app.press("id:nav-tab-channels");
+  await app.waitFor("id:wechat-connect");
+});

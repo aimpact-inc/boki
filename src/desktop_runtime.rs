@@ -34,6 +34,7 @@ impl Drop for TempRootGuard {
 }
 
 enum DesktopCmd {
+    Wechat(crate::wechat::Command),
     Maintenance(crate::store::MaintenanceLockState),
     CheckUpdate,
     Memory(String, String),
@@ -123,6 +124,7 @@ enum DesktopCmd {
 }
 
 enum DesktopUpdate {
+    Wechat(crate::wechat::State),
     Progress(crate::bridge::HostProgress),
     Fatal(String),
     Maintenance(crate::store::MaintenanceLockState),
@@ -150,7 +152,7 @@ fn allocate_storage_root() -> (PathBuf, Option<TempRootGuard>, bool) {
     (canonical.clone(), Some(TempRootGuard(canonical)), false)
 }
 
-fn apply_progress(state: &mut BokiState, progress: crate::bridge::HostProgress) {
+fn apply_progress(store: BokiStore, progress: crate::bridge::HostProgress) {
     let live_steps = progress
         .steps
         .into_iter()
@@ -180,10 +182,12 @@ fn apply_progress(state: &mut BokiState, progress: crate::bridge::HostProgress) 
         })
         .collect();
 
-    state.live_steps = live_steps;
-    state.todos_by_turn = todos_by_turn;
+    store.progress.set(crate::store::Progress {
+        live_steps,
+        todos_by_turn,
+    });
 }
-fn apply_host_snapshot_to_state(state: &mut BokiState, snap: HostUiSnapshot) {
+fn apply_host_snapshot_to_state(store: BokiStore, state: &mut BokiState, snap: HostUiSnapshot) {
     state.board = snap.board;
     let threads: Vec<ThreadSummary> = snap
         .threads
@@ -314,7 +318,7 @@ fn apply_host_snapshot_to_state(state: &mut BokiState, snap: HostUiSnapshot) {
     state.messages = messages.into();
     state.pending_approvals = pending_approvals;
     apply_progress(
-        state,
+        store,
         crate::bridge::HostProgress {
             steps: snap.live_steps,
             todos: snap.todos_by_turn,
@@ -507,6 +511,12 @@ struct DesktopHostBackend {
 impl StoreBackend for DesktopHostBackend {
     fn maintenance(&self, next: crate::store::MaintenanceLockState) {
         let _ = self.tx.send(DesktopCmd::Maintenance(next));
+    }
+    fn wechat(&self, cmd: crate::wechat::Command) {
+        if self.tx.send(DesktopCmd::Wechat(cmd)).is_err() {
+            self.store
+                .set_notice(Some("Desktop host unavailable.".into()))
+        }
     }
     fn check_update(&self) {
         let _ = self.tx.send(DesktopCmd::CheckUpdate);
@@ -775,6 +785,16 @@ impl StoreBackend for DesktopHostBackend {
 /// Attaches a real SQLite-backed [`PersonalHostBridge`] onto `store` with zero TCP ports open
 /// until the user explicitly toggles Mobile Remote on.
 pub fn attach_desktop_backend(store: BokiStore) {
+    #[cfg(target_os = "macos")]
+    attach_backend(store, crate::keychain::Recovery::install(), false);
+    #[cfg(not(target_os = "macos"))]
+    attach_backend(store);
+}
+pub(crate) fn attach_backend(
+    store: BokiStore,
+    #[cfg(target_os = "macos")] recovery: crate::keychain::Recovery,
+    #[cfg(target_os = "macos")] interactive: bool,
+) {
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<DesktopCmd>();
     let (upd_tx, mut upd_rx) = mpsc::unbounded_channel::<DesktopUpdate>();
     store.attach_backend(Rc::new(DesktopHostBackend {
@@ -784,7 +804,11 @@ pub fn attach_desktop_backend(store: BokiStore) {
 
     let task = spawn(async move {
         let (root, temp_guard, is_production) = allocate_storage_root();
-        let worker_upd = upd_tx.clone();
+        let worker_upd = upd_tx;
+        #[cfg(target_os = "macos")]
+        let denied = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        #[cfg(target_os = "macos")]
+        let worker_denied = denied.clone();
         let _worker = background(async move {
             let _temp_guard = temp_guard;
             let data = root
@@ -796,9 +820,19 @@ pub fn attach_desktop_backend(store: BokiStore) {
                     worker_upd.send(DesktopUpdate::Notice(Some(format!("Update recovery: {e}"))));
                 return;
             }
+            #[cfg(target_os = "macos")]
+            let mut startup = None;
             let shared_secrets = if is_production {
                 match byok_platform::key_store::KeyStore::open() {
+                    #[cfg(not(target_os = "macos"))]
                     Ok(ks) => SharedSecrets::new(Arc::new(ks)),
+                    #[cfg(target_os = "macos")]
+                    Ok(ks) => {
+                        let keys =
+                            crate::keychain::StartupKeys::new(ks, interactive, worker_denied);
+                        startup = Some(keys.clone());
+                        keys.shared()
+                    }
                     Err(err) => {
                         log::error!("Failed to open OS KeyStore: {err}");
                         let _ = worker_upd.send(DesktopUpdate::Notice(Some(format!(
@@ -851,7 +885,7 @@ pub fn attach_desktop_backend(store: BokiStore) {
                 config,
                 host_keys,
                 sign_key,
-                Box::new(shared_secrets),
+                Box::new(shared_secrets.clone()),
             ) {
                 Ok(b) => Arc::new(b),
                 Err(err) => {
@@ -882,6 +916,12 @@ pub fn attach_desktop_backend(store: BokiStore) {
                 }
             }
 
+            #[cfg(target_os = "macos")]
+            if let Some(keys) = startup {
+                keys.finish();
+            }
+            let mut wechat = crate::wechat::Service::start(shared_secrets);
+            let mut wechat_open = true;
             let mut prepared = None::<crate::updates::Prepared>;
             let mut maintenance = None;
             let mut ws_rx = bridge.remote_handler().workspace_events();
@@ -925,6 +965,11 @@ pub fn attach_desktop_backend(store: BokiStore) {
                             continue;
                         }
                         match cmd {
+                            DesktopCmd::Wechat(cmd)=>{
+                                if wechat.tx.try_send(cmd).is_err(){
+                                    let _=worker_upd.send(DesktopUpdate::Notice(Some("WeChat is busy. Try again.".into())));
+                                }
+                            }
                             DesktopCmd::CheckUpdate=>{
                                 let guard=bridge.pause_for_update().await;
                                 match crate::updates::check(&data).await{
@@ -1416,6 +1461,10 @@ pub fn attach_desktop_backend(store: BokiStore) {
                             let _ = worker_upd.send(DesktopUpdate::Snapshot(Box::new(snap)));
                         }
                     }
+                    changed=wechat.state.changed(),if wechat_open=>{
+                        wechat_open=changed.is_ok();
+                        let _=worker_upd.send(DesktopUpdate::Wechat(wechat.state.borrow_and_update().clone()));
+                    }
                     changed=stream_rx.changed()=>{
                         if changed.is_err(){break}
                         let _=worker_upd.send(DesktopUpdate::Progress(bridge.remote_handler().progress()));
@@ -1482,6 +1531,10 @@ pub fn attach_desktop_backend(store: BokiStore) {
             })
             .await;
             let Ok((next_rx, Some(update))) = received else {
+                #[cfg(target_os = "macos")]
+                if denied.load(Ordering::Acquire) && !store.read_untracked(|s| s.tray_ready) {
+                    recovery.available.set(true);
+                }
                 break;
             };
             upd_rx = next_rx;
@@ -1509,14 +1562,15 @@ pub fn attach_desktop_backend(store: BokiStore) {
                         s.memory_view = Some(v)
                     }
                 }),
-                DesktopUpdate::Progress(progress) => store.update(|s| apply_progress(s, progress)),
+                DesktopUpdate::Wechat(v) => store.update(|s| s.wechat = v),
+                DesktopUpdate::Progress(progress) => apply_progress(store, progress),
                 DesktopUpdate::Snapshot(snap) => {
-                    store.update(|s| apply_host_snapshot_to_state(s, *snap));
+                    store.update(|s| apply_host_snapshot_to_state(store, s, *snap));
                 }
                 DesktopUpdate::Board(result) => store.update(|s| {
                     s.board_busy = false;
                     s.board_reply = Some(result.map(|(id, snap)| {
-                        apply_host_snapshot_to_state(s, *snap);
+                        apply_host_snapshot_to_state(store, s, *snap);
                         id
                     }))
                 }),

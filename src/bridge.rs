@@ -5544,6 +5544,22 @@ mod profile_identity {
         if let Some(path) = std::env::var_os("BOKI_TEST_IDENTITY_DIRECTORY") {
             let root = PathBuf::from(path);
             let store = KeyStore::open_keychain(&root.join("test.keychain-db")).unwrap();
+            if std::env::var_os("BOKI_TEST_RESIGNED").is_some() {
+                match desktop_identity(&store, &root) {
+                    Err(BridgeError::KeyStore(KeyStoreError::NeedsUser)) => {
+                        println!("resigned keychain requires system approval")
+                    }
+                    Ok((_, keys)) => {
+                        println!("Resigned actor opened the original identity.");
+                        assert_eq!(
+                            keys.identity().id().to_string(),
+                            std::env::var("BOKI_TEST_EXPECTED_PUBLIC_ID").unwrap()
+                        );
+                    }
+                    _ => panic!("Unexpected Keychain result"),
+                }
+                return;
+            }
             let id = desktop_identity(&store, &root).unwrap().1.identity().id();
             assert_eq!(
                 id.to_string(),
@@ -5569,17 +5585,45 @@ mod profile_identity {
             .1
             .identity()
             .id();
-        for _ in 0..2 {
-            let result = Command::new(std::env::current_exe().unwrap())
+        let alternate = root.join("BokiNext");
+        std::fs::copy(std::env::current_exe().unwrap(), &alternate).unwrap();
+        assert!(
+            Command::new("/usr/bin/codesign")
+                .args([
+                    "--force",
+                    "--sign",
+                    "-",
+                    "--identifier",
+                    "com.aimpact.boki.test.next"
+                ])
+                .arg(&alternate)
+                .status()
+                .unwrap()
+                .success()
+        );
+        for resigned in [false, true, false] {
+            let mut actor = Command::new(if resigned {
+                alternate.clone()
+            } else {
+                std::env::current_exe().unwrap()
+            });
+            if resigned {
+                actor.env("BOKI_TEST_RESIGNED", "1");
+            }
+            let result = actor
                 .env("HOME", &root)
                 .env("BOKI_TEST_IDENTITY_DIRECTORY", &root)
                 .env("BOKI_TEST_EXPECTED_PUBLIC_ID", public.to_string())
                 .args([
                     "bridge::profile_identity::existing_keychain_reopens_in_fresh_process",
                     "--exact",
+                    "--nocapture",
                 ])
                 .output()
                 .unwrap();
+            if resigned {
+                println!("{}", String::from_utf8_lossy(&result.stdout));
+            }
             assert!(
                 result.status.success()
                     && String::from_utf8_lossy(&result.stdout).contains("1 passed"),

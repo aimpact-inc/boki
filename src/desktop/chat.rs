@@ -19,6 +19,28 @@ use crate::ui::{
     status_chip,
 };
 
+// Only the model-owned, trailing marker is a suggestion. Never infer one from prose.
+fn split_reply(text: &str) -> (&str, Option<&str>) {
+    let Some((body, tail)) = text
+        .trim_end()
+        .strip_suffix("-->")
+        .and_then(|s| s.rsplit_once("<!--"))
+    else {
+        return (text, None);
+    };
+    let Some(value) = tail.trim_start_matches([' ', '\t']).strip_prefix("next:") else {
+        return (text, None);
+    };
+    if value.contains(['\r', '\n']) {
+        return (text, None);
+    }
+    let value = value.trim();
+    (
+        body.trim_end(),
+        (!value.is_empty() && value.chars().count() <= 200).then_some(value),
+    )
+}
+
 /// Active thread chat screen on desktop.
 pub fn chat_view(store: BokiStore) -> impl IntoElement {
     let voice = super::voice::Voice::new(store);
@@ -91,16 +113,40 @@ pub fn chat_view(store: BokiStore) -> impl IntoElement {
             })
         })
     });
-    let lock_blocks = computed(move || store.read(|s| s.maintenance_lock.blocks_mutations()));
-    let todo_summary = computed(move || {
+    let offered = computed(move || {
+        if !super::settings::suggests() || !draft.get().is_empty() {
+            return None;
+        }
         store.read(|s| {
-            let turn_id = s
-                .threads
-                .iter()
-                .find(|t| t.id == s.active_thread_id)
-                .and_then(|t| t.active_turn_id.clone());
-            let turn = turn_id?;
-            s.todos_by_turn.get(&turn).cloned().map(|items| {
+            let index = s.messages.index(&s.active_thread_id);
+            let row = s.messages.get(index.last()?.0)?;
+            if row.author != MessageAuthor::Assistant
+                || s.pending_requests
+                    .iter()
+                    .any(|p| p.thread_id == s.active_thread_id)
+            {
+                return None;
+            }
+            split_reply(&row.text)
+                .1
+                .map(|s| SharedString::from(s.to_owned()))
+        })
+    });
+    let accept = move || {
+        if let Some(suggestion) = offered.get_untracked() {
+            voice.release(false);
+            store.update(|s| {
+                s.drafts.insert(s.active_thread_id.clone(), suggestion);
+            });
+        }
+    };
+    let lock_blocks = computed(move || store.read(|s| s.maintenance_lock.blocks_mutations()));
+    let active_turn =
+        computed(move || active_thread.with(|t| t.as_ref().and_then(|t| t.active_turn_id.clone())));
+    let todo_summary = computed(move || {
+        let turn = active_turn.get()?;
+        store.progress.with(|s| {
+            s.todos_by_turn.get(&turn).map(|items| {
                 let done = items.iter().filter(|i| i.done).count();
                 let total = items.len();
                 let pct = if total == 0 {
@@ -113,12 +159,8 @@ pub fn chat_view(store: BokiStore) -> impl IntoElement {
         })
     });
     let active_live = computed(move || {
-        store.read(|s| {
-            let turn_id = s
-                .threads
-                .iter()
-                .find(|t| t.id == s.active_thread_id)
-                .and_then(|t| t.active_turn_id.clone());
+        let turn_id = active_turn.get();
+        store.progress.with(|s| {
             turn_id.and_then(|tid| {
                 s.live_steps
                     .iter()
@@ -307,7 +349,13 @@ pub fn chat_view(store: BokiStore) -> impl IntoElement {
                                             text(name).text_sm().font_weight(FontWeight::MEDIUM),
                                         ),
                                 )
-                                .child(view().pl_1().child(markdown(m.text)));
+                                .child(view().pl_1().child(markdown(
+                                    if m.author == MessageAuthor::Assistant {
+                                        SharedString::from(split_reply(&m.text).0.to_owned())
+                                    } else {
+                                        m.text
+                                    },
+                                )));
                         }
                         line.into_element()
                     })
@@ -332,74 +380,103 @@ pub fn chat_view(store: BokiStore) -> impl IntoElement {
             })
         }))
         .child(
-            nsh_design::input_group()
-                .app_class("rounded-2xl")
+            view()
+                .on_key_down(move |event: &KeyEvent| {
+                    if !lock_blocks.get_untracked()
+                        && matches!(event.key.as_ref(), "ArrowRight" | "Tab")
+                    {
+                        accept()
+                    }
+                })
                 .child(
-                    nsh_design::input_group_textarea()
-                        .test_id("desktop-composer-input")
-                        .accessibility_label("Message")
-                        .placeholder("Write a message…")
-                        .value(move || Some(draft.get()))
-                        .disabled(lock_blocks)
-                        .on_change(move |s: &SharedString| {
-                            voice.release(false);
-                            store.update(|state| {
-                                state
-                                    .drafts
-                                    .insert(state.active_thread_id.clone(), s.clone());
-                            })
-                        }),
-                )
-                .child(
-                    nsh_design::input_group_addon().child(
-                        view()
-                            .flex_1()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .child(caption_text(move || {
-                                store.read(|s| {
-                                    if s.pending_requests.iter().any(|p| {
-                                        p.thread_id == s.active_thread_id
-                                            && matches!(
+                    nsh_design::input_group()
+                        .app_class("rounded-2xl")
+                        .child(
+                            nsh_design::input_group_textarea()
+                                .test_id("desktop-composer-input")
+                                .accessibility_label("Message")
+                                .placeholder(move || {
+                                    offered.get().unwrap_or_else(|| "Write a message…".into())
+                                })
+                                .value(move || Some(draft.get()))
+                                .disabled(lock_blocks)
+                                .on_change(move |s: &SharedString| {
+                                    voice.release(false);
+                                    store.update(|state| {
+                                        state
+                                            .drafts
+                                            .insert(state.active_thread_id.clone(), s.clone());
+                                    })
+                                }),
+                        )
+                        .child(
+                            nsh_design::input_group_addon().child(
+                                view()
+                                    .flex_1()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(caption_text(move || {
+                                        store.read(|s| {
+                                            if s.pending_requests.iter().any(|p| {
+                                                p.thread_id == s.active_thread_id
+                                                    && matches!(
                                                 p.status,
                                                 crate::store::PendingRequestStatus::InFlight
                                                     | crate::store::PendingRequestStatus::Retrying
                                             )
-                                    }) {
-                                        SharedString::from("Sending…")
-                                    } else {
-                                        SharedString::default()
-                                    }
-                                })
-                            }))
-                            .child(voice.controls(lock_blocks))
-                            .child(action_button(
-                                "desktop-send-btn",
-                                "Send",
-                                ButtonVariant::Default,
-                                ButtonSize::Sm,
-                                Some("arrow-up"),
-                                move || lock_blocks.get() || draft.with(|s| s.trim().is_empty()),
-                                move || {
-                                    voice.release(false);
-                                    let id = store.read_untracked(|s| s.active_thread_id.clone());
-                                    match store.send_owner_message(
-                                        &id,
-                                        &draft.get_untracked(),
-                                        unix_ms() as u64,
-                                        false,
-                                    ) {
-                                        Ok(_) => store.update(|state| {
-                                            state.drafts.remove(&id);
-                                        }),
-                                        Err(e) => {
-                                            toast_error(e);
-                                        }
-                                    }
-                                },
-                            )),
-                    ),
+                                            }) {
+                                                SharedString::from("Sending…")
+                                            } else {
+                                                SharedString::default()
+                                            }
+                                        })
+                                    }))
+                                    .child(when(
+                                        move || offered.get().is_some(),
+                                        move || {
+                                            action_button(
+                                                "accept-next-prompt",
+                                                "Use suggestion",
+                                                ButtonVariant::Ghost,
+                                                ButtonSize::Sm,
+                                                None,
+                                                lock_blocks,
+                                                accept,
+                                            )
+                                        },
+                                    ))
+                                    .child(voice.controls(lock_blocks))
+                                    .child(action_button(
+                                        "desktop-send-btn",
+                                        "Send",
+                                        ButtonVariant::Default,
+                                        ButtonSize::Sm,
+                                        Some("arrow-up"),
+                                        move || {
+                                            lock_blocks.get() || draft.with(|s| s.trim().is_empty())
+                                        },
+                                        move || {
+                                            voice.release(false);
+                                            let id = store
+                                                .read_untracked(|s| s.active_thread_id.clone());
+                                            match store.send_owner_message(
+                                                &id,
+                                                &draft.get_untracked(),
+                                                unix_ms() as u64,
+                                                false,
+                                            ) {
+                                                Ok(_) => store.update(|state| {
+                                                    state.drafts.remove(&id);
+                                                }),
+                                                Err(e) => {
+                                                    toast_error(e);
+                                                }
+                                            }
+                                        },
+                                    )),
+                            ),
+                        ),
                 ),
         )
 }

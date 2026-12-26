@@ -7,6 +7,7 @@ use crate::{
 };
 use byok_bot_collaboration::rules::Standing;
 use nsh_base::theme;
+use nsh_core::element::{LinkedSignal, linked_signal};
 use nsh_core::prelude::*;
 use nsh_design::{
     AvatarSize, ButtonSize, ButtonVariant, InputGroupAddonAlign, ItemSize, ItemVariant,
@@ -30,7 +31,7 @@ pub(super) struct Nav {
     pub group: Signal<Option<String>>,
     pub topic: Signal<Option<String>>,
     pub inspect: Signal<bool>,
-    pub browser: Signal<bool>,
+    pub browser: LinkedSignal<bool>,
     pub editor: Signal<Option<Editor>>,
     pub sidebar: Signal<bool>,
     pub draft: Signal<SharedString>,
@@ -70,13 +71,17 @@ pub(super) fn new_id(prefix: &str) -> Result<String, &'static str> {
 }
 
 pub fn shell(store: BokiStore, quick: Signal<bool>) -> impl IntoElement {
+    let tab = computed(move || store.read(|s| s.desktop_tab));
     let nav = Nav {
         store,
         board: computed(move || store.read(|s| s.board.clone())),
         group: signal(None),
         topic: signal(None),
         inspect: signal(false),
-        browser: signal(false),
+        browser: linked_signal(move || {
+            let _ = tab.get();
+            false
+        }),
         editor: signal(None),
         sidebar: signal(true),
         draft: signal(SharedString::default()),
@@ -84,13 +89,7 @@ pub fn shell(store: BokiStore, quick: Signal<bool>) -> impl IntoElement {
         archived: signal(false),
         post_id: signal(None),
     };
-    let tab = computed(move || store.read(|s| s.desktop_tab));
     let settings = computed(move || !matches!(tab.get(), DesktopTab::Chat | DesktopTab::Team));
-    effect(move || {
-        if tab.get() != DesktopTab::Chat {
-            nav.browser.set(false)
-        }
-    });
     let receipt = computed(move || store.read(|s| s.board_reply.clone()));
     effect(move || {
         let Some(result) = receipt.get() else { return };
@@ -153,6 +152,7 @@ pub fn shell(store: BokiStore, quick: Signal<bool>) -> impl IntoElement {
               .child(section_heading("Personal Host unavailable",1))
               .child(body_text(move||store.read(|s|s.last_notice.clone().unwrap_or_default())))
               .child(caption_text("Quit and reopen the original installation. If your system key store is locked, unlock it first. Keep the existing profile and pairing data."))
+              .child(keychain_recovery(store))
               .child(action_button("host-exit","Quit Boki",ButtonVariant::Outline,ButtonSize::Sm,None,false,move||{store.request_quit();}))
         }))
         .child(when(move||store.read(|s|s.tray_ready||s.last_notice.is_none()),move||
@@ -205,31 +205,62 @@ pub fn shell(store: BokiStore, quick: Signal<bool>) -> impl IntoElement {
         }))
 }
 
+fn keychain_recovery(_store: BokiStore) -> AnyElement {
+    #[cfg(target_os = "macos")]
+    if let Some(r) = use_context::<crate::keychain::Recovery>() {
+        return when(move||r.available.get(), move||{
+            view().gap_2().child(body_text("After a signing change, macOS may ask about existing Boki items. Review the app identity in each prompt. Background startup requires lasting access. Cancel to keep your profile unchanged."))
+            .child(action_button("keychain-recover","Request Keychain access",ButtonVariant::Outline,ButtonSize::Sm,None,false,move||r.retry(_store)))
+        }).into_element();
+    }
+    view().into_element()
+}
+
 fn settings_rail(nav: Nav) -> impl IntoElement {
+    use super::settings::tr;
+    let query = signal(SharedString::default());
     let store = nav.store;
     view()
         .p_3()
         .gap_2()
         .child(action_button(
             "nav-tab-chat",
-            "Back to bots",
+            ||tr("nav.back"),
             ButtonVariant::Ghost,
             ButtonSize::Sm,
             Some("chevron-left"),
             false,
             move || store.set_desktop_tab(DesktopTab::Chat),
         ))
-        .child(section_heading("Settings", 2))
-        .children(
-            DesktopTab::ALL
+        .child(section_heading(||tr("nav.settings"), 2))
+        .child(nsh_design::input().test_id("settings-search").placeholder(||tr("nav.search")).value(move||Some(query.get())).on_change(move|v:&SharedString|query.set(v.clone())))
+        .child(dynamic(move||{
+            let filter=query.get().to_lowercase();
+            let mut found=DesktopTab::ALL
                 .into_iter()
                 .filter(|t| !matches!(t, DesktopTab::Team | DesktopTab::Chat))
-                .map(move |tab| {
+                .filter_map(|tab|{
+                    let title=tr(&format!("nav.{}",tab.id()));
+                    let keywords=match tab{
+                        DesktopTab::General=>"theme language appearance launch startup login notification price dreaming next prompt 中文 语言 主题 登录",
+                        DesktopTab::Abilities=>"permissions tool mode observe rules 权限",DesktopTab::Connections=>"apps account 连接",DesktopTab::Channels=>"wechat wecom dingtalk feishu lark 微信 飞书 钉钉 企微",
+                        DesktopTab::Device=>"diagnostics rules platform 诊断 权限",
+                        DesktopTab::Providers=>"models API key 模型",
+                        DesktopTab::Remote=>"phone pairing QR relay 配对 手机",
+                        DesktopTab::Automation=>"schedule daily dreaming 记忆",
+                        _=>""
+                    };
+                    let index=format!("{} {} {keywords}",title,tab.label()).to_lowercase();
+                    filter.split_whitespace().all(|term|index.contains(term)).then_some((tab,title))
+                }).collect::<Vec<_>>();
+            found.sort_by_key(|(_,title)|!title.to_lowercase().starts_with(filter.trim()));
+            if found.is_empty(){return caption_text("No matching settings").into_element()}
+            view().gap_2().children(found.into_iter().map(move |(tab,title)| {
                     let active = computed(move || store.read(|s| s.desktop_tab == tab));
                     nsh_base::button()
                         .test_id(tab_test_id(tab))
                         .selected(active)
-                        .accessibility_label(tab.label())
+                        .accessibility_label(title.clone())
                         .app_class(move || {
                             Some(SharedString::from(item_box(
                                 ItemVariant::Default,
@@ -241,9 +272,9 @@ fn settings_rail(nav: Nav) -> impl IntoElement {
                         })
                         .on_press(move || store.set_desktop_tab(tab))
                         .child(icon().name(tab.icon()).size(16.))
-                        .child(body_text(tab.label()))
-                }),
-        )
+                        .child(body_text(title))
+                })).into_element()
+        }))
 }
 
 fn footer(nav: Nav) -> impl IntoElement {

@@ -848,8 +848,9 @@ fn desktop_initializing_state_has_no_demo_placeholders_and_mobile_toast_is_top_a
     assert!(default.plugins.is_empty());
     assert!(default.mcp_servers.is_empty());
     assert!(default.mcp_allowlist.is_empty());
-    assert!(default.live_steps.is_empty());
-    assert!(default.todos_by_turn.is_empty());
+    let progress = boki_app::store::Progress::default();
+    assert!(progress.live_steps.is_empty());
+    assert!(progress.todos_by_turn.is_empty());
     assert!(default.paired_phones.is_empty());
     assert!(!default.tray_ready);
 
