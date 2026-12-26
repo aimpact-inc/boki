@@ -1031,6 +1031,7 @@ pub(crate) fn attach_backend(
                         match cmd {
                             DesktopCmd::Connection(p,op)=>{
                                 if connectors.tx.try_send((p,op)).is_err(){let _=worker_upd.send(DesktopUpdate::Connection(p,crate::connectors::State::Failed(crate::connectors::Problem::Cli),false));}
+                                continue;
                             }
                             DesktopCmd::Wechat(cmd)=>{
                                 if wechat.tx.try_send(cmd).is_err(){
@@ -1530,7 +1531,7 @@ pub(crate) fn attach_backend(
                         }
                         if let Ok(snap) = bridge.snapshot().await {
                             connectors.observe(&snap.board);
-                    let _ = worker_upd.send(DesktopUpdate::Snapshot(Box::new(snap)));
+                            let _ = worker_upd.send(DesktopUpdate::Snapshot(Box::new(snap)));
                         }
                     }
                     Some((provider,state,saved))=connectors.rx.recv()=>{
@@ -1550,7 +1551,7 @@ pub(crate) fn attach_backend(
                         }
                         if let Ok(snap) = bridge.snapshot().await {
                             connectors.observe(&snap.board);
-                    let _ = worker_upd.send(DesktopUpdate::Snapshot(Box::new(snap)));
+                            let _ = worker_upd.send(DesktopUpdate::Snapshot(Box::new(snap)));
                         }
                     }
                     changed = remote_rx.changed() => {
@@ -1559,7 +1560,7 @@ pub(crate) fn attach_backend(
                         }
                         if let Ok(snap) = bridge.snapshot().await {
                             connectors.observe(&snap.board);
-                    let _ = worker_upd.send(DesktopUpdate::Snapshot(Box::new(snap)));
+                            let _ = worker_upd.send(DesktopUpdate::Snapshot(Box::new(snap)));
                         }
                     }
                     changed = desktop_rx.changed() => {
@@ -1569,7 +1570,7 @@ pub(crate) fn attach_backend(
                         }
                         if let Ok(snap) = bridge.snapshot().await {
                             connectors.observe(&snap.board);
-                    let _ = worker_upd.send(DesktopUpdate::Snapshot(Box::new(snap)));
+                            let _ = worker_upd.send(DesktopUpdate::Snapshot(Box::new(snap)));
                         }
                     }
                     changed = relay_rx.changed() => {
@@ -1596,7 +1597,7 @@ pub(crate) fn attach_backend(
                         }
                         if let Ok(snap) = bridge.snapshot().await {
                             connectors.observe(&snap.board);
-                    let _ = worker_upd.send(DesktopUpdate::Snapshot(Box::new(snap)));
+                            let _ = worker_upd.send(DesktopUpdate::Snapshot(Box::new(snap)));
                         }
                     }
                 }
