@@ -9,6 +9,7 @@ use byok_bot_collaboration::{
 };
 const WORK: &str = "boki.topic_work";
 const OPEN: &str = "pending";
+const LIMITS: &str = "boki.budget";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BoardAction {
@@ -104,14 +105,21 @@ struct Assignment {
 pub(super) struct Work {
     topic: String,
     post: u64,
+    specialists: Vec<BotId>,
     jobs: Vec<Assignment>,
     closed: bool,
 }
 impl Work {
-    pub(super) fn new(post: &TopicPostRecord) -> Self {
+    pub(super) fn new(post: &TopicPostRecord, lead: &BotId) -> Self {
         Self {
             topic: post.topic_id.clone(),
             post: post.seq,
+            specialists: post
+                .targets
+                .iter()
+                .filter(|id| *id != lead)
+                .cloned()
+                .collect(),
             jobs: vec![],
             closed: false,
         }
@@ -521,6 +529,44 @@ impl Coordinator<'_> {
         }
     }
 
+    // A dispatch persists this obligation alongside the SDK Turn. The only Turns::advance
+    // pump drains it before execution, including the first pump after an interrupted dispatch.
+    pub async fn install_limits(&self) -> Result<(), GroupError> {
+        let b = self.board;
+        loop {
+            let page = b
+                .store
+                .places(&b.tenant, LIMITS, OPEN, "", None, STORE_PAGE)
+                .await?;
+            if page.is_empty() {
+                return Ok(());
+            }
+            for (_, id) in page {
+                let row = load_json::<u64>(&*b.store, &b.tenant, LIMITS, &id)
+                    .await?
+                    .ok_or(GroupError::NotFound)?;
+                let root = TurnId::new(id.clone()).map_err(invalid)?;
+                let mut call = Call::of_host(Intent::SetLimits {
+                    root,
+                    limits: Limits {
+                        tokens: Some(row.value),
+                        ..Limits::DEFAULT
+                    },
+                });
+                call.beside.push(json_change(
+                    LIMITS,
+                    id,
+                    Some(row.revision),
+                    &row.value,
+                    vec![],
+                )?);
+                self.turns
+                    .command(&b.tenant, self.owner, &call, self.now)
+                    .await?;
+            }
+        }
+    }
+
     pub async fn advance(&self) -> Result<bool, GroupError> {
         let b = self.board;
         b.reconcile_chief_cursors(self.turns.bots()).await?;
@@ -708,8 +754,8 @@ impl Coordinator<'_> {
             });
             let mut plan = None;
             if t.budget.is_none() || !pending {
-                plan = post
-                    .targets
+                plan = work
+                    .specialists
                     .iter()
                     .find(|id| **id != t.lead_bot_id && !work.jobs.iter().any(|j| j.bot == **id))
                     .map(|id| (id.clone(), TopicPostKind::Call, None));
@@ -792,7 +838,7 @@ impl Coordinator<'_> {
                 let audience = Audience::Coordinated { is_lead: lead };
                 let role = match kind {
                     TopicPostKind::Synthesis => {
-                        "Topic Lead: synthesize the evidence, answer the owner once and cite source posts."
+                        "Topic Lead: synthesize the evidence, label each figure and unit, state the conclusion explicitly, cite source posts and identify unverified claims."
                     }
                     TopicPostKind::Verify => {
                         "Verifier: independently check the cited claims, identify mistakes and report evidence."
@@ -895,6 +941,19 @@ impl Coordinator<'_> {
                     vec![],
                 )?);
             }
+            if let Some(cap) = t.budget {
+                changes.push(json_change(
+                    LIMITS,
+                    root.to_string(),
+                    None,
+                    &cap.saturating_sub(t.budget_spent),
+                    vec![Place {
+                        index: OPEN.into(),
+                        group: String::new(),
+                        at: self.now,
+                    }],
+                )?);
+            }
             let basis = changes
                 .iter()
                 .filter_map(|c| {
@@ -917,22 +976,6 @@ impl Coordinator<'_> {
             self.turns
                 .command(tenant, self.owner, &call, self.now)
                 .await?;
-            if let Some(limit) = t.budget {
-                self.turns
-                    .command(
-                        tenant,
-                        self.owner,
-                        &Call::of_host(Intent::SetLimits {
-                            root,
-                            limits: Limits {
-                                tokens: Some(limit.saturating_sub(t.budget_spent)),
-                                ..Limits::DEFAULT
-                            },
-                        }),
-                        self.now,
-                    )
-                    .await?;
-            }
         } else {
             write_rows(&*b.store, tenant, vec![], changes).await?;
         }

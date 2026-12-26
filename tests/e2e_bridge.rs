@@ -2295,6 +2295,79 @@ async fn killed_personal_host_recovers_the_interrupted_attempt_without_reexecuti
         );
         assert_eq!(a.unwrap(), topic);
         assert_eq!(b.unwrap(), topic);
+        // Drive the same production coordinator one step without its pump, so the kill
+        // lands after Turn submission and before the root limit has been applied.
+        let separate = root.join("pending-limit");
+        std::fs::create_dir_all(&separate).unwrap();
+        let pending = open_real_host(real_host_config(&separate).await);
+        for id in ["previous", "replacement"] {
+            pending
+                .board_action(Bot {
+                    id: id.into(),
+                    name: id.into(),
+                    instructions: "Summarize".into(),
+                    edit: false,
+                })
+                .await
+                .unwrap();
+        }
+        pending
+            .board_action(Group {
+                id: "review".into(),
+                name: "Review".into(),
+                announcement: String::new(),
+                members: vec!["previous".into(), "replacement".into()],
+            })
+            .await
+            .unwrap();
+        let id = pending
+            .board_action(Post {
+                group: "review".into(),
+                topic: None,
+                action: "deferred".into(),
+                text: "Review evidence".into(),
+                targets: vec!["previous".into()],
+                budget: Some(0),
+                pinned: false,
+            })
+            .await
+            .unwrap();
+        pending
+            .board_action(Standing {
+                id: "previous".into(),
+                standing: byok_bot_collaboration::rules::Standing::Archived,
+            })
+            .await
+            .unwrap();
+        pending
+            .board_action(Lead {
+                topic: id.clone(),
+                bot: "replacement".into(),
+                revision: 1,
+            })
+            .await
+            .unwrap();
+        pending
+            .board_action(Options {
+                topic: id,
+                pinned: false,
+                archived: false,
+                budget: Some(77),
+            })
+            .await
+            .unwrap();
+        let store = byok_store::SqliteStore::open(&separate.join("host/byok.sqlite")).unwrap();
+        let board = boki_app::board::GroupsStore::new(Arc::new(store), pending.tenant_id().clone());
+        let owner = byok_bot_collaboration::PersonId::new("owner").unwrap();
+        let coordinator = boki_app::board::Coordinator {
+            board: &board,
+            turns: pending.turns(),
+            owner: &owner,
+            now: boki_remote::now_unix_ms(),
+        };
+        assert!(coordinator.advance().await.unwrap());
+        let work = pending.snapshot().await.unwrap().board;
+        assert_eq!(work.topics[0].workers[0].bot_id.as_str(), "replacement");
         let mut ready = tempfile::NamedTempFile::new_in(&root).unwrap();
         std::io::Write::write_all(&mut ready, head.attempt_id.as_bytes()).unwrap();
         ready.persist_noclobber(root.join("ready")).unwrap();
@@ -2399,6 +2472,29 @@ async fn killed_personal_host_recovers_the_interrupted_attempt_without_reexecuti
     assert!(board.posts.iter().all(|p| !p.delivered));
     host.shutdown().await;
     assert_eq!(worker_requests(), before, "delegated work ran again");
+    let recovered = open_real_host(real_host_config(&root.join("pending-limit")).await);
+    recovered.bootstrap_host().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let t = recovered.snapshot().await.unwrap().board.topics.remove(0);
+            assert_eq!(t.workers.len(), 1);
+            let id = &t.bot_roots[&t.lead_bot_id][0];
+            let r = recovered
+                .turns()
+                .bots()
+                .root(recovered.tenant_id(), id)
+                .await
+                .unwrap()
+                .unwrap();
+            if serde_json::to_value(&r).unwrap()["limits"]["tokens"] == 77 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("first pump must recover the pending budget");
+    recovered.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3677,7 +3773,7 @@ async fn local_model_team() {
     for (id, instructions) in [
         (
             "editor",
-            "You are Topic Lead. Read the two specialists' replies in the evidence. Answer with revenue, cost and their difference, in that order.",
+            "You are Topic Lead. Use the specialist replies in the evidence. Write a labeled statement with the word profit and its value first, then labeled revenue and cost.",
         ),
         (
             "sales",

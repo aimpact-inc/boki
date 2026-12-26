@@ -3068,6 +3068,11 @@ impl PersonalHostBridge {
                     Ok(false) => {}
                     Err(err) => log::warn!("board: {err}"),
                 }
+                if let Err(e) = coordinator.install_limits().await {
+                    log::warn!("pending topic budget: {e}");
+                    sleep(PUMP_MAX_WAIT).await;
+                    continue;
+                }
                 if let Err(e) = turns.actions().advance().await {
                     log::warn!("action recovery: {e}")
                 }

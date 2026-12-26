@@ -403,7 +403,7 @@ impl GroupsStore {
             let seq = next_topic.changed_seq;
             post.seq = seq;
             if post.kind == TopicPostKind::Post && !post.delivered {
-                changes.push(Work::new(&post).change(None)?);
+                changes.push(Work::new(&post, &next_topic.lead_bot_id).change(None)?);
             }
             changes.push(json_change(
                 TOPIC_POST_AREA,

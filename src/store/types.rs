@@ -425,7 +425,7 @@ impl DesktopTab {
     pub const fn icon(self) -> &'static str {
         match self {
             Self::Chat => "message-square",
-            Self::Team => "users",
+            Self::Team => "users-round",
             Self::Accounts => "users-round",
             Self::Providers => "cpu",
             Self::Skills => "sparkles",

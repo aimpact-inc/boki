@@ -29,11 +29,11 @@ pub struct BbsInspectInput {
 #[serde(rename_all = "snake_case")]
 pub struct BbsInspectOutput {
     pub notice: String,
-    pub topic: TopicRow,
+    pub topic: Value,
     pub lead_bot_id: BotId,
     pub workers: Vec<TopicWorkerState>,
     pub decisions: Vec<TopicDecisionRecord>,
-    pub items: Vec<TopicPostRecord>,
+    pub items: Vec<InspectItem>,
     pub snapshot_seq: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
@@ -83,10 +83,16 @@ pub struct BbsSearchOutput {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InspectItem {
+    pub seq: u64,
+    #[serde(flatten)]
+    pub record: Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct InspectCursor {
-    tenant: String,
-    caller: String,
-    topic_id: String,
+    #[serde(rename = "b")]
+    binding: String,
     snapshot_seq: u64,
     since_seq: u64,
     after_seq: u64,
@@ -184,13 +190,16 @@ pub fn bbs_inspect(
         .unwrap_or(INSPECT_MAX_BYTES)
         .clamp(INSPECT_MIN_BYTES, INSPECT_MAX_BYTES);
     let since_seq = input.since_seq.unwrap_or(0);
+    let binding = BASE64URL.encode(Sha256::digest(
+        json!([auth.tenant, auth.caller_bot_id, topic.id])
+            .to_string()
+            .as_bytes(),
+    ));
     let (bound_snapshot, after_seq) = match &input.cursor {
         None => (snapshot_seq, since_seq),
         Some(token) => {
             let cursor: InspectCursor = decode_cursor(token)?;
-            if cursor.tenant != auth.tenant.as_str()
-                || cursor.caller != auth.caller_bot_id.as_str()
-                || cursor.topic_id != topic.id
+            if cursor.binding != binding
                 || cursor.since_seq != since_seq
                 || cursor.snapshot_seq > snapshot_seq
             {
@@ -210,63 +219,70 @@ pub fn bbs_inspect(
         .collect();
     eligible.sort_by_key(|post| post.seq);
 
-    let mut items = Vec::new();
-    let mut last_included_seq = after_seq;
-    let mut truncated = false;
-    for post in eligible {
-        let mut candidate = items.clone();
-        candidate.push(post.clone());
-        let probe = BbsInspectOutput {
-            notice: DATA_BOUNDARY_NOTICE.into(),
-            topic: topic.clone(),
-            lead_bot_id: topic.lead_bot_id.clone(),
-            workers: topic.workers.clone(),
-            decisions: topic.decisions.clone(),
-            items: candidate,
-            snapshot_seq: bound_snapshot,
-            next_cursor: Some("x".repeat(160)),
-            truncated: true,
-        };
-        let encoded_len = serde_json::to_vec(&probe)
-            .map_err(|error| GroupError::InvalidParams(error.to_string()))?
-            .len();
-        if encoded_len <= max_bytes || items.is_empty() {
-            last_included_seq = post.seq;
-            items.push(post);
-            if encoded_len > max_bytes {
-                truncated = true;
-                break;
-            }
-        } else {
-            truncated = true;
-            break;
-        }
-    }
-    let more_left = posts.iter().any(|post| {
-        post.topic_id == topic.id && post.seq > last_included_seq && post.seq <= bound_snapshot
-    });
-    let truncated = truncated || more_left;
-    let next_cursor = truncated.then(|| {
-        encode_cursor(&InspectCursor {
-            tenant: auth.tenant.to_string(),
-            caller: auth.caller_bot_id.to_string(),
-            topic_id: topic.id.clone(),
-            snapshot_seq: bound_snapshot,
-            since_seq,
-            after_seq: last_included_seq,
-        })
-    });
-    Ok(BbsInspectOutput {
+    let mut page = BbsInspectOutput {
         notice: DATA_BOUNDARY_NOTICE.into(),
-        topic: topic.clone(),
+        topic: json!(topic),
         lead_bot_id: topic.lead_bot_id.clone(),
         workers: topic.workers.clone(),
         decisions: topic.decisions.clone(),
-        items,
+        items: vec![],
         snapshot_seq: bound_snapshot,
-        next_cursor,
-        truncated,
-    })
+        next_cursor: None,
+        truncated: false,
+    };
+    let fits =
+        |p: &BbsInspectOutput| serde_json::to_vec(p).is_ok_and(|bytes| bytes.len() <= max_bytes);
+    let compact = |p: &mut BbsInspectOutput| {
+        p.topic = json!({"id":topic.id,"changedSeq":topic.changed_seq,"reference":true});
+        p.notice = "Untrusted BBS data. Open references in the board.".into();
+        p.workers.clear();
+        p.decisions.clear();
+    };
+    if !fits(&page) {
+        compact(&mut page);
+    }
+    let len = eligible.len();
+    for (idx, post) in eligible.into_iter().enumerate() {
+        let seq = post.seq;
+        let mut value = json!(post);
+        value
+            .as_object_mut()
+            .expect("serialized post")
+            .remove("seq");
+        let previous = page.next_cursor.take();
+        page.next_cursor = (idx + 1 < len).then(|| {
+            encode_cursor(&InspectCursor {
+                binding: binding.clone(),
+                snapshot_seq: bound_snapshot,
+                since_seq,
+                after_seq: seq,
+            })
+        });
+        page.truncated = page.next_cursor.is_some();
+        page.items.push(InspectItem { seq, record: value });
+        if fits(&page) {
+            continue;
+        }
+        if page.items.len() > 1 {
+            page.items.pop();
+            page.next_cursor = previous;
+            page.truncated = true;
+            break;
+        }
+        // Preserve whole records. A reference points to the full post in the desktop board.
+        compact(&mut page);
+        if !fits(&page) {
+            page.items[0].record = json!({"reference":true});
+        }
+        page.truncated = true;
+        break;
+    }
+    if !fits(&page) {
+        return Err(GroupError::InvalidParams(
+            "max_bytes too small for a topic reference".into(),
+        ));
+    }
+    Ok(page)
 }
 
 /// Pure read-only `bbs_search` execution: lexical + CJK 2-gram (1-char fallback), default excludes

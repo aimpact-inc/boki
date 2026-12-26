@@ -466,6 +466,7 @@ fn bbs_inspect_and_search_enforce_scope_cjk_pagination_and_omitted_drain() {
             },
         )
         .unwrap();
+        assert!(serde_json::to_vec(&page).unwrap().len() <= INSPECT_MIN_BYTES);
         collected.extend(page.items.into_iter().map(|p| p.seq));
         cursor = page.next_cursor;
         if cursor.is_none() {
@@ -474,6 +475,25 @@ fn bbs_inspect_and_search_enforce_scope_cjk_pagination_and_omitted_drain() {
     }
     assert_eq!(collected, vec![1, 2, 3, 4, 5, 6]);
 
+    let mut large = posts.clone();
+    large[0].text = "证".repeat(10000);
+    let page = bbs_inspect(
+        &auth,
+        &tenant("t1"),
+        10,
+        Some(&t_ok),
+        &large,
+        &BbsInspectInput {
+            topic_id: "tp-1".into(),
+            since_seq: None,
+            cursor: None,
+            max_bytes: None,
+        },
+    )
+    .unwrap();
+    assert!(serde_json::to_vec(&page).unwrap().len() <= INSPECT_MAX_BYTES);
+    assert_eq!(page.items[0].record["reference"], true);
+    assert!(page.next_cursor.is_some());
     // CJK 2-gram and 1-char fallback; archived excluded by default.
     let topics = [t_ok.clone(), t_arch.clone(), t_other];
     let hit_bigram = bbs_search(
