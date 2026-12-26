@@ -2143,6 +2143,27 @@ fn serve_mock_openai_chat(
             let inspect = tools.iter().find(|s| s.ends_with("bbs_inspect"));
             let calls = turn_messages.iter().filter(|m| m["role"] == "tool").count();
             let (name, args) = match (answer, calls, search, inspect) {
+                _ if prompt.contains("Prepare a local Outlook draft") => {
+                    let account = body["messages"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter_map(|m| m["content"].as_str())
+                        .flat_map(str::lines)
+                        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                        .find_map(|line| {
+                            line["accounts"]
+                                .as_array()?
+                                .iter()
+                                .find(|a| a["action"] == "outlook_create_draft")?["id"]
+                                .as_str()
+                                .map(String::from)
+                        });
+                    (
+                        submit_name,
+                        json!({"confirmable_action":[{"action":"outlook_create_draft","account":account,"summary":"Prepare a draft","draft":{"subject":"Review","body":"Please review"}}]}),
+                    )
+                }
                 ("Chief reviewed board", 0, Some(s), _) => (s.clone(), json!({"query":"Margin"})),
                 ("Chief reviewed board", 1, _, Some(i)) => {
                     let topic = prompt
@@ -4348,14 +4369,17 @@ async fn next_prompt_preference_only_changes_trusted_instructions() {
         tokio::time::timeout(Duration::from_secs(50), async {
             loop {
                 let s = host.snapshot().await.unwrap();
-                if s.messages
-                    .iter()
-                    .filter(|m| m.author_kind == "assistant" && m.thread_id == "thread-main")
-                    .count()
-                    > idx
+                let main = s.threads.iter().find(|t| t.id == "thread-main").unwrap();
+                // The transcript and thread summary are read separately. A reply can
+                // already be visible in the snapshot that still reports a running turn.
+                if main.status_slug == "idle"
+                    && s.messages
+                        .iter()
+                        .filter(|m| m.author_kind == "assistant" && m.thread_id == "thread-main")
+                        .count()
+                        > idx
                 {
                     assert!(s.messages.iter().any(|m| m.text == text));
-                    let main = s.threads.iter().find(|t| t.id == "thread-main").unwrap();
                     assert_eq!(main.subtitle, "Reviewed.");
                     assert_eq!(
                         s.messages
@@ -4424,5 +4448,112 @@ async fn next_prompt_preference_only_changes_trusted_instructions() {
             )
         );
     }
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "Compile with BOKI_MICROSOFT_CLIENT_ID=boki-isolated-test to exercise the optional Outlook build"]
+async fn outlook_approved_account_and_read_only_calendar() {
+    use boki_app::{
+        board::{BoardAction, Control},
+        bridge::{MemorySecrets, SharedSecrets, load_or_generate_host_keys},
+    };
+    use byok_device::identity::Secrets;
+    use sha2::{Digest, Sha256};
+    let _guard = lock_tcp_port_test().await;
+    let tmp = TempDir::new().unwrap();
+    let cfg = real_host_config(&tmp.path().canonicalize().unwrap()).await;
+    let shared = SharedSecrets::new(Arc::new(MemorySecrets::default()));
+    let (sign, keys) = load_or_generate_host_keys(&shared).unwrap();
+    let client = "boki-isolated-test";
+    assert_eq!(option_env!("BOKI_MICROSOFT_CLIENT_ID"), Some(client));
+    let session = json!({"client":client,"subject":"local-user","email":"test@example.invalid","token":{"access_token":"test-only","token_type":"bearer","expires_in":3600},"expires":4102444800u64});
+    shared
+        .write(
+            "boki.oauth.Outlook.v1",
+            &serde_json::to_vec(&session).unwrap(),
+        )
+        .unwrap();
+    let host = PersonalHostBridge::open(cfg, keys, sign, Box::new(shared)).unwrap();
+    host.bootstrap_host().await.unwrap();
+    let mock = MockOpenAiServer::start("bbs-local");
+    host.save_provider(
+        "local-openai",
+        "openai-chat",
+        &format!("http://127.0.0.1:{}/v1", mock.port),
+        "gpt-4.1-mini",
+        "bbs-local",
+    )
+    .unwrap();
+    let attach = |url: String| {
+        BoardAction::Manage(Control::Tool {
+            bot: "boki".into(),
+            id: "byok-desktop-outlook".into(),
+            url,
+            attach: true,
+        })
+    };
+    assert!(host.board_action(attach("other".into())).await.is_err());
+    use std::fmt::Write;
+    let mut binding = String::new();
+    for byte in Sha256::digest(json!([client, "local-user"]).to_string().as_bytes()) {
+        write!(&mut binding, "{byte:02x}").unwrap();
+    }
+    host.board_action(attach(binding)).await.unwrap();
+    let thread = host
+        .board_action(BoardAction::OpenThread {
+            bot: "boki".into(),
+            title: "Mail".into(),
+            request: "draft".into(),
+        })
+        .await
+        .unwrap();
+    host.submit_owner_message(
+        &thread,
+        "ask-draft",
+        None,
+        "Prepare a local Outlook draft",
+        boki_remote::now_unix_ms(),
+    )
+    .await
+    .unwrap();
+    let card = tokio::time::timeout(Duration::from_secs(35), async {
+        loop {
+            let snap = host.snapshot().await.unwrap();
+            if let Some(c) = snap
+                .board
+                .cards
+                .iter()
+                .find(|c| c.about.thread.as_str() == thread)
+            {
+                break c.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(180)).await;
+        }
+    })
+    .await
+    .expect("Must present an approval card before writing a draft");
+    let byok_bot_collaboration::rules::Proposal::Action(ref a) = card.proposal else {
+        panic!("missing action")
+    };
+    assert_eq!(a.kind.action, "outlook_create_draft");
+    assert!(!a.kind.repeatable);
+    assert_eq!(
+        serde_json::from_str::<Value>(&a.draft).unwrap()["subject"],
+        "Review"
+    );
+    {
+        let requests = mock.requests.lock().unwrap();
+        let tools = extract_tool_names(&requests[0]);
+        assert!(tools.iter().any(|s| s.ends_with("outlook_agenda")));
+        assert!(!tools.iter().any(|s| s.ends_with("outlook_create_draft")));
+    }
+    host.board_action(BoardAction::Decide {
+        card: card.id,
+        shown: card.digest,
+        approve: false,
+    })
+    .await
+    .unwrap();
     host.shutdown().await;
 }

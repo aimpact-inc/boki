@@ -278,7 +278,7 @@ impl Connector for Outlook {
 #[async_trait]
 impl Action for Outlook {
     fn definition(&self) -> ActionDefinition {
-        ActionDefinition{about:Definition{name:DRAFT.into(),description:"Create a draft in connected Outlook after one-time owner approval. Does not send mail. Body is Markdown, at most 32768 UTF-8 bytes.".into(),input_schema:json!({"type":"object","required":["subject","body"],"additionalProperties":false,"properties":{"to":{"type":"array","items":{"type":"string","format":"email"},"maxItems":20},"subject":{"type":"string","minLength":1,"maxLength":200},"body":{"type":"string","minLength":1,"maxLength":32768}}}).to_string()},connector:Some(ID.into()),repeatable:false,limit_ms:90000}
+        ActionDefinition{about:Definition{name:DRAFT.into(),description:"Create a draft in connected Outlook after one-time owner approval. Does not send mail. Body is Markdown, at most 32768 UTF-8 bytes.".into(),input_schema:json!({"type":"object","required":["subject","body"],"additionalProperties":false,"properties":{"to":{"type":"array","items":{"type":"string"},"maxItems":20},"subject":{"type":"string","minLength":1,"maxLength":200},"body":{"type":"string","minLength":1,"maxLength":32768}}}).to_string()},connector:Some(ID.into()),repeatable:false,limit_ms:90000}
     }
     fn check(&self, input: &str) -> Result<(), String> {
         draft(input).map(drop)
