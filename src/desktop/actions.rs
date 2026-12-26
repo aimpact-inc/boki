@@ -132,53 +132,246 @@ pub fn automation(store: BokiStore) -> impl IntoElement {
         store.read(|s| s.board_busy || s.maintenance_lock.blocks_mutations())
             || agent.get().is_none()
     });
-    view().test_id("automation-panel").gap_3().child(section_heading("Routines",1))
-      .child(dynamic(move||{
-        let mut menu=dropdown_menu().trigger(button().test_id("schedule-bot").size(ButtonSize::Sm).variant(ButtonVariant::Outline)
-            .child(agent.get().map(|a|a.name).unwrap_or_else(||"Choose a bot".into())).child(icon().name("chevron-down").size(14.)));
-        for a in store.read(|s|s.board.agents.clone()).into_iter().filter(|a|a.standing==Standing::Active){
-            menu=menu.child(dropdown_menu_item().label(a.name).on_select(move|_:&()|{selected.set(Some(a.id.clone()));pending.set(None)}))
-        }
-        menu
-      }))
-      .child(view().flex_row().gap_3()
-          .child(view().flex_1().child(field("schedule-time","Daily at","09:00",time)))
-          .child(view().flex_1().child(field("schedule-zone","Time zone","Asia/Hong_Kong",zone))))
-      .child(field_group_textarea("schedule-prompt","Task","What should this bot do each day?",move||Some(prompt.get()),busy,move|s:&SharedString|{pending.set(None);prompt.set(s.clone())}))
-      .child(view().flex_row().child(action_button("schedule-create","Schedule task",ButtonVariant::Default,ButtonSize::Sm,Some("calendar-clock"),move||busy.get()||prompt.with(|v|v.trim().is_empty()),move||{
-            let Some(a)=agent.get_untracked()else{return};
-            let schedule=match clock(time,zone){Ok(v)=>v,Err(e)=>{toast_error(e);return}};
-            let id=match pending.get_untracked().map(Ok).unwrap_or_else(||new_id("routine")){Ok(v)=>v,Err(e)=>{toast_error(e);return}};
-            pending.set(Some(id.clone()));
-            send(store,Control::Schedule{bot:a.id,id,prompt:prompt.get_untracked().to_string(),hour:schedule.hour(),minute:schedule.minute(),zone:schedule.tz().to_string()})
-      })))
-      .child(dynamic(move||{
-        let mut rows=view().gap_3();
-        let Some(a)=agent.get()else{return rows};
-        let automation=schedule_data.get();
-        for r in automation.routines.iter().filter(|r|r.bot.as_str()==a.id && r.lifecycle!=Lifecycle::Ended){
-            let paused=r.lifecycle==Lifecycle::Paused;
-            let edit=|edit|Control::Routine{id:r.id.to_string(),edit};
-            let id=r.id.to_string();
-            let fields=r.schedule.fields();
-            rows=rows.child(view().gap_1().child(body_text(r.prompt.as_str().to_owned()))
-              .child(caption_text(r.next.map(|n|format!("Next · {} · {}",r.schedule.local(n),fields.tz)).unwrap_or_else(||"Paused".into())))
-              .child(view().flex_row().items_center().gap_2()
-                .child(action_button("routine-open","Open thread",ButtonVariant::Ghost,ButtonSize::Sm,None,false,move||{store.select_thread(&id);store.set_desktop_tab(DesktopTab::Chat)}))
-                .child(manage(store,"routine-pause",if paused{"Resume"}else{"Pause"},edit(if paused{Edit::Resume}else{Edit::Pause})))
-                .child(manage(store,"routine-end","End task",edit(Edit::End)))));
-        }
-        let current=automation.dreams.iter().find(|(id,_)|id.as_str()==a.id).and_then(|(_,d)|d.schedule());
-        let enable=a.id.clone();
-        let mut dream=view().gap_2().child(section_heading("Dreaming",2))
-            .child(caption_text("Nightly memory consolidation uses this bot’s model. The time and zone above apply when you enable or reschedule it."))
-            .child(body_text(current.map_or_else(||"Off".into(),|n|format!("Enabled · {:02}:{:02} {}",n.hour(),n.minute(),n.tz()))))
-            .child(action_button("dream-enable",if current.is_some(){"Reschedule"}else{"Enable nightly consolidation"},ButtonVariant::Outline,ButtonSize::Sm,None,busy,move||{
-                match clock(time,zone){Ok(night)=>send(store,Control::Dream{bot:enable.clone(),night:Some(night)}),Err(e)=>{toast_error(e);}}
-            }));
-        if current.is_some(){dream=dream.child(manage(store,"dream-disable","Disable",Control::Dream{bot:a.id,night:None}))}
-        rows.child(dream)
-      }))
+    view()
+        .test_id("automation-panel")
+        .gap_3()
+        .child(section_heading("Routines", 1))
+        .child(dynamic(move || {
+            let mut menu = dropdown_menu().trigger(
+                button()
+                    .test_id("schedule-bot")
+                    .size(ButtonSize::Sm)
+                    .variant(ButtonVariant::Outline)
+                    .child(
+                        agent
+                            .get()
+                            .map(|a| a.name)
+                            .unwrap_or_else(|| "Choose a bot".into()),
+                    )
+                    .child(icon().name("chevron-down").size(14.)),
+            );
+            for a in store
+                .read(|s| s.board.agents.clone())
+                .into_iter()
+                .filter(|a| a.standing == Standing::Active)
+            {
+                menu = menu.child(dropdown_menu_item().label(a.name).on_select(move |_: &()| {
+                    selected.set(Some(a.id.clone()));
+                    pending.set(None)
+                }))
+            }
+            menu
+        }))
+        .child(
+            view()
+                .flex_row()
+                .gap_3()
+                .child(
+                    view()
+                        .flex_1()
+                        .child(field("schedule-time", "Daily at", "09:00", time)),
+                )
+                .child(view().flex_1().child(field(
+                    "schedule-zone",
+                    "Time zone",
+                    "Asia/Hong_Kong",
+                    zone,
+                ))),
+        )
+        .child(field_group_textarea(
+            "schedule-prompt",
+            "Task",
+            "What should this bot do each day?",
+            move || Some(prompt.get()),
+            busy,
+            move |s: &SharedString| {
+                pending.set(None);
+                prompt.set(s.clone())
+            },
+        ))
+        .child(view().flex_row().child(action_button(
+            "schedule-create",
+            "Schedule task",
+            ButtonVariant::Default,
+            ButtonSize::Sm,
+            Some("calendar-clock"),
+            move || busy.get() || prompt.with(|v| v.trim().is_empty()),
+            move || {
+                let Some(a) = agent.get_untracked() else {
+                    return;
+                };
+                let schedule = match clock(time, zone) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        toast_error(e);
+                        return;
+                    }
+                };
+                let id = match pending
+                    .get_untracked()
+                    .map(Ok)
+                    .unwrap_or_else(|| new_id("routine"))
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        toast_error(e);
+                        return;
+                    }
+                };
+                pending.set(Some(id.clone()));
+                send(
+                    store,
+                    Control::Schedule {
+                        bot: a.id,
+                        id,
+                        prompt: prompt.get_untracked().to_string(),
+                        hour: schedule.hour(),
+                        minute: schedule.minute(),
+                        zone: schedule.tz().to_string(),
+                    },
+                )
+            },
+        )))
+        .child(dynamic(move || {
+            let mut rows = view().gap_3();
+            let Some(a) = agent.get() else { return rows };
+            let automation = schedule_data.get();
+            for r in automation
+                .routines
+                .iter()
+                .filter(|r| r.bot.as_str() == a.id && r.lifecycle != Lifecycle::Ended)
+            {
+                let paused = r.lifecycle == Lifecycle::Paused;
+                let edit = |edit| Control::Routine {
+                    id: r.id.to_string(),
+                    edit,
+                };
+                let id = r.id.to_string();
+                let fields = r.schedule.fields();
+                rows = rows.child(
+                    view()
+                        .gap_1()
+                        .child(body_text(r.prompt.as_str().to_owned()))
+                        .child(caption_text(
+                            r.next
+                                .map(|n| format!("Next · {} · {}", r.schedule.local(n), fields.tz))
+                                .unwrap_or_else(|| "Paused".into()),
+                        ))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(action_button(
+                                    "routine-open",
+                                    "Open thread",
+                                    ButtonVariant::Ghost,
+                                    ButtonSize::Sm,
+                                    None,
+                                    false,
+                                    move || {
+                                        store.select_thread(&id);
+                                        store.set_desktop_tab(DesktopTab::Chat)
+                                    },
+                                ))
+                                .child(manage(
+                                    store,
+                                    "routine-pause",
+                                    if paused { "Resume" } else { "Pause" },
+                                    edit(if paused { Edit::Resume } else { Edit::Pause }),
+                                ))
+                                .child(manage(store, "routine-end", "End task", edit(Edit::End))),
+                        ),
+                );
+            }
+            rows
+        }))
+        .child(dreaming(store, agent, schedule_data, busy, time, zone))
+}
+
+fn dreaming(
+    store: BokiStore,
+    agent: Memo<Option<crate::board::Agent>>,
+    schedule_data: Memo<crate::board::Automation>,
+    busy: Memo<bool>,
+    time: Field,
+    zone: Field,
+) -> impl IntoElement {
+    let value = computed(move || {
+        let selected = agent.get()?;
+        schedule_data.with(|data| {
+            data.dreams
+                .iter()
+                .find(|(id, _)| id.as_str() == selected.id)
+                .filter(|(_, d)| d.is_enabled())
+                .and_then(|(_, d)| d.schedule().cloned())
+        })
+    });
+    let save = move |enabled: bool| {
+        let Some(a) = agent.get_untracked() else {
+            return;
+        };
+        let night = if enabled {
+            match clock(time, zone) {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    toast_error(e);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        send(store, Control::Dream { bot: a.id, night })
+    };
+    view()
+        .test_id("settings-dreaming-form")
+        .gap_2()
+        .child(section_heading("Dreaming", 2))
+        .child(
+            view()
+                .flex_row()
+                .gap_3()
+                .items_center()
+                .justify_between()
+                .child(
+                    view()
+                        .flex_1()
+                        .child(body_text("Consolidate memory overnight"))
+                        .child(caption_text(
+                            "Uses the selected bot’s model at the time and in the time zone above.",
+                        )),
+                )
+                .child(setting_switch(
+                    "settings-dreaming-switch",
+                    "Consolidate memory overnight",
+                    move || value.with(Option::is_some),
+                    busy,
+                    move |next| save(*next),
+                )),
+        )
+        .child(body_text(move || {
+            SharedString::from(value.with(|v| {
+                v.as_ref().map_or_else(
+                    || "Off".to_owned(),
+                    |n| format!("Enabled · {:02}:{:02} {}", n.hour(), n.minute(), n.tz()),
+                )
+            }))
+        }))
+        .child(when(
+            move || value.with(Option::is_some),
+            move || {
+                action_button(
+                    "reschedule-dream",
+                    "Apply new time",
+                    ButtonVariant::Outline,
+                    ButtonSize::Sm,
+                    None,
+                    busy,
+                    move || save(true),
+                )
+            },
+        ))
 }
 
 pub fn conversation(nav: Nav) -> impl IntoElement {
@@ -292,50 +485,90 @@ pub fn onboarding(store: BokiStore) -> impl IntoElement {
 }
 
 pub fn tool_menu(store: BokiStore, id: SharedString, url: SharedString) -> impl IntoElement {
-    let mut menu = dropdown_menu().trigger(
-        button()
-            .test_id("mcp-bots")
-            .size(ButtonSize::Sm)
-            .variant(ButtonVariant::Outline)
-            .child("Use with bots")
-            .child(icon().name("chevron-down").size(14.)),
-    );
-    for agent in store
-        .read(|s| s.board.agents.clone())
-        .into_iter()
-        .filter(|a| a.standing != Standing::Archived)
-    {
-        let key = id.clone();
-        let endpoint = url.clone();
-        let bot = agent.id;
-        let enabled = store.read(|s| {
-            s.board
-                .automation
-                .tools
+    let choices = computed(move || {
+        store.read(|s| (s.board.agents.clone(), s.board.automation.tools.clone()))
+    });
+    dynamic(move || {
+        let (agents, tools) = choices.get();
+        let id = id.clone();
+        let url = url.clone();
+        let mut menu = dropdown_menu().trigger(
+            button()
+                .test_id("mcp-bots")
+                .size(ButtonSize::Sm)
+                .variant(ButtonVariant::Outline)
+                .child("Use with bots")
+                .child(icon().name("chevron-down").size(14.)),
+        );
+        for agent in agents
+            .into_iter()
+            .filter(|a| a.standing != Standing::Archived)
+        {
+            let key = id.clone();
+            let endpoint = url.clone();
+            let bot = agent.id;
+            let enabled = tools
                 .get(&bot)
                 .and_then(|m| m.get(key.as_ref()))
-                .is_some_and(|v| v == endpoint.as_ref())
-        });
-        let label = if enabled {
-            format!("Disconnect {}", agent.name)
-        } else {
-            format!("Connect {}", agent.name)
-        };
-        menu = menu.child(dropdown_menu_item().label(label).on_select(move |_: &()| {
-            send(
-                store,
-                Control::Tool {
-                    bot: bot.clone(),
-                    id: key.to_string(),
-                    url: endpoint.to_string(),
-                    attach: !enabled,
-                },
-            )
-        }));
-    }
-    view().gap_1().child(menu).child(caption_text(
+                .is_some_and(|v| v == endpoint.as_ref());
+            let label = if enabled {
+                format!("Disconnect {}", agent.name)
+            } else {
+                format!("Connect {}", agent.name)
+            };
+            menu = menu.child(dropdown_menu_item().label(label).on_select(move |_: &()| {
+                send(
+                    store,
+                    Control::Tool {
+                        bot: bot.clone(),
+                        id: key.to_string(),
+                        url: endpoint.to_string(),
+                        attach: !enabled,
+                    },
+                )
+            }));
+        }
+        view().gap_1().child(menu).child(caption_text(
         "Only selected bots can request this server. Its existing tool permissions still apply.",
     ))
+    })
+}
+
+pub fn disconnected_tools(store: BokiStore) -> impl IntoElement {
+    dynamic(move || {
+        store.read(|s| {
+            let mut rows = view().gap_2();
+            for a in &s.board.agents {
+                if let Some(tools) = s.board.automation.tools.get(&a.id) {
+                    for (id, url) in tools {
+                        if s.mcp_servers
+                            .iter()
+                            .any(|server| server.id.as_ref() == id && server.url.as_ref() == url)
+                        {
+                            continue;
+                        }
+                        rows = rows
+                            .child(body_text(format!(
+                                "{} cannot use {}. The server was changed or removed.",
+                                a.name, id
+                            )))
+                            .child(manage(
+                                store,
+                                "disconnect-unavailable-tool",
+                                "Disconnect unavailable server",
+                                Control::Tool {
+                                    bot: a.id.clone(),
+                                    id: id.clone(),
+                                    url: url.clone(),
+                                    attach: false,
+                                },
+                            ));
+                    }
+                }
+            }
+            rows
+        })
+    })
 }
 
 pub fn upcoming(nav: Nav) -> impl IntoElement {

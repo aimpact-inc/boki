@@ -1392,6 +1392,7 @@ type ApprovalHook = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + S
 /// in-process `byok_host::http::App` and authoritative SQLite `Turns`/`Views` state under
 /// `PhoneCommitCoordinator` fencing.
 pub struct HostRemoteHandler {
+    admission: Arc<tokio::sync::RwLock<()>>,
     app: App,
     turns: Turns,
     views: Views,
@@ -1443,6 +1444,7 @@ impl HostRemoteHandler {
             main_thread_id,
             default_harness_id,
             host_approves,
+            admission: Arc::default(),
             active_run: Mutex::new(None),
             approval_hook: Mutex::new(None),
             live_cache: Mutex::new(LiveCache::default()),
@@ -2243,6 +2245,15 @@ impl RemoteBridgeHandler for HostRemoteHandler {
         params: Value,
     ) -> Pin<Box<dyn Future<Output = RemoteRpcResult> + Send + 'a>> {
         Box::pin(async move {
+            let _permit = if method.requires_commit_fence() {
+                Some(
+                    self.admission
+                        .try_read()
+                        .map_err(|_| RemoteRpcError::new("maintenance"))?,
+                )
+            } else {
+                None
+            };
             match method {
                 PhoneRemoteMethod::Status => {
                     let ws = self
@@ -3127,6 +3138,7 @@ impl PersonalHostBridge {
                     break;
                 }
                 let now_ms = env.now();
+                let admission = Arc::new(handler.admission.clone().read_owned().await);
                 if needs_retry.swap(false, Ordering::AcqRel)
                     && let Ok((agents, _)) = handler.load_bot_and_threads(now_ms).await
                 {
@@ -3164,7 +3176,9 @@ impl PersonalHostBridge {
                         for approved in round.approved {
                             let turns = turns.clone();
                             let wake = wake_tx.clone();
+                            let acting = admission.clone();
                             tokio::spawn(async move {
+                                let _permit = acting;
                                 if let Err(err) = turns.act(&approved).await {
                                     log::warn!("action: {err}")
                                 }
@@ -3179,6 +3193,7 @@ impl PersonalHostBridge {
                         log::warn!("Turns::advance failed: {err}");
                     }
                 }
+                drop(admission);
                 let sleep_for = match timers.next(&turns).await {
                     Some(wake_at) => {
                         let now_after = env.now();
@@ -4254,6 +4269,11 @@ impl PersonalHostBridge {
         text: &str,
         now_ms: u64,
     ) -> Result<String, BridgeError> {
+        let _permit = self
+            .remote_handler
+            .admission
+            .try_read()
+            .map_err(|_| BridgeError::Bootstrap("Maintenance in progress".into()))?;
         self.remote_handler
             .submit_owner_message_inner(thread_id, request_key, message_key, text, now_ms)
             .await
@@ -4406,7 +4426,17 @@ impl PersonalHostBridge {
         .map_err(Into::into)
     }
 
+    /// A writer waits for accepted commands and scheduler work, then excludes new mutations.
+    pub async fn pause_for_update(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+        self.remote_handler.admission.clone().write_owned().await
+    }
+
     pub async fn board_action(&self, action: BoardAction) -> Result<String, board::GroupError> {
+        let _permit = self
+            .remote_handler
+            .admission
+            .try_read()
+            .map_err(|_| board::GroupError::Conflict("Maintenance in progress".into()))?;
         if let BoardAction::Manage(board::Control::Tool {
             id,
             url,
@@ -4435,7 +4465,10 @@ impl PersonalHostBridge {
                 "Select an available provider".into(),
             ));
         }
-        let retry = matches!(action, BoardAction::Manage(board::Control::Model { .. }));
+        let retry = matches!(
+            action,
+            BoardAction::Manage(board::Control::Model { .. } | board::Control::Tool { .. })
+        );
         let id = Coordinator {
             board: &self.seat.board,
             turns: &self.turns,

@@ -154,6 +154,7 @@ pub struct ThreadSummary {
 /// Three-state native full-package update handover guard (`ADR-0052`; zero `.nshpkg` OTA).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MaintenanceLockState {
+    Checking,
     Installing,
     Unlocked,
     Draining { reason: SharedString },
@@ -165,13 +166,17 @@ impl MaintenanceLockState {
     pub const fn blocks_mutations(&self) -> bool {
         matches!(
             self,
-            Self::Draining { .. } | Self::ReadyForHandover { .. } | Self::Installing
+            Self::Draining { .. }
+                | Self::ReadyForHandover { .. }
+                | Self::Installing
+                | Self::Checking
         )
     }
 
     pub fn label(&self) -> SharedString {
         match self {
             Self::Unlocked => SharedString::from("Unlocked"),
+            Self::Checking => SharedString::from("Checking signed releases…"),
             Self::Installing => SharedString::from("Installing verified update…"),
             Self::Draining { reason } => SharedString::from(format!("Draining: {reason}")),
             Self::ReadyForHandover { version } => {

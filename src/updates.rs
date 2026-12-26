@@ -346,10 +346,10 @@ impl Prepared {
         copy_state(state, &snapshot.path().join("personal-host"))?;
         let _saved = snapshot.keep();
         let path = updates.join(JOURNAL);
-        let mut receipt = File::create_new(&path)?;
-        serde_json::to_writer(&mut receipt, &journal)?;
-        receipt.sync_all()?;
-        drop(receipt);
+        let mut receipt = tempfile::NamedTempFile::new_in(&updates)?;
+        serde_json::to_writer(receipt.as_file_mut(), &journal)?;
+        receipt.as_file().sync_all()?;
+        receipt.persist_noclobber(&path).map_err(|e| e.error)?;
         byok_platform::directory::Directory::open(&updates)?.sync()?;
         let result = swap(staged);
         match result {
@@ -450,6 +450,10 @@ mod tests {
             )
             .unwrap()
         };
+        let failed = prepare();
+        assert!(failed.finish(&parent.join("missing-input")).is_err());
+        assert!(!updates.join(JOURNAL).exists());
+        assert_eq!(identity(&root, "0.0.9").unwrap(), before);
         let ready = prepare();
         assert!(lock(&updates, &root).is_err());
         let scratch = staged_root(&root).unwrap().unwrap();

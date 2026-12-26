@@ -123,6 +123,7 @@ enum DesktopCmd {
 }
 
 enum DesktopUpdate {
+    Fatal(String),
     Maintenance(crate::store::MaintenanceLockState),
     Restart,
     Memory(crate::store::MemoryView),
@@ -504,7 +505,12 @@ impl StoreBackend for DesktopHostBackend {
         let _ = self.tx.send(DesktopCmd::Memory(bot, query));
     }
     fn board_action(&self, a: crate::board::BoardAction) {
-        let _ = self.tx.send(DesktopCmd::Board(a));
+        if self.tx.send(DesktopCmd::Board(a)).is_err() {
+            self.store.update(|s| {
+                s.board_busy = false;
+                s.board_reply = Some(Err("Host unavailable".to_owned()))
+            });
+        }
     }
     fn shutdown(&self) -> Option<tokio::sync::oneshot::Receiver<()>> {
         let (done, stopped) = tokio::sync::oneshot::channel();
@@ -519,6 +525,9 @@ impl StoreBackend for DesktopHostBackend {
         now_ms: u64,
         from_mobile: bool,
     ) -> Result<(RequestKey, MessageKey), SharedString> {
+        if self.tx.is_closed() {
+            return Err("Host unavailable".into());
+        }
         let mut out = Err(SharedString::from("not run"));
         self.store.update(|s| {
             out = s
@@ -526,13 +535,25 @@ impl StoreBackend for DesktopHostBackend {
                 .map_err(SharedString::from);
         });
         let (request_key, message_key) = out?;
-        let _ = self.tx.send(DesktopCmd::SendMessage {
-            thread_id: thread_id.to_owned(),
-            request_key: request_key.clone(),
-            message_key: message_key.clone(),
-            text: body.trim().to_owned(),
-            now_ms,
-        });
+        if self
+            .tx
+            .send(DesktopCmd::SendMessage {
+                thread_id: thread_id.to_owned(),
+                request_key: request_key.clone(),
+                message_key: message_key.clone(),
+                text: body.trim().to_owned(),
+                now_ms,
+            })
+            .is_err()
+        {
+            self.store.apply_receipt(HostReceipt {
+                request_key,
+                reply: ReceiptReply::Rejected {
+                    reason: "Host unavailable".into(),
+                },
+            });
+            return Err("Host unavailable".into());
+        }
         Ok((request_key, message_key))
     }
 
@@ -852,7 +873,7 @@ pub fn attach_desktop_backend(store: BokiStore) {
             }
 
             let mut prepared = None::<crate::updates::Prepared>;
-            let mut draining = false;
+            let mut maintenance = None;
             let mut ws_rx = bridge.remote_handler().subscribe_changes();
             let mut remote_rx = bridge.remote_service().subscribe_changes();
             let mut relay_rx = bridge.subscribe_relay_state();
@@ -881,34 +902,43 @@ pub fn attach_desktop_backend(store: BokiStore) {
                             break;
                         };
                         use crate::store::MaintenanceLockState as Lock;
-                        if draining && !matches!(cmd,DesktopCmd::Shutdown(_)|DesktopCmd::Maintenance(_)|DesktopCmd::CheckUpdate){
-                            let _=worker_upd.send(DesktopUpdate::Notice(Some("Finish maintenance before changing this workspace.".into())));
+                        if maintenance.is_some() && !matches!(cmd,DesktopCmd::Shutdown(_)|DesktopCmd::Maintenance(_)){
+                            let notice="Finish maintenance before changing this workspace.";
+                            let response=match cmd{
+                                DesktopCmd::Board(_)=>DesktopUpdate::Board(Err(notice.to_owned())),
+                                DesktopCmd::SendMessage{request_key,..}=>DesktopUpdate::Receipt(HostReceipt{request_key,reply:ReceiptReply::Rejected{reason:notice.into()}}),
+                                DesktopCmd::Memory(bot,query)=>DesktopUpdate::Memory(crate::store::MemoryView{bot,query,result:Some(Err(notice.into()))}),
+                                _=>DesktopUpdate::Notice(Some(notice.into())),
+                            };
+                            let _=worker_upd.send(response);
                             continue;
                         }
                         match cmd {
                             DesktopCmd::CheckUpdate=>{
-                                if !is_production || prepared.is_some(){continue}
+                                let guard=bridge.pause_for_update().await;
                                 match crate::updates::check(&data).await{
                                     Ok(Some(stage))=>{
                                         let version=stage.version().to_string().into();
                                         prepared=Some(stage);
-                                        draining=true;
-                                        let _=worker_upd.send(DesktopUpdate::Notice(None));
+                                        maintenance=Some(guard);
                                         let _=worker_upd.send(DesktopUpdate::Maintenance(Lock::ReadyForHandover{version}));
                                     }
-                                    Ok(None)=>{let _=worker_upd.send(DesktopUpdate::Notice(Some("This version is up to date.".into())));}
-                                    Err(e)=>{let _=worker_upd.send(DesktopUpdate::Notice(Some(e.to_string())));}
+                                    result=>{
+                                        let message=result.err().map_or_else(||"This version is up to date.".to_owned(),|e|e.to_string());
+                                        let _=worker_upd.send(DesktopUpdate::Notice(Some(message)));
+                                        let _=worker_upd.send(DesktopUpdate::Maintenance(Lock::Unlocked));
+                                    }
                                 }
                             }
                             DesktopCmd::Maintenance(Lock::Installing)=>{
                                 let Some(stage)=prepared.take() else{
                                     let _=worker_upd.send(DesktopUpdate::Maintenance(Lock::Failed{message:"No verified update is staged.".into()}));
-                                    draining=false;
+                                    maintenance=None;
                                     continue;
                                 };
                                 let idle=bridge.snapshot().await.is_ok_and(|s|s.pending_approvals.is_empty() && s.threads.iter().all(|t|t.active_turn_id.is_none()));
                                 if !idle || Arc::strong_count(&bridge)!=1{
-                                    draining=false;
+                                    maintenance=None;
                                     let _=worker_upd.send(DesktopUpdate::Maintenance(Lock::Failed{message:"Finish pending work before installing.".into()}));
                                     continue
                                 }
@@ -922,13 +952,14 @@ pub fn attach_desktop_backend(store: BokiStore) {
                                         log::warn!("Upgrade rolled back: {reason}");
                                         let _=worker_upd.send(DesktopUpdate::Restart);
                                     }
-                                    Err(e)=>{let _=worker_upd.send(DesktopUpdate::Maintenance(Lock::Failed{message:e.to_string().into()}));}
+                                    Err(e)=>{let _=worker_upd.send(DesktopUpdate::Fatal(format!("Update stopped. The Host is offline. {e}")));}
                                 }
                                 break;
                             }
                             DesktopCmd::Maintenance(state)=>{
-                                draining=state.blocks_mutations();
-                                if !draining{prepared=None;}
+                                if state.blocks_mutations(){
+                                    if maintenance.is_none(){maintenance=Some(bridge.pause_for_update().await);}
+                                }else{prepared=None;maintenance=None;}
                             }
                             DesktopCmd::Shutdown(done) => {
                                 bridge.shutdown().await;
@@ -1440,6 +1471,14 @@ pub fn attach_desktop_backend(store: BokiStore) {
             };
             upd_rx = next_rx;
             match update {
+                DesktopUpdate::Fatal(message) => store.update(|s| {
+                    s.tray_ready = false;
+                    s.board_busy = false;
+                    s.last_notice = Some(message.clone().into());
+                    s.maintenance_lock = crate::store::MaintenanceLockState::Failed {
+                        message: message.into(),
+                    };
+                }),
                 DesktopUpdate::Maintenance(next) => store.update(|s| s.maintenance_lock = next),
                 DesktopUpdate::Restart => {
                     store.update(|s| {

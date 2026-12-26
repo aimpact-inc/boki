@@ -1761,6 +1761,36 @@ async fn desktop_restart_preserves_host_identity_phones_revocation_and_device_st
     let board_str = board.to_string();
     assert!(board_str.contains("Restart check [[gate]]"), "{board}");
     assert!(board_str.contains("Gated turn completed."), "{board}");
+    let lock = reopened.pause_for_update().await;
+    let before = reopened.snapshot().await.unwrap().messages.len();
+    // A refused write still gets a successfully transported RPC envelope.
+    let refused=kept_client.call("thread.send",json!({"threadId":"thread-main","text":"must not run","requestKey":"maintenance-check"})).await.unwrap();
+    assert_eq!(refused["ok"], false);
+    assert!(
+        reopened
+            .submit_owner_message(
+                "thread-main",
+                "blocked-by-handover",
+                None,
+                "must not run",
+                now_unix_ms()
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(reopened.snapshot().await.unwrap().messages.len(), before);
+    drop(lock);
+    reopened.remove_remote_mcp("docs").unwrap();
+    reopened
+        .board_action(Action::Manage(Control::Tool {
+            bot: "boki".into(),
+            id: "docs".into(),
+            url: "https://mcp.example/mcp".into(),
+            attach: false,
+        }))
+        .await
+        .unwrap();
+    assert!(reopened.snapshot().await.unwrap().board.automation.tools["boki"].is_empty());
     kept_client.close().await;
 
     let revoked_err = PhoneClient::connect(&endpoint2, &revoked_paired, revoked_keys, true)

@@ -1082,6 +1082,7 @@ fn mcp_panel(store: BokiStore) -> impl IntoElement {
                     .into_element()
             })
         }))
+        .child(super::actions::disconnected_tools(store))
         .child(card_section(
             "desktop-mcp-allowlist-card",
             "Tool allowlist (ADR-0013)",
@@ -1179,7 +1180,7 @@ fn updates_panel(store: BokiStore) -> impl IntoElement {
         .child(body_text(move||lock.get().label()))
         .child(caption_text("Pause new desktop requests before maintenance. Existing work must finish before installation."))
         .child(dynamic(move||match lock.get(){
-            MaintenanceLockState::Installing=>view().into_element(),
+            MaintenanceLockState::Checking|MaintenanceLockState::Installing=>view().into_element(),
             MaintenanceLockState::Unlocked|MaintenanceLockState::Failed{..}=>action_button("desktop-lock-drain","Pause new requests",ButtonVariant::Outline,ButtonSize::Sm,Some("clock"),false,move||store.set_maintenance_lock(MaintenanceLockState::Draining{reason:"Preparing native package handover".into()})).into_element(),
             state=>{
                 let mut buttons=view().flex_row().gap_2();

@@ -699,7 +699,13 @@ impl BokiStore {
     }
     pub fn check_update(&self) {
         if let Some(b) = self.backend.with(|b| b.clone()) {
-            self.set_notice(Some("Checking signed releases…".into()));
+            if self.read_untracked(|s| s.maintenance_lock.blocks_mutations()) {
+                return;
+            }
+            self.update(|s| {
+                s.maintenance_lock = MaintenanceLockState::Checking;
+                s.last_notice = None;
+            });
             b.check_update();
         }
     }
