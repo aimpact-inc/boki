@@ -88,3 +88,49 @@ pub(crate) fn request_access(service: &str) -> Result<(), KeyStoreError> {
     drop(item);
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nsh_core::platform::Os;
+    use nsh_engine::{EngineConfig, Environment, Points, Root, Size};
+    use nsh_testing::Headless;
+
+    #[component]
+    fn RecoveryScreen() -> impl IntoElement {
+        crate::ui::ensure_boki_theme();
+        assert!(
+            data_dir().is_none(),
+            "Recovery fixture must use isolated storage"
+        );
+        let store = BokiStore::new_with_state(crate::store::BokiState::new_desktop_initializing());
+        provide_context(store);
+        let control = Recovery::install();
+        spawn(async move {
+            store.set_notice(Some("The key store requires user approval.".into()));
+            next_frame().await;
+            control.available.set(true);
+        });
+        nsh_core::element::desktop::window()
+            .id("main")
+            .content(crate::desktop::desktop_shell)
+    }
+
+    #[test]
+    fn recovery_button_reopens_the_host_after_a_denial() -> Result<(), String> {
+        let mut app = Headless::start(EngineConfig {
+            viewport: Size::new(Points(1200.), Points(780.)),
+            environment: Environment {
+                os: Os::MacOs,
+                ..Environment::default()
+            },
+            ..EngineConfig::new(Root::of::<RecoveryScreen>())
+        })
+        .map_err(|e| e.to_string())?;
+        app.wait_for("id:keychain-recover")?;
+        app.press("id:keychain-recover")?;
+        app.wait_for("Remote listeners · 0")?;
+        app.wait_for("id:desktop-composer-input")?;
+        Ok(())
+    }
+}
