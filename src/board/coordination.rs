@@ -81,12 +81,33 @@ pub struct Agent {
     pub mode: byok_bot_collaboration::rules::Mode,
     pub instructions: String,
 }
+// Profile.instructions is the SDK's trusted input for both product and owner requirements.
+// The editor must round-trip only the owner portion of this projection.
+const COMPOSER: &str = "\n\n[Boki composer] For a direct conversation only, when one natural follow-up from the owner is obvious, finish the answer with a separate line <!-- next: message -->. Write the message in the owner's language in fewer than 60 characters. Omit it for completed work, uncertain suggestions, questions awaiting an answer, or team reports.";
+fn instructions(owner: &str, suggest: bool) -> String {
+    if suggest {
+        format!("{owner}{COMPOSER}")
+    } else {
+        owner.to_owned()
+    }
+}
+fn original(text: &str) -> &str {
+    text.strip_suffix(COMPOSER).unwrap_or(text)
+}
+impl GroupsStore {
+    fn render_instructions(&self, owner: &str) -> String {
+        instructions(
+            owner,
+            self.suggest.load(std::sync::atomic::Ordering::Acquire),
+        )
+    }
+}
 impl From<&byok_bot_collaboration::views::BotView> for Agent {
     fn from(v: &byok_bot_collaboration::views::BotView) -> Self {
         Self {
             id: v.bot.id().to_string(),
             name: v.profile.name.clone(),
-            instructions: v.profile.instructions.clone(),
+            instructions: original(&v.profile.instructions).to_owned(),
             standing: v.bot.standing(),
             mode: v.bot.mode(),
             main: v.bot.main().to_string(),
@@ -203,6 +224,27 @@ pub struct Coordinator<'a> {
     pub now: u64,
 }
 impl Coordinator<'_> {
+    pub(crate) async fn set_suggestions(&self, enabled: bool) -> Result<(), GroupError> {
+        for a in self.roster().await? {
+            let bot = handle(&a.id)?;
+            let mut profile = self
+                .turns
+                .profile(&self.board.tenant, &bot)
+                .await?
+                .ok_or(GroupError::NotFound)?;
+            let rendered = instructions(original(&profile.instructions), enabled);
+            if profile.instructions != rendered {
+                profile.instructions = rendered;
+                self.turns
+                    .describe(&self.board.tenant, self.owner, &profile)
+                    .await?;
+            }
+        }
+        self.board
+            .suggest
+            .store(enabled, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
     async fn roster(&self) -> Result<Vec<Agent>, GroupError> {
         let mut agents = Vec::new();
         let views = Views::new(self.board.store.clone());
@@ -379,7 +421,7 @@ impl Coordinator<'_> {
                     bot,
                     owner: self.owner.clone(),
                     name,
-                    instructions,
+                    instructions: self.board.render_instructions(&instructions),
                 };
                 if edit {
                     self.turns.describe(tenant, self.owner, &p).await?;

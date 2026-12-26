@@ -61,24 +61,28 @@ pub(super) fn inbox(store: BokiStore) -> impl IntoElement {
         let b = store.read(|s| s.board.clone());
         let mut panel = view().gap_3();
         if !b.inbox.is_empty() {
-            panel = panel.child(section_heading("Needs attention", 2));
+            panel = panel.child(section_heading(crate::ui::locale::l("Needs attention"), 2));
         }
         for entry in b.inbox {
             let kind = match entry.subject {
-                Subject::Answer { .. } => "Answer",
-                Subject::ToolApproval { .. } => "Tool approval",
-                Subject::Failed { .. } => "Failed",
-                Subject::Question { .. } => "Question",
-                Subject::Card { .. } => "Decision",
-                Subject::Blocked { .. } => "Blocked",
-                _ => "Review",
+                Subject::Answer { .. } => crate::ui::locale::l("Answer"),
+                Subject::ToolApproval { .. } => crate::ui::locale::l("Tool approval"),
+                Subject::Failed { .. } => crate::ui::locale::l("Failed"),
+                Subject::Question { .. } => crate::ui::locale::l("Question"),
+                Subject::Card { .. } => crate::ui::locale::l("Decision"),
+                Subject::Blocked { .. } => crate::ui::locale::l("Blocked"),
+                _ => crate::ui::locale::l("Review"),
             };
             let mut actions = view()
                 .flex_row()
                 .gap_2()
                 .items_center()
                 .child(body_text(format!("@{} · {kind}", entry.bot)))
-                .child(chat(store, entry.thread.to_string(), "Open"));
+                .child(chat(
+                    store,
+                    entry.thread.to_string(),
+                    crate::ui::locale::l("Open"),
+                ));
             if matches!(
                 entry.subject,
                 Subject::Answer { .. } | Subject::Failed { .. }
@@ -86,7 +90,7 @@ pub(super) fn inbox(store: BokiStore) -> impl IntoElement {
                 actions = actions
                     .child(item(
                         store,
-                        "Mark seen",
+                        crate::ui::locale::l("Mark seen"),
                         Act::Acknowledge {
                             subject: entry.subject.clone(),
                             resolve: false,
@@ -94,7 +98,7 @@ pub(super) fn inbox(store: BokiStore) -> impl IntoElement {
                     ))
                     .child(item(
                         store,
-                        "Resolve",
+                        crate::ui::locale::l("Resolve"),
                         Act::Acknowledge {
                             subject: entry.subject,
                             resolve: true,
@@ -110,13 +114,23 @@ pub(super) fn inbox(store: BokiStore) -> impl IntoElement {
                 Answers::Text => {
                     let input = signal(SharedString::default());
                     form = form
-                        .child(field("team-answer", "Answer", "Your reply", input))
-                        .child(btn("team-reply", "Reply", true, move || {
-                            store.board_action(Act::Answer {
-                                question: id.clone(),
-                                answer: input.get_untracked().to_string(),
-                            })
-                        }));
+                        .child(field(
+                            "team-answer",
+                            crate::ui::locale::l("Answer"),
+                            crate::ui::locale::l("Your reply"),
+                            input,
+                        ))
+                        .child(btn(
+                            "team-reply",
+                            crate::ui::locale::l("Reply"),
+                            true,
+                            move || {
+                                store.board_action(Act::Answer {
+                                    question: id.clone(),
+                                    answer: input.get_untracked().to_string(),
+                                })
+                            },
+                        ));
                 }
                 Answers::Choice(choices) => {
                     for option in choices.options() {
@@ -150,11 +164,15 @@ pub(super) fn inbox(store: BokiStore) -> impl IntoElement {
                         card.about.thread, a.kind, a.target
                     )))
                     .child(body_text(a.draft.clone()))
-                    .child(item(store, "Approve once", decide(true)));
+                    .child(item(
+                        store,
+                        crate::ui::locale::l("Approve once"),
+                        decide(true),
+                    ));
             } else {
                 panel = panel.child(body_text(format!("{:?}", card.proposal)));
             }
-            panel = panel.child(item(store, "Reject", decide(false)));
+            panel = panel.child(item(store, crate::ui::locale::l("Reject"), decide(false)));
         }
         panel
     })

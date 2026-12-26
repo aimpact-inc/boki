@@ -3,6 +3,7 @@
 mod actions;
 mod browser;
 mod chat;
+mod connections;
 mod groups;
 mod inbox;
 mod remote;
@@ -17,6 +18,7 @@ use nsh_design::{CommandItem, command_dialog};
 pub fn desktop_shell() -> impl IntoElement {
     let store = boki_store();
     settings::init();
+    effect(crate::ui::locale::sync_language);
     let quick = signal(false);
     on_key("mod+k", move |_| quick.set(!quick.get_untracked()));
     on_key("mod+,", move |_| store.set_desktop_tab(DesktopTab::General));
@@ -30,42 +32,54 @@ pub fn desktop_shell() -> impl IntoElement {
 fn quick_switcher_dialog(nav: team::Nav, open: Signal<bool>) -> impl IntoElement {
     use byok_bot_collaboration::rules::Standing;
     let store = nav.store;
-    let commands = computed(move || {
-        let mut items = Vec::new();
-        if !open.get() {
-            return items;
-        }
-        let b = nav.board.get();
-        for a in b.agents.iter().filter(|a| a.standing != Standing::Archived) {
-            items.push(CommandItem::new(format!("bot/{}", a.main), a.name.clone()).group("Bots"));
-        }
-        for g in &b.groups {
-            items.push(CommandItem::new(format!("group/{}", g.id), g.name.clone()).group("Groups"));
-        }
-        for t in b.topics.iter().filter(|t| !t.archived) {
-            items.push(
-                CommandItem::new(format!("topic/{}", t.id), t.title.clone())
-                    .group("Topics")
-                    .keywords(t.tags.clone()),
-            );
-        }
-        for t in store
-            .read(|s| s.threads.clone())
-            .into_iter()
-            .filter(|t| t.kind != crate::store::ThreadKind::Main)
-        {
-            items.push(CommandItem::new(format!("thread/{}", t.id), t.title).group("Threads"));
-        }
-        items.extend(
-            DesktopTab::ALL.map(|t| CommandItem::new(t.id(), t.label()).group("Workspace")),
-        );
-        items
-    });
+    let commands =
+        computed(move || {
+            let mut items = Vec::new();
+            if !open.get() {
+                return items;
+            }
+            let b = nav.board.get();
+            for a in b.agents.iter().filter(|a| a.standing != Standing::Archived) {
+                items.push(
+                    CommandItem::new(format!("bot/{}", a.main), a.name.clone())
+                        .group(crate::ui::locale::l("Bots")),
+                );
+            }
+            for g in &b.groups {
+                items.push(
+                    CommandItem::new(format!("group/{}", g.id), g.name.clone())
+                        .group(crate::ui::locale::l("Groups")),
+                );
+            }
+            for t in b.topics.iter().filter(|t| !t.archived) {
+                items.push(
+                    CommandItem::new(format!("topic/{}", t.id), t.title.clone())
+                        .group(crate::ui::locale::l("Topics"))
+                        .keywords(t.tags.clone()),
+                );
+            }
+            for t in store
+                .read(|s| s.threads.clone())
+                .into_iter()
+                .filter(|t| t.kind != crate::store::ThreadKind::Main)
+            {
+                items.push(
+                    CommandItem::new(format!("thread/{}", t.id), t.title)
+                        .group(crate::ui::locale::l("Threads")),
+                );
+            }
+            items.extend(DesktopTab::ALL.map(|t| {
+                CommandItem::new(t.id(), t.label()).group(crate::ui::locale::l("Workspace"))
+            }));
+            items
+        });
     command_dialog()
         .open(open)
         .items(commands)
         .dialog_test_id("desktop-quick-dialog")
-        .placeholder("Search bots, groups, topics and threads…")
+        .placeholder(crate::ui::locale::l(
+            "Search bots, groups, topics and threads…",
+        ))
         .on_open_change(move |next: &bool| open.set(*next))
         .on_select(move |key: &SharedString| {
             if let Some(tab) = DesktopTab::ALL.into_iter().find(|t| t.id() == key.as_ref()) {
@@ -114,7 +128,8 @@ fn tab_test_id(tab: DesktopTab) -> &'static str {
 
 fn qr(id: &'static str, label: &'static str, value: &str, scale: u32) -> AnyElement {
     let Ok(code) = qrcode::QrCode::new(value.as_bytes()) else {
-        return crate::ui::caption_text("The QR code is too large.").into_element();
+        return crate::ui::caption_text(crate::ui::locale::l("The QR code is too large."))
+            .into_element();
     };
     let edge = px((code.width() as u32 + 8) as f32 * scale as f32);
     let xml = code

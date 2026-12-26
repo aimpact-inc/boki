@@ -238,6 +238,18 @@ test("desktop private tabs and searchable settings retain the active workspace",
   await app.press("id:open-settings");
   await app.press("id:language-zh-hans");
   await app.waitFor("通用");
+  await app.press("id:nav-tab-connections");
+  await app.waitFor("飞书文档");
+  await app.waitFor("钉钉文档");
+  await app.waitFor("Notion");
+  await app.press("id:nav-tab-channels");
+  await app.waitFor("连接微信");
+  await app.press("id:nav-tab-general");
+  await app.press("id:language-zh-hant");
+  await app.waitFor("一般");
+  await app.press("id:nav-tab-chat");
+  await app.waitFor("傳送");
+  await app.press("id:open-settings");
   await app.press("id:language-en");
   await app.waitFor("General");
   await app.press("id:nav-tab-abilities");

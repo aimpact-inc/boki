@@ -210,6 +210,22 @@ pub fn setting_switch<M1, M2>(
         .on_change(on_change)
 }
 
+/// For settings whose visible title and description already sit beside the rail.
+pub fn labelled_switch<M1, M2>(
+    test_id: &'static str,
+    name: &'static str,
+    checked: impl IntoProp<bool, M1>,
+    disabled: impl IntoProp<bool, M2>,
+    on_change: impl Fn(&bool) + 'static,
+) -> impl IntoElement {
+    switch()
+        .test_id(test_id)
+        .accessibility_label(name)
+        .checked(checked)
+        .disabled(disabled)
+        .on_change(on_change)
+}
+
 /// Semantic horizontal or vertical hairline divider.
 pub fn divider(orientation: SeparatorOrientation) -> impl IntoElement {
     separator().orientation(orientation)

@@ -2025,7 +2025,6 @@ impl HostRemoteHandler {
         message_key: Option<&str>,
         text: &str,
         now_ms: u64,
-        suggest: bool,
     ) -> Result<String, BridgeError> {
         let trimmed = text.trim();
         if trimmed.is_empty() {
@@ -2053,14 +2052,11 @@ impl HostRemoteHandler {
             .views
             .thread(&self.tenant, &self.owner_id, &thread)
             .await?;
-        let mut delta = self
+        let delta = self
             .board
             .prepare_chief_delta(tv.thread.bot(), tv.thread.is_main(), &new, now_ms)
             .await
             .map_err(|e| BridgeError::Bootstrap(e.to_string()))?;
-        if suggest {
-            delta.quoted.push("Desktop composer preference: only if there is an obvious next message the owner might type, put it on the final line as <!-- next: message --> in their language, under 60 characters. Omit it when uncertain, when waiting for their answer, or when finished.".into());
-        }
         let message = BotMessage {
             id: msg_id,
             text: text.to_owned(),
@@ -2224,15 +2220,27 @@ fn format_block_reason(block: &Block) -> String {
 fn format_turn_failure(failure: &TurnFailure) -> String {
     match failure {
         TurnFailure::Quota(q) => match q.resets_at.as_deref() {
-            Some(at) => format!("Provider quota exhausted (resets at {at})."),
+            Some(at) => crate::ui::locale::local_format!(
+                "Provider quota exhausted (resets at {at}).",
+                "额度已用完，{at} 重置。",
+                "額度已用完，{at} 重置。"
+            ),
             None => "Provider quota exhausted.".to_owned(),
         },
         TurnFailure::Declined => "Device declined the task.".to_owned(),
         TurnFailure::Expired => "Task expired before the device started it.".to_owned(),
         TurnFailure::NoResult => "Task result is no longer available.".to_owned(),
         TurnFailure::Run { class, reason } => match reason.as_deref() {
-            Some(r) if !r.trim().is_empty() => format!("Turn failed ({class}): {r}"),
-            _ => format!("Turn failed ({class})."),
+            Some(r) if !r.trim().is_empty() => crate::ui::locale::local_format!(
+                "Turn failed ({class}): {r}",
+                "执行失败（{class}） · {r}",
+                "執行失敗（{class}） · {r}"
+            ),
+            _ => crate::ui::locale::local_format!(
+                "Turn failed ({class}).",
+                "执行失败（{class}）",
+                "執行失敗（{class}）"
+            ),
         },
     }
 }
@@ -2245,14 +2253,16 @@ fn format_status_subtitle(status: &Status, last_words: Option<&str>) -> String {
         Status::NeedsYou(Need::Blocked { block, .. }) => format_block_reason(block),
         Status::NeedsYou(Need::Quota(q)) => format_turn_failure(&TurnFailure::Quota(q.clone())),
         Status::NeedsYou(Need::Failed { failure, .. }) => format_turn_failure(failure),
-        Status::Working { .. } => "Working".to_owned(),
+        Status::Working { .. } => crate::ui::locale::l("Working").to_owned(),
         Status::Acting { .. } => "Running approved action".to_owned(),
         Status::Waiting { .. } => "Waiting to start".to_owned(),
-        Status::ReadyForReview { .. } => "Ready for review".to_owned(),
-        Status::Resolved { .. } => "Resolved".to_owned(),
+        Status::ReadyForReview { .. } => crate::ui::locale::l("Ready for review").to_owned(),
+        Status::Resolved { .. } => crate::ui::locale::l("Resolved").to_owned(),
         Status::Idle(Idle::Note(note)) => note.clone(),
         Status::Idle(Idle::Scheduled { .. }) => "Scheduled".to_owned(),
-        Status::Idle(Idle::Quiet) => last_words.unwrap_or("Ready").to_owned(),
+        Status::Idle(Idle::Quiet) => last_words
+            .unwrap_or(crate::ui::locale::l("Ready"))
+            .to_owned(),
     }
 }
 
@@ -2473,9 +2483,7 @@ impl RemoteBridgeHandler for HostRemoteHandler {
                         .unwrap_or_else(|| self.alloc_id("phone", now_ms));
                     let msg_key = params.get("messageKey").and_then(Value::as_str);
                     let turn_id = self
-                        .submit_owner_message_inner(
-                            thread_id, &req_key, msg_key, text, now_ms, false,
-                        )
+                        .submit_owner_message_inner(thread_id, &req_key, msg_key, text, now_ms)
                         .await
                         .map_err(|err| match err {
                             BridgeError::InvalidInput(_) => RemoteRpcError::new("invalid_params"),
@@ -2730,13 +2738,14 @@ impl PersonalHostBridge {
         host_sign_key: P256PrivateKey,
         secrets: Box<dyn Secrets>,
     ) -> Result<Self, BridgeError> {
+        let cli_root = config.storage_root.clone();
         let keys = SharedSecrets::new(Arc::from(secrets));
         Self::open_with_channel(
             config,
             host_keys,
             host_sign_key,
             Box::new(keys.clone()),
-            Arc::new(board::channel::Platforms(keys)),
+            Arc::new(board::channel::Platforms(keys, cli_root)),
         )
     }
 
@@ -4154,7 +4163,7 @@ impl PersonalHostBridge {
         Ok(removed_mem || removed_disk)
     }
 
-    fn announce_tools(&self, changed: Option<(&str, bool)>) -> Result<(), BridgeError> {
+    pub(crate) fn announce_tools(&self, changed: Option<(&str, bool)>) -> Result<(), BridgeError> {
         let handles = self
             .runtime_handles
             .lock()
@@ -4419,25 +4428,13 @@ impl PersonalHostBridge {
         text: &str,
         now_ms: u64,
     ) -> Result<String, BridgeError> {
-        self.submit_desktop_message(thread_id, request_key, message_key, text, now_ms, false)
-            .await
-    }
-    pub(crate) async fn submit_desktop_message(
-        &self,
-        thread_id: &str,
-        request_key: &str,
-        message_key: Option<&str>,
-        text: &str,
-        now_ms: u64,
-        suggest: bool,
-    ) -> Result<String, BridgeError> {
         let _permit = self
             .remote_handler
             .admission
             .try_read()
             .map_err(|_| BridgeError::Bootstrap("Maintenance in progress".into()))?;
         self.remote_handler
-            .submit_owner_message_inner(thread_id, request_key, message_key, text, now_ms, suggest)
+            .submit_owner_message_inner(thread_id, request_key, message_key, text, now_ms)
             .await
     }
 
@@ -4593,6 +4590,19 @@ impl PersonalHostBridge {
         self.remote_handler.admission.clone().write_owned().await
     }
 
+    pub async fn set_suggestions(&self, enabled: bool) -> Result<(), board::GroupError> {
+        let _guard = self.route_lock.lock().await;
+        Coordinator {
+            board: &self.seat.board,
+            turns: &self.turns,
+            owner: &self.owner_id,
+            now: self.app.environment.now(),
+        }
+        .set_suggestions(enabled)
+        .await?;
+        self.wake_tx.notify_one();
+        Ok(())
+    }
     pub async fn board_action(&self, action: BoardAction) -> Result<String, board::GroupError> {
         let _permit = self
             .remote_handler
@@ -4890,7 +4900,7 @@ impl PersonalHostBridge {
             out.push(HostAccountSnapshot {
                 id: "default".to_owned(),
                 runtime: rt.clone(),
-                display_name: format!("{rt} · System default"),
+                display_name: format!("{rt} · {}", crate::ui::locale::l("System default")),
                 active: !verification_required,
                 paused: false,
                 verification_required,

@@ -129,12 +129,12 @@ impl Voice {
                             },
                             Some(SpeechEvent::End{error})=>{
                                 if let Some(e)=error{toast_error(match e{
-                                    SpeechError::NotAllowed=>"Check microphone and speech recognition permissions.",
-                                    SpeechError::NoSpeech=>"No speech detected.",
-                                    SpeechError::AudioCapture=>"Microphone unavailable.",
-                                    SpeechError::LanguageNotSupported=>"Dictation language unavailable.",
-                                    SpeechError::Network=>"Speech recognition could not reach the network.",
-                                    _=>"Speech recognition unavailable.",
+                                    SpeechError::NotAllowed=>crate::ui::locale::l("Check microphone and speech recognition permissions."),
+                                    SpeechError::NoSpeech=>crate::ui::locale::l("No speech detected."),
+                                    SpeechError::AudioCapture=>crate::ui::locale::l("Microphone unavailable."),
+                                    SpeechError::LanguageNotSupported=>crate::ui::locale::l("Dictation language unavailable."),
+                                    SpeechError::Network=>crate::ui::locale::l("Speech recognition could not reach the network."),
+                                    _=>crate::ui::locale::l("Speech recognition unavailable."),
                                 });}
                                 self.release(false);break
                             }
@@ -164,7 +164,7 @@ impl Voice {
                             .gap_2()
                             .child(action_button(
                                 "conv-voice-cancel",
-                                "Cancel",
+                                crate::ui::locale::l("Cancel"),
                                 ButtonVariant::Ghost,
                                 ButtonSize::Sm,
                                 None,
@@ -174,7 +174,12 @@ impl Voice {
                             .child(action_button(
                                 "conv-voice-done",
                                 move || {
-                                    SharedString::from(format!("Done · {}s", self.seconds.get()))
+                                    SharedString::from(crate::ui::locale::local_format!(
+                                        "Done · {}s",
+                                        "完成 · {} 秒",
+                                        "完成 · {} 秒",
+                                        self.seconds.get()
+                                    ))
                                 },
                                 ButtonVariant::Outline,
                                 ButtonSize::Sm,
@@ -193,7 +198,7 @@ impl Voice {
                     } else {
                         action_button(
                             "conv-voice-start",
-                            "Dictate",
+                            crate::ui::locale::l("Dictate"),
                             ButtonVariant::Ghost,
                             ButtonSize::Sm,
                             None,

@@ -128,6 +128,7 @@ pub fn shell(store: BokiStore, quick: Signal<bool>) -> impl IntoElement {
     let pane = move || {
         dynamic(move || {
             let current = tab.get();
+            let _ = nsh_core::element::locale();
             let group = current == DesktopTab::Team && nav.group.get().is_some();
             untracked(move || match current {
                 DesktopTab::Chat => view()
@@ -149,17 +150,17 @@ pub fn shell(store: BokiStore, quick: Signal<bool>) -> impl IntoElement {
         .bg(move || theme().background)
         .child(when(move||store.read(|s|!s.tray_ready && s.last_notice.is_some()),move||{
             view().test_id("host-startup-error").p_4().gap_3()
-              .child(section_heading("Personal Host unavailable",1))
+              .child(section_heading(crate::ui::locale::l("Personal Host unavailable"),1))
               .child(body_text(move||store.read(|s|s.last_notice.clone().unwrap_or_default())))
-              .child(caption_text("Quit and reopen the original installation. If your system key store is locked, unlock it first. Keep the existing profile and pairing data."))
+              .child(caption_text(crate::ui::locale::l("Quit and reopen the original installation. If your system key store is locked, unlock it first. Keep the existing profile and pairing data.")))
               .child(keychain_recovery(store))
-              .child(action_button("host-exit","Quit Boki",ButtonVariant::Outline,ButtonSize::Sm,None,false,move||{store.request_quit();}))
+              .child(action_button("host-exit",crate::ui::locale::l("Quit Boki"),ButtonVariant::Outline,ButtonSize::Sm,None,false,move||{store.request_quit();}))
         }))
         .child(when(move||store.read(|s|s.tray_ready||s.last_notice.is_none()),move||
             resizable_panel_group()
                 .test_id("desktop-panes")
                 .direction(ResizableDirection::Horizontal)
-                .handle_accessibility_label("Resize columns")
+                .handle_accessibility_label(crate::ui::locale::l("Resize columns"))
                 .app_class("flex-1 min-h-0")
                 .child(
                     resizable_panel()
@@ -209,8 +210,8 @@ fn keychain_recovery(_store: BokiStore) -> AnyElement {
     #[cfg(target_os = "macos")]
     if let Some(r) = use_context::<crate::keychain::Recovery>() {
         return when(move||r.available.get(), move||{
-            view().gap_2().child(body_text("After a signing change, macOS may ask about existing Boki items. Review the app identity in each prompt. Background startup requires lasting access. Cancel to keep your profile unchanged."))
-            .child(action_button("keychain-recover","Request Keychain access",ButtonVariant::Outline,ButtonSize::Sm,None,false,move||r.retry(_store)))
+            view().gap_2().child(body_text(crate::ui::locale::l("After a signing change, macOS may ask about existing Boki items. Review the app identity in each prompt. Background startup requires lasting access. Cancel to keep your profile unchanged.")))
+            .child(action_button("keychain-recover",crate::ui::locale::l("Request Keychain access"),ButtonVariant::Outline,ButtonSize::Sm,None,false,move||r.retry(_store)))
         }).into_element();
     }
     view().into_element()
@@ -243,7 +244,7 @@ fn settings_rail(nav: Nav) -> impl IntoElement {
                     let title=tr(&format!("nav.{}",tab.id()));
                     let keywords=match tab{
                         DesktopTab::General=>"theme language appearance launch startup login notification price dreaming next prompt 中文 语言 主题 登录",
-                        DesktopTab::Abilities=>"permissions tool mode observe rules 权限",DesktopTab::Connections=>"apps account 连接",DesktopTab::Channels=>"wechat wecom dingtalk feishu lark 微信 飞书 钉钉 企微",
+                        DesktopTab::Abilities=>"permissions tool mode observe rules 权限",DesktopTab::Connections=>"apps account notion dingtalk feishu google drive outlook microsoft onedrive 连接 文档 文件 钉钉 飞书",DesktopTab::Channels=>"wechat wecom dingtalk feishu lark 微信 飞书 钉钉 企微",
                         DesktopTab::Device=>"diagnostics rules platform 诊断 权限",
                         DesktopTab::Providers=>"models API key 模型",
                         DesktopTab::Remote=>"phone pairing QR relay 配对 手机",
@@ -254,7 +255,7 @@ fn settings_rail(nav: Nav) -> impl IntoElement {
                     filter.split_whitespace().all(|term|index.contains(term)).then_some((tab,title))
                 }).collect::<Vec<_>>();
             found.sort_by_key(|(_,title)|!title.to_lowercase().starts_with(filter.trim()));
-            if found.is_empty(){return caption_text("No matching settings").into_element()}
+            if found.is_empty(){return caption_text(crate::ui::locale::l("No matching settings")).into_element()}
             view().gap_2().children(found.into_iter().map(move |(tab,title)| {
                     let active = computed(move || store.read(|s| s.desktop_tab == tab));
                     nsh_base::button()
@@ -291,19 +292,24 @@ fn footer(nav: Nav) -> impl IntoElement {
                 .child(icon_action(
                     "open-settings",
                     "settings",
-                    "Settings",
+                    crate::ui::locale::l("Settings"),
                     false,
                     move || store.set_desktop_tab(DesktopTab::General),
                 ))
                 .child(view().flex_1().child(caption_text(move || {
                     store.read(|s| {
-                        SharedString::from(format!("Remote listeners · {}", s.host_port_count))
+                        SharedString::from(crate::ui::locale::local_format!(
+                            "Remote listeners · {}",
+                            "远程监听 · {}",
+                            "遠程監聽 · {}",
+                            s.host_port_count
+                        ))
                     })
                 })))
                 .child(icon_action(
                     "desktop-quit",
                     "power",
-                    "Quit Boki",
+                    crate::ui::locale::l("Quit Boki"),
                     false,
                     move || {
                         store.request_quit();
@@ -348,14 +354,14 @@ fn bots(nav: Nav, quick: Signal<bool>) -> impl IntoElement {
                 .child(icon_action(
                     "desktop-quick-switch-btn",
                     "command",
-                    "Quick switch",
+                    crate::ui::locale::l("Quick switch"),
                     false,
                     move || quick.set(true),
                 ))
                 .child(icon_action(
                     "bot-new",
                     "plus",
-                    "New bot",
+                    crate::ui::locale::l("New bot"),
                     move || nav.busy(),
                     move || nav.editor.set(Some(Editor::Bot(None))),
                 )),
@@ -372,8 +378,8 @@ fn bots(nav: Nav, quick: Signal<bool>) -> impl IntoElement {
                     .child(
                         input_group_input()
                             .test_id("bot-search")
-                            .placeholder("Search bots")
-                            .accessibility_label("Search bots")
+                            .placeholder(crate::ui::locale::l("Search bots"))
+                            .accessibility_label(crate::ui::locale::l("Search bots"))
                             .value(move || Some(query.get()))
                             .on_change(move |v: &SharedString| query.set(v.clone())),
                     ),
@@ -383,7 +389,7 @@ fn bots(nav: Nav, quick: Signal<bool>) -> impl IntoElement {
             view().px_2().child(
                 nsh_base::button()
                     .test_id("shell-all")
-                    .accessibility_label("All bots")
+                    .accessibility_label(crate::ui::locale::l("All bots"))
                     .selected(all)
                     .app_class(move || {
                         Some(SharedString::from(item_box(
@@ -396,19 +402,31 @@ fn bots(nav: Nav, quick: Signal<bool>) -> impl IntoElement {
                     })
                     .on_press(move || nav.open_group(None, None))
                     .child(icon().name("layout-dashboard").size(16.))
-                    .child(body_text("All bots"))
+                    .child(body_text(crate::ui::locale::l("All bots")))
                     .child(caption_text(move || {
                         nav.board.with(|b| {
                             if b.inbox.is_empty() {
                                 SharedString::default()
                             } else {
-                                format!("{} new", b.inbox.len()).into()
+                                crate::ui::locale::local_format!(
+                                    "{} new",
+                                    "{} 条新消息",
+                                    "{} 條新訊息",
+                                    b.inbox.len()
+                                )
+                                .into()
                             }
                         })
                     })),
             ),
         )
-        .child(view().px_4().pt_2().pb_1().child(caption_text("Bots")))
+        .child(
+            view()
+                .px_4()
+                .pt_2()
+                .pb_1()
+                .child(caption_text(crate::ui::locale::l("Bots"))),
+        )
         .child(
             list(
                 move || rows.with(Vec::len),
@@ -467,7 +485,7 @@ fn bots(nav: Nav, quick: Signal<bool>) -> impl IntoElement {
                                                     return SharedString::default();
                                                 };
                                                 if a.standing == Standing::Suspended {
-                                                    return "Paused".into();
+                                                    return crate::ui::locale::l("Paused").into();
                                                 }
                                                 store.read(|s| {
                                                     s.threads
@@ -508,7 +526,7 @@ fn bots(nav: Nav, quick: Signal<bool>) -> impl IntoElement {
             .test_id("bot-list")
             .estimated_item_size(px(56.))
             .flex_1()
-            .empty(caption_text("No matching bots")),
+            .empty(caption_text(crate::ui::locale::l("No matching bots"))),
         )
         .child(groups::rail(nav))
 }
@@ -528,7 +546,7 @@ pub(super) fn chief_menu(nav: Nav, group: Option<String>) -> impl IntoElement {
             .and_then(|c| c.bot_id.as_ref());
         let name = assigned
             .and_then(|id| b.agents.iter().find(|a| a.id == id.as_str()))
-            .map_or("Off", |a| &a.name);
+            .map_or(crate::ui::locale::l("Off"), |a| &a.name);
         let off = group.clone();
         let mut menu = dropdown_menu()
             .trigger(
@@ -536,15 +554,23 @@ pub(super) fn chief_menu(nav: Nav, group: Option<String>) -> impl IntoElement {
                     .variant(ButtonVariant::Outline)
                     .size(ButtonSize::Sm)
                     .test_id("chief-menu")
-                    .child(format!("Chief · {name}"))
+                    .child(crate::ui::locale::local_format!(
+                        "Chief · {name}",
+                        "总助手 · {name}",
+                        "總助手 · {name}"
+                    ))
                     .child(icon().name("chevron-down").size(14.)),
             )
-            .child(dropdown_menu_item().label("Off").on_select(move |_: &()| {
-                nav.store.board_action(Act::Chief {
-                    group: off.clone(),
-                    bot: None,
-                })
-            }));
+            .child(
+                dropdown_menu_item()
+                    .label(crate::ui::locale::l("Off"))
+                    .on_select(move |_: &()| {
+                        nav.store.board_action(Act::Chief {
+                            group: off.clone(),
+                            bot: None,
+                        })
+                    }),
+            );
         for a in b
             .agents
             .into_iter()
@@ -566,7 +592,7 @@ pub(super) fn toggle(nav: Nav) -> impl IntoElement {
     icon_action(
         "sidebar-toggle",
         "panel-left",
-        "Toggle sidebar",
+        crate::ui::locale::l("Toggle sidebar"),
         false,
         move || nav.sidebar.set(!nav.sidebar.get_untracked()),
     )
@@ -575,7 +601,7 @@ pub(super) fn show_inspector(nav: Nav) -> impl IntoElement {
     icon_action(
         "inspector-toggle",
         "panel-right",
-        "Toggle inspector",
+        crate::ui::locale::l("Toggle inspector"),
         false,
         move || nav.inspect.set(!nav.inspect.get_untracked()),
     )
@@ -637,10 +663,14 @@ fn chief_reports(nav: Nav) -> impl IntoElement {
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .child(caption_text(format!("BBS · Latest delivery from {author}")))
+                    .child(caption_text(crate::ui::locale::local_format!(
+                        "BBS · Latest delivery from {author}",
+                        "BBS · {author} 的最新交付",
+                        "BBS · {author} 的最新交付"
+                    )))
                     .child(action_button(
                         "chief-report-source",
-                        "View topic",
+                        crate::ui::locale::l("View topic"),
                         ButtonVariant::Ghost,
                         ButtonSize::Sm,
                         Some("arrow-right"),
@@ -684,7 +714,7 @@ fn toolbar(nav: Nav) -> impl IntoElement {
                                 .find(|t| t.id == s.active_thread_id)
                                 .map(|t| {
                                     if t.kind == crate::store::ThreadKind::Main {
-                                        SharedString::from("Main")
+                                        SharedString::from(crate::ui::locale::l("Main"))
                                     } else {
                                         t.title.clone()
                                     }
@@ -699,14 +729,14 @@ fn toolbar(nav: Nav) -> impl IntoElement {
         .child(icon_action(
             "browser-open",
             "globe",
-            "Browser",
+            crate::ui::locale::l("Browser"),
             false,
             move || nav.browser.set(!nav.browser.get_untracked()),
         ))
         .child(icon_action(
             "thread-new-start",
             "square-pen",
-            "New thread",
+            crate::ui::locale::l("New thread"),
             move || nav.busy(),
             move || {
                 if let Some(a) = nav.active() {
@@ -725,20 +755,24 @@ fn toolbar(nav: Nav) -> impl IntoElement {
                         button()
                             .size(ButtonSize::IconSm)
                             .variant(ButtonVariant::Ghost)
-                            .accessibility_label("Bot settings")
+                            .accessibility_label(crate::ui::locale::l("Bot settings"))
                             .test_id("bot-settings")
                             .child(icon().name("ellipsis").size(16.)),
                     )
                     .child(
                         dropdown_menu_item()
-                            .label("Edit bot")
+                            .label(crate::ui::locale::l("Edit bot"))
                             .on_select(move |_: &()| {
                                 nav.editor.set(Some(Editor::Bot(Some(edit.clone()))))
                             }),
                     )
                     .child(
                         dropdown_menu_item()
-                            .label(if paused { "Resume" } else { "Pause" })
+                            .label(if paused {
+                                crate::ui::locale::l("Resume")
+                            } else {
+                                crate::ui::locale::l("Pause")
+                            })
                             .on_select(move |_: &()| {
                                 nav.store.board_action(Act::Standing {
                                     id: pause.id.clone(),
@@ -752,7 +786,7 @@ fn toolbar(nav: Nav) -> impl IntoElement {
                     )
                     .child(
                         dropdown_menu_item()
-                            .label("Archive bot…")
+                            .label(crate::ui::locale::l("Archive bot…"))
                             .on_select(move |_: &()| {
                                 nav.editor.set(Some(Editor::Archive(a.clone())))
                             }),
@@ -773,7 +807,11 @@ fn overview(nav: Nav) -> impl IntoElement {
                 .px_3()
                 .gap_2()
                 .child(toggle(nav))
-                .child(view().flex_1().child(section_heading("All bots", 2)))
+                .child(
+                    view()
+                        .flex_1()
+                        .child(section_heading(crate::ui::locale::l("All bots"), 2)),
+                )
                 .child(chief_menu(nav, None))
                 .child(show_inspector(nav)),
         )
@@ -786,7 +824,12 @@ fn overview(nav: Nav) -> impl IntoElement {
                     .child(super::actions::upcoming(nav)),
             ),
         )
-        .child(view().px_4().pb_2().child(section_heading("Threads", 2)))
+        .child(
+            view()
+                .px_4()
+                .pb_2()
+                .child(section_heading(crate::ui::locale::l("Threads"), 2)),
+        )
         .child(thread_rows(nav, false))
 }
 
@@ -871,11 +914,11 @@ fn inspector(nav: Nav) -> impl IntoElement {
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .child(section_heading("Threads", 2))
+                .child(section_heading(crate::ui::locale::l("Threads"), 2))
                 .child(icon_action(
                     "inspector-close",
                     "x",
-                    "Close inspector",
+                    crate::ui::locale::l("Close inspector"),
                     false,
                     move || nav.inspect.set(false),
                 )),
@@ -897,28 +940,42 @@ fn inspector(nav: Nav) -> impl IntoElement {
 fn editor_dialog(nav: Nav, editor: Editor) -> impl IntoElement {
     let (title, initial, detail, action) = match &editor {
         Editor::Bot(a) => (
-            if a.is_some() { "Edit bot" } else { "New bot" },
+            if a.is_some() {
+                crate::ui::locale::l("Edit bot")
+            } else {
+                crate::ui::locale::l("New bot")
+            },
             a.as_ref().map(|v| v.name.clone()),
             a.as_ref().map(|v| v.instructions.clone()),
-            "Save bot",
+            crate::ui::locale::l("Save bot"),
         ),
         Editor::Group(g) => (
             if g.is_some() {
-                "Edit group"
+                crate::ui::locale::l("Edit group")
             } else {
-                "New group"
+                crate::ui::locale::l("New group")
             },
             g.as_ref().map(|v| v.name.clone()),
             g.as_ref().map(|v| v.announcement.clone()),
-            "Save group",
+            crate::ui::locale::l("Save group"),
         ),
-        Editor::Thread(_) => ("New thread", None, None, "Create thread"),
-        Editor::Archive(_) => ("Archive bot?", None, None, "Archive permanently"),
+        Editor::Thread(_) => (
+            crate::ui::locale::l("New thread"),
+            None,
+            None,
+            crate::ui::locale::l("Create thread"),
+        ),
+        Editor::Archive(_) => (
+            crate::ui::locale::l("Archive bot?"),
+            None,
+            None,
+            crate::ui::locale::l("Archive permanently"),
+        ),
         Editor::Budget(t) => (
-            "Topic budget",
+            crate::ui::locale::l("Topic budget"),
             t.budget.map(|n| n.to_string()),
             None,
-            "Save budget",
+            crate::ui::locale::l("Save budget"),
         ),
     };
     let value = signal(SharedString::from(initial.unwrap_or_default()));
@@ -926,25 +983,42 @@ fn editor_dialog(nav: Nav, editor: Editor) -> impl IntoElement {
     let destructive = matches!(editor, Editor::Archive(_));
     let mut body = view().gap_3();
     let (field_id, label, hint, button_id) = match &editor {
-        Editor::Bot(_) => ("bot-name", "Name", "Display name", "bot-save"),
+        Editor::Bot(_) => (
+            "bot-name",
+            crate::ui::locale::l("Name"),
+            crate::ui::locale::l("Display name"),
+            "bot-save",
+        ),
         Editor::Group(_) => (
             "group-dialog-name",
-            "Name",
-            "Group name",
+            crate::ui::locale::l("Name"),
+            crate::ui::locale::l("Group name"),
             "group-dialog-save",
         ),
-        Editor::Thread(_) => ("thread-title", "Title", "Thread title", "thread-save"),
-        Editor::Archive(_) => ("archive", "Archive", "", "archive-confirm"),
+        Editor::Thread(_) => (
+            "thread-title",
+            crate::ui::locale::l("Title"),
+            crate::ui::locale::l("Thread title"),
+            "thread-save",
+        ),
+        Editor::Archive(_) => (
+            "archive",
+            crate::ui::locale::l("Archive"),
+            "",
+            "archive-confirm",
+        ),
         Editor::Budget(_) => (
             "topic-budget",
-            "Tokens",
-            "Leave blank for unlimited",
+            crate::ui::locale::l("Tokens"),
+            crate::ui::locale::l("Leave blank for unlimited"),
             "budget-save",
         ),
     };
     if let Editor::Archive(a) = &editor {
-        body = body.child(body_text(format!(
+        body = body.child(body_text(crate::ui::locale::local_format!(
             "Archive {} and stop its work? Its posts stay on the board. This cannot be undone.",
+            "归档 {} 并停止其工作？已发布的帖子会保留，此操作无法撤销。",
+            "歸檔 {} 並停止其工作？已發佈的帖子會保留，此操作無法撤銷。",
             a.name
         )));
     } else {
@@ -963,14 +1037,14 @@ fn editor_dialog(nav: Nav, editor: Editor) -> impl IntoElement {
         let (key, title, hint) = if matches!(editor, Editor::Bot(_)) {
             (
                 "bot-instructions",
-                "Instructions",
-                "Describe this bot’s role and how it should work",
+                crate::ui::locale::l("Instructions"),
+                crate::ui::locale::l("Describe this bot’s role and how it should work"),
             )
         } else {
             (
                 "group-dialog-announcement",
-                "Announcement",
-                "What should every bot called here know?",
+                crate::ui::locale::l("Announcement"),
+                crate::ui::locale::l("What should every bot called here know?"),
             )
         };
         body = body.child(field_group_textarea(
@@ -1006,7 +1080,7 @@ fn editor_dialog(nav: Nav, editor: Editor) -> impl IntoElement {
                     .justify_end()
                     .child(action_button(
                         "editor-cancel",
-                        "Cancel",
+                        crate::ui::locale::l("Cancel"),
                         ButtonVariant::Outline,
                         ButtonSize::Sm,
                         None,
@@ -1061,7 +1135,9 @@ fn editor_dialog(nav: Nav, editor: Editor) -> impl IntoElement {
                                     } else if let Ok(n) = name.parse() {
                                         Some(n)
                                     } else {
-                                        toast_error("Enter a whole number of tokens.");
+                                        toast_error(crate::ui::locale::l(
+                                            "Enter a whole number of tokens.",
+                                        ));
                                         return;
                                     };
                                     Act::Options {

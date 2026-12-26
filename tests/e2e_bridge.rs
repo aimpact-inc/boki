@@ -4262,3 +4262,84 @@ async fn channel_local_owner_roundtrip() {
     assert!(isolated.read(&slot).unwrap().is_none());
     reopened.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn next_prompt_preference_only_changes_trusted_instructions() {
+    let _guard = lock_tcp_port_test().await;
+    let tmp = TempDir::new().unwrap();
+    let cfg = real_host_config(&tmp.path().canonicalize().unwrap())
+        .await
+        .with_bot_instructions("Review my notes faithfully.");
+    let host = open_real_host(cfg);
+    host.bootstrap_host().await.unwrap();
+    let mock = MockOpenAiServer::start("bbs-local");
+    host.save_provider(
+        "local-openai",
+        "openai-chat",
+        &format!("http://127.0.0.1:{}/v1", mock.port),
+        "gpt-4.1-mini",
+        "bbs-local",
+    )
+    .unwrap();
+    for (idx, enabled) in [true, false].into_iter().enumerate() {
+        host.set_suggestions(enabled).await.unwrap();
+        let snap = host.snapshot().await.unwrap();
+        assert_eq!(
+            snap.board
+                .agents
+                .iter()
+                .find(|a| a.id == "boki")
+                .unwrap()
+                .instructions,
+            "Review my notes faithfully."
+        );
+        let start = mock.requests.lock().unwrap().len();
+        let text = format!("Review my note number {idx}");
+        host.submit_owner_message(
+            "thread-main",
+            &format!("note-{idx}"),
+            None,
+            &text,
+            boki_remote::now_unix_ms(),
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(50), async {
+            loop {
+                let s = host.snapshot().await.unwrap();
+                if s.messages
+                    .iter()
+                    .filter(|m| m.author_kind == "assistant" && m.thread_id == "thread-main")
+                    .count()
+                    > idx
+                {
+                    assert!(s.messages.iter().any(|m| m.text == text));
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let requests = mock.requests.lock().unwrap();
+        let messages = requests[start]["messages"].as_array().unwrap();
+        let system = messages
+            .iter()
+            .filter(|m| matches!(m["role"].as_str(), Some("system" | "developer")))
+            .map(|m| m["content"].to_string())
+            .collect::<String>();
+        assert!(system.contains("Review my notes faithfully."));
+        assert_eq!(system.matches("<!-- next:").count(), usize::from(enabled));
+        assert!(
+            messages
+                .iter()
+                .any(|m| m["role"] == "user" && m["content"].to_string().contains(&text))
+        );
+        assert!(
+            !messages.iter().any(
+                |m| m["role"] == "user" && m["content"].to_string().contains("[Boki composer]")
+            )
+        );
+    }
+    host.shutdown().await;
+}

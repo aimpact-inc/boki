@@ -34,8 +34,10 @@ impl Drop for TempRootGuard {
 }
 
 enum DesktopCmd {
+    Connection(crate::connectors::Provider, crate::connectors::Action),
     Wechat(crate::wechat::Command),
     Maintenance(crate::store::MaintenanceLockState),
+    Suggestions(bool),
     CheckUpdate,
     Memory(String, String),
     Board(crate::board::BoardAction),
@@ -104,7 +106,6 @@ enum DesktopCmd {
         tool_name: String,
     },
     SendMessage {
-        suggest: bool,
         thread_id: String,
         request_key: RequestKey,
         message_key: MessageKey,
@@ -125,6 +126,7 @@ enum DesktopCmd {
 }
 
 enum DesktopUpdate {
+    Connection(crate::connectors::Provider, crate::connectors::State, bool),
     Wechat(crate::wechat::State),
     Progress(crate::bridge::HostProgress),
     Fatal(String),
@@ -261,7 +263,7 @@ fn apply_host_snapshot_to_state(store: BokiStore, state: &mut BokiState, snap: H
                 turn_id: None,
                 author: MessageAuthor::Owner,
                 text: req.text.clone(),
-                delivery_note: Some("Awaiting receipt".into()),
+                delivery_note: Some(crate::ui::locale::l("Awaiting receipt").into()),
                 entry_animated: true,
                 coalesced: false,
             });
@@ -285,19 +287,19 @@ fn apply_host_snapshot_to_state(store: BokiStore, state: &mut BokiState, snap: H
                 choices: vec![
                     ApprovalChoice {
                         id: "approve-once".into(),
-                        label: "Approve once".into(),
+                        label: crate::ui::locale::l("Approve once").into(),
                         approve: true,
                         desktop_only: false,
                     },
                     ApprovalChoice {
                         id: "reject".into(),
-                        label: "Reject".into(),
+                        label: crate::ui::locale::l("Reject").into(),
                         approve: false,
                         desktop_only: false,
                     },
                     ApprovalChoice {
                         id: "always-allow".into(),
-                        label: "Always allow (Desktop)".into(),
+                        label: crate::ui::locale::l("Always allow (Desktop)").into(),
                         approve: true,
                         desktop_only: true,
                     },
@@ -443,7 +445,13 @@ fn apply_host_snapshot_to_state(store: BokiStore, state: &mut BokiState, snap: H
         .skills
         .into_iter()
         .map(|s| {
-            let scope = format!("{} files · {}", s.files, s.digest);
+            let scope = crate::ui::locale::local_format!(
+                "{} files · {}",
+                "{} 个文件 · {}",
+                "{} 個檔案 · {}",
+                s.files,
+                s.digest
+            );
             SkillRecord {
                 id: SharedString::from(s.id),
                 name: SharedString::from(s.name),
@@ -483,9 +491,9 @@ fn apply_host_snapshot_to_state(store: BokiStore, state: &mut BokiState, snap: H
             let url = SharedString::from(srv.url);
             let allowed = mcp_allowlist.iter().any(|entry| entry.server_url == url);
             let secret_note = if srv.has_secret {
-                "secret stored"
+                crate::ui::locale::l("secret stored")
             } else {
-                "no secret"
+                crate::ui::locale::l("no secret")
             };
             let transport_note =
                 SharedString::from(format!("{} · {secret_note}", srv.auth_summary));
@@ -513,11 +521,21 @@ impl StoreBackend for DesktopHostBackend {
     fn maintenance(&self, next: crate::store::MaintenanceLockState) {
         let _ = self.tx.send(DesktopCmd::Maintenance(next));
     }
+    fn connection(&self, p: crate::connectors::Provider, op: crate::connectors::Action) {
+        if self.tx.send(DesktopCmd::Connection(p, op)).is_err() {
+            self.store
+                .set_notice(Some(crate::ui::locale::l("Host unavailable").into()))
+        }
+    }
     fn wechat(&self, cmd: crate::wechat::Command) {
         if self.tx.send(DesktopCmd::Wechat(cmd)).is_err() {
-            self.store
-                .set_notice(Some("Desktop host unavailable.".into()))
+            self.store.set_notice(Some(
+                crate::ui::locale::l("Desktop host unavailable.").into(),
+            ))
         }
+    }
+    fn set_suggestions(&self, enabled: bool) {
+        let _ = self.tx.send(DesktopCmd::Suggestions(enabled));
     }
     fn check_update(&self) {
         let _ = self.tx.send(DesktopCmd::CheckUpdate);
@@ -529,7 +547,7 @@ impl StoreBackend for DesktopHostBackend {
         if self.tx.send(DesktopCmd::Board(a)).is_err() {
             self.store.update(|s| {
                 s.board_busy = false;
-                s.board_reply = Some(Err("Host unavailable".to_owned()))
+                s.board_reply = Some(Err(crate::ui::locale::l("Host unavailable").to_owned()))
             });
         }
     }
@@ -547,9 +565,9 @@ impl StoreBackend for DesktopHostBackend {
         from_mobile: bool,
     ) -> Result<(RequestKey, MessageKey), SharedString> {
         if self.tx.is_closed() {
-            return Err("Host unavailable".into());
+            return Err(crate::ui::locale::l("Host unavailable").into());
         }
-        let mut out = Err(SharedString::from("not run"));
+        let mut out = Err(SharedString::from(crate::ui::locale::l("not run")));
         self.store.update(|s| {
             out = s
                 .send_owner_message(thread_id, body, now_ms, from_mobile)
@@ -559,7 +577,6 @@ impl StoreBackend for DesktopHostBackend {
         if self
             .tx
             .send(DesktopCmd::SendMessage {
-                suggest: crate::desktop::settings::suggests(),
                 thread_id: thread_id.to_owned(),
                 request_key: request_key.clone(),
                 message_key: message_key.clone(),
@@ -571,10 +588,10 @@ impl StoreBackend for DesktopHostBackend {
             self.store.apply_receipt(HostReceipt {
                 request_key,
                 reply: ReceiptReply::Rejected {
-                    reason: "Host unavailable".into(),
+                    reason: crate::ui::locale::l("Host unavailable").into(),
                 },
             });
-            return Err("Host unavailable".into());
+            return Err(crate::ui::locale::l("Host unavailable").into());
         }
         Ok((request_key, message_key))
     }
@@ -588,19 +605,29 @@ impl StoreBackend for DesktopHostBackend {
     ) -> Result<(), SharedString> {
         let (approve, choice_label, desktop_always_allow) = self.store.read_untracked(|s| {
             if s.maintenance_lock.blocks_mutations() {
-                return Err(SharedString::from("maintenance lock active"));
+                return Err(SharedString::from(crate::ui::locale::l(
+                    "maintenance lock active",
+                )));
             }
             let Some(approval) = s.pending_approvals.get(thread_id) else {
-                return Err(SharedString::from("no pending approval"));
+                return Err(SharedString::from(crate::ui::locale::l(
+                    "no pending approval",
+                )));
             };
             if approval.approval_id.as_ref() != approval_id {
-                return Err(SharedString::from("stale approval id"));
+                return Err(SharedString::from(crate::ui::locale::l(
+                    "stale approval id",
+                )));
             }
             let Some(choice) = approval.choices.iter().find(|c| c.id.as_ref() == choice_id) else {
-                return Err(SharedString::from("unknown approval choice"));
+                return Err(SharedString::from(crate::ui::locale::l(
+                    "unknown approval choice",
+                )));
             };
             if from_mobile && choice.desktop_only {
-                return Err(SharedString::from("AlwaysAllow is desktop-only"));
+                return Err(SharedString::from(crate::ui::locale::l(
+                    "AlwaysAllow is desktop-only",
+                )));
             }
             Ok((
                 choice.approve,
@@ -651,7 +678,7 @@ impl StoreBackend for DesktopHostBackend {
     fn mint_new_pairing_qr(&self) -> Result<(), SharedString> {
         self.tx
             .send(DesktopCmd::MintPairingQr)
-            .map_err(|_| SharedString::from("Desktop host stopped"))
+            .map_err(|_| SharedString::from(crate::ui::locale::l("Desktop host stopped")))
     }
 
     fn revoke_phone(&self, phone_id: &str) {
@@ -818,8 +845,13 @@ pub(crate) fn attach_backend(
                 .expect("personal host directory")
                 .to_path_buf();
             if is_production && let Err(e) = crate::updates::recover(&data) {
-                let _ =
-                    worker_upd.send(DesktopUpdate::Notice(Some(format!("Update recovery: {e}"))));
+                let _ = worker_upd.send(DesktopUpdate::Notice(Some(
+                    crate::ui::locale::local_format!(
+                        "Update recovery: {e}",
+                        "更新恢复 · {e}",
+                        "更新恢復 · {e}"
+                    ),
+                )));
                 return;
             }
             #[cfg(target_os = "macos")]
@@ -837,9 +869,13 @@ pub(crate) fn attach_backend(
                     }
                     Err(err) => {
                         log::error!("Failed to open OS KeyStore: {err}");
-                        let _ = worker_upd.send(DesktopUpdate::Notice(Some(format!(
-                            "OS KeyStore unavailable (refusing insecure fallback): {err}"
-                        ))));
+                        let _ = worker_upd.send(DesktopUpdate::Notice(Some(
+                            crate::ui::locale::local_format!(
+                                "OS KeyStore unavailable (refusing insecure fallback): {err}",
+                                "系统密钥库不可用，已停止启动。{err}",
+                                "系統金鑰庫不可用，已停止啓動。{err}"
+                            ),
+                        )));
                         return;
                     }
                 }
@@ -848,9 +884,13 @@ pub(crate) fn attach_backend(
                     Ok(fs) => SharedSecrets::new(Arc::new(fs)),
                     Err(err) => {
                         log::error!("Failed to open test FileSecrets: {err}");
-                        let _ = worker_upd.send(DesktopUpdate::Notice(Some(format!(
-                            "Failed to open isolated secret store: {err}"
-                        ))));
+                        let _ = worker_upd.send(DesktopUpdate::Notice(Some(
+                            crate::ui::locale::local_format!(
+                                "Failed to open isolated secret store: {err}",
+                                "无法打开隔离密钥库 · {err}",
+                                "無法打開隔離金鑰庫 · {err}"
+                            ),
+                        )));
                         return;
                     }
                 }
@@ -859,9 +899,13 @@ pub(crate) fn attach_backend(
                 Ok(pair) => pair,
                 Err(err) => {
                     log::error!("Failed to load or generate host keys: {err}");
-                    let _ = worker_upd.send(DesktopUpdate::Notice(Some(format!(
-                        "Failed to load host keys: {err}"
-                    ))));
+                    let _ = worker_upd.send(DesktopUpdate::Notice(Some(
+                        crate::ui::locale::local_format!(
+                            "Failed to load host keys: {err}",
+                            "无法读取主机密钥 · {err}",
+                            "無法讀取主機金鑰 · {err}"
+                        ),
+                    )));
                     return;
                 }
             };
@@ -892,17 +936,25 @@ pub(crate) fn attach_backend(
                 Ok(b) => Arc::new(b),
                 Err(err) => {
                     log::error!("Failed to open Personal Host: {err}");
-                    let _ = worker_upd.send(DesktopUpdate::Notice(Some(format!(
-                        "Failed to open Personal Host: {err}"
-                    ))));
+                    let _ = worker_upd.send(DesktopUpdate::Notice(Some(
+                        crate::ui::locale::local_format!(
+                            "Failed to open Personal Host: {err}",
+                            "无法打开本机服务 · {err}",
+                            "無法打開本機服務 · {err}"
+                        ),
+                    )));
                     return;
                 }
             };
             if let Err(err) = bridge.bootstrap_host().await {
                 log::error!("Failed to bootstrap Personal Host: {err}");
-                let _ = worker_upd.send(DesktopUpdate::Notice(Some(format!(
-                    "Failed to bootstrap Personal Host: {err}"
-                ))));
+                let _ = worker_upd.send(DesktopUpdate::Notice(Some(
+                    crate::ui::locale::local_format!(
+                        "Failed to bootstrap Personal Host: {err}",
+                        "无法初始化本机服务 · {err}",
+                        "無法初始化本機服務 · {err}"
+                    ),
+                )));
                 return;
             }
             match bridge.snapshot().await {
@@ -910,9 +962,13 @@ pub(crate) fn attach_backend(
                     let _ = worker_upd.send(DesktopUpdate::Snapshot(Box::new(snap)));
                 }
                 Err(err) => {
-                    let _ = worker_upd.send(DesktopUpdate::Notice(Some(format!(
-                        "Cannot read the local workspace: {err}"
-                    ))));
+                    let _ = worker_upd.send(DesktopUpdate::Notice(Some(
+                        crate::ui::locale::local_format!(
+                            "Cannot read the local workspace: {err}",
+                            "无法读取本地工作区 · {err}",
+                            "無法讀取本機工作區 · {err}"
+                        ),
+                    )));
                     bridge.shutdown().await;
                     return;
                 }
@@ -922,6 +978,11 @@ pub(crate) fn attach_backend(
             if let Some(keys) = startup {
                 keys.finish();
             }
+            let mut connectors = crate::connectors::Service::start(
+                bridge.clone(),
+                shared_secrets.clone(),
+                root.clone(),
+            );
             let mut wechat = crate::wechat::Service::start(shared_secrets, root.clone());
             let mut wechat_open = true;
             let mut prepared = None::<crate::updates::Prepared>;
@@ -956,7 +1017,7 @@ pub(crate) fn attach_backend(
                         };
                         use crate::store::MaintenanceLockState as Lock;
                         if maintenance.is_some() && !matches!(cmd,DesktopCmd::Shutdown(_)|DesktopCmd::Maintenance(_)){
-                            let notice="Finish maintenance before changing this workspace.";
+                            let notice=crate::ui::locale::l("Finish maintenance before changing this workspace.");
                             let response=match cmd{
                                 DesktopCmd::Board(_)=>DesktopUpdate::Board(Err(notice.to_owned())),
                                 DesktopCmd::SendMessage{request_key,..}=>DesktopUpdate::Receipt(HostReceipt{request_key,reply:ReceiptReply::Rejected{reason:notice.into()}}),
@@ -967,9 +1028,17 @@ pub(crate) fn attach_backend(
                             continue;
                         }
                         match cmd {
+                            DesktopCmd::Connection(p,op)=>{
+                                if connectors.tx.try_send((p,op)).is_err(){let _=worker_upd.send(DesktopUpdate::Connection(p,crate::connectors::State::Failed(crate::connectors::Problem::Cli),false));}
+                            }
                             DesktopCmd::Wechat(cmd)=>{
                                 if wechat.tx.try_send(cmd).is_err(){
-                                    let _=worker_upd.send(DesktopUpdate::Notice(Some("WeChat is busy. Try again.".into())));
+                                    let _=worker_upd.send(DesktopUpdate::Notice(Some(crate::ui::locale::l("WeChat is busy. Try again.").into())));
+                                }
+                            }
+                            DesktopCmd::Suggestions(enabled)=>{
+                                if let Err(e)=bridge.set_suggestions(enabled).await{
+                                    let _=worker_upd.send(DesktopUpdate::Notice(Some(e.to_string())));
                                 }
                             }
                             DesktopCmd::CheckUpdate=>{
@@ -982,7 +1051,7 @@ pub(crate) fn attach_backend(
                                         let _=worker_upd.send(DesktopUpdate::Maintenance(Lock::ReadyForHandover{version}));
                                     }
                                     result=>{
-                                        let message=result.err().map_or_else(||"This version is up to date.".to_owned(),|e|e.to_string());
+                                        let message=result.err().map_or_else(||crate::ui::locale::l("This version is up to date.").to_owned(),|e|e.to_string());
                                         let _=worker_upd.send(DesktopUpdate::Notice(Some(message)));
                                         let _=worker_upd.send(DesktopUpdate::Maintenance(Lock::Unlocked));
                                     }
@@ -990,27 +1059,27 @@ pub(crate) fn attach_backend(
                             }
                             DesktopCmd::Maintenance(Lock::Installing)=>{
                                 let Some(stage)=prepared.take() else{
-                                    let _=worker_upd.send(DesktopUpdate::Maintenance(Lock::Failed{message:"No verified update is staged.".into()}));
+                                    let _=worker_upd.send(DesktopUpdate::Maintenance(Lock::Failed{message:crate::ui::locale::l("No verified update is staged.").into()}));
                                     maintenance=None;
                                     continue;
                                 };
                                 let idle=bridge.snapshot().await.is_ok_and(|s|s.pending_approvals.is_empty() && s.threads.iter().all(|t|t.active_turn_id.is_none()));
                                 if !idle || Arc::strong_count(&bridge)!=1{
                                     maintenance=None;
-                                    let _=worker_upd.send(DesktopUpdate::Maintenance(Lock::Failed{message:"Finish pending work before installing.".into()}));
+                                    let _=worker_upd.send(DesktopUpdate::Maintenance(Lock::Failed{message:crate::ui::locale::l("Finish pending work before installing.").into()}));
                                     continue
                                 }
                                 nsh_core::restart::remember_program();
                                 let stopped=tokio::time::timeout(std::time::Duration::from_secs(10),bridge.shutdown()).await;
                                 drop(bridge);
-                                let outcome=if stopped.is_ok(){stage.finish(&root)}else{Err(std::io::Error::other("Host did not stop in time"))};
+                                let outcome=if stopped.is_ok(){stage.finish(&root)}else{Err(std::io::Error::other(crate::ui::locale::l("Host did not stop in time")))};
                                 match outcome{
                                     Ok(crate::updates::Outcome::Installed)=>{let _=worker_upd.send(DesktopUpdate::Restart);}
                                     Ok(crate::updates::Outcome::Restored(reason))=>{
                                         log::warn!("Upgrade rolled back: {reason}");
                                         let _=worker_upd.send(DesktopUpdate::Restart);
                                     }
-                                    Err(e)=>{let _=worker_upd.send(DesktopUpdate::Fatal(format!("Update stopped. The Host is offline. {e}")));}
+                                    Err(e)=>{let _=worker_upd.send(DesktopUpdate::Fatal(crate::ui::locale::local_format!("Update stopped. The Host is offline. {e}","更新已停止，本机服务离线。{e}","更新已停止，本機服務離線。{e}")));}
                                 }
                                 break;
                             }
@@ -1062,7 +1131,7 @@ pub(crate) fn attach_backend(
                                 let trimmed = relay_url.trim();
                                 if trimmed.is_empty() {
                                     let _ = worker_upd.send(DesktopUpdate::Notice(Some(
-                                        "Enter a Relay URL (https://...) first.".to_owned(),
+                                        crate::ui::locale::l("Enter a Relay URL (https://...) first.").to_owned(),
                                     )));
                                 } else {
                                     match bridge.enable_relay(trimmed, allow_loopback_relay).await {
@@ -1080,7 +1149,7 @@ pub(crate) fn attach_backend(
                                                     }
                                                 } else {
                                                     let _ = worker_upd.send(DesktopUpdate::Notice(Some(
-                                                        "Loopback HTTP relay connected; enter an HTTPS room URL above to mint a pairing QR.".to_owned(),
+                                                        crate::ui::locale::l("Loopback HTTP relay connected; enter an HTTPS room URL above to mint a pairing QR.").to_owned(),
                                                     )));
                                                 }
                                             }
@@ -1168,12 +1237,12 @@ pub(crate) fn attach_backend(
                                     }
                                 } else if !loopback_on {
                                     let _ = worker_upd.send(DesktopUpdate::Notice(Some(
-                                        "Enable the loopback listener or connect a Relay first."
+                                        crate::ui::locale::l("Enable the loopback listener or connect a Relay first.")
                                             .to_owned(),
                                     )));
                                 } else {
                                     let _ = worker_upd.send(DesktopUpdate::Notice(Some(
-                                        "Enter an HTTPS tunnel URL to mint a pairing QR.".to_owned(),
+                                        crate::ui::locale::l("Enter an HTTPS tunnel URL to mint a pairing QR.").to_owned(),
                                     )));
                                 }
                             }
@@ -1321,8 +1390,7 @@ pub(crate) fn attach_backend(
                                         let notice = if diagnostics.is_empty() {
                                             None
                                         } else {
-                                            Some(format!(
-                                                "Plugin installed with diagnostics: {}",
+                                            Some(crate::ui::locale::local_format!("Plugin installed with diagnostics: {}","插件已安装，诊断信息为 {}","外掛已安裝，診斷資訊為 {}",
                                                 diagnostics.join("; ")
                                             ))
                                         };
@@ -1394,7 +1462,7 @@ pub(crate) fn attach_backend(
                             }
                             DesktopCmd::Board(action)=>{
                                 let result=match bridge.board_action(action).await {
-                                    Ok(id)=>bridge.snapshot().await.map(|s|(id,Box::new(s))).map_err(|e|format!("Saved, but the workspace could not refresh: {e}")),
+                                    Ok(id)=>bridge.snapshot().await.map(|s|(id,Box::new(s))).map_err(|e|crate::ui::locale::local_format!("Saved, but the workspace could not refresh: {e}","已保存，但无法刷新工作区。{e}","已儲存，但無法重新整理工作區。{e}")),
                                     Err(e)=>Err(e.to_string()),
                                 };
                                 let _=worker_upd.send(DesktopUpdate::Board(result));
@@ -1404,15 +1472,15 @@ pub(crate) fn attach_backend(
                                 request_key,
                                 message_key,
                                 text,
-                                now_ms,suggest,
+                                now_ms,
                             } => {
                                 let reply = match bridge
-                                    .submit_desktop_message(
+                                    .submit_owner_message(
                                         &thread_id,
                                         request_key.as_str(),
                                         Some(message_key.as_str()),
                                         &text,
-                                        now_ms,suggest,
+                                        now_ms,
                                     )
                                     .await
                                 {
@@ -1462,6 +1530,9 @@ pub(crate) fn attach_backend(
                         if let Ok(snap) = bridge.snapshot().await {
                             let _ = worker_upd.send(DesktopUpdate::Snapshot(Box::new(snap)));
                         }
+                    }
+                    Some((provider,state,saved))=connectors.rx.recv()=>{
+                        let _=worker_upd.send(DesktopUpdate::Connection(provider,state,saved));
                     }
                     changed=wechat.state.changed(),if wechat_open=>{
                         wechat_open=changed.is_ok();
@@ -1513,7 +1584,7 @@ pub(crate) fn attach_backend(
                                     }
                                 } else {
                                     let _ = worker_upd.send(DesktopUpdate::Notice(Some(
-                                        "Loopback HTTP relay connected; enter an HTTPS room URL above to mint a pairing QR.".to_owned(),
+                                        crate::ui::locale::l("Loopback HTTP relay connected; enter an HTTPS room URL above to mint a pairing QR.").to_owned(),
                                     )));
                                 }
                             }
@@ -1564,6 +1635,14 @@ pub(crate) fn attach_backend(
                         s.memory_view = Some(v)
                     }
                 }),
+                DesktopUpdate::Connection(p, v, saved) => {
+                    store.update(|s| {
+                        s.connections.insert(p, v);
+                    });
+                    if saved {
+                        nsh_design::toast_info(crate::ui::locale::l("Document saved"));
+                    }
+                }
                 DesktopUpdate::Wechat(v) => store.update(|s| s.wechat = v),
                 DesktopUpdate::Progress(progress) => apply_progress(store, progress),
                 DesktopUpdate::Snapshot(snap) => {

@@ -101,12 +101,12 @@ fn read<T: Default + DeserializeOwned>(file: &str) -> T {
         Ok(bytes) => match serde_json::from_slice(&bytes) {
             Ok(saved) => return saved,
             Err(_) => {
-                toast_error("Saved settings could not be read.");
+                toast_error(crate::ui::locale::l("Saved settings could not be read."));
             }
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => {
-            toast_error("Could not open saved settings.");
+            toast_error(crate::ui::locale::l("Could not open saved settings."));
         }
     }
     T::default()
@@ -121,6 +121,7 @@ pub(super) fn init() {
     prefs.language.apply();
     provide_context(signal(style));
     provide_context(signal(prefs));
+    crate::store::boki_store().set_suggestions(prefs.suggest);
 }
 pub(super) fn tr(key: &str) -> SharedString {
     nsh_core::i18n::translate(key, None, &[]).into()
@@ -141,11 +142,14 @@ fn change(prefs: Signal<Preferences>, edit: impl FnOnce(&mut Preferences)) {
     let mut next = prefs.get_untracked();
     edit(&mut next);
     if save(GENERAL, &next).is_err() {
-        toast_error("Settings could not be saved.");
+        toast_error(crate::ui::locale::l("Settings could not be saved."));
         return;
     }
     if next.language != prefs.get_untracked().language {
         next.language.apply()
+    }
+    if next.suggest != prefs.get_untracked().suggest {
+        crate::store::boki_store().set_suggestions(next.suggest);
     }
     prefs.set(next)
 }
@@ -189,9 +193,9 @@ fn startup() -> impl IntoElement {
         .justify_between()
         .items_center()
         .child(body_text(|| tr("loginItem.open")))
-        .child(setting_switch(
+        .child(labelled_switch(
             "login-item-switch",
-            "Launch at login",
+            crate::ui::locale::l("Launch at login"),
             enabled,
             busy,
             move |v| {
@@ -252,7 +256,7 @@ pub fn general(store: BokiStore) -> impl IntoElement {
                     _ => Style::System,
                 };
                 if save(FILE, &next).is_err() {
-                    toast_error("Could not save appearance.");
+                    toast_error(crate::ui::locale::l("Could not save appearance."));
                     return;
                 }
                 style.set(next);
@@ -294,9 +298,9 @@ pub fn general(store: BokiStore) -> impl IntoElement {
                 .items_center()
                 .justify_between()
                 .child(body_text(|| tr("settings.nextPrompt")))
-                .child(setting_switch(
+                .child(labelled_switch(
                     "next-prompt-switch",
-                    "Suggest next message",
+                    crate::ui::locale::l("Suggest next message"),
                     move || prefs.get().suggest,
                     false,
                     move |value| change(prefs, |p| p.suggest = *value),
@@ -312,7 +316,7 @@ pub fn general(store: BokiStore) -> impl IntoElement {
         .child(section_heading(|| tr("settings.startup"), 2))
         .child(startup())
         .child(super::actions::dream_settings(store))
-        .child(section_heading("Personal Host", 2))
+        .child(section_heading(crate::ui::locale::l("Personal Host"), 2))
         .children(
             [
                 DesktopTab::Accounts,
@@ -340,9 +344,11 @@ pub fn connections(store: BokiStore) -> impl IntoElement {
         .test_id("connections-page")
         .gap_3()
         .child(section_heading(|| tr("settings.page.connectors"), 1))
-        .child(caption_text(
+        .child(super::connections::services(store))
+        .child(section_heading(|| tr("nav.device"), 2))
+        .child(caption_text(crate::ui::locale::l(
             "Select a connection to review accounts, credentials and access on this device.",
-        ))
+        )))
         .child(dynamic(move || {
             store.read(|s| {
                 let mut rows = view().gap_3();

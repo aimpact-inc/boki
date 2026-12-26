@@ -41,7 +41,11 @@ fn chrome() -> Result<tokio::process::Command> {
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let paths = [
         "/usr/bin/google-chrome",
+        "/usr/bin/google-chrome-stable",
         "/usr/bin/chromium",
+        "/snap/bin/chromium",
+        "/opt/google/chrome/chrome",
+        "/usr/bin/microsoft-edge-stable",
         "/usr/bin/chromium-browser",
     ];
     let path = paths
@@ -340,6 +344,9 @@ async fn stream(
     let mut seq = 4u64;
     let mut history = None;
     let mut frame = None;
+    // A final repaint (for example mouse-up) may arrive before the viewer has painted
+    // the previous frame. Retain the newest such frame until the viewer acknowledges.
+    let mut queued: Option<(i64, Message)> = None;
     let mut casting = false;
     macro_rules! cmd {
         ($method:expr,$params:expr)=>{{
@@ -386,12 +393,16 @@ async fn stream(
                         if let Some(url)=p["frame"]["url"].as_str(){location.send(url.to_owned())?;}
                     }
                     Some("Page.screencastFrame")=>{
+                        let id=p["sessionId"].as_i64().ok_or("Frame has no session ID")?;
+                        let message=Message::text(json!({"type":"frame","data":p["data"],"metadata":p["metadata"]}).to_string());
                         if frame.is_some(){
-                            cmd!("Page.screencastFrameAck",json!({"sessionId":p["sessionId"]}));
-                            continue
+                            if let Some((old,_))=queued.replace((id,message)){
+                                cmd!("Page.screencastFrameAck",json!({"sessionId":old}));
+                            }
+                        }else{
+                            frame=Some(id);
+                            page.send(message).await?;
                         }
-                        frame=p["sessionId"].as_i64();
-                        page.send(Message::text(json!({"type":"frame","data":p["data"],"metadata":p["metadata"]}).to_string())).await?;
                     }
                     _=>{}
                 }
@@ -412,7 +423,13 @@ async fn stream(
                             casting=true;
                         }
                     }
-                    Some("ack")=>if let Some(id)=frame.take(){cmd!("Page.screencastFrameAck",json!({"sessionId":id}))},
+                    Some("ack")=>if let Some(id)=frame.take(){
+                        cmd!("Page.screencastFrameAck",json!({"sessionId":id}));
+                        if let Some((next,message))=queued.take(){
+                            frame=Some(next);
+                            page.send(message).await?;
+                        }
+                    },
                     Some("insert")=>cmd!("Input.insertText",json!({"text":v["text"]})),
                     Some("key"|"mouse")=>{
                         let method=if v["type"]=="key"{"Input.dispatchKeyEvent"}else{"Input.dispatchMouseEvent"};

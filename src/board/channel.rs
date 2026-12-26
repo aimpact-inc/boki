@@ -16,7 +16,7 @@ use byok_device::identity::Secrets;
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
-pub(crate) struct Platforms(pub SharedSecrets);
+pub(crate) struct Platforms(pub SharedSecrets, pub std::path::PathBuf);
 
 pub(super) fn valid_recipient(id: &str) -> bool {
     id.strip_prefix("ou_").is_some_and(|s| {
@@ -90,7 +90,13 @@ impl Channel for Platforms {
         if !valid_recipient(target) {
             return refused("Invalid Feishu Open ID.");
         }
-        feishu(Command::new("lark-cli"), target, text, message.delivery).await
+        let Ok(cli) =
+            crate::connectors::cli::Cli::new(&self.1, crate::connectors::Provider::Feishu)
+                .command()
+        else {
+            return refused("Connect Feishu in Settings first.");
+        };
+        feishu(cli, target, text, message.delivery).await
     }
     async fn find(&self, _: &TenantId, _: &str, _: &str) -> Found {
         Found::Unknown

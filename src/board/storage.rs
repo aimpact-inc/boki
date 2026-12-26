@@ -2,13 +2,18 @@ use super::*;
 /// Product-namespace SQLite persistence over `byok-store` `extension_rows` (`Format::version = 8`).
 #[derive(Clone)]
 pub struct GroupsStore {
+    pub(super) suggest: Arc<std::sync::atomic::AtomicBool>,
     pub store: Arc<SqliteStore>,
     pub tenant: TenantId,
 }
 
 impl GroupsStore {
     pub fn new(store: Arc<SqliteStore>, tenant: TenantId) -> Self {
-        Self { store, tenant }
+        Self {
+            store,
+            tenant,
+            suggest: Arc::default(),
+        }
     }
 
     pub async fn load_group(&self, id: &str) -> Result<Option<Versioned<GroupRow>>, GroupError> {
