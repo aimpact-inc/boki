@@ -3999,6 +3999,34 @@ async fn local_model_team() {
         host.board_action(Bot{id:id.into(),name:id.into(),instructions:format!("{instructions} This is a direct fact question. Answer from what you know in a single sentence. /no_think"),edit:false}).await.unwrap();
         members.push(id.to_string());
     }
+    if let Ok(model) = std::env::var("BOKI_CHIEF_MODEL") {
+        use boki_app::board::Control;
+        host.save_provider(
+            "reporter",
+            "openai-chat",
+            &format!("http://127.0.0.1:{port}/v1"),
+            &model,
+            "local-only",
+        )
+        .unwrap();
+        for bot in members.iter().map(String::as_str).chain(["boki"]) {
+            let profile = if bot == "boki" {
+                "reporter"
+            } else {
+                "local-openai"
+            };
+            host.board_action(Manage(Control::Model {
+                bot: bot.into(),
+                provider: Some(profile.into()),
+            }))
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            host.snapshot().await.unwrap().board.automation.models["boki"],
+            "reporter"
+        );
+    }
     host.board_action(Group {
         id: "team".into(),
         name: "Analysis".into(),
