@@ -8,7 +8,7 @@ mod inbox;
 mod remote;
 mod settings;
 mod team;
-mod voice;
+pub(crate) mod voice;
 mod workbench;
 use crate::store::{DesktopTab, boki_store};
 use nsh_core::prelude::*;

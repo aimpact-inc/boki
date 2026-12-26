@@ -90,49 +90,7 @@ impl Channel for Platforms {
         if !valid_recipient(target) {
             return refused("Invalid Feishu Open ID.");
         }
-        let digest = super::sha256_hex(message.delivery.as_bytes());
-        let mut cmd = Command::new("lark-cli");
-        #[cfg(windows)]
-        cmd.creation_flags(0x08000000);
-        let Ok(mut child) = cmd
-            .args([
-                "im",
-                "+messages-send",
-                "--as",
-                "bot",
-                "--user-id",
-                target,
-                "--idempotency-key",
-                &format!("byok_{}", &digest[..40]),
-                "--text",
-                "-",
-            ])
-            .kill_on_drop(true)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-        else {
-            return refused("Install and configure lark-cli first.");
-        };
-        let Some(mut stdin) = child.stdin.take() else {
-            return uncertain();
-        };
-        if stdin.write_all(text.as_bytes()).await.is_err() {
-            return uncertain();
-        }
-        drop(stdin);
-        match child.wait_with_output().await {
-            Ok(out) => receipt(
-                out.status.success(),
-                if out.stdout.is_empty() {
-                    &out.stderr
-                } else {
-                    &out.stdout
-                },
-            ),
-            Err(_) => uncertain(),
-        }
+        feishu(Command::new("lark-cli"), target, text, message.delivery).await
     }
     async fn find(&self, _: &TenantId, _: &str, _: &str) -> Found {
         Found::Unknown
@@ -180,15 +138,69 @@ fn slot(target: &str) -> String {
 fn problem(msg: &str) -> GroupError {
     GroupError::InvalidParams(msg.into())
 }
+// Persist the public slot fingerprint before either side of a non-atomic route/key change.
+// Only a route that is still active may keep its credential after a restart.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Pending {
+    bot: BotId,
+    digest: String,
+}
+const AREA: &str = "boki.channel.cleanup";
+const ROW: &str = "route";
+impl super::GroupsStore {
+    async fn pending_route(&self) -> Result<Option<super::Versioned<Option<Pending>>>, GroupError> {
+        super::load_json(&*self.store, &self.tenant, AREA, ROW).await
+    }
+    async fn mark(&self, version: Option<u64>, value: Option<Pending>) -> Result<(), GroupError> {
+        let change = super::json_change(AREA, ROW.into(), version, &value, vec![])?;
+        super::write_rows(&*self.store, &self.tenant, vec![], vec![change]).await?;
+        Ok(())
+    }
+    pub(crate) async fn remember_route(&self, bot: &BotId, target: &str) -> Result<(), GroupError> {
+        let old = self.pending_route().await?;
+        if old.as_ref().is_some_and(|r| r.value.is_some()) {
+            return Err(problem(
+                "Unlock the system key store before changing this route.",
+            ));
+        }
+        self.mark(
+            old.map(|r| r.revision),
+            Some(Pending {
+                bot: bot.clone(),
+                digest: super::sha256_hex(target.as_bytes()),
+            }),
+        )
+        .await
+    }
+    pub(crate) async fn reconcile_route(
+        &self,
+        keys: &SharedSecrets,
+        routes: &Channels,
+    ) -> Result<(), GroupError> {
+        let Some(row) = self.pending_route().await? else {
+            return Ok(());
+        };
+        let Some(pending) = row.value else {
+            return Ok(());
+        };
+        let active = routes.allowed(&self.tenant, &pending.bot).await?;
+        if !active.is_some_and(|r| super::sha256_hex(r.target.as_bytes()) == pending.digest) {
+            let name = format!("boki.push.{}", pending.digest);
+            keys.delete(&name).map_err(|_|problem("Unlock the system key store to finish removing the old robot credential, then retry."))?;
+        }
+        self.mark(Some(row.revision), None).await
+    }
+}
 impl Robot {
     pub(crate) async fn connect(
         &self,
         keys: &SharedSecrets,
         routes: &Channels,
-        tenant: &TenantId,
+        board: &super::GroupsStore,
         owner: &PersonId,
         bot: &BotId,
     ) -> Result<(), GroupError> {
+        let tenant = &board.tenant;
         if self.secret.trim().is_empty()
             || [&self.account, &self.recipient]
                 .iter()
@@ -209,29 +221,21 @@ impl Robot {
         })
         .map_err(|_| problem("Invalid recipient."))?;
         let name = slot(&target);
-        keys.write(&name, self.secret.as_bytes())
-            .map_err(|_| problem("Cannot save the robot secret to the system key store."))?;
-        if routes
-            .allow(tenant, owner, bot, self.service.name().into(), target)
-            .await
-            .is_err()
-        {
-            keys.delete(&name).map_err(|_| {
-                problem("Route failed. The system key store could not remove the unused secret.")
-            })?;
-            return Err(problem("Cannot enable this route."));
-        }
-        Ok(())
+        board.remember_route(bot, &target).await?;
+        let result = match keys.write(&name, self.secret.as_bytes()) {
+            Ok(()) => routes
+                .allow(tenant, owner, bot, self.service.name().into(), target)
+                .await
+                .map_err(|_| problem("Cannot enable this route.")),
+            Err(_) => Err(problem(
+                "Cannot save the robot secret to the system key store.",
+            )),
+        };
+        board.reconcile_route(keys, routes).await?;
+        result
     }
 }
 
-pub(crate) fn forget(keys: &SharedSecrets, route: &Allowed) -> Result<(), GroupError> {
-    if matches!(route.channel.as_str(), "WeCom" | "DingTalk") {
-        keys.delete(&slot(&route.target))
-            .map_err(|_| problem("Forwarding stopped. Key store cleanup failed."))?;
-    }
-    Ok(())
-}
 pub(crate) fn label(route: &Allowed) -> String {
     if route.channel == "feishu" {
         return format!("Feishu · {}", route.target);
@@ -274,8 +278,17 @@ async fn ding(t: &Target, key: &str, text: &str) -> Sent {
     else {
         return refused("HTTPS unavailable.");
     };
+    ding_request(client, "https://api.dingtalk.com", t, key, text).await
+}
+async fn ding_request(
+    client: reqwest::Client,
+    base: &str,
+    t: &Target,
+    key: &str,
+    text: &str,
+) -> Sent {
     let Ok(auth) = client
-        .post("https://api.dingtalk.com/v1.0/oauth2/accessToken")
+        .post(format!("{base}/v1.0/oauth2/accessToken"))
         .json(&json!({"appKey":t.account,"appSecret":key}))
         .send()
         .await
@@ -291,7 +304,7 @@ async fn ding(t: &Target, key: &str, text: &str) -> Sent {
     let Some(token) = v["accessToken"].as_str().filter(|s| !s.is_empty()) else {
         return refused("Missing DingTalk authorization.");
     };
-    let Ok(response)=client.post("https://api.dingtalk.com/v1.0/robot/oToMessages/batchSend")
+    let Ok(response)=client.post(format!("{base}/v1.0/robot/oToMessages/batchSend"))
         .header("x-acs-dingtalk-access-token",token)
         .json(&json!({"robotCode":t.account,"userIds":[t.recipient],"msgKey":"sampleText","msgParam":json!({"content":text}).to_string()}))
         .send().await else{return uncertain()};
@@ -320,11 +333,21 @@ async fn ding(t: &Target, key: &str, text: &str) -> Sent {
 }
 
 async fn wecom(t: &Target, key: &str, text: &str, delivery: &str) -> Sent {
-    use futures_util::{SinkExt, StreamExt};
-    use tokio_tungstenite::{connect_async, tungstenite::Message};
-    let Ok((mut ws, _)) = connect_async("wss://openws.work.weixin.qq.com").await else {
+    let Ok((ws, _)) = tokio_tungstenite::connect_async("wss://openws.work.weixin.qq.com").await
+    else {
         return refused("WeCom is unavailable.");
     };
+    wecom_session(ws, t, key, text, delivery).await
+}
+async fn wecom_session<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    mut ws: tokio_tungstenite::WebSocketStream<T>,
+    t: &Target,
+    key: &str,
+    text: &str,
+    delivery: &str,
+) -> Sent {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
     for (cmd, body) in [
         ("aibot_subscribe", json!({"bot_id":t.account,"secret":key})),
         (
@@ -364,4 +387,162 @@ async fn wecom(t: &Target, key: &str, text: &str, delivery: &str) -> Sent {
         }
     }
     uncertain()
+}
+
+async fn feishu(mut cmd: Command, target: &str, text: &str, delivery: &str) -> Sent {
+    let digest = super::sha256_hex(delivery.as_bytes());
+
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000);
+    let Ok(mut child) = cmd
+        .args([
+            "im",
+            "+messages-send",
+            "--as",
+            "bot",
+            "--user-id",
+            target,
+            "--idempotency-key",
+            &format!("byok_{}", &digest[..40]),
+            "--text",
+            "-",
+        ])
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    else {
+        return refused("Install and configure lark-cli first.");
+    };
+    let Some(mut stdin) = child.stdin.take() else {
+        return uncertain();
+    };
+    if stdin.write_all(text.as_bytes()).await.is_err() {
+        return uncertain();
+    }
+    drop(stdin);
+    match child.wait_with_output().await {
+        Ok(out) => receipt(
+            out.status.success(),
+            if out.stdout.is_empty() {
+                &out.stderr
+            } else {
+                &out.stdout
+            },
+        ),
+        Err(_) => uncertain(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::io::AsyncReadExt;
+    use tokio_tungstenite::tungstenite::Message;
+
+    #[tokio::test]
+    async fn isolated_platform_receipts() {
+        #[cfg(unix)]
+        {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c",r#"test "$(cat)" = "result" && test "$1" = "im" && test "$6" = "ou_local" && printf '%s' '{"ok":true,"data":{"message_id":"received"}}'"#,"fixture"]);
+            assert_eq!(
+                feishu(cmd, "ou_local", "result", "test").await,
+                Sent::Taken {
+                    message: "received".into()
+                }
+            );
+        }
+        assert!(matches!(
+            receipt(true, br#"{"ok":true}"#),
+            Sent::Unknown { .. }
+        ));
+        assert!(matches!(
+            receipt(false, br#"{"error":{"code":429}}"#),
+            Sent::Refused { again: Some(_), .. }
+        ));
+        let mut t = Target {
+            service: Service::DingTalk,
+            recipient: "local".into(),
+            account: "robot".into(),
+            nonce: [0; 16],
+        };
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let mock = tokio::spawn(async move {
+            for (path, reply) in [
+                ("/v1.0/oauth2/accessToken", json!({"accessToken":"local"})),
+                (
+                    "/v1.0/robot/oToMessages/batchSend",
+                    json!({"processQueryKey":"received"}),
+                ),
+            ] {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let mut header = vec![];
+                while !header.ends_with(b"\r\n\r\n") {
+                    header.push(s.read_u8().await.unwrap());
+                }
+                let h = String::from_utf8(header).unwrap().to_ascii_lowercase();
+                assert!(h.starts_with(&format!("post {} ", path.to_ascii_lowercase())));
+                let len = h
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length: "))
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let mut body = vec![0; len];
+                s.read_exact(&mut body).await.unwrap();
+                let payload: Value = serde_json::from_slice(&body).unwrap();
+                if path.ends_with("batchSend") {
+                    assert!(h.contains("x-acs-dingtalk-access-token: local"));
+                    assert_eq!(payload["userIds"], json!(["local"]));
+                    assert_eq!(payload["msgParam"], json!({"content":"result"}).to_string());
+                }
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.to_string().len()
+                );
+                s.write_all(answer.as_bytes()).await.unwrap();
+            }
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        assert_eq!(
+            ding_request(client, &base, &t, "fixture", "result").await,
+            Sent::Taken {
+                message: "received".into()
+            }
+        );
+        mock.await.unwrap();
+        t.service = Service::WeCom;
+        let (left, right) = tokio::io::duplex(8192);
+        let server = tokio::spawn(async move {
+            let mut ws = tokio_tungstenite::accept_async(left).await.unwrap();
+            for cmd in ["aibot_subscribe", "aibot_send_msg"] {
+                let m = ws.next().await.unwrap().unwrap();
+                let v: Value = serde_json::from_slice(&m.into_data()).unwrap();
+                assert_eq!(v["cmd"], cmd);
+                if cmd == "aibot_send_msg" {
+                    assert_eq!(v["body"]["chatid"], "local");
+                    assert_eq!(v["body"]["markdown"]["content"], "result");
+                }
+                ws.send(Message::text(
+                    json!({"headers":v["headers"],"errcode":0}).to_string(),
+                ))
+                .await
+                .unwrap();
+            }
+        });
+        let (ws, _) = tokio_tungstenite::client_async("ws://localhost/", right)
+            .await
+            .unwrap();
+        assert!(matches!(
+            wecom_session(ws, &t, "fixture", "result", "delivery").await,
+            Sent::Taken { .. }
+        ));
+        server.await.unwrap();
+    }
 }

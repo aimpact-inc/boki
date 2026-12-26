@@ -12,7 +12,7 @@ struct Session {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Voice {
+pub(crate) struct Voice {
     store: BokiStore,
     owner: Owner,
     current: Stored<Option<Session>>,
@@ -39,6 +39,9 @@ impl Voice {
         if nsh_core::element::access().is_none_or(|a| a.allows_speech()) {
             spawn(async move { available.set(speech::available().await) });
         }
+        if let Some(slot) = use_context::<Stored<Option<Voice>>>() {
+            slot.replace(Some(voice));
+        }
         let thread = computed(move || store.read(|s| s.active_thread_id.clone()));
         effect(move || {
             let id = thread.get();
@@ -54,6 +57,11 @@ impl Voice {
             voice.current.try_with(Option::take);
         });
         voice
+    }
+    pub(crate) fn hide(self) {
+        if self.owner.is_live() {
+            self.release(false)
+        }
     }
     pub fn release(self, restore: bool) {
         if let Some(s) = self.current.replace(None) {

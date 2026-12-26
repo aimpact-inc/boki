@@ -174,24 +174,10 @@ ime.addEventListener('compositionend', e => { insert(e.data); ime.value = ''; })
 ime.addEventListener('input', e => { if (!e.isComposing) ime.value = ''; });
 ime.addEventListener('paste', e => { e.preventDefault(); insert(e.clipboardData.getData('text/plain')); });
 window.addEventListener('dragover', e => e.preventDefault());
-window.addEventListener('drop', async e => {
+window.addEventListener('drop', e => {
   e.preventDefault();
-  const files = [...e.dataTransfer.files];
-  if (!files.length) return;
-  send({ type: 'takeControl' });
-  if (files.length > 20 || files.reduce((n, file) => n + file.size, 0) > 16*1024*1024) {
-    status.hidden = false;
-    status.textContent = 'Drop up to 20 files totalling 16 MiB.';
-    return;
-  }
-  const asData = file => new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve({ name: file.name, data: reader.result.split(',')[1] });
-    reader.onerror = () => reject(reader.error);
-    reader.readAsDataURL(file);
-  });
-  try { send({ type: 'drop', files: await Promise.all(files.map(asData)) }); }
-  catch { status.hidden = false; status.textContent = 'Could not read the dropped files.'; }
+  status.hidden = false;
+  status.textContent = 'File drops are unavailable in a private tab.';
 });
 </script>
 </body>

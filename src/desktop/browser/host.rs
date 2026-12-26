@@ -175,14 +175,22 @@ async fn accept(
 ) -> Result<WebSocketStream<TcpStream>> {
     loop {
         let (mut s, _) = listener.accept().await?;
-        let mut start = [0; 16];
-        if !matches!(
-            timeout(Duration::from_secs(2), s.peek(&mut start)).await,
-            Ok(Ok(1..))
-        ) {
+        // A TCP segment need not contain the whole request prefix. Leave the bytes for
+        // tungstenite to validate the Upgrade and the complete request headers.
+        let mut start = [0; 8];
+        let prefix = async {
+            loop {
+                match s.peek(&mut start).await? {
+                    0 => return std::io::Result::Ok(false),
+                    8 => return Ok(true),
+                    _ => tokio::time::sleep(Duration::from_millis(5)).await,
+                }
+            }
+        };
+        if !matches!(timeout(Duration::from_secs(2), prefix).await, Ok(Ok(true))) {
             continue;
         }
-        if start.starts_with(b"GET /ws?") {
+        if &start == b"GET /ws?" {
             let mut config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
             config.max_message_size = Some(128 * 1024);
             config.max_frame_size = Some(128 * 1024);

@@ -1767,7 +1767,8 @@ fn desktop_accounts_interactive_login_and_quota_ui_flow() -> Result<(), String> 
 #[test]
 fn desktop_voice_edits_only_current_draft() -> Result<(), String> {
     use nsh_extra::speech::{self, SpeechBackend, SpeechControl, SpeechRequest, SpeechSink};
-    struct Dictation;
+    #[derive(Default)]
+    struct Dictation(std::sync::Mutex<Option<SpeechSink>>);
     struct Listening(SpeechSink);
     impl SpeechControl for Listening {
         fn stop(&mut self) {
@@ -1778,6 +1779,7 @@ fn desktop_voice_edits_only_current_draft() -> Result<(), String> {
     }
     impl SpeechBackend for Dictation {
         fn start(&self, _: SpeechRequest, sink: SpeechSink) -> Box<dyn SpeechControl> {
+            self.0.lock().unwrap().replace(sink.clone());
             sink.start();
             sink.result("one", false);
             Box::new(Listening(sink))
@@ -1790,7 +1792,8 @@ fn desktop_voice_edits_only_current_draft() -> Result<(), String> {
         }
     }
     let _restore = Restore;
-    speech::set_backend(Some(std::sync::Arc::new(Dictation)));
+    let backend = std::sync::Arc::new(Dictation::default());
+    speech::set_backend(Some(backend.clone()));
     let mut app = desktop_engine(ColorScheme::Light, true);
     app.wait_for("Remote listeners · 0")?;
     app.wait_for("id:conv-voice-start")?;
@@ -1814,6 +1817,25 @@ fn desktop_voice_edits_only_current_draft() -> Result<(), String> {
     assert_eq!(
         app.screen().input_text("id:desktop-composer-input")?,
         Some("Draft two words")
+    );
+    app.press("id:conv-voice-start")?;
+    app.wait_for("id:conv-voice-done")?;
+    app.run_for(Duration::from_millis(50))?;
+    app.press_window_close("main")?;
+    assert!(
+        !backend
+            .0
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .result("late", true)
+    );
+    app.reopen()?;
+    app.wait_for("id:conv-voice-start")?;
+    assert_eq!(
+        app.screen().input_text("id:desktop-composer-input")?,
+        Some("Draft two words one")
     );
     assert!(app.screen().enabled("id:desktop-send-btn")?);
     Ok(())

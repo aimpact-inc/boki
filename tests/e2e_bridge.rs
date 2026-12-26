@@ -4133,14 +4133,41 @@ async fn channel_local_owner_roundtrip() {
     let cfg = real_host_config(&tmp.path().canonicalize().unwrap())
         .await
         .with_bot_instructions("Cost desk");
-    let (key, keys) = generate_host_keys();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    use byok_device::identity::Secrets;
+    use byok_platform::key_store::KeyStoreError;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    #[derive(Clone, Default)]
+    struct Isolated {
+        inner: MemorySecrets,
+        locked: Arc<AtomicBool>,
+        written: Arc<std::sync::Mutex<Option<String>>>,
+    }
+    impl Secrets for Isolated {
+        fn read(&self, name: &str) -> Result<Option<Vec<u8>>, KeyStoreError> {
+            self.inner.read(name)
+        }
+        fn write(&self, name: &str, data: &[u8]) -> Result<(), KeyStoreError> {
+            if name.starts_with("boki.push.") {
+                self.written.lock().unwrap().replace(name.into());
+            }
+            self.inner.write(name, data)
+        }
+        fn delete(&self, name: &str) -> Result<(), KeyStoreError> {
+            if self.locked.load(Ordering::SeqCst) {
+                return Err(KeyStoreError::NeedsUser);
+            }
+            self.inner.delete(name)
+        }
+    }
+    let isolated = Isolated::default();
+    let (key, keys) = boki_app::bridge::load_or_generate_host_keys(&isolated).unwrap();
     let host = PersonalHostBridge::open_with_channel(
-        cfg,
+        cfg.clone(),
         keys,
         key,
-        Box::new(MemorySecrets::default()),
-        Arc::new(Sink(tx)),
+        Box::new(isolated.clone()),
+        Arc::new(Sink(tx.clone())),
     )
     .unwrap();
     host.bootstrap_host().await.unwrap();
@@ -4193,5 +4220,45 @@ async fn channel_local_owner_roundtrip() {
     let snapshot = host.snapshot().await.unwrap();
     assert!(snapshot.board.automation.routes.is_empty());
     assert_eq!(snapshot.board.automation.deliveries["boki"].len(), 1);
+    use boki_app::board::channel::{Robot, Service};
+    host.board_action(BoardAction::Manage(Control::Robot {
+        bot: "boki".into(),
+        config: Robot {
+            service: Service::WeCom,
+            account: "fixture".into(),
+            recipient: "fixture".into(),
+            secret: zeroize::Zeroizing::new("test-only".into()),
+        },
+    }))
+    .await
+    .unwrap();
+    let slot = isolated.written.lock().unwrap().clone().unwrap();
+    isolated.locked.store(true, Ordering::SeqCst);
+    assert!(host.board_action(route(None)).await.is_err());
+    assert!(
+        host.snapshot()
+            .await
+            .unwrap()
+            .board
+            .automation
+            .routes
+            .is_empty()
+    );
+    assert!(isolated.read(&slot).unwrap().is_some());
     host.shutdown().await;
+    drop(channels);
+    drop(host);
+    isolated.locked.store(false, Ordering::SeqCst);
+    let (key, keys) = boki_app::bridge::load_or_generate_host_keys(&isolated).unwrap();
+    let reopened = PersonalHostBridge::open_with_channel(
+        cfg,
+        keys,
+        key,
+        Box::new(isolated.clone()),
+        Arc::new(Sink(tx)),
+    )
+    .unwrap();
+    reopened.bootstrap_host().await.unwrap();
+    assert!(isolated.read(&slot).unwrap().is_none());
+    reopened.shutdown().await;
 }

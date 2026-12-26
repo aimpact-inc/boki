@@ -2664,6 +2664,7 @@ struct RuntimeHandles {
 /// SQLite-backed `Turns`/`Views`, and optional embedded `byok-device` runtime.
 pub struct PersonalHostBridge {
     channel_keys: SharedSecrets,
+    route_lock: tokio::sync::Mutex<()>,
     config: PersonalHostConfig,
     device_dir: PathBuf,
     app: App,
@@ -2922,6 +2923,7 @@ impl PersonalHostBridge {
 
         Ok(Self {
             channel_keys: shared_secrets,
+            route_lock: tokio::sync::Mutex::new(()),
             config,
             device_dir,
             app,
@@ -2978,6 +2980,17 @@ impl PersonalHostBridge {
             return Ok(());
         }
 
+        {
+            let _route = self.route_lock.lock().await;
+            if let Err(e) = self
+                .seat
+                .board
+                .reconcile_route(&self.channel_keys, &self.channels())
+                .await
+            {
+                log::warn!("Pending channel credential cleanup: {e}");
+            }
+        }
         // 1. Durable in-process device enrollment (reuse stored pairing across restarts).
         let installation_id = if let Some(stored) = self.identity.pairing() {
             let _ = self.identity.resume().await;
@@ -4568,6 +4581,19 @@ impl PersonalHostBridge {
             .admission
             .try_read()
             .map_err(|_| board::GroupError::Conflict("Maintenance in progress".into()))?;
+        let _route = if matches!(
+            action,
+            BoardAction::Manage(board::Control::Feishu { .. } | board::Control::Robot { .. })
+        ) {
+            let lock = self.route_lock.lock().await;
+            self.seat
+                .board
+                .reconcile_route(&self.channel_keys, &self.channels())
+                .await?;
+            Some(lock)
+        } else {
+            None
+        };
         if let BoardAction::Manage(board::Control::Robot { bot, config }) = &action {
             let id = BotId::new(bot).map_err(|_| board::GroupError::NotFound)?;
             if self
@@ -4582,7 +4608,7 @@ impl PersonalHostBridge {
                 .connect(
                     &self.channel_keys,
                     &self.channels(),
-                    self.tenant_id(),
+                    &self.seat.board,
                     &self.owner_id,
                     &id,
                 )
@@ -4590,12 +4616,14 @@ impl PersonalHostBridge {
             self.remote_handler.bump_and_notify();
             return Ok(bot.clone());
         }
-        let old_route = if let BoardAction::Manage(board::Control::Feishu { bot, .. }) = &action {
+        if let BoardAction::Manage(board::Control::Feishu { bot, .. }) = &action {
             let id = BotId::new(bot).map_err(|_| board::GroupError::NotFound)?;
-            self.channels().allowed(self.tenant_id(), &id).await?
-        } else {
-            None
-        };
+            if let Some(old) = self.channels().allowed(self.tenant_id(), &id).await?
+                && matches!(old.channel.as_str(), "WeCom" | "DingTalk")
+            {
+                self.seat.board.remember_route(&id, &old.target).await?;
+            }
+        }
         if let BoardAction::Manage(board::Control::Tool {
             id,
             url,
@@ -4636,8 +4664,11 @@ impl PersonalHostBridge {
         }
         .apply(action)
         .await?;
-        if let Some(route) = old_route {
-            board::channel::forget(&self.channel_keys, &route)?;
+        if _route.is_some() {
+            self.seat
+                .board
+                .reconcile_route(&self.channel_keys, &self.channels())
+                .await?;
         }
         if retry {
             self.trigger_retry()
