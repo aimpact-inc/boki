@@ -348,6 +348,7 @@ name = "boki-app"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "boki-relay",
  "boki-remote",
  "byok-bot-collaboration",
@@ -370,6 +371,7 @@ dependencies = [
  "nsh-engine",
  "nsh-testing",
  "p256",
+ "serde",
  "serde_json",
  "sha2 0.11.3",
  "tempfile",
@@ -470,7 +472,7 @@ checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 [[package]]
 name = "byok-bot-collaboration"
 version = "0.0.0"
-source = "git+https://github.com/aimpact-inc/byok-rust?rev=638a7e6486d218386a223a78a29477757f900da3#638a7e6486d218386a223a78a29477757f900da3"
+source = "git+https://github.com/aimpact-inc/byok-rust?rev=c0951f2affeab7369928d4fde8d01fc9e606a150#c0951f2affeab7369928d4fde8d01fc9e606a150"
 dependencies = [
  "async-trait",
  "byok-host",
@@ -487,9 +489,10 @@ dependencies = [
 [[package]]
 name = "byok-device"
 version = "0.0.0"
-source = "git+https://github.com/aimpact-inc/byok-rust?rev=638a7e6486d218386a223a78a29477757f900da3#638a7e6486d218386a223a78a29477757f900da3"
+source = "git+https://github.com/aimpact-inc/byok-rust?rev=c0951f2affeab7369928d4fde8d01fc9e606a150#c0951f2affeab7369928d4fde8d01fc9e606a150"
 dependencies = [
  "async-trait",
+ "base16ct",
  "base64 0.23.1",
  "byok-kernel",
  "byok-platform",
@@ -520,7 +523,7 @@ dependencies = [
 [[package]]
 name = "byok-host"
 version = "0.0.0"
-source = "git+https://github.com/aimpact-inc/byok-rust?rev=638a7e6486d218386a223a78a29477757f900da3#638a7e6486d218386a223a78a29477757f900da3"
+source = "git+https://github.com/aimpact-inc/byok-rust?rev=c0951f2affeab7369928d4fde8d01fc9e606a150#c0951f2affeab7369928d4fde8d01fc9e606a150"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -544,7 +547,7 @@ dependencies = [
 [[package]]
 name = "byok-kernel"
 version = "0.0.0"
-source = "git+https://github.com/aimpact-inc/byok-rust?rev=638a7e6486d218386a223a78a29477757f900da3#638a7e6486d218386a223a78a29477757f900da3"
+source = "git+https://github.com/aimpact-inc/byok-rust?rev=c0951f2affeab7369928d4fde8d01fc9e606a150#c0951f2affeab7369928d4fde8d01fc9e606a150"
 dependencies = [
  "serde",
  "thiserror",
@@ -553,7 +556,7 @@ dependencies = [
 [[package]]
 name = "byok-platform"
 version = "0.0.0"
-source = "git+https://github.com/aimpact-inc/byok-rust?rev=638a7e6486d218386a223a78a29477757f900da3#638a7e6486d218386a223a78a29477757f900da3"
+source = "git+https://github.com/aimpact-inc/byok-rust?rev=c0951f2affeab7369928d4fde8d01fc9e606a150#c0951f2affeab7369928d4fde8d01fc9e606a150"
 dependencies = [
  "libc",
  "parking_lot",
@@ -565,7 +568,7 @@ dependencies = [
 [[package]]
 name = "byok-runtime"
 version = "0.0.0"
-source = "git+https://github.com/aimpact-inc/byok-rust?rev=638a7e6486d218386a223a78a29477757f900da3#638a7e6486d218386a223a78a29477757f900da3"
+source = "git+https://github.com/aimpact-inc/byok-rust?rev=c0951f2affeab7369928d4fde8d01fc9e606a150#c0951f2affeab7369928d4fde8d01fc9e606a150"
 dependencies = [
  "async-trait",
  "byok-kernel",
@@ -579,9 +582,10 @@ dependencies = [
 [[package]]
 name = "byok-store"
 version = "0.0.0"
-source = "git+https://github.com/aimpact-inc/byok-rust?rev=638a7e6486d218386a223a78a29477757f900da3#638a7e6486d218386a223a78a29477757f900da3"
+source = "git+https://github.com/aimpact-inc/byok-rust?rev=c0951f2affeab7369928d4fde8d01fc9e606a150#c0951f2affeab7369928d4fde8d01fc9e606a150"
 dependencies = [
  "async-trait",
+ "base16ct",
  "byok-kernel",
  "rusqlite",
  "serde",
@@ -594,9 +598,10 @@ dependencies = [
 [[package]]
 name = "byok-wire"
 version = "0.0.0"
-source = "git+https://github.com/aimpact-inc/byok-rust?rev=638a7e6486d218386a223a78a29477757f900da3#638a7e6486d218386a223a78a29477757f900da3"
+source = "git+https://github.com/aimpact-inc/byok-rust?rev=c0951f2affeab7369928d4fde8d01fc9e606a150#c0951f2affeab7369928d4fde8d01fc9e606a150"
 dependencies = [
  "aes-gcm 0.11.1",
+ "base16ct",
  "base64 0.23.1",
  "ed25519-dalek",
  "emojis",
@@ -619,9 +624,10 @@ dependencies = [
 [[package]]
 name = "byok-worker"
 version = "0.0.0"
-source = "git+https://github.com/aimpact-inc/byok-rust?rev=638a7e6486d218386a223a78a29477757f900da3#638a7e6486d218386a223a78a29477757f900da3"
+source = "git+https://github.com/aimpact-inc/byok-rust?rev=c0951f2affeab7369928d4fde8d01fc9e606a150#c0951f2affeab7369928d4fde8d01fc9e606a150"
 dependencies = [
  "async-trait",
+ "base16ct",
  "base64 0.23.1",
  "byok-kernel",
  "byok-platform",
@@ -634,6 +640,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "tokio",
+ "toml 1.2.3+spec-1.1.0",
  "unicode-normalization",
  "url",
  "uuid",
@@ -3386,7 +3393,7 @@ dependencies = [
  "serde-saphyr",
  "serde_json",
  "siphasher",
- "toml",
+ "toml 0.8.23",
  "triomphe",
 ]
 
@@ -3665,6 +3672,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bf41e0cfaf7226dca15e8197172c295a782857fcb97fad1808a166870dee75a3"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "serde_spanned"
+version = "1.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9c187e0a369471c550af028cba56d4f4fa2a489ad28151ae95a4d340a2a8b782"
+dependencies = [
+ "serde_core",
 ]
 
 [[package]]
@@ -4152,9 +4168,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dc1beb996b9d83529a9e75c17a1686767d148d70663143c7854d8b4a09ced362"
 dependencies = [
  "serde",
- "serde_spanned",
- "toml_datetime",
+ "serde_spanned 0.6.9",
+ "toml_datetime 0.6.11",
  "toml_edit",
+]
+
+[[package]]
+name = "toml"
+version = "1.2.3+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "26b1f26e9485c1fa43ee89fe76e9f3fb9e2e52bb227f8594b4d687496b83d073"
+dependencies = [
+ "indexmap",
+ "serde_core",
+ "serde_spanned 1.1.3",
+ "toml_datetime 1.1.3+spec-1.1.0",
+ "toml_parser",
+ "toml_writer",
+ "winnow 1.0.5",
 ]
 
 [[package]]
@@ -4167,6 +4198,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "toml_datetime"
+version = "1.1.3+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "173f25c883cd2176a2d8212155638c0a60d484a9d84546d270866f40f56b6e49"
+dependencies = [
+ "serde_core",
+]
+
+[[package]]
 name = "toml_edit"
 version = "0.22.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4174,10 +4214,19 @@ checksum = "41fe8c660ae4257887cf66394862d21dbca4a6ddd26f04a3560410406a2f819a"
 dependencies = [
  "indexmap",
  "serde",
- "serde_spanned",
- "toml_datetime",
+ "serde_spanned 0.6.9",
+ "toml_datetime 0.6.11",
  "toml_write",
- "winnow",
+ "winnow 0.7.15",
+]
+
+[[package]]
+name = "toml_parser"
+version = "1.1.7+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
+dependencies = [
+ "winnow 1.0.5",
 ]
 
 [[package]]
@@ -4185,6 +4234,12 @@ name = "toml_write"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d99f8c9a7727884afe522e9bd5edbfc91a3312b36a77b5fb8926e4c31a41801"
+
+[[package]]
+name = "toml_writer"
+version = "1.2.0+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "tower"
@@ -5018,6 +5073,12 @@ checksum = "df79d97927682d2fd8adb29682d1140b343be4ac0f08fd68b7765d9c059d3945"
 dependencies = [
  "memchr",
 ]
+
+[[package]]
+name = "winnow"
+version = "1.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 
 [[package]]
 name = "winx"

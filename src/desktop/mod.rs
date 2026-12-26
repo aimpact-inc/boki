@@ -3,6 +3,8 @@
 
 mod chat;
 mod remote;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+mod team;
 mod workbench;
 
 use nsh_base::{button as base_button, theme};
@@ -323,6 +325,7 @@ fn quick_switcher_dialog(store: BokiStore, open: Signal<bool>) -> impl IntoEleme
 fn tab_test_id(tab: DesktopTab) -> &'static str {
     match tab {
         DesktopTab::Chat => "nav-tab-chat",
+        DesktopTab::Team => "nav-tab-team",
         DesktopTab::Accounts => "nav-tab-accounts",
         DesktopTab::Providers => "nav-tab-providers",
         DesktopTab::Skills => "nav-tab-skills",
@@ -336,6 +339,7 @@ fn tab_test_id(tab: DesktopTab) -> &'static str {
 fn quick_tab_test_id(tab: DesktopTab) -> &'static str {
     match tab {
         DesktopTab::Chat => "quick-tab-chat",
+        DesktopTab::Team => "quick-tab-team",
         DesktopTab::Accounts => "quick-tab-accounts",
         DesktopTab::Providers => "quick-tab-providers",
         DesktopTab::Skills => "quick-tab-skills",

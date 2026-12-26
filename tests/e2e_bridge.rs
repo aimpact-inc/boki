@@ -1929,7 +1929,58 @@ fn serve_mock_openai_chat(
 
     write_chat_sse_chunk(&mut stream, chunk(json!({ "role": "assistant" }), None))?;
 
-    if saw_submit_result {
+    if expected_key == "bbs-local" {
+        let prompt = body["messages"].to_string();
+        let answer = if prompt.contains("Cost desk") {
+            "Cost is 17."
+        } else if prompt.contains("Sales desk") {
+            "Revenue is 45. @cost please check."
+        } else if prompt.contains("Previous desk") {
+            "Superseded report"
+        } else if prompt.contains("New desk")
+            && prompt.contains("Cost is 17")
+            && prompt.contains("Revenue is 45")
+        {
+            "Margin is 28."
+        } else if prompt.contains("<bbs_delta>") {
+            "Chief reviewed board"
+        } else {
+            "Incomplete inputs"
+        };
+        if saw_submit_result {
+            write_chat_sse_chunk(&mut stream, chunk(json!({"content":answer}), None))?;
+            write_chat_sse_chunk(&mut stream, chunk(json!({}), Some("stop")))?;
+        } else {
+            if answer == "Superseded report" {
+                std::thread::sleep(Duration::from_secs(2));
+            }
+            let search = tools.iter().find(|s| s.ends_with("bbs_search"));
+            let inspect = tools.iter().find(|s| s.ends_with("bbs_inspect"));
+            let calls = turn_messages.iter().filter(|m| m["role"] == "tool").count();
+            let (name, args) = match (answer, calls, search, inspect) {
+                ("Chief reviewed board", 0, Some(s), _) => (s.clone(), json!({"query":"Margin"})),
+                ("Chief reviewed board", 1, _, Some(i)) => {
+                    let topic = prompt
+                        .split("tp-")
+                        .nth(1)
+                        .unwrap()
+                        .chars()
+                        .take(24)
+                        .collect::<String>();
+                    (i.clone(), json!({"topic_id":format!("tp-{topic}")}))
+                }
+                _ => (submit_name, json!({})),
+            };
+            write_chat_sse_chunk(
+                &mut stream,
+                chunk(
+                    json!({"tool_calls":[{"index":0,"id":format!("call-board-{req_num}"),"type":"function","function":{"name":name,"arguments":args.to_string()}}]}),
+                    None,
+                ),
+            )?;
+            write_chat_sse_chunk(&mut stream, chunk(json!({}), Some("tool_calls")))?;
+        }
+    } else if saw_submit_result {
         let final_text = if has_bash_tool {
             "P7 persistent answer verified"
         } else {
@@ -2210,6 +2261,40 @@ async fn killed_personal_host_recovers_the_interrupted_attempt_without_reexecuti
         .unwrap();
         // This approval proves that the real worker has started and cannot finish before the kill.
         let head = wait_for_tool_gate(&host).await;
+        // Commit a separate board handoff in the same Host while the first Bot awaits approval.
+        use boki_app::board::BoardAction::*;
+        host.board_action(Bot {
+            id: "reviewer".into(),
+            name: "Reviewer".into(),
+            instructions: "Check findings".into(),
+            edit: false,
+        })
+        .await
+        .unwrap();
+        host.board_action(Group {
+            id: "checkpoint".into(),
+            name: "Checkpoints".into(),
+            announcement: String::new(),
+            members: vec!["boki".into(), "reviewer".into()],
+        })
+        .await
+        .unwrap();
+        let post = |topic, action: &str| Post {
+            group: "checkpoint".into(),
+            topic,
+            action: action.into(),
+            text: format!("Check {action} @reviewer"),
+            targets: vec!["boki".into()],
+            budget: Some(0),
+            pinned: false,
+        };
+        let topic = host.board_action(post(None, "first")).await.unwrap();
+        let (a, b) = tokio::join!(
+            host.board_action(post(Some(topic.clone()), "second")),
+            host.board_action(post(Some(topic.clone()), "third"))
+        );
+        assert_eq!(a.unwrap(), topic);
+        assert_eq!(b.unwrap(), topic);
         let mut ready = tempfile::NamedTempFile::new_in(&root).unwrap();
         std::io::Write::write_all(&mut ready, head.attempt_id.as_bytes()).unwrap();
         ready.persist_noclobber(root.join("ready")).unwrap();
@@ -2305,6 +2390,13 @@ async fn killed_personal_host_recovers_the_interrupted_attempt_without_reexecuti
     let recovered = runs.get(host.tenant_id(), run).await.unwrap().unwrap();
     assert!(recovered.conclusion().is_some());
     assert!(recovered.attempts().eq([attempt]));
+    let board = host.snapshot().await.unwrap().board;
+    assert_eq!(board.agents.len(), 2);
+    assert_eq!(board.posts.len(), 3);
+    assert!(board.posts.windows(2).all(|p| p[0].seq < p[1].seq));
+    assert_eq!(board.topics[0].budget, Some(0));
+    assert!(board.topics[0].bot_roots.is_empty());
+    assert!(board.posts.iter().all(|p| !p.delivered));
     host.shutdown().await;
     assert_eq!(worker_requests(), before, "delegated work ran again");
 }
@@ -3315,4 +3407,357 @@ exit 1
     .expect("reauth should complete");
 
     bridge.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bbs_independent_bot_delivery_and_chief() {
+    use boki_app::board::{BoardAction::*, TopicPostKind};
+    let _guard = lock_tcp_port_test().await;
+    let tmp = TempDir::new().unwrap();
+    let cfg = real_host_config(&tmp.path().canonicalize().unwrap()).await;
+    let host = open_real_host(cfg.clone());
+    host.bootstrap_host().await.unwrap();
+    let mock = MockOpenAiServer::start("bbs-local");
+    host.save_provider(
+        "local-openai",
+        "openai-chat",
+        &format!("http://127.0.0.1:{}/v1", mock.port),
+        "gpt-4.1-mini",
+        "bbs-local",
+    )
+    .unwrap();
+    let mut members = vec![];
+    for (id, name) in [
+        ("old", "Previous"),
+        ("new", "New"),
+        ("sales", "Sales"),
+        ("cost", "Cost"),
+    ] {
+        host.board_action(Bot {
+            id: id.into(),
+            name: name.into(),
+            instructions: format!("{name} desk"),
+            edit: false,
+        })
+        .await
+        .unwrap();
+        members.push(id.to_string());
+    }
+    host.board_action(Group {
+        id: "team".into(),
+        name: "Team".into(),
+        announcement: "Profit analysis".into(),
+        members,
+    })
+    .await
+    .unwrap();
+    host.board_action(Chief {
+        group: None,
+        bot: Some("boki".into()),
+    })
+    .await
+    .unwrap();
+    let action = Post {
+        group: "team".into(),
+        topic: None,
+        action: "profit".into(),
+        text: "Margin analysis @sales".into(),
+        targets: vec!["old".into()],
+        pinned: false,
+        budget: None,
+    };
+    let topic = host.board_action(action.clone()).await.unwrap();
+    assert_eq!(host.board_action(action).await.unwrap(), topic);
+    let open = |bot: &str| OpenThread {
+        bot: bot.into(),
+        title: "Independent work".into(),
+        request: format!("work-{bot}"),
+    };
+    let sales_work = host.board_action(open("sales")).await.unwrap();
+    let other_work = host.board_action(open("cost")).await.unwrap();
+    assert_ne!(sales_work, other_work);
+    assert_eq!(host.board_action(open("sales")).await.unwrap(), sales_work);
+    let mut reassigned = false;
+    let mut asked = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(80);
+    loop {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let snap = host.snapshot().await.unwrap();
+        for p in &snap.pending_approvals {
+            assert_eq!(p.bot_id, "boki");
+            host.decide_thread_approval(&p.thread_id, &p.approval_id, true, "Approve once")
+                .await
+                .unwrap();
+        }
+        let board = &snap.board;
+        let t = &board.topics[0];
+        if tokio::time::Instant::now() >= deadline {
+            let guard = mock.requests.lock().unwrap();
+            panic!(
+                "requests {} tools {:?} bots {:?} board {:?} messages {:?}",
+                guard.len(),
+                guard.last().map(extract_tool_names),
+                snap.threads
+                    .iter()
+                    .map(|t| (&t.id, &t.subtitle))
+                    .collect::<Vec<_>>(),
+                board.posts,
+                snap.messages.iter().map(|m| &m.text).collect::<Vec<_>>()
+            );
+        }
+        if !reassigned
+            && mock
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r["messages"].to_string().contains("Previous desk"))
+        {
+            host.board_action(Lead {
+                topic: topic.clone(),
+                bot: "new".into(),
+                revision: t.lead_revision,
+            })
+            .await
+            .unwrap();
+            reassigned = true;
+        }
+        if reassigned
+            && !asked
+            && board.posts.len() == 5
+            && board
+                .posts
+                .iter()
+                .any(|p| p.delivered && p.kind == TopicPostKind::Synthesis)
+        {
+            assert_eq!(board.inbox.len(), 1);
+            assert_eq!(board.inbox[0].bot.as_str(), "new");
+            assert_eq!(
+                board.inbox[0].attention,
+                byok_bot_collaboration::rules::Attention::L1
+            );
+            let root = &t
+                .bot_roots
+                .iter()
+                .find(|(bot, _)| bot.as_str() == "cost")
+                .unwrap()
+                .1[0];
+            let turn = host
+                .turns()
+                .bots()
+                .turn(host.tenant_id(), root)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                turn.authority,
+                byok_bot_collaboration::rules::Authority::Bot
+            );
+            let published = board
+                .posts
+                .iter()
+                .filter(|p| p.delivered && p.kind == TopicPostKind::Synthesis)
+                .collect::<Vec<_>>();
+            assert_eq!(published.len(), 1);
+            assert_eq!(
+                (&*published[0].author, &*published[0].text),
+                ("new", "Margin is 28.")
+            );
+            assert!(
+                board
+                    .posts
+                    .iter()
+                    .any(|p| p.author == "old" && !p.delivered)
+            );
+            assert_eq!(board.posts[0].bot_calls_used, 1);
+            assert!(snap.messages.iter().all(|m| m.thread_id != "thread-main"));
+            host.submit_owner_message(
+                "thread-main",
+                "chief-status",
+                None,
+                "Show the latest report",
+                boki_remote::now_unix_ms(),
+            )
+            .await
+            .unwrap();
+            asked = true;
+        }
+        if asked
+            && snap
+                .messages
+                .iter()
+                .any(|m| m.text.contains("Chief reviewed board"))
+        {
+            let requests = mock.requests.lock().unwrap();
+            let last = requests.last().unwrap();
+            let calls = last["messages"].to_string();
+            assert!(
+                calls.contains("bbs_search")
+                    && calls.contains("bbs_inspect")
+                    && calls.contains("Margin is 28."),
+                "tools {:?} {:?}",
+                extract_tool_names(last),
+                last["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|m| m["role"] == "tool")
+                    .collect::<Vec<_>>()
+            );
+            break;
+        }
+    }
+    host.shutdown().await;
+    drop(host);
+    let again = open_real_host(cfg);
+    again.bootstrap_host().await.unwrap();
+    let board = again.snapshot().await.unwrap().board;
+    assert_eq!(board.agents.len(), 5);
+    let threads = again.snapshot().await.unwrap().threads;
+    for (name, id) in [("Sales", sales_work), ("Cost", other_work)] {
+        assert!(
+            threads
+                .iter()
+                .any(|t| t.id == id && !t.is_main && t.title.contains(name))
+        );
+    }
+    assert_eq!(board.posts.len(), 5);
+    assert_eq!(board.topics[0].lead_bot_id.as_str(), "new");
+    again
+        .board_action(Chief {
+            group: None,
+            bot: Some("cost".into()),
+        })
+        .await
+        .unwrap();
+    again
+        .board_action(Chief {
+            group: None,
+            bot: None,
+        })
+        .await
+        .unwrap();
+    again
+        .board_action(Standing {
+            id: "old".into(),
+            standing: byok_bot_collaboration::rules::Standing::Archived,
+        })
+        .await
+        .unwrap();
+    let snap = again.snapshot().await.unwrap();
+    assert!(snap.board.chiefs.iter().all(|c| c.bot_id.is_none()));
+    assert!(!snap.threads.iter().any(|t| t.id == "main-old"));
+    assert!(snap.threads.iter().any(|t| t.id == "main-new"));
+    assert!(snap.board.posts.iter().any(|p| p.author == "old"));
+    again.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "Requires an explicitly selected local OpenAI-compatible model and port"]
+async fn local_model_team() {
+    use boki_app::board::{BoardAction::*, TopicPostKind};
+    let model = std::env::var("BOKI_LOCAL_MODEL").unwrap();
+    let port = std::env::var("BOKI_LOCAL_PORT")
+        .unwrap()
+        .parse::<u16>()
+        .unwrap();
+    let tmp = TempDir::new().unwrap();
+    let cfg=real_host_config(&tmp.path().canonicalize().unwrap()).await.with_bot_instructions("You are Chief. Report only the board's latest delivered profit in one sentence from the attached delta. No other work is needed. /no_think");
+    let host = open_real_host(cfg);
+    host.bootstrap_host().await.unwrap();
+    host.save_provider(
+        "local-openai",
+        "openai-chat",
+        &format!("http://127.0.0.1:{port}/v1"),
+        &model,
+        "local-only",
+    )
+    .unwrap();
+    let mut members = vec![];
+    for (id, instructions) in [
+        (
+            "editor",
+            "You are Topic Lead. Read the two specialists' replies in the evidence. Answer with revenue, cost and their difference, in that order.",
+        ),
+        (
+            "sales",
+            "You are the revenue specialist. The recorded revenue is 63. Report ONLY that revenue.",
+        ),
+        (
+            "cost",
+            "You are the cost specialist. Recorded cost is 19. Report ONLY that cost.",
+        ),
+    ] {
+        host.board_action(Bot{id:id.into(),name:id.into(),instructions:format!("{instructions} This is a direct fact question. Answer from what you know in a single sentence. /no_think"),edit:false}).await.unwrap();
+        members.push(id.to_string());
+    }
+    host.board_action(Group {
+        id: "team".into(),
+        name: "Analysis".into(),
+        announcement: String::new(),
+        members: members.clone(),
+    })
+    .await
+    .unwrap();
+    host.board_action(Chief {
+        group: None,
+        bot: Some("boki".into()),
+    })
+    .await
+    .unwrap();
+    host.board_action(Post{group:"team".into(),topic:None,action:"earnings".into(),text:"What figures do you know for this quarter? Specialists, give only your own figure. Lead, give revenue minus cost from both reports. One line from memory, no other tasks or tools. /no_think".into(),targets:members,pinned:false,budget:None}).await.unwrap();
+    let mut n = 0;
+    let mut asked = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(210);
+    loop {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let snap = host.snapshot().await.unwrap();
+        let board = &snap.board;
+        for p in board.posts.iter().skip(n) {
+            eprintln!(
+                "{} {} {:?} published={} {}",
+                p.seq, p.author, p.kind, p.delivered, p.text
+            );
+        }
+        n = board.posts.len();
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timeout {:?} {:?}",
+            snap.threads,
+            snap.messages
+        );
+        if !asked
+            && let Some(p) = board
+                .posts
+                .iter()
+                .find(|p| p.kind == TopicPostKind::Synthesis && p.delivered)
+        {
+            assert!(
+                board
+                    .posts
+                    .iter()
+                    .any(|p| p.author == "sales" && p.text.contains("63"))
+            );
+            assert!(
+                board
+                    .posts
+                    .iter()
+                    .any(|p| p.author == "cost" && p.text.contains("19"))
+            );
+            assert!(p.text.contains("44"), "{}", p.text);
+            asked = true;
+            host.submit_owner_message("thread-main","review",None,"Chief, what was the reported profit? Answer with the number from the BBS update. /no_think",boki_remote::now_unix_ms()).await.unwrap();
+        }
+        if asked
+            && let Some(answer) = snap
+                .messages
+                .iter()
+                .find(|m| m.thread_id == "thread-main" && m.author_kind == "assistant")
+        {
+            eprintln!("Chief {}", answer.text);
+            assert!(answer.text.contains("44"));
+            break;
+        }
+    }
+    host.shutdown().await;
 }

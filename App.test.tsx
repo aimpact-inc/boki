@@ -146,3 +146,31 @@ test("desktop relay and LAN direct controls default off and blank URL pairing fa
   expect(mobile.texts()).not.toContain("LAN Direct");
   expect(mobile.texts()).not.toContain("Tailnet");
 });
+
+test("desktop creates an independent bot and posts to a group from the board", async () => {
+  const app = await open(".", { width: 1280, height: 900, colorScheme: "dark", platform: "macos" });
+  await app.waitFor("Main");
+  await app.press("id:nav-tab-team");
+  await app.waitFor("id:team-panel");
+  await app.press("id:team-manage");
+  await app.type("id:team-handle", "research");
+  await app.type("id:team-name", "Research");
+  await app.type("id:team-instructions", "Collect evidence");
+  await app.press("id:team-save-bot");
+  await app.waitFor("Research · @research");
+  await app.type("id:team-group-id", "desk");
+  await app.type("id:team-group-name", "Research desk");
+  await app.type("id:team-members", "@boki @research");
+  await app.press("id:team-create-group");
+  await app.waitFor("id:team-group");
+  await app.press("id:team-manage");
+  await app.press("id:team-group");
+  await app.type("id:team-targets", "research");
+  await app.type("id:team-body", "Check quarterly results");
+  await app.type("id:team-budget", "0");
+  await app.press("id:team-post");
+  await app.waitFor("id:team-select-topic");
+  await app.press("id:team-select-topic");
+  expect(app.texts().join("\n")).toContain("Lead @research");
+  expect(app.texts().join("\n")).toContain("Check quarterly results");
+});

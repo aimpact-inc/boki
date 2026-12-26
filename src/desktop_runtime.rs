@@ -34,6 +34,7 @@ impl Drop for TempRootGuard {
 }
 
 enum DesktopCmd {
+    Board(crate::board::BoardAction),
     Shutdown(tokio::sync::oneshot::Sender<()>),
     SetRemoteEnabled(bool),
     SetTunnelUrl(String),
@@ -141,6 +142,7 @@ fn allocate_storage_root() -> (PathBuf, Option<TempRootGuard>, bool) {
 }
 
 fn apply_host_snapshot_to_state(state: &mut BokiState, snap: HostUiSnapshot) {
+    state.board = snap.board;
     let threads: Vec<ThreadSummary> = snap
         .threads
         .into_iter()
@@ -485,6 +487,9 @@ struct DesktopHostBackend {
 }
 
 impl StoreBackend for DesktopHostBackend {
+    fn board_action(&self, a: crate::board::BoardAction) {
+        let _ = self.tx.send(DesktopCmd::Board(a));
+    }
     fn shutdown(&self) -> Option<tokio::sync::oneshot::Receiver<()>> {
         let (done, stopped) = tokio::sync::oneshot::channel();
         self.tx.send(DesktopCmd::Shutdown(done)).ok()?;
@@ -1209,6 +1214,10 @@ pub fn attach_desktop_backend(store: BokiStore) {
                                     let _ = worker_upd.send(DesktopUpdate::Notice(Some(err.to_string())));
                                 }
                             },
+                            DesktopCmd::Board(action)=>{
+                                let result=bridge.board_action(action).await;
+                                let _=worker_upd.send(DesktopUpdate::Notice(result.err().map(|e|e.to_string())));
+                            }
                             DesktopCmd::SendMessage {
                                 thread_id,
                                 request_key,

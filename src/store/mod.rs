@@ -32,6 +32,8 @@ pub use types::{
 /// Engine-thread backend trait decoupling [`BokiStore`] from desktop Host IPC and mobile remote
 /// WebSocket transport.
 pub trait StoreBackend: 'static {
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    fn board_action(&self, _action: crate::board::BoardAction) {}
     fn shutdown(&self) -> Option<tokio::sync::oneshot::Receiver<()>> {
         None
     }
@@ -135,6 +137,8 @@ pub trait StoreBackend: 'static {
 /// Plain Rust state snapshot driving both the reactive UI store and headless unit tests.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BokiState {
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    pub board: crate::board::Board,
     pub desktop_tab: DesktopTab,
     pub mobile_screen: MobileScreen,
     pub active_thread_id: SharedString,
@@ -175,6 +179,8 @@ pub struct BokiState {
 impl Default for BokiState {
     fn default() -> Self {
         Self {
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            board: Default::default(),
             desktop_tab: DesktopTab::Chat,
             mobile_screen: MobileScreen::Pairing,
             active_thread_id: SharedString::default(),
@@ -234,7 +240,7 @@ impl BokiState {
     }
 
     // The Host retains request keys beyond the lifetime of this store.
-    fn alloc_id(prefix: &str) -> Result<SharedString, &'static str> {
+    pub(crate) fn alloc_id(prefix: &str) -> Result<SharedString, &'static str> {
         let mut nonce = [0; 16];
         getrandom::fill(&mut nonce).map_err(|_| "Cannot allocate a message identity")?;
         Ok(format!("{prefix}-{:032x}", u128::from_be_bytes(nonce)).into())
@@ -556,6 +562,16 @@ impl BokiStore {
         true
     }
 
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    pub fn board_action(&self, action: crate::board::BoardAction) {
+        if self.read(|s| s.maintenance_lock.blocks_mutations()) {
+            self.set_notice(Some("An update is in progress.".into()));
+            return;
+        }
+        if let Some(backend) = self.backend.with(|b| b.clone()) {
+            backend.board_action(action)
+        }
+    }
     pub fn set_desktop_tab(&self, tab: DesktopTab) {
         self.state.update(|s| s.desktop_tab = tab);
     }
