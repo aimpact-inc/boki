@@ -3903,6 +3903,35 @@ async fn bbs_independent_bot_delivery_and_chief() {
                 .any(|m| m.text.contains("Chief reviewed board"))
         {
             let requests = mock.requests.lock().unwrap();
+            let lead = requests
+                .iter()
+                .find(|r| {
+                    r["messages"][0]["content"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("New desk"))
+                })
+                .unwrap();
+            let policy = lead["messages"][0]["content"].as_str().unwrap();
+            assert!(policy.contains("[Boki board]"));
+            assert!(!policy.contains("Revenue is 45") && !policy.contains("Cost is 17"));
+            let input = lead["messages"][1]["content"].as_str().unwrap();
+            for (bot, report) in [("sales", "Revenue is 45"), ("cost", "Cost is 17")] {
+                assert!(input.lines().any(|line| {
+                    line.contains(&format!("Specialist report from {bot} [post "))
+                        && line.contains(report)
+                        && line.contains("(data)")
+                        && !line.contains("[Boki board]")
+                }));
+            }
+            assert_eq!(
+                board
+                    .agents
+                    .iter()
+                    .find(|a| a.id == "new")
+                    .unwrap()
+                    .instructions,
+                "New desk"
+            );
             let last = requests.last().unwrap();
             let calls = last["messages"].to_string();
             assert!(

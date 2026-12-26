@@ -2059,7 +2059,7 @@ impl HostRemoteHandler {
             .await?;
         let _profile = self.board.profile_lock.lock().await;
         self.board
-            .prepare_composer(&self.turns, &self.owner_id, tv.thread.bot())
+            .prepare_profile(&self.turns, &self.owner_id, tv.thread.bot(), false)
             .await
             .map_err(|e| BridgeError::Bootstrap(e.to_string()))?;
         let delta = self
