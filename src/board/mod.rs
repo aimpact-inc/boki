@@ -794,3 +794,42 @@ fn decode_cursor<T: serde::de::DeserializeOwned>(token: &str) -> Result<T, Group
         .map_err(|_| GroupError::InvalidParams("invalid cursor".into()))?;
     serde_json::from_slice(&bytes).map_err(|_| GroupError::InvalidParams("invalid cursor".into()))
 }
+
+// Only the model-owned, trailing marker is a suggestion. Never infer one from prose.
+pub(crate) fn split_reply(text: &str) -> (&str, Option<&str>) {
+    let Some((body, tail)) = text
+        .trim_end()
+        .strip_suffix("-->")
+        .and_then(|s| s.rsplit_once("<!--"))
+    else {
+        return (text, None);
+    };
+    let Some(value) = tail.trim_start_matches([' ', '\t']).strip_prefix("next:") else {
+        return (text, None);
+    };
+    if value.contains(['\r', '\n']) {
+        return (text, None);
+    }
+    let value = value.trim();
+    (
+        body.trim_end(),
+        (!value.is_empty() && value.chars().count() <= 200).then_some(value),
+    )
+}
+
+/// SDK thread summaries cap the last answer at WORDS_MAX characters, possibly inside
+/// the model's trailing composer marker. Never apply this to the owner's own text.
+pub(crate) fn reply_preview(text: &str) -> &str {
+    let (body, _) = split_reply(text);
+    if body != text {
+        return body;
+    }
+    if text.chars().count() == byok_bot_collaboration::views::WORDS_MAX
+        && let Some((before, tail)) = text.rsplit_once("<!--")
+        && !tail.contains("-->")
+        && tail.trim_start_matches([' ', '\t']).starts_with("next:")
+    {
+        return before.trim_end();
+    }
+    text
+}

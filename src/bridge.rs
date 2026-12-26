@@ -2271,6 +2271,7 @@ fn format_status_subtitle(status: &Status, last_words: Option<&str>) -> String {
         Status::Idle(Idle::Note(note)) => note.clone(),
         Status::Idle(Idle::Scheduled { .. }) => "Scheduled".to_owned(),
         Status::Idle(Idle::Quiet) => last_words
+            .map(board::reply_preview)
             .unwrap_or(crate::ui::locale::l("Ready"))
             .to_owned(),
     }

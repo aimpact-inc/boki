@@ -19,27 +19,7 @@ use crate::ui::{
     status_chip,
 };
 
-// Only the model-owned, trailing marker is a suggestion. Never infer one from prose.
-fn split_reply(text: &str) -> (&str, Option<&str>) {
-    let Some((body, tail)) = text
-        .trim_end()
-        .strip_suffix("-->")
-        .and_then(|s| s.rsplit_once("<!--"))
-    else {
-        return (text, None);
-    };
-    let Some(value) = tail.trim_start_matches([' ', '\t']).strip_prefix("next:") else {
-        return (text, None);
-    };
-    if value.contains(['\r', '\n']) {
-        return (text, None);
-    }
-    let value = value.trim();
-    (
-        body.trim_end(),
-        (!value.is_empty() && value.chars().count() <= 200).then_some(value),
-    )
-}
+use crate::board::split_reply;
 
 /// Active thread chat screen on desktop.
 pub fn chat_view(store: BokiStore) -> impl IntoElement {

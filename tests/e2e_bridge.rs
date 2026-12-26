@@ -2110,7 +2110,13 @@ fn serve_mock_openai_chat(
 
     if expected_key == "bbs-local" {
         let prompt = body["messages"].to_string();
-        let answer = if prompt.contains("Cost desk") {
+        let answer = if prompt.contains("Review my note number") {
+            if prompt.contains("[Boki composer]") {
+                "Reviewed.\n<!-- next: Check the totals -->"
+            } else {
+                "Reviewed."
+            }
+        } else if prompt.contains("Cost desk") {
             "Cost is 17."
         } else if prompt.contains("Sales desk") {
             "Revenue is 45. @cost please check."
@@ -4320,6 +4326,18 @@ async fn next_prompt_preference_only_changes_trusted_instructions() {
                     > idx
                 {
                     assert!(s.messages.iter().any(|m| m.text == text));
+                    let main = s.threads.iter().find(|t| t.id == "thread-main").unwrap();
+                    assert_eq!(main.subtitle, "Reviewed.");
+                    assert_eq!(
+                        s.messages
+                            .iter()
+                            .rev()
+                            .find(|m| m.author_kind == "assistant")
+                            .unwrap()
+                            .text
+                            .contains("<!-- next:"),
+                        enabled
+                    );
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;

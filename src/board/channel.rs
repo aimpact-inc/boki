@@ -114,6 +114,7 @@ impl Channel for Platforms {
         let (To::Push { target }, Content::Answer { text }) = (message.to, message.content) else {
             return refused("Only final answers can be delivered.");
         };
+        let (text, _) = crate::board::split_reply(text);
         if message.channel != "feishu" {
             return robot_send(&self.0, message.channel, target, text, message.delivery).await;
         }
