@@ -2,6 +2,7 @@
 //! An interrupted create is ambiguous. Never turn a retry into a second remote file.
 use super::{Problem, Provider, Result, State};
 use crate::board::sha256_hex;
+use crate::desktop::browser::host::Browsers;
 use byok_platform::directory::{Directory, FileVersion};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -356,6 +357,7 @@ pub(super) async fn prepare_report(
     r: &Report,
     format: Format,
     automatic: bool,
+    browsers: &Browsers,
 ) -> Result<Option<Preview>> {
     let scope = scope(p, state)?;
     if automatic
@@ -393,6 +395,7 @@ pub(super) async fn prepare_report(
     let digest = sha256_hex(&source);
     let bytes = if ext == "pdf" && prior.as_ref().is_none_or(|v| v.digest != digest) {
         crate::desktop::browser::host::print_report(
+            browsers,
             std::str::from_utf8(&source).map_err(|_| Problem::Invalid)?,
         )
         .await
@@ -461,11 +464,13 @@ impl Work {
         root: &Path,
         p: Provider,
         state: &State,
+        browsers: &Browsers,
     ) -> Result<Option<super::Action>> {
         match self {
             Self::Lead(source) => next_update(root, p, state, source),
             Self::Report(r) => {
-                let Some(doc) = prepare_report(root, p, state, &r, Format::Report, true).await?
+                let Some(doc) =
+                    prepare_report(root, p, state, &r, Format::Report, true, browsers).await?
                 else {
                     return Ok(None);
                 };

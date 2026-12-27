@@ -20,6 +20,7 @@ use crate::bridge::{
     BridgeError, FileSecrets, HostAccountLoginSnapshot, HostUiSnapshot, PersonalHostBridge,
     PersonalHostConfig, SharedSecrets, desktop_identity,
 };
+use crate::desktop::browser::host::Browsers;
 use crate::startup_keys::{Ask, StartupKeys, request_access};
 use crate::store::{
     AccountLoginUiState, AccountRecord, ApprovalChoice, ApprovalTier, BokiState, BokiStore,
@@ -828,6 +829,14 @@ struct Place {
     _temp: Option<TempRootGuard>,
 }
 impl Place {
+    /// Beside the Host's own data, which the snapshot of an update copies whole.
+    fn browser_dir(&self) -> PathBuf {
+        if self.installed {
+            self.root.with_file_name("browser")
+        } else {
+            self.root.join("browser")
+        }
+    }
     fn choose() -> Self {
         #[cfg(test)]
         if let Some(fixture) = use_context::<tests::Fixture>() {
@@ -995,6 +1004,8 @@ fn attach_backend(store: BokiStore, ask: bool) {
         tx: cmd_tx.clone(),
     }));
     let place = Place::choose();
+    let browsers = Browsers::new(place.browser_dir());
+    provide_context(browsers.clone());
 
     let task = spawn(async move {
         let worker_upd = upd_tx;
@@ -1007,15 +1018,19 @@ fn attach_backend(store: BokiStore, ask: bool) {
             } = match start_host(&place, ask).await {
                 Ok(running) => running,
                 Err(why) => {
+                    browsers.close().await;
                     let _ = worker_upd.send(DesktopUpdate::Stopped(why));
                     return;
                 }
             };
             let data = root.parent().map(Path::to_path_buf).unwrap_or_default();
+            let opening = browsers.clone();
+            tokio::spawn(async move { opening.open().await });
             let mut connectors = crate::connectors::Service::start(
                 bridge.clone(),
                 shared_secrets.clone(),
                 root.clone(),
+                browsers.clone(),
             );
             match bridge.snapshot().await {
                 Ok(snap) => {
@@ -1027,7 +1042,7 @@ fn attach_backend(store: BokiStore, ask: bool) {
                         format!("Boki couldn’t start: {err}"),
                         StartHelp::TryAgain,
                     )));
-                    bridge.shutdown().await;
+                    tokio::join!(bridge.shutdown(), browsers.close());
                     return;
                 }
             }
@@ -1068,7 +1083,7 @@ fn attach_backend(store: BokiStore, ask: bool) {
                 tokio::select! {
                     cmd = cmd_rx.recv() => {
                         let Some(cmd) = cmd else {
-                            bridge.shutdown().await;
+                            tokio::join!(bridge.shutdown(), browsers.close());
                             break;
                         };
                         use crate::store::MaintenanceLockState as Lock;
@@ -1132,6 +1147,7 @@ fn attach_backend(store: BokiStore, ask: bool) {
                                     }
                                     Err(e)=>DesktopUpdate::Stopped(stopped(e.to_string(),StartHelp::Quit)),
                                 };
+                                browsers.close().await;
                                 let _=worker_upd.send(next);
                                 break;
                             }
@@ -1141,7 +1157,7 @@ fn attach_backend(store: BokiStore, ask: bool) {
                                 }else{prepared=None;maintenance=None;}
                             }
                             DesktopCmd::Shutdown(done) => {
-                                bridge.shutdown().await;
+                                tokio::join!(bridge.shutdown(), browsers.close());
                                 let _ = done.send(());
                                 break;
                             }
@@ -1913,6 +1929,7 @@ mod tests {
             running.bridge.clone(),
             running.secrets.clone(),
             root.clone(),
+            Browsers::new(place.browser_dir()),
         );
         let wechat = crate::wechat::Service::start(running.secrets, root.clone());
         let held = Arc::strong_count(&running.bridge);

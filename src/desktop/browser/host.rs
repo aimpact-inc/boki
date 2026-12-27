@@ -1,14 +1,19 @@
 //! One private Chrome profile, one target and a loopback-only viewer per open pane.
+//!
+//! A profile holds what the owner browsed, so it never outlives its browser. Closing ends every
+//! process of the browser before the profile is removed, quitting waits for that, and the next
+//! start does both for a Boki that was killed.
+use byok_platform::process_tree::{OwnedTree, ProcessTrees, Root};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-#[cfg(not(target_os = "linux"))]
-use std::process::Stdio;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use subtle::ConstantTimeEq;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::mpsc,
+    sync::{OnceCell, OwnedRwLockReadGuard, RwLock, mpsc, oneshot, watch},
     time::timeout,
 };
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
@@ -28,7 +33,7 @@ pub struct Viewer {
     pub location: mpsc::UnboundedReceiver<String>,
 }
 
-fn chrome() -> Result<tokio::process::Command> {
+fn chrome() -> Result<PathBuf> {
     #[cfg(target_os = "macos")]
     let paths = [
         "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -50,11 +55,11 @@ fn chrome() -> Result<tokio::process::Command> {
         "/usr/bin/microsoft-edge-stable",
         "/usr/bin/chromium-browser",
     ];
-    let path = paths
+    paths
         .into_iter()
-        .find(|p| std::path::Path::new(p).is_file())
-        .ok_or("Chrome, Chromium or Edge is required.")?;
-    Ok(tokio::process::Command::new(path))
+        .map(PathBuf::from)
+        .find(|p| p.is_file())
+        .ok_or_else(|| "Chrome, Chromium or Edge is required.".into())
 }
 
 async fn request(ws: &mut Chrome, id: u64, method: &str, params: Value) -> Result<Value> {
@@ -78,14 +83,78 @@ async fn request(ws: &mut Chrome, id: u64, method: &str, params: Value) -> Resul
     Err("Browser closed.".into())
 }
 
-use std::sync::Arc;
-use tokio::sync::{OnceCell, oneshot};
 struct Process {
     endpoint: String,
     _lifetime: oneshot::Sender<()>,
 }
-#[derive(Clone, Default)]
-pub struct Browser(Arc<OnceCell<Process>>);
+
+/// The browsers of one Host, with their profiles in a directory of its own.
+#[derive(Clone)]
+pub struct Browsers(Arc<Home>);
+struct Home {
+    dir: PathBuf,
+    phase: watch::Sender<Phase>,
+    /// Every running browser holds it for reading.
+    running: Arc<RwLock<()>>,
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Phase {
+    Starting,
+    Open,
+    Closed,
+}
+impl Browsers {
+    pub fn new(dir: PathBuf) -> Self {
+        Self(Arc::new(Home {
+            dir,
+            phase: watch::Sender::new(Phase::Starting),
+            running: Arc::default(),
+        }))
+    }
+    /// Lets browsers start and removes what a killed Boki left. Call it once the Host has locked
+    /// its data, because only then no other Boki uses the directory.
+    pub async fn open(&self) {
+        let dir = &self.0.dir;
+        let left: Vec<_> = std::fs::read_dir(dir.join("profiles"))
+            .map(|names| names.flatten().map(|name| name.path()).collect())
+            .unwrap_or_default();
+        self.0.phase.send_if_modified(|phase| {
+            let starting = *phase == Phase::Starting;
+            if starting {
+                *phase = Phase::Open;
+            }
+            starting
+        });
+        let records = dir.join("processes");
+        let ended = tokio::task::spawn_blocking(move || -> Result<()> {
+            Ok(ProcessTrees::open(&records)?.end_orphans(END_WITHIN)?)
+        });
+        if let Err(e) = ended.await.map_err(Into::into).flatten() {
+            log::warn!("A private browser of a killed Boki did not end: {e}");
+        }
+        for profile in left {
+            remove(profile).await;
+        }
+    }
+    /// Ends every browser and removes its profile. No other can start.
+    pub async fn close(&self) {
+        self.0.phase.send_replace(Phase::Closed);
+        if timeout(QUIT_WITHIN, self.0.running.write()).await.is_err() {
+            log::warn!("A private browser did not end. The next start removes its profile.");
+        }
+    }
+    pub fn browser(&self) -> Browser {
+        Browser {
+            home: self.clone(),
+            process: Arc::default(),
+        }
+    }
+}
+#[derive(Clone)]
+pub struct Browser {
+    home: Browsers,
+    process: Arc<OnceCell<Process>>,
+}
 #[derive(Clone)]
 pub struct Tab {
     browser: Browser,
@@ -121,68 +190,44 @@ async fn endpoint(dir: &std::path::Path) -> Result<String> {
         .ok_or("No browser target")?;
     Ok(format!("ws://127.0.0.1:{port}{path}"))
 }
-// The Linux Host is a subreaper. Chromium forks helpers that outlive the
-// browser, so waiting on the immediate child alone leaves adopted zombies.
-#[cfg(target_os = "linux")]
-struct BrowserTree(byok_platform::process_tree::OwnedTree);
+const END_WITHIN: Duration = Duration::from_secs(5);
+/// How long quitting may take. What is left then is for the next start.
+const QUIT_WITHIN: Duration = Duration::from_secs(10);
+/// A machine under full load can need half a minute to end a browser.
+const REMOVE_WITHIN: Duration = Duration::from_secs(60);
 
-#[cfg(target_os = "linux")]
-impl BrowserTree {
-    fn start(cmd: &tokio::process::Command, dir: &std::path::Path) -> Result<Self> {
-        use byok_platform::process_tree::{ProcessTrees, Root};
-        let records = dir.join("processes");
-        std::fs::create_dir(&records)?;
-        let trees = ProcessTrees::open(&records)?;
-        let cmd = cmd.as_std();
-        let root = Root {
-            program: cmd.get_program().into(),
-            args: cmd.get_args().map(Into::into).collect(),
-            env: [
-                "PATH",
-                "HOME",
-                "LANG",
-                "LC_ALL",
-                "DISPLAY",
-                "WAYLAND_DISPLAY",
-                "XDG_RUNTIME_DIR",
-                "XDG_DATA_DIRS",
-                "XDG_CONFIG_HOME",
-                "XDG_DATA_HOME",
-                "XDG_CACHE_HOME",
-                "DBUS_SESSION_BUS_ADDRESS",
-                "FONTCONFIG_PATH",
-                "TMPDIR",
-            ]
-            .into_iter()
-            .filter_map(|k| std::env::var_os(k).map(|v| (k.into(), v)))
-            .collect(),
-            cwd: dir.to_owned(),
-        };
-        let (tree, mut output) = trees.spawn_without_input(root)?;
-        tokio::task::spawn_blocking(move || {
-            while !output.has_ended() && output.read(Duration::from_secs(1), |_, _| {}).is_ok() {}
-        });
-        Ok(Self(tree))
-    }
-    async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
-        loop {
-            if let Some(exit) = self.0.try_wait()? {
-                return Ok(exit);
+/// Windows can hold the files of a process for a while after the process is gone.
+async fn remove(profile: PathBuf) {
+    let give_up = tokio::time::Instant::now() + REMOVE_WITHIN;
+    loop {
+        let dir = profile.clone();
+        match tokio::task::spawn_blocking(move || std::fs::remove_dir_all(dir)).await {
+            Ok(Ok(())) => return,
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Ok(Err(e)) if tokio::time::Instant::now() >= give_up => {
+                log::warn!("A private browser profile was left behind: {e}");
+                return;
             }
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            Ok(Err(_)) => tokio::time::sleep(Duration::from_millis(100)).await,
+            Err(_) => return,
         }
-    }
-    async fn kill(mut self) -> Result<()> {
-        tokio::task::spawn_blocking(move || self.0.end(Duration::from_secs(3))).await??;
-        Ok(())
     }
 }
 
-async fn launch() -> Result<Process> {
-    let dir = tempfile::tempdir()?;
-    let mut command = chrome()?;
-    command
-        .args([
+/// A running browser and its profile. The fields drop in this order.
+struct Running {
+    tree: OwnedTree,
+    profile: tempfile::TempDir,
+    _home: OwnedRwLockReadGuard<()>,
+}
+impl Running {
+    fn start(home: &Path, held: OwnedRwLockReadGuard<()>) -> Result<Self> {
+        let profiles = home.join("profiles");
+        std::fs::create_dir_all(&profiles)?;
+        let profile = tempfile::tempdir_in(profiles)?;
+        let mut data = std::ffi::OsString::from("--user-data-dir=");
+        data.push(profile.path());
+        let mut args: Vec<_> = [
             "--headless",
             "--remote-debugging-port=0",
             "--no-first-run",
@@ -191,22 +236,102 @@ async fn launch() -> Result<Process> {
             "--disable-sync",
             "--disable-extensions",
             "--disable-component-update",
-        ])
-        .arg(format!("--user-data-dir={}", dir.path().display()))
-        .arg("about:blank");
-    #[cfg(target_os = "linux")]
-    let mut child = BrowserTree::start(&command, dir.path())?;
-    #[cfg(not(target_os = "linux"))]
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()?;
-    let endpoint = tokio::select! {
-        status=child.wait()=>return Err(format!("Browser exited during startup ({})",status?).into()),
-        result=timeout(Duration::from_secs(10),endpoint(dir.path()))=>result.map_err(|_|"Browser did not publish its private endpoint in 10 seconds")??,
-    };
+        ]
+        .map(Into::into)
+        .into();
+        args.extend([data, "about:blank".into()]);
+        let root = Root {
+            program: chrome()?,
+            args,
+            env: std::env::vars_os()
+                .filter(|(k, _)| {
+                    cfg!(not(target_os = "linux")) || LINUX_ENV.iter().any(|known| k == known)
+                })
+                .collect(),
+            cwd: profile.path().to_owned(),
+        };
+        let trees = ProcessTrees::open(&home.join("processes"))?;
+        let (tree, mut output) = trees.spawn_without_input(root)?;
+        tokio::task::spawn_blocking(move || {
+            while !output.has_ended() && output.read(Duration::from_secs(1), |_, _| {}).is_ok() {}
+        });
+        Ok(Self {
+            tree,
+            profile,
+            _home: held,
+        })
+    }
+    async fn exited(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        loop {
+            if let Some(exit) = self.tree.try_wait()? {
+                return Ok(exit);
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+    /// Helpers of the browser still write to the profile after its first process is gone.
+    async fn end(self) {
+        let Self {
+            mut tree,
+            profile,
+            _home,
+        } = self;
+        let ended = tokio::task::spawn_blocking(move || tree.end(REMOVE_WITHIN));
+        if let Ok(Err(e)) = ended.await {
+            log::warn!("A private browser did not end: {e}");
+        }
+        remove(profile.path().to_owned()).await;
+    }
+}
+const LINUX_ENV: [&str; 14] = [
+    "PATH",
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XDG_RUNTIME_DIR",
+    "XDG_DATA_DIRS",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "FONTCONFIG_PATH",
+    "TMPDIR",
+];
+
+async fn launch(home: &Home) -> Result<Process> {
+    let held = home.running.clone().read_owned().await;
+    let mut phase = home.phase.subscribe();
+    if *phase.wait_for(|phase| *phase != Phase::Starting).await? == Phase::Closed {
+        return Err("Boki is closing.".into());
+    }
+    let mut running = Running::start(&home.dir, held)?;
+    let dir = running.profile.path().to_owned();
+    let (keep, closed) = oneshot::channel();
+    let (ready, started) = oneshot::channel();
+    // It owns the browser from the start, so that a failed or abandoned launch is cleaned up too.
+    tokio::spawn(async move {
+        tokio::select! {
+            _=closed=>{},
+            _=running.exited()=>{},
+            _=phase.wait_for(|phase|*phase==Phase::Closed)=>{},
+            _=async{let _=ready.send(connect(&dir).await);std::future::pending::<()>().await}=>{},
+        }
+        running.end().await;
+    });
+    let endpoint = started
+        .await
+        .map_err(|_| "The browser ended during startup.")??;
+    Ok(Process {
+        endpoint,
+        _lifetime: keep,
+    })
+}
+async fn connect(profile: &Path) -> Result<String> {
+    let endpoint = timeout(Duration::from_secs(10), endpoint(profile))
+        .await
+        .map_err(|_| "Browser did not publish its private endpoint in 10 seconds")??;
     let (mut ws, _) = connect_async(&endpoint).await?;
     request(
         &mut ws,
@@ -215,20 +340,15 @@ async fn launch() -> Result<Process> {
         json!({"behavior":"deny"}),
     )
     .await?;
-    let (keep, closed) = oneshot::channel();
-    tokio::spawn(async move {
-        tokio::select! {_=closed=>{},_=child.wait()=>{}}
-        let _ = child.kill().await;
-        drop(dir);
-    });
-    Ok(Process {
-        endpoint,
-        _lifetime: keep,
-    })
+    Ok(endpoint)
 }
 impl Tab {
     async fn attach(&self) -> Result<(Chrome, String)> {
-        let process = self.browser.0.get_or_try_init(launch).await?;
+        let process = self
+            .browser
+            .process
+            .get_or_try_init(|| launch(&self.browser.home.0))
+            .await?;
         let target = self
             .target
             .get_or_try_init(|| async {
@@ -512,9 +632,9 @@ async fn stream(
 
 // The report renderer uses a separate private target. No user profile,
 // network navigation, external subresources or persistent preview URL.
-pub(crate) async fn print_report(html: &str) -> Result<Vec<u8>> {
+pub(crate) async fn print_report(browsers: &Browsers, html: &str) -> Result<Vec<u8>> {
     use base64::Engine as _;
-    let tab = Browser::default().tab();
+    let tab = browsers.browser().tab();
     timeout(Duration::from_secs(30), async {
         let (mut socket, session) = tab.attach().await?;
         async fn command(
@@ -586,11 +706,15 @@ pub(crate) async fn print_report(html: &str) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncBufReadExt;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     #[tokio::test]
     #[ignore = "Requires a local Chrome, Chromium or Edge installation"]
     async fn private_tab_renders_and_closes() -> Result<()> {
-        let browser = Browser::default();
+        let home = tempfile::tempdir()?;
+        let browsers = Browsers::new(home.path().to_owned());
+        browsers.open().await;
+        let browser = browsers.browser();
         let first = browser.tab();
         let second = browser.tab();
         let (mut first_ws, first_session) = first.attach().await?;
@@ -663,8 +787,69 @@ mod tests {
             markdown: "First **revision**".into(),
             ..Default::default()
         };
-        let pdf = print_report(&draft.html()).await?;
+        let pdf = print_report(&browsers, &draft.html()).await?;
         assert!(pdf.starts_with(b"%PDF-") && pdf.windows(5).any(|w| w == b"%%EOF"));
+
+        // The two tabs still hold their browser when Boki quits.
+        assert!(!profiles(home.path()).is_empty());
+        browsers.close().await;
+        assert_eq!(profiles(home.path()), Vec::<PathBuf>::new());
+        assert!(browsers.browser().tab().open().await.is_err());
+        drop((first, second));
+        Ok(())
+    }
+
+    fn profiles(home: &Path) -> Vec<PathBuf> {
+        let Ok(names) = std::fs::read_dir(home.join("profiles")) else {
+            return vec![];
+        };
+        names.map(|entry| entry.unwrap().path()).collect()
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires a local Chrome, Chromium or Edge installation"]
+    async fn the_next_start_removes_what_a_killed_boki_left() -> Result<()> {
+        const HOME: &str = "BOKI_TEST_BROWSER_HOME";
+        if let Some(home) = std::env::var_os(HOME) {
+            let browsers = Browsers::new(home.into());
+            browsers.open().await;
+            let tab = browsers.browser().tab();
+            let _attached = tab.attach().await?;
+            println!("attached");
+            return std::future::pending().await;
+        }
+        let home = tempfile::tempdir()?;
+        let mut killed = tokio::process::Command::new(std::env::current_exe()?)
+            .args([
+                "the_next_start_removes_what_a_killed_boki_left",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(HOME, home.path())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut lines = tokio::io::BufReader::new(killed.stdout.take().unwrap()).lines();
+        timeout(Duration::from_secs(20), async {
+            while !lines
+                .next_line()
+                .await?
+                .ok_or("The browser did not start")?
+                .contains("attached")
+            {}
+            Result::Ok(())
+        })
+        .await??;
+        killed.kill().await?;
+        let left = profiles(home.path());
+        assert_eq!(left.len(), 1);
+
+        let next = Browsers::new(home.path().to_owned());
+        next.open().await;
+        assert_eq!(profiles(home.path()), Vec::<PathBuf>::new());
+        // A browser that still ran would write its profile again.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!left[0].exists());
         Ok(())
     }
 }
