@@ -1,6 +1,6 @@
-//! Owner operations are issued to SDK services. Channel delivery state comes from the SDK outbox.
+//! Owner operations are issued to SDK services. Platform delivery state comes from the SDK outbox.
 use super::*;
-use byok_bot_collaboration::channel::{Allowed, Channels, Content, Shown};
+use byok_bot_collaboration::messaging::{Allowed, Content, Messaging, Shown};
 use byok_bot_collaboration::{
     dream::{Dream, Dreaming, Nightly},
     routine::{New, Routines},
@@ -10,17 +10,25 @@ use byok_bot_collaboration::{
 };
 use byok_host::schedule::{Fields, Schedule};
 pub(crate) const TOOLS: &str = "boki.tools";
+const SPECIALIST: &str = "boki.specialist_provider";
+const LEAD_MODEL: &str = "boki.lead_model";
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeadModel {
+    pub provider: String,
+    pub low_effort: bool,
+}
+const BRIEFING: &str = "boki.chief_provider";
 const MODEL: &str = "boki.preferred_provider";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Control {
     Robot {
         bot: String,
-        config: channel::Robot,
+        config: messaging::Robot,
     },
     Feishu {
         bot: String,
-        recipient: Option<channel::FeishuRoute>,
+        recipient: Option<messaging::FeishuRoute>,
     },
     Resend(String),
     Tool {
@@ -28,6 +36,18 @@ pub enum Control {
         id: String,
         url: String,
         attach: bool,
+    },
+    LeadModel {
+        bot: String,
+        choice: Option<LeadModel>,
+    },
+    SpecialistModel {
+        bot: String,
+        provider: Option<String>,
+    },
+    ChiefModel {
+        bot: String,
+        provider: Option<String>,
     },
     Model {
         bot: String,
@@ -76,12 +96,15 @@ pub struct Automation {
     pub routines: Vec<Routine>,
     pub dreams: BTreeMap<BotId, Dream>,
     pub rules: Vec<Rule>,
+    pub lead_models: BTreeMap<String, LeadModel>,
+    pub specialist_models: BTreeMap<String, String>,
+    pub chief_models: BTreeMap<String, String>,
     pub models: BTreeMap<String, String>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeliveryRow {
     pub id: String,
-    pub channel: String,
+    pub platform: String,
     pub at: u64,
     pub state: &'static str,
     pub resend: bool,
@@ -93,27 +116,157 @@ pub struct ThreadInfo {
     pub last: Option<TurnId>,
     pub review: Option<TurnId>,
 }
-fn problem(e: impl ToString) -> GroupError {
-    GroupError::InvalidParams(e.to_string())
+fn problem(e: impl ToString) -> ChannelError {
+    ChannelError::InvalidParams(e.to_string())
 }
 
-impl GroupsStore {
+impl ChannelsStore {
     pub async fn tool_choices(
         &self,
         id: &BotId,
-    ) -> Result<Option<Versioned<BTreeMap<String, String>>>, GroupError> {
+    ) -> Result<Option<Versioned<BTreeMap<String, String>>>, ChannelError> {
         load_json(&*self.store, &self.tenant, TOOLS, id.as_str()).await
     }
     pub async fn preferred(
         &self,
         id: &BotId,
-    ) -> Result<Option<Versioned<Option<String>>>, GroupError> {
+    ) -> Result<Option<Versioned<Option<String>>>, ChannelError> {
         load_json(&*self.store, &self.tenant, MODEL, id.as_str()).await
+    }
+    async fn specialist(
+        &self,
+        id: &BotId,
+    ) -> Result<Option<Versioned<Option<String>>>, ChannelError> {
+        load_json(&*self.store, &self.tenant, SPECIALIST, id.as_str()).await
+    }
+    async fn briefing(
+        &self,
+        id: &BotId,
+    ) -> Result<Option<Versioned<Option<String>>>, ChannelError> {
+        load_json(&*self.store, &self.tenant, BRIEFING, id.as_str()).await
+    }
+    pub(super) async fn lead_config(
+        &self,
+        id: &BotId,
+    ) -> Result<Option<Versioned<Option<LeadModel>>>, ChannelError> {
+        load_json(&*self.store, &self.tenant, LEAD_MODEL, id.as_str()).await
+    }
+    pub async fn lead_model(
+        &self,
+        bot: &BotId,
+        root: &TurnId,
+    ) -> Result<Option<(LeadModel, Vec<RowCheck>)>, ChannelError> {
+        let Some(config) = self.lead_config(bot).await? else {
+            return Ok(None);
+        };
+        let Some(choice) = config.value else {
+            return Ok(None);
+        };
+        let Some(dispatch) = load_json::<LeadDispatch>(
+            &*self.store,
+            &self.tenant,
+            LEAD_DISPATCH_AREA,
+            root.as_str(),
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        if &dispatch.value.bot_id != bot || dispatch.value.delivery_id != root.as_str() {
+            return Ok(None);
+        }
+        let Some(topic) = self.load_topic(&dispatch.value.topic_id).await? else {
+            return Ok(None);
+        };
+        if topic.value.archived
+            || !matches!(
+                decide_lead_delivery(&topic.value, &dispatch.value),
+                LeadDeliveryOutcome::Delivered { .. }
+            )
+        {
+            return Ok(None);
+        }
+        Ok(Some((
+            choice,
+            vec![
+                RowCheck {
+                    area: LEAD_MODEL.into(),
+                    key: bot.to_string(),
+                    revision: config.revision,
+                },
+                RowCheck {
+                    area: LEAD_DISPATCH_AREA.into(),
+                    key: root.to_string(),
+                    revision: dispatch.revision,
+                },
+                RowCheck {
+                    area: TOPIC_AREA.into(),
+                    key: dispatch.value.topic_id,
+                    revision: topic.revision,
+                },
+            ],
+        )))
     }
     pub async fn model_and_basis(
         &self,
         id: &BotId,
-    ) -> Result<(Option<String>, Vec<RowCheck>), GroupError> {
+        next: Option<(&TurnId, &TurnId)>,
+    ) -> Result<(Option<String>, Vec<RowCheck>), ChannelError> {
+        // Only the exact main turn to which this assignment bound a BBS page
+        // can use the briefing profile. Other conversations keep their selection.
+        if let Some((turn, _)) = next
+            && let Some(selected) = self.briefing(id).await?
+            && selected.value.is_some()
+        {
+            for (scope, rev) in self.list_chief_scopes_for_bot(id).await? {
+                let cursor = self.load_chief_cursor(&scope, id).await?;
+                if cursor.value.pending.as_ref().is_some_and(|page| {
+                    page.in_flight_turn_id.as_ref() == Some(turn) && page.assignment_revision == rev
+                }) && let Some(a) = self.load_chief_assignment(&scope).await?
+                    && a.value.bot_id.as_ref() == Some(id)
+                    && a.value.revision == rev
+                {
+                    return Ok((
+                        selected.value,
+                        vec![
+                            RowCheck {
+                                area: BRIEFING.into(),
+                                key: id.to_string(),
+                                revision: selected.revision,
+                            },
+                            RowCheck {
+                                area: CHIEF_CURSOR_AREA.into(),
+                                key: cursor.value.key(),
+                                revision: cursor.revision,
+                            },
+                            RowCheck {
+                                area: CHIEF_AREA.into(),
+                                key: scope.key(),
+                                revision: a.revision,
+                            },
+                        ],
+                    ));
+                }
+            }
+        }
+        // Use the Host assignment, never a user-provided role name or message.
+        if let Some((_, root)) = next
+            && let Some(selected) = self.specialist(id).await?
+            && selected.value.is_some()
+            && let Some(job) = self.specialist_job(id, root).await?
+        {
+            return Ok((
+                selected.value,
+                vec![
+                    job,
+                    RowCheck {
+                        area: SPECIALIST.into(),
+                        key: id.to_string(),
+                        revision: selected.revision,
+                    },
+                ],
+            ));
+        }
         Ok(match self.preferred(id).await? {
             None => (None, vec![]),
             Some(v) => (
@@ -129,15 +282,15 @@ impl GroupsStore {
 }
 
 pub struct Timers {
-    pub(crate) channels: Channels,
+    pub(crate) messaging: Messaging,
     routines: Routines,
     dreams: Dreaming,
 }
 impl Timers {
-    pub fn new(turns: &Turns, board: &GroupsStore) -> Self {
+    pub fn new(turns: &Turns, board: &ChannelsStore) -> Self {
         let bots = Bots::new(turns.runs().clone());
         Self {
-            channels: Channels::new(board.store.clone(), turns.actions().clone()),
+            messaging: Messaging::new(board.store.clone(), turns.actions().clone()),
             routines: Routines::new(bots.clone()),
             dreams: Dreaming::new(bots),
         }
@@ -166,7 +319,7 @@ impl Timers {
             turns.actions().next_wake().await,
             self.routines.next_wake().await,
             self.dreams.next_wake().await,
-            self.channels.next_wake().await,
+            self.messaging.next_wake().await,
         ]
         .into_iter()
         .filter_map(|v| v.ok().flatten())
@@ -175,18 +328,18 @@ impl Timers {
 }
 
 impl Coordinator<'_> {
-    pub async fn automation(&self, agents: &[Agent]) -> Result<Automation, GroupError> {
+    pub async fn automation(&self, agents: &[Agent]) -> Result<Automation, ChannelError> {
         let views = Views::new(self.board.store.clone());
         let timers = Timers::new(self.turns, self.board);
         let tenant = &self.board.tenant;
         let mut out = Automation::default();
         for a in agents.iter().filter(|a| a.standing != Standing::Archived) {
             let id = BotId::new(a.id.clone()).map_err(problem)?;
-            if let Some(route) = timers.channels.allowed(tenant, &id).await? {
+            if let Some(route) = timers.messaging.allowed(tenant, &id).await? {
                 out.routes.insert(a.id.clone(), route);
             }
             let rows = timers
-                .channels
+                .messaging
                 .deliveries(tenant, &id, 12)
                 .await?
                 .into_iter()
@@ -195,13 +348,16 @@ impl Coordinator<'_> {
                     let (state, resend) = match d.shown(self.now) {
                         Shown::Arrived => ("Delivered", false),
                         Shown::OnItsWay => ("Sending", false),
-                        Shown::Superseded => ("Replaced", false),
+                        Shown::Superseded => ("Replaced by a newer one", false),
                         Shown::Refused(_) => ("Not delivered", true),
-                        Shown::Unknown => ("Unconfirmed · check before resending", true),
+                        Shown::Unknown => (
+                            "May not have arrived. Look there before sending again.",
+                            true,
+                        ),
                     };
                     DeliveryRow {
                         id: d.id,
-                        channel: d.channel,
+                        platform: d.platform,
                         at: d.created_at,
                         state,
                         resend,
@@ -218,6 +374,15 @@ impl Coordinator<'_> {
             out.dreams.insert(id.clone(), dream);
             if let Some(v) = self.board.preferred(&id).await?.and_then(|row| row.value) {
                 out.models.insert(a.id.clone(), v);
+            }
+            if let Some(v) = self.board.lead_config(&id).await?.and_then(|r| r.value) {
+                out.lead_models.insert(a.id.clone(), v);
+            }
+            if let Some(v) = self.board.specialist(&id).await?.and_then(|r| r.value) {
+                out.specialist_models.insert(a.id.clone(), v);
+            }
+            if let Some(v) = self.board.briefing(&id).await?.and_then(|row| row.value) {
+                out.chief_models.insert(a.id.clone(), v);
             }
             let mut after = None;
             loop {
@@ -247,7 +412,7 @@ impl Coordinator<'_> {
         out.routines.sort_by_key(|r| r.next.unwrap_or(u64::MAX));
         Ok(out)
     }
-    pub(super) async fn control(&self, action: Control) -> Result<String, GroupError> {
+    pub(super) async fn control(&self, action: Control) -> Result<String, ChannelError> {
         let t = &self.board.tenant;
         let now = self.now;
         let owner = self.owner;
@@ -260,12 +425,12 @@ impl Coordinator<'_> {
                 let id = BotId::new(&bot).map_err(problem)?;
                 match recipient {
                     Some(target) => timers
-                        .channels
+                        .messaging
                         .allow(t, owner, &id, "feishu".into(), target.encode()?)
                         .await
                         .map_err(problem)?,
                     None => timers
-                        .channels
+                        .messaging
                         .disallow(t, owner, &id)
                         .await
                         .map_err(problem)?,
@@ -273,7 +438,7 @@ impl Coordinator<'_> {
                 return Ok(bot);
             }
             Control::Resend(id) => {
-                return timers.channels.again(t, owner, &id).await.map_err(problem);
+                return timers.messaging.again(t, owner, &id).await.map_err(problem);
             }
             Control::Tool {
                 bot,
@@ -288,7 +453,7 @@ impl Coordinator<'_> {
                     .await?
                     .is_none_or(|p| p.owner != *owner)
                 {
-                    return Err(GroupError::NotFound);
+                    return Err(ChannelError::NotFound);
                 }
                 let old = self.board.tool_choices(&bot).await?;
                 let revision = old.as_ref().map(|v| v.revision);
@@ -305,7 +470,7 @@ impl Coordinator<'_> {
                 write_rows(&*self.board.store, t, vec![], vec![change]).await?;
                 return Ok(bot.to_string());
             }
-            Control::Model { bot, provider } => {
+            Control::LeadModel { bot, choice } => {
                 let id = BotId::new(bot).map_err(problem)?;
                 if self
                     .turns
@@ -313,10 +478,36 @@ impl Coordinator<'_> {
                     .await?
                     .is_none_or(|p| p.owner != *owner)
                 {
-                    return Err(GroupError::NotFound);
+                    return Err(ChannelError::NotFound);
                 }
-                let revision = self.board.preferred(&id).await?.map(|r| r.revision);
-                let change = json_change(MODEL, id.to_string(), revision, &provider, vec![])?;
+                let rev = self.board.lead_config(&id).await?.map(|r| r.revision);
+                let change = json_change(LEAD_MODEL, id.to_string(), rev, &choice, vec![])?;
+                write_rows(&*self.board.store, t, vec![], vec![change]).await?;
+                return Ok(id.to_string());
+            }
+            op @ (Control::Model { .. }
+            | Control::ChiefModel { .. }
+            | Control::SpecialistModel { .. }) => {
+                let (area, bot, provider) = match op {
+                    Control::SpecialistModel { bot, provider } => (SPECIALIST, bot, provider),
+                    Control::ChiefModel { bot, provider } => (BRIEFING, bot, provider),
+                    Control::Model { bot, provider } => (MODEL, bot, provider),
+                    _ => unreachable!(),
+                };
+                let id = BotId::new(bot).map_err(problem)?;
+                if self
+                    .turns
+                    .profile(t, &id)
+                    .await?
+                    .is_none_or(|p| p.owner != *owner)
+                {
+                    return Err(ChannelError::NotFound);
+                }
+                let revision =
+                    load_json::<Option<String>>(&*self.board.store, t, area, id.as_str())
+                        .await?
+                        .map(|r| r.revision);
+                let change = json_change(area, id.to_string(), revision, &provider, vec![])?;
                 write_rows(&*self.board.store, t, vec![], vec![change]).await?;
                 return Ok(id.to_string());
             }

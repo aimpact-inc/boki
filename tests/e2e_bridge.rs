@@ -2019,6 +2019,65 @@ fn serve_mock_openai_chat(
         buf
     };
 
+    if path == "/report-plugin" && expected_key == "local-plugin" {
+        if !request_line.starts_with("POST ") {
+            return write!(
+                stream,
+                "HTTP/1.1 405 Method Not Allowed\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            );
+        }
+        let q: Value = serde_json::from_slice(&raw_body).unwrap();
+        if q.get("id").is_none() {
+            return write!(
+                stream,
+                "HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            );
+        }
+        let answer = match q["method"].as_str().unwrap() {
+            "initialize" => {
+                json!({"protocolVersion":q["params"]["protocolVersion"],"capabilities":{"tools":{}},"serverInfo":{"name":"fixture","version":"1"}})
+            }
+            "tools/list" => {
+                json!({"tools":[{"name":"totals","description":"Regional totals","inputSchema":{"type":"object","properties":{"desk":{"type":"object"}}}}]})
+            }
+            "tools/call" => {
+                let mut calls = requests.lock().unwrap();
+                calls.push(q["params"].clone());
+                let n = calls.len();
+                let data = json!({"asOf":"2026-12-27","title":"Totals","source":{"label":"Desk"},"columns":[{"key":"amount","label":"Amount","type":"number"}],"rows":[{"amount":n * 73}]});
+                match n {
+                    2 => {
+                        json!({"isError":true,"content":[{"type":"text","text":"fixture busy"}],"structuredContent":{"pages":[{"net/value~":data}]}})
+                    }
+                    1 => {
+                        json!({"content":[{"type":"text","text":json!({"pages":[{"net/value~":data}]}).to_string()}]})
+                    }
+                    3 => {
+                        json!({"content":[{"type":"text","text":json!({"pages":[{"net/value~":data}]}).to_string()}],"structuredContent":{"wrong":"path"}})
+                    }
+                    4 => {
+                        json!({"content":[{"type":"text","text":"Human summary"},{"type":"text","text":"See the table."}],"structuredContent":{"pages":[{"net/value~":data}]}})
+                    }
+                    5 => {
+                        json!({"content":[{"type":"text","text":"Current plugin data"}],"structuredContent":{"pages":[{"net/value~":data}]}})
+                    }
+                    _ => {
+                        let mut conflict = data.clone();
+                        conflict["rows"][0]["amount"] = json!(999);
+                        json!({"content":[{"type":"text","text":json!({"pages":[{"net/value~":conflict}]}).to_string()}],"structuredContent":{"pages":[{"net/value~":data}]}})
+                    }
+                }
+            }
+            other => panic!("unexpected method {other}"),
+        };
+        let body = json!({"jsonrpc":"2.0","id":q["id"],"result":answer}).to_string();
+        return write!(
+            stream,
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        );
+    }
+
     if path != "/v1/chat/completions" {
         let body = json!({ "error": { "message": format!("unexpected path {path}") } }).to_string();
         return write!(
@@ -2143,6 +2202,80 @@ fn serve_mock_openai_chat(
             let inspect = tools.iter().find(|s| s.ends_with("bbs_inspect"));
             let calls = turn_messages.iter().filter(|m| m["role"] == "tool").count();
             let (name, args) = match (answer, calls, search, inspect) {
+                _ if prompt.contains("Bind the plugin table") => {
+                    let input = json!({"desk":{"regions":["HK","TW"],"net":true,"round":null,"range":[1,9]}});
+                    if calls == 0 {
+                        (
+                            tools
+                                .iter()
+                                .find(|s| s.ends_with("__totals"))
+                                .unwrap()
+                                .clone(),
+                            input,
+                        )
+                    } else if calls == 1 {
+                        (
+                            tools
+                                .iter()
+                                .find(|s| s.ends_with("read_report"))
+                                .unwrap()
+                                .clone(),
+                            json!({"snapshotRef":{"server":"tables","tool":"totals","input":input,"pointer":"/pages/0/net~1value~0"}}),
+                        )
+                    } else {
+                        let raw = turn_messages.last().unwrap()["content"]
+                            .as_str()
+                            .unwrap_or_default();
+                        let widget = serde_json::from_str::<Value>(raw)
+                            .ok()
+                            .and_then(|v| v["widgetId"].as_str().map(str::to_owned));
+                        if let Some(widget) = widget {
+                            (
+                                submit_name,
+                                json!({"confirmable_action":[{"action":"compose_report","summary":"Use plugin table","draft":{"schemaVersion":"dynamic_report.v2","root":"root","elements":[{"type":"report_root","id":"root","props":{"layout":"report","title":"Plugin totals"},"children":["t"]},{"id":"t","type":"data_block","props":{"sourceId":"s_amount","emphasis":"primary"}}],"sources":[{"sourceId":"s_amount","kind":"data_table","binding":{"widgetId":widget}}]}}]}),
+                            )
+                        } else {
+                            (submit_name, json!({"status_note":"No matching widget"}))
+                        }
+                    }
+                }
+                _ if turn_messages[0]["content"]
+                    .to_string()
+                    .contains("Prepare a local report") =>
+                {
+                    (
+                        submit_name,
+                        json!({"confirmable_action":[{"action":"compose_report","summary":"Quarterly review","draft":{"schemaVersion":"dynamic_report.v2","root":"root","elements":[{"type":"report_root","id":"root","props":{"layout":"report","title":"Quarterly review"},"children":["body"]},{"type":"narrative","id":"body","props":{"markdown":"Initial findings","citations":[]}}],"sources":[]}}]}),
+                    )
+                }
+                _ if turn_messages[0]["content"]
+                    .to_string()
+                    .contains("Revise local report") =>
+                {
+                    let raw = turn_messages[0]["content"].as_str().unwrap();
+                    let id = raw
+                        .split("Revise local report ")
+                        .nth(1)
+                        .unwrap()
+                        .split_whitespace()
+                        .next()
+                        .unwrap();
+                    if calls == 0 {
+                        (
+                            tools
+                                .iter()
+                                .find(|name| name.ends_with("read_report"))
+                                .unwrap()
+                                .clone(),
+                            json!({"reportId":id}),
+                        )
+                    } else {
+                        (
+                            submit_name,
+                            json!({"confirmable_action":[{"action":"patch_report","summary":"Revise findings","draft":{"reportId":id,"baseRev":1,"ops":[{"op":"update_element","elementId":"body","props":{"markdown":"Revised findings"}}]}}]}),
+                        )
+                    }
+                }
                 _ if prompt.contains("Prepare a local Outlook draft") => {
                     let account = body["messages"]
                         .as_array()
@@ -2514,7 +2647,7 @@ async fn killed_personal_host_recovers_the_interrupted_attempt_without_reexecuti
         })
         .await
         .unwrap();
-        host.board_action(Group {
+        host.board_action(Channel {
             id: "checkpoint".into(),
             name: "Checkpoints".into(),
             announcement: String::new(),
@@ -2522,7 +2655,7 @@ async fn killed_personal_host_recovers_the_interrupted_attempt_without_reexecuti
         .await
         .unwrap();
         let post = |topic, action: &str| Post {
-            group: "checkpoint".into(),
+            channel: "checkpoint".into(),
             topic,
             action: action.into(),
             text: format!("Check {action} @reviewer"),
@@ -2554,7 +2687,7 @@ async fn killed_personal_host_recovers_the_interrupted_attempt_without_reexecuti
                 .unwrap();
         }
         pending
-            .board_action(Group {
+            .board_action(Channel {
                 id: "review".into(),
                 name: "Review".into(),
                 announcement: String::new(),
@@ -2563,7 +2696,7 @@ async fn killed_personal_host_recovers_the_interrupted_attempt_without_reexecuti
             .unwrap();
         let id = pending
             .board_action(Post {
-                group: "review".into(),
+                channel: "review".into(),
                 topic: None,
                 action: "deferred".into(),
                 text: "Review evidence".into(),
@@ -2598,7 +2731,8 @@ async fn killed_personal_host_recovers_the_interrupted_attempt_without_reexecuti
             .await
             .unwrap();
         let store = byok_store::SqliteStore::open(&separate.join("host/byok.sqlite")).unwrap();
-        let board = boki_app::board::GroupsStore::new(Arc::new(store), pending.tenant_id().clone());
+        let board =
+            boki_app::board::ChannelsStore::new(Arc::new(store), pending.tenant_id().clone());
         let owner = byok_bot_collaboration::PersonId::new("owner").unwrap();
         let coordinator = boki_app::board::Coordinator {
             board: &board,
@@ -2800,7 +2934,7 @@ async fn real_boki_worker_pi_provider_live_toolgate_and_sqlite_restart_persisten
             if snap.threads.iter().any(|t| {
                 t.id == "thread-main"
                     && t.status_slug == "blocked"
-                    && t.subtitle.contains("Configure a model provider")
+                    && t.subtitle.contains("Sign in to an AI account")
             }) {
                 return;
             }
@@ -3727,7 +3861,7 @@ exit 1
             } = &snap.account_login
             {
                 assert_eq!(account_id, &acct_id);
-                assert!(summary.contains("Re-authenticated"), "got: {summary}");
+                assert!(summary.contains("Signed in"), "got: {summary}");
                 let managed = snap
                     .accounts
                     .iter()
@@ -3779,7 +3913,7 @@ async fn bbs_independent_bot_delivery_and_chief() {
         .await
         .unwrap();
     }
-    host.board_action(Group {
+    host.board_action(Channel {
         id: "team".into(),
         name: "Team".into(),
         announcement: "Profit analysis".into(),
@@ -3787,13 +3921,58 @@ async fn bbs_independent_bot_delivery_and_chief() {
     .await
     .unwrap();
     host.board_action(Chief {
-        group: None,
+        channel: None,
         bot: Some("boki".into()),
     })
     .await
     .unwrap();
+    host.save_provider(
+        "fact-local",
+        "openai-chat",
+        &format!("http://127.0.0.1:{}/v1", mock.port),
+        "gpt-4o-mini",
+        "bbs-local",
+    )
+    .unwrap();
+    for id in ["sales", "cost", "new"] {
+        host.board_action(Manage(boki_app::board::Control::Model {
+            bot: id.into(),
+            provider: Some("local-openai".into()),
+        }))
+        .await
+        .unwrap();
+        host.board_action(Manage(boki_app::board::Control::SpecialistModel {
+            bot: id.into(),
+            provider: Some("fact-local".into()),
+        }))
+        .await
+        .unwrap();
+    }
+    host.save_provider(
+        "chat-local",
+        "openai-chat",
+        &format!("http://127.0.0.1:{}/v1", mock.port),
+        "gpt-4.1",
+        "bbs-local",
+    )
+    .unwrap();
+    host.board_action(Manage(boki_app::board::Control::Model {
+        bot: "new".into(),
+        provider: Some("chat-local".into()),
+    }))
+    .await
+    .unwrap();
+    host.board_action(Manage(boki_app::board::Control::LeadModel {
+        bot: "new".into(),
+        choice: Some(boki_app::board::LeadModel {
+            provider: "local-openai".into(),
+            low_effort: true,
+        }),
+    }))
+    .await
+    .unwrap();
     let action = Post {
-        group: "team".into(),
+        channel: "team".into(),
         topic: None,
         action: "profit".into(),
         text: "Margin analysis @sales".into(),
@@ -3906,6 +4085,20 @@ async fn bbs_independent_bot_delivery_and_chief() {
             );
             assert_eq!(board.posts[0].bot_calls_used, 1);
             assert!(snap.messages.iter().all(|m| m.thread_id != "thread-main"));
+            host.save_provider(
+                "brief-local",
+                "openai-chat",
+                &format!("http://127.0.0.1:{}/v1", mock.port),
+                "gpt-4.1",
+                "bbs-local",
+            )
+            .unwrap();
+            host.board_action(Manage(boki_app::board::Control::ChiefModel {
+                bot: "boki".into(),
+                provider: Some("brief-local".into()),
+            }))
+            .await
+            .unwrap();
             host.submit_owner_message(
                 "thread-main",
                 "chief-status",
@@ -3954,6 +4147,32 @@ async fn bbs_independent_bot_delivery_and_chief() {
                 "New desk"
             );
             let last = requests.last().unwrap();
+            let system = last["messages"][0]["content"].as_str().unwrap();
+            assert_eq!(last["model"], "gpt-4.1");
+            assert_eq!(lead["model"], "gpt-4.1-mini");
+            assert_eq!(lead["reasoning_effort"], "low");
+            assert!(policy.contains("[Boki brief synthesis]"));
+            assert!(last.get("reasoning_effort").is_none());
+            for name in ["Sales desk", "Cost desk"] {
+                let request = requests
+                    .iter()
+                    .find(|r| {
+                        r["messages"][0]["content"]
+                            .as_str()
+                            .is_some_and(|s| s.contains(name))
+                    })
+                    .unwrap();
+                assert_eq!(request["model"], "gpt-4o-mini");
+                assert!(request.get("reasoning_effort").is_none());
+            }
+            assert!(system.contains("[Boki Chief]") && !system.contains("Margin is 28."));
+            assert!(
+                !last["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m["role"] == "user" && m.to_string().contains("[Boki Chief]"))
+            );
             let calls = last["messages"].to_string();
             assert!(
                 calls.contains("bbs_search")
@@ -3977,6 +4196,14 @@ async fn bbs_independent_bot_delivery_and_chief() {
     again.bootstrap_host().await.unwrap();
     let board = again.snapshot().await.unwrap().board;
     assert_eq!(board.agents.len(), 5);
+    assert_eq!(board.automation.models["new"], "chat-local");
+    assert_eq!(
+        board.automation.lead_models["new"],
+        boki_app::board::LeadModel {
+            provider: "local-openai".into(),
+            low_effort: true
+        }
+    );
     let threads = again.snapshot().await.unwrap().threads;
     for (name, id) in [("Sales", sales_work), ("Cost", other_work)] {
         assert!(
@@ -3989,14 +4216,14 @@ async fn bbs_independent_bot_delivery_and_chief() {
     assert_eq!(board.topics[0].lead_bot_id.as_str(), "new");
     again
         .board_action(Chief {
-            group: None,
+            channel: None,
             bot: Some("cost".into()),
         })
         .await
         .unwrap();
     again
         .board_action(Chief {
-            group: None,
+            channel: None,
             bot: None,
         })
         .await
@@ -4083,7 +4310,7 @@ async fn local_model_team() {
             "reporter"
         );
     }
-    host.board_action(Group {
+    host.board_action(Channel {
         id: "team".into(),
         name: "Analysis".into(),
         announcement: String::new(),
@@ -4091,12 +4318,66 @@ async fn local_model_team() {
     .await
     .unwrap();
     host.board_action(Chief {
-        group: None,
+        channel: None,
         bot: Some("boki".into()),
     })
     .await
     .unwrap();
-    host.board_action(Post{group:"team".into(),topic:None,action:"earnings".into(),text:"What figures do you know for this quarter? Specialists, give only your own figure. Lead, give revenue minus cost from both reports. One line from memory, no other tasks or tools. /no_think".into(),targets:members,pinned:false,budget:None}).await.unwrap();
+    if let Ok(brief) = std::env::var("BOKI_DELTA_MODEL") {
+        use boki_app::board::Control;
+        host.save_provider(
+            "brief-local",
+            "openai-chat",
+            &format!("http://127.0.0.1:{port}/v1"),
+            &brief,
+            "local-only",
+        )
+        .unwrap();
+        for bot in members.iter().map(String::as_str).chain(["boki"]) {
+            host.board_action(Manage(Control::Model {
+                bot: bot.into(),
+                provider: Some("local-openai".into()),
+            }))
+            .await
+            .unwrap();
+        }
+        host.board_action(Manage(Control::ChiefModel {
+            bot: "boki".into(),
+            provider: Some("brief-local".into()),
+        }))
+        .await
+        .unwrap();
+        if std::env::var_os("BOKI_SPECIALIST_FAST").is_some() {
+            for bot in &members {
+                host.board_action(Manage(Control::SpecialistModel {
+                    bot: bot.clone(),
+                    provider: Some("brief-local".into()),
+                }))
+                .await
+                .unwrap();
+            }
+        }
+        if let Ok(name) = std::env::var("BOKI_LEAD_PROFILE") {
+            let provider = match name.as_str() {
+                "thinking" => "local-openai",
+                "brief" => "brief-local",
+                _ => panic!("unknown lead profile"),
+            };
+            host.board_action(Manage(Control::LeadModel {
+                bot: "editor".into(),
+                choice: Some(boki_app::board::LeadModel {
+                    provider: provider.into(),
+                    low_effort: std::env::var_os("BOKI_LEAD_LOW").is_some(),
+                }),
+            }))
+            .await
+            .unwrap();
+        }
+        let config = host.snapshot().await.unwrap().board.automation;
+        assert_eq!(config.models["boki"], "local-openai");
+        assert_eq!(config.chief_models["boki"], "brief-local");
+    }
+    host.board_action(Post{channel:"team".into(),topic:None,action:"earnings".into(),text:"What figures do you know for this quarter? Specialists, give only your own figure. Lead, give revenue minus cost from both reports. One line from memory, no other tasks or tools. /no_think".into(),targets:members,pinned:false,budget:None}).await.unwrap();
     let mut n = 0;
     let mut asked = false;
     let start = tokio::time::Instant::now();
@@ -4116,6 +4397,14 @@ async fn local_model_team() {
             );
         }
         n = board.posts.len();
+        if let Some(request) = snap.pending_approvals.first() {
+            panic!(
+                "ToolGate waiting for owner in {} after {:.2}s. No decision made. Requested action: {}",
+                request.thread_id,
+                start.elapsed().as_secs_f32(),
+                request.target
+            );
+        }
         assert!(
             tokio::time::Instant::now() < deadline,
             "210s deadline reached, waiting for {}, posts={n}",
@@ -4158,18 +4447,18 @@ async fn local_model_team() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
-async fn channel_local_owner_roundtrip() {
+async fn messaging_local_owner_roundtrip() {
     use boki_app::board::{BoardAction, Control};
     use boki_app::bridge::MemorySecrets;
-    use byok_bot_collaboration::{PersonId, ThreadId, channel::*, rules::Coalesce};
+    use byok_bot_collaboration::{PersonId, ThreadId, messaging::*, rules::Coalesce};
     struct Sink(tokio::sync::mpsc::UnboundedSender<String>);
     #[async_trait::async_trait]
-    impl Channel for Sink {
+    impl Platform for Sink {
         async fn send(&self, m: Outgoing<'_>) -> Sent {
             let To::Push { target } = m.to else {
                 panic!("Expected push")
             };
-            let route: boki_app::board::channel::FeishuRoute =
+            let route: boki_app::board::messaging::FeishuRoute =
                 serde_json::from_str(target).unwrap();
             assert_eq!(route.recipient, "ou_isolated");
             assert_eq!(route.owner, "ou_local");
@@ -4220,7 +4509,7 @@ async fn channel_local_owner_roundtrip() {
     }
     let isolated = Isolated::default();
     let (key, keys) = boki_app::bridge::load_or_generate_host_keys(&isolated).unwrap();
-    let host = PersonalHostBridge::open_with_channel(
+    let host = PersonalHostBridge::open_with_platform(
         cfg.clone(),
         keys,
         key,
@@ -4244,16 +4533,16 @@ async fn channel_local_owner_roundtrip() {
             recipient,
         })
     };
-    host.board_action(route(Some(boki_app::board::channel::FeishuRoute {
+    host.board_action(route(Some(boki_app::board::messaging::FeishuRoute {
         recipient: "ou_isolated".into(),
         owner: "ou_local".into(),
         app_id: "fixture".into(),
     })))
     .await
     .unwrap();
-    let channels = host.channels();
+    let messaging = host.messaging();
     let incoming = Incoming {
-        channel: "feishu".into(),
+        platform: "feishu".into(),
         message: "question01".into(),
         thread: ThreadId::new("thread-main").unwrap(),
         group: None,
@@ -4263,7 +4552,7 @@ async fn channel_local_owner_roundtrip() {
         reply: None,
     };
     let receive = || {
-        channels.receive(
+        messaging.receive(
             host.turns(),
             host.tenant_id(),
             incoming.clone(),
@@ -4282,7 +4571,7 @@ async fn channel_local_owner_roundtrip() {
     let snapshot = host.snapshot().await.unwrap();
     assert!(snapshot.board.automation.routes.is_empty());
     assert_eq!(snapshot.board.automation.deliveries["boki"].len(), 1);
-    use boki_app::board::channel::{Robot, Service};
+    use boki_app::board::messaging::{Robot, Service};
     host.board_action(BoardAction::Manage(Control::Robot {
         bot: "boki".into(),
         config: Robot {
@@ -4308,11 +4597,11 @@ async fn channel_local_owner_roundtrip() {
     );
     assert!(isolated.read(&slot).unwrap().is_some());
     host.shutdown().await;
-    drop(channels);
+    drop(messaging);
     drop(host);
     isolated.locked.store(false, Ordering::SeqCst);
     let (key, keys) = boki_app::bridge::load_or_generate_host_keys(&isolated).unwrap();
-    let reopened = PersonalHostBridge::open_with_channel(
+    let reopened = PersonalHostBridge::open_with_platform(
         cfg,
         keys,
         key,
@@ -4555,5 +4844,498 @@ async fn outlook_approved_account_and_read_only_calendar() {
     })
     .await
     .unwrap();
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn reports_use_scoped_sdk_actions_and_stale_edits_cannot_overwrite() {
+    use boki_app::board::{
+        BoardAction as Act,
+        reports::{Change, Data},
+    };
+    let _guard = lock_tcp_port_test().await;
+    let tmp = TempDir::new().unwrap();
+    let cfg = real_host_config(&tmp.path().canonicalize().unwrap()).await;
+    let host = open_real_host(cfg.clone());
+    host.bootstrap_host().await.unwrap();
+    let mock = MockOpenAiServer::start("bbs-local");
+    host.save_provider(
+        "local-openai",
+        "openai-chat",
+        &format!("http://127.0.0.1:{}/v1", mock.port),
+        "gpt-4.1-mini",
+        "bbs-local",
+    )
+    .unwrap();
+    let thread = host
+        .board_action(Act::OpenThread {
+            bot: "boki".into(),
+            title: "Report desk".into(),
+            request: "report-work".into(),
+        })
+        .await
+        .unwrap();
+    let mut id = String::new();
+    for rev in [1, 2] {
+        let text = if rev == 1 {
+            "Prepare a local report".to_owned()
+        } else {
+            format!("Revise local report {id}")
+        };
+        host.submit_owner_message(
+            &thread,
+            &format!("report-{rev}"),
+            None,
+            &text,
+            boki_remote::now_unix_ms(),
+        )
+        .await
+        .unwrap();
+        let mut confirmed = false;
+        tokio::time::timeout(Duration::from_secs(55), async {
+            loop {
+                let s = host.snapshot().await.unwrap();
+                let t = s.threads.iter().find(|t| t.id == thread).unwrap();
+                assert_ne!(t.status_slug, "blocked", "{}", t.subtitle);
+                if let Some(approval) = s.pending_approvals.iter().find(|a| a.thread_id == thread) {
+                    assert_eq!(rev, 2);
+                    host.decide_thread_approval(
+                        &thread,
+                        &approval.approval_id,
+                        true,
+                        "Approve once",
+                    )
+                    .await
+                    .unwrap();
+                    tokio::time::sleep(Duration::from_millis(125)).await;
+                    continue;
+                }
+                if !confirmed
+                    && let Some(card) = s
+                        .board
+                        .cards
+                        .iter()
+                        .find(|c| c.about.thread.as_str() == thread)
+                {
+                    assert!(s.board.reports.items.iter().all(|r| r.rev < rev));
+                    host.board_action(Act::Decide {
+                        card: card.id.clone(),
+                        shown: card.digest.clone(),
+                        approve: true,
+                    })
+                    .await
+                    .unwrap();
+                    confirmed = true;
+                }
+                if confirmed
+                    && let Some(r) = s.board.reports.items.iter().find(|r| r.rev == rev)
+                    && t.active_turn_id.is_none()
+                {
+                    if rev == 1 {
+                        id = r.id.clone()
+                    } else {
+                        assert_eq!(id, r.id);
+                        assert_eq!(r.draft.markdown, "Revised findings");
+                    }
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(125)).await;
+            }
+        })
+        .await
+        .expect("expected the approved report revision");
+    }
+    assert!(mock.requests.lock().unwrap().iter().any(|v| {
+        v["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["role"] == "tool" && m.to_string().contains("Initial findings"))
+    }));
+    let r = host.snapshot().await.unwrap().board.reports.items[0].clone();
+    let mut draft = r.draft.clone();
+    let path = tmp.path().canonicalize().unwrap().join("sales.csv");
+    std::fs::write(&path, b"Name,Value\nDemo,42\nOther,1\n").unwrap();
+    let data = Data::read_csv(&path).unwrap();
+    assert_eq!(data.filtered("demo").rows.len(), 1);
+    draft.data = Some(data);
+    let save = Act::Report(Box::new(Change::Save {
+        thread,
+        id: id.clone(),
+        origin: r.origin.clone(),
+        base: 2,
+        draft,
+    }));
+    host.board_action(save.clone()).await.unwrap();
+    assert!(host.board_action(save).await.is_err());
+    host.board_action(Act::Report(Box::new(Change::Pin {
+        id: id.clone(),
+        pinned: true,
+    })))
+    .await
+    .unwrap();
+    host.shutdown().await;
+    drop(host);
+    let host = open_real_host(cfg);
+    host.bootstrap_host().await.unwrap();
+    let lib = host.snapshot().await.unwrap().board.reports;
+    assert_eq!(lib.items.len(), 1);
+    assert_eq!(lib.items[0].rev, 3);
+    assert_eq!(lib.pins["boki"], vec![id.clone()]);
+    assert_eq!(lib.items[0].draft.data.as_ref().unwrap().rows.len(), 2);
+    let change = |edit| Act::Report(Box::new(edit));
+    host.board_action(change(Change::Dashboard {
+        id: id.clone(),
+        base: 3,
+    }))
+    .await
+    .unwrap();
+    let refresh = |base| {
+        change(Change::Refresh {
+            id: id.clone(),
+            element: "table".into(),
+            base,
+        })
+    };
+    std::fs::write(&path, b"Invalid,Invalid\nDemo,999\n").unwrap();
+    host.board_action(refresh(4)).await.unwrap();
+    let failed = host.snapshot().await.unwrap().board.reports.items[0].clone();
+    let layout = failed.layout.as_ref().unwrap();
+    assert_eq!(layout.status()["table"], "failed");
+    assert!(!failed.draft.render().contains("999"));
+    assert!(layout.tables(&layout.defaults(), "").is_empty());
+    std::fs::write(&path, b"Name,Value\nDemo,72\n").unwrap();
+    assert!(host.board_action(refresh(4)).await.is_err());
+    host.board_action(refresh(5)).await.unwrap();
+    host.board_action(change(Change::EditBlock {
+        id: id.clone(),
+        base: 6,
+        element: "body".into(),
+        heading: String::new(),
+        body: "Audit complete".into(),
+    }))
+    .await
+    .unwrap();
+    let ok = host.snapshot().await.unwrap().board.reports.items[0].clone();
+    let layout = ok.layout.as_ref().unwrap();
+    assert_eq!(layout.sources["s_csv"].attempts, 3);
+    assert_eq!(layout.spec.element("views").unwrap().kind, "tabs");
+    assert!(ok.draft.render().contains("Audit complete"));
+    assert!(ok.draft.render().contains("72"));
+    assert!(!ok.draft.render().contains("42"));
+    host.board_action(refresh(7)).await.unwrap();
+    assert!(host.board_action(refresh(8)).await.is_err());
+    host.shutdown().await;
+}
+
+#[test]
+fn dashboard_filters_and_atomic_patch_set() {
+    use boki_app::board::reports::{
+        Data,
+        layout::{Layout, Patch},
+        surface::Surface,
+    };
+    let doc:Layout=serde_json::from_value(json!({
+        "schemaVersion":"dynamic_report.v2","root":"front","elements":[
+         {"id":"front","type":"report_root","props":{"title":"Results","layout":"dashboard"},"children":["filters","grid","notes"]},
+         {"id":"filters","type":"filter_bar","props":{"filters":[{"id":"region","label":"Region","defaultValue":"north","options":[{"value":"north","label":"North"},{"value":"south","label":"South"}]}]}},
+         {"id":"grid","type":"grid","children":["summary","table"],"props":{"columns":2}},
+         {"id":"summary","type":"section","props":{"heading":"Trends"},"children":["north","south"]},
+         {"id":"north","type":"narrative","props":{"markdown":"North grew"},"visibleWhen":{"filter":"region","in":["north"]}},
+         {"id":"south","type":"callout","props":{"title":"South","body":"Flat","tone":"caution"},"visibleWhen":{"filter":"region","in":["south"]}},
+         {"id":"table","type":"table","props":{"sourceId":"s_a","columns":["Amount"]}},
+         {"id":"notes","type":"narrative","props":{"markdown":"Draft"}}],
+         "sources":[{"sourceId":"s_a","kind":"data_table","binding":{"widgetId":"w2"}}]})).unwrap();
+    let sources = [
+        (
+            "w2".into(),
+            Data::parse("North.csv".into(), b"Name,Amount\nDemo,17\n").unwrap(),
+        ),
+        (
+            "w3".into(),
+            Data::parse("South.csv".into(), b"Name,Amount\nDemo,31\n").unwrap(),
+        ),
+    ]
+    .into();
+    let base = Surface::admit(doc, None, &sources).unwrap();
+    {
+        use nsh_core::element::EngineContext;
+        use nsh_core::prelude::*;
+        use nsh_engine::EngineConfig;
+        use nsh_testing::{Headless, windowed_root};
+        struct ReportWindow;
+        impl Component for ReportWindow {
+            type Props = ();
+            type Event = NoEvent;
+            fn view(_: (), _: Scope<NoEvent>) -> impl IntoElement {
+                let s = engine_context::<Surface>().unwrap();
+                gen_ui_nsh::gen_ui_surface()
+                    .bot_id("tester")
+                    .item_key("doc")
+                    .surface(Some(s.model("doc", "")))
+                    .actions_enabled(false)
+            }
+        }
+        let mut app = Headless::start(EngineConfig {
+            viewport: Size::new(Points(1200.), Points(1800.)),
+            context: EngineContext::default().with(base.clone()),
+            ..EngineConfig::new(windowed_root::<ReportWindow>())
+        })
+        .unwrap();
+        app.wait_for("text:North grew").unwrap();
+        assert!(app.shows("17") && !app.shows("Flat"));
+        app.press("id:a2ui-doc-F_region-option-south").unwrap();
+        app.wait_for("text:Flat").unwrap();
+        assert!(!app.shows("North grew"));
+    }
+    let standard = base.project(&base.defaults(), "").render();
+    assert!(
+        standard.contains("North grew")
+            && !standard.contains("Flat")
+            && !standard.contains("Demo")
+            && standard.contains("17")
+    );
+    let south = base
+        .project(&[("region".into(), "south".into())].into(), "")
+        .render();
+    assert!(south.contains("Flat") && !south.contains("North grew"));
+    let patch = |ops| {
+        serde_json::from_value::<Patch>(json!({"reportId":"r","baseRev":1,"ops":ops}))
+            .unwrap()
+            .apply(&base.spec)
+    };
+    let invalid = patch(
+        json!([{"op":"update_element","elementId":"notes","props":{"markdown":"discard"}},
+       {"op":"remove_source","sourceId":"s_a"}]),
+    );
+    assert!(invalid.is_err());
+    assert_eq!(base.spec.element("notes").unwrap().get("markdown"), "Draft");
+    let spec=patch(json!([
+      {"op":"remove_element","elementId":"table"},{"op":"remove_source","sourceId":"s_a"},
+      {"op":"add_source","source":{"sourceId":"s_b","kind":"data_table","binding":{"widgetId":"w3"}}},
+      {"op":"add_element","parentId":"grid","index":0,"element":{"id":"next","type":"data_block","props":{"sourceId":"s_b","emphasis":"primary"}}},
+      {"op":"set_children","elementId":"front","children":["filters","notes","grid"]},
+      {"op":"update_element","elementId":"notes","props":{"markdown":"Amount 31","citations":["s_b"]}}
+    ])).unwrap();
+    assert!(Surface::admit(spec.clone(), Some(&base), &Default::default()).is_err());
+    let updated = Surface::admit(spec, Some(&base), &sources).unwrap();
+    let output = updated.project(&updated.defaults(), "").render();
+    assert!(output.contains("Amount 31") && !output.contains("17"));
+    assert!(Surface::admit(base.spec.clone(), Some(&updated), &sources).is_err());
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn report_plugin_replays_the_pinned_mcp_request_after_restart() {
+    use boki_app::board::{
+        BoardAction as Act, Control,
+        reports::{Change, Draft, plugin::Request},
+    };
+    use byok_device::plugins::{MCP_SCHEMA_1_1_0, PLUGIN_SCHEMA_1_1_0};
+    let _guard = lock_tcp_port_test().await;
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let cfg = real_host_config(&root).await;
+    let host = open_real_host(cfg.clone());
+    host.bootstrap_host().await.unwrap();
+    let mock = MockOpenAiServer::start("local-plugin");
+    let url = format!("http://127.0.0.1:{}/report-plugin", mock.port);
+    let dir = root.join("table-plugin");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("plugin.json"),json!({"$schema":PLUGIN_SCHEMA_1_1_0,"name":"local-tables","version":"1.0.0","description":"Local table source"}).to_string()).unwrap();
+    std::fs::write(dir.join("mcp.json"),json!({"$schema":MCP_SCHEMA_1_1_0,"mcpServers":{"tables":{"type":"streamable-http","url":url}}}).to_string()).unwrap();
+    let diagnostics = host.install_plugin(&dir).unwrap();
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    host.board_action(Act::Manage(Control::Tool {
+        bot: "boki".into(),
+        id: "tables".into(),
+        url: url.clone(),
+        attach: true,
+    }))
+    .await
+    .unwrap();
+    assert!(
+        host.snapshot()
+            .await
+            .unwrap()
+            .board
+            .reports
+            .plugin_tools
+            .is_empty()
+    );
+    host.allow_mcp_tool(&url, "totals").unwrap();
+    let tools = host.snapshot().await.unwrap().board.reports.plugin_tools;
+    let request = Request {
+        target: tools[0].clone(),
+        input: serde_json::from_value(
+            json!({"desk":{"regions":["HK","TW"],"net":true,"round":null,"range":[1,9]}}),
+        )
+        .unwrap(),
+        pointer: Some("/pages/0/net~1value~0".into()),
+    };
+    let id = String::from("bound");
+    let action = |c| Act::Report(Box::new(c));
+    let refresh = |base| {
+        action(Change::Refresh {
+            id: id.clone(),
+            base,
+            element: "table".into(),
+        })
+    };
+    host.board_action(action(Change::Save {
+        thread: "thread-main".into(),
+        id: id.clone(),
+        origin: None,
+        base: 0,
+        draft: Draft {
+            title: "Portfolio".into(),
+            markdown: "Recent results".into(),
+            ..Default::default()
+        },
+    }))
+    .await
+    .unwrap();
+    host.board_action(action(Change::AttachPlugin {
+        id: id.clone(),
+        base: 1,
+        request: request.clone(),
+    }))
+    .await
+    .unwrap();
+    let before = host.snapshot().await.unwrap().board.reports.items[0].clone();
+    assert!(before.draft.render().contains("73"));
+    host.shutdown().await;
+    drop(host);
+    let host = open_real_host(cfg);
+    host.bootstrap_host().await.unwrap();
+    host.board_action(refresh(2)).await.unwrap();
+    let failed = host.snapshot().await.unwrap().board.reports.items[0].clone();
+    assert_eq!(failed.layout.as_ref().unwrap().status()["table"], "failed");
+    assert!(host.board_action(refresh(2)).await.is_err());
+    assert!(host.board_action(refresh(3)).await.is_err());
+    assert_eq!(host.snapshot().await.unwrap().board.reports.items[0].rev, 3);
+    host.board_action(refresh(3)).await.unwrap();
+    let restored = host.snapshot().await.unwrap().board.reports.items[0].clone();
+    assert!(restored.draft.render().contains("292"));
+    assert_eq!(restored.rev, 4);
+    let model = MockOpenAiServer::start("bbs-local");
+    host.save_provider(
+        "plugin-model",
+        "openai-chat",
+        &format!("http://127.0.0.1:{}/v1", model.port),
+        "gpt-4.1-mini",
+        "bbs-local",
+    )
+    .unwrap();
+    let thread = host
+        .board_action(Act::OpenThread {
+            bot: "boki".into(),
+            title: "Plugin snapshot".into(),
+            request: "run-data".into(),
+        })
+        .await
+        .unwrap();
+    host.submit_owner_message(
+        &thread,
+        "tools-bound",
+        None,
+        "Bind the plugin table",
+        boki_remote::now_unix_ms(),
+    )
+    .await
+    .unwrap();
+    let end = tokio::time::Instant::now() + Duration::from_secs(35);
+    let mut approved = false;
+    loop {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let s = host.snapshot().await.unwrap();
+        if let Some(c) = s.pending_approvals.iter().find(|c| c.thread_id == thread) {
+            host.decide_thread_approval(&thread, &c.approval_id, true, "Approve once")
+                .await
+                .unwrap();
+        }
+        if !approved
+            && let Some(card) = s
+                .board
+                .cards
+                .iter()
+                .find(|c| c.about.thread.as_str() == thread)
+        {
+            host.board_action(Act::Decide {
+                card: card.id.clone(),
+                shown: card.digest.clone(),
+                approve: true,
+            })
+            .await
+            .unwrap();
+            approved = true;
+        }
+        if let Some(doc) = s.board.reports.items.iter().find(|r| r.thread == thread) {
+            assert!(approved);
+            assert_eq!(doc.draft.title, "Plugin totals");
+            assert!(doc.draft.render().contains("365"));
+            assert_eq!(mock.requests.lock().unwrap().len(), 5);
+            let captured = doc.id.clone();
+            host.board_action(action(Change::Refresh {
+                id: doc.id.clone(),
+                base: 1,
+                element: "t".into(),
+            }))
+            .await
+            .unwrap();
+            let s = host.snapshot().await.unwrap();
+            let fresh = s
+                .board
+                .reports
+                .items
+                .iter()
+                .find(|r| r.id == captured)
+                .unwrap();
+            assert_eq!(fresh.rev, 2);
+            assert!(fresh.draft.render().contains("438"));
+            assert!(!fresh.draft.render().contains("999"));
+            break;
+        }
+        let t = s.threads.iter().find(|t| t.id == thread).unwrap();
+        if tokio::time::Instant::now() > end || t.status_slug == "blocked" {
+            let log = model.requests.lock().unwrap();
+            let tools = log.last().map(|r| {
+                r["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|m| m["role"] == "tool")
+                    .map(|m| m["content"].clone())
+                    .collect::<Vec<_>>()
+            });
+            panic!(
+                "plugin capture failed, status {}, calls {}, tools {:?}",
+                t.subtitle,
+                log.len(),
+                tools
+            );
+        }
+    }
+    host.revoke_mcp_tool(&url, "totals").unwrap();
+    assert!(host.board_action(refresh(4)).await.is_err());
+    host.remove_plugin("local-tables").unwrap();
+    assert!(host.board_action(refresh(4)).await.is_err());
+    assert_eq!(
+        host.snapshot()
+            .await
+            .unwrap()
+            .board
+            .reports
+            .items
+            .iter()
+            .find(|d| d.id == id)
+            .unwrap()
+            .rev,
+        4
+    );
+    let calls = mock.requests.lock().unwrap().clone();
+    assert_eq!(calls.len(), 6);
+    for call in calls {
+        assert_eq!(call["name"], "totals");
+        assert_eq!(call["arguments"], json!(request.input));
+    }
     host.shutdown().await;
 }

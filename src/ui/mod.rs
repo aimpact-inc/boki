@@ -1,22 +1,47 @@
-//! App-owned UI foundation wrapping `nsh-design` controls, semantic theme tokens, and
-//! reduced-motion-aware motion tokens.
+//! Boki's design system: tokens, type, and the components every screen is built from.
+//!
+//! Screens compose this kit. They never pick a color, a font size, a radius or a raw control on
+//! their own; `DESIGN.md` says which piece to use when, and `gallery/` draws all of them.
 
-pub mod controls;
+pub mod action;
+pub mod chat;
+pub mod form;
+pub mod i18n;
 pub mod motion;
+pub mod nav;
+pub mod prose;
+pub mod qr;
+pub mod status;
+pub mod surface;
 pub mod theme;
+pub mod typography;
 
-pub use controls::{
-    action_button, body_text, caption_text, card_section, divider, field_group_input,
-    field_group_textarea, icon_action, inline_notice, key_hint, labelled_switch, loading_spinner,
-    mono_text, progress_bar, section_heading, setting_switch, status_chip, status_dot,
-    touch_button_height,
+pub use action::{
+    MenuAction, Pick, btn, confirm, copy_btn, copy_icon, icon_btn, may_open, open_link, pane_btn,
+    pick_btn, primary_btn, quiet_btn, row_menu, toggle,
 };
-pub use motion::{
-    BASE_MS, DIST_LG, DIST_MD, DIST_SM, FAST_MS, INSTANT_MS, SCALE_ENTER, SCALE_ICON_PRESS,
-    SCALE_PRESS, SLOW_MS, SLOWER_MS, effective_duration_ms, motion_enabled, press_scale_class,
+pub use chat::{
+    Approval, ApprovalAction, Composer, ComposerIds, approval_card, chat_empty, composer, hairline,
+    owner_bubble, remark, turn_progress,
+};
+pub use form::{
+    choice_input, folder_input, form_dialog, form_field, held_dialog, secret_input, text_area,
+    text_input, text_input_bound, time_input,
+};
+pub use i18n::{l, lo, say, say_each, service_name, tr, when_at};
+pub use nav::{
+    Line, TabItem, face, host_status, line_row, nav_item, nav_row, search_row, tab_bar,
+    thread_line, unread_dot, waiting_count,
+};
+pub use prose::{PlainLines, prose};
+pub use qr::{qr_code, qr_svg};
+pub use status::{StatusLook, status_glyph, thread_look};
+pub use surface::{
+    badge_text, bar, bar_title, centered_panel, column, empty, icon_tile, notice, page, panel, row,
+    row_text, rows, section, section_with,
 };
 pub use theme::{
     MOBILE_BREAKPOINT_PT, MOBILE_TOUCH_MIN_PT, ensure_boki_theme, is_compact_layout,
-    is_mobile_platform,
+    is_mobile_platform, ui_font_class,
 };
-pub(crate) mod locale;
+pub use typography::{caption, heading, label, label_strong, mono, page_title};

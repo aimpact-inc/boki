@@ -257,7 +257,7 @@ fn stage(
         || (cfg!(target_os = "linux")
             && (root.starts_with("/usr") || std::env::var_os("APPIMAGE").is_some()))
     {
-        return Err(bad("Use the system installer for this installation"));
+        return Err(bad("Update Boki where you installed it from."));
     }
     let mut digest = Download::new(
         update
@@ -275,7 +275,7 @@ fn stage(
     let original = identity(&root, version)?;
     let installation = Installation::directory(&root, &executable(&root))
         .filter(Installation::can_install)
-        .ok_or_else(|| bad("Cannot update this installation in place"))?;
+        .ok_or_else(|| bad("Update Boki where you installed it from."))?;
     let mut file = tempfile::NamedTempFile::new_in(updates)?;
     file.write_all(bytes)?;
     file.as_file().sync_all()?;

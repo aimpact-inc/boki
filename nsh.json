@@ -4,6 +4,9 @@
   "id": "com.aimpact.boki",
   "version": "0.1.0",
   "icon": "brand/boki/icon.svg",
+  "schemes": [
+    "byok-remote"
+  ],
   "appearance": "system",
   "theme": "theme.json",
   "rust": ".",
@@ -11,6 +14,11 @@
   "capabilities": {
     "application": true,
     "clipboard": true,
+    "openUrl": {
+      "schemes": [
+        "https"
+      ]
+    },
     "speech": true,
     "webview": {
       "hosts": [],

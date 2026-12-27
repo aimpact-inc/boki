@@ -1,0 +1,22 @@
+{
+  "name": "Boki Gallery",
+  "id": "com.aimpact.boki.gallery",
+  "version": "0.1.0",
+  "icon": "../brand/boki/icon.svg",
+  "appearance": "system",
+  "theme": "../theme.json",
+  "rust": ".",
+  "root": "Gallery",
+  "capabilities": {
+    "application": true,
+    "clipboard": true,
+    "openUrl": {
+      "schemes": [
+        "https"
+      ]
+    },
+    "windows": {
+      "max": 1
+    }
+  }
+}

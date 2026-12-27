@@ -4,7 +4,7 @@
 
 ## P1　同进程执行和恢复
 
-1. 本版本的 [SDK 集成提交](https://github.com/aimpact-inc/byok-rust/commit/c0951f2affeab7369928d4fde8d01fc9e606a150) 包含 Windows 监听断言和进度定时器修复。在该提交运行 `cargo test --locked -p byok-host --test in_process`。Windows 的监听检查依赖 PowerShell 和 Get-NetTCPConnection，macOS 依赖 lsof，Linux 从 /proc 读取套接字。记录平台与测试数。
+1. 本版本的 [SDK 集成提交](https://github.com/aimpact-inc/byok-rust/commit/3cb24e3807ffa74c256b54c25d60aeefea3d9bda) 包含 Windows 监听断言和进度定时器修复。在该提交运行 `cargo test --locked -p byok-host --test in_process`。Windows 的监听检查依赖 PowerShell 和 Get-NetTCPConnection，macOS 依赖 lsof，Linux 从 /proc 读取套接字。记录平台与测试数。
 2. 在 Boki 运行下列命令。Pi 路径来自本机对应平台的 [固定清单](../../scripts/pi-runtime-manifest.json)，必须包含原始可执行文件。按版本和平台核对压缩包及可执行文件 SHA-256。Unix 安装 lsof，Windows 使用系统 PowerShell。缺少工具时监听验收不能通过。
 3. 用同一进程的系统监听记录核对默认关闭、显式打开远程和关闭远程，数量依次为 0、1、0。不要把测试用的模型服务监听算作 Host。隔离运行涉及端口和进程清点的测试，避免与另一个进程复用相同的 Worker 路径。
 
@@ -45,12 +45,18 @@ cargo test --locked -p boki-app --test e2e_bridge -- bbs_ killed_personal real_b
 | 首次启动 | 在空数据目录启动解压产物，无测试路径覆盖。看到可操作的 Main 线程，SQLite 和系统密钥库初始化成功，默认远程关闭 |
 | 任务 | 配置测试模型并发送、审批、取消，核对模型请求、消息、结果和进程退出。拒绝后没有工具副作用 |
 | 账号与扩展 | 切换两个账号，核对配额和隔离，删除后不可回退。安装、升级、移除测试技能和插件，检查授权未因安装而扩大 |
-| 多 Bot / BBS | 依照[产品协作基线](p0-capability-baseline.md)用独立 Bot 身份验证群组、话题、指派与最终交付。 |
+| 多 Bot / BBS | 依照[产品协作基线](p0-capability-baseline.md)用独立 Bot 身份验证频道、话题、指派与最终交付。 |
 | 生命周期 | 二次启动不能抢写同一目录。关窗驻留、托盘恢复、完全退出再启动，核对历史与设备身份 |
 | 更新 | 维护锁阻止新任务。升级成功后重新启动，模拟失败后旧包与原数据可用。仅验证按钮禁用无法证明升级回退 |
 | 可用性 | 实测明暗主题、缩放、键盘焦点、长会话列表和流式更新。记录硬件、帧耗和峰值内存 |
 
 外部隧道、真机和 Relay 属于另外的验收阶段。macOS 测试生成的临时签名 bundle 用于检验自动发现 sidecar，不能替代真实 NSH 安装包启动。
+
+### 话题汇总与插件表格
+
+模型菜单里的“话题汇总用”只作用于该 Bot 仍持有的汇总任务，已显式指定模型的线程继续使用其选择。“简短”要求所选后端支持对应参数。专家任务与黑板汇报单独选择。复验时让三个独立 Host 同时运行 `local_model_team`，共享同一个只有两个推理槽的本地模型服务。分别检查专家原始证据、Lead 发布与 Chief 答复，端到端时限为 210 秒。保留超时和审批阻塞的原始记录。
+
+插件建档与重放均使用 SDK 的结构化调用结果。若存在 `structuredContent`，只在该对象中求 JSON Pointer，即使文本也能解析为有效表格。只有缺少结构化结果时才解析工具文本。按执行尝试查找成功调用，索引不完整或已结束时不可绑定。使用 `report_plugin_replays_the_pinned_mcp_request_after_restart` 验证混合返回、结构化路径错误、错误标记、重启和撤销授权。
 
 ## 本地隔离的整包验签
 

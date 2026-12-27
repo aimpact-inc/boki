@@ -1,0 +1,198 @@
+//! Where things stand: pages, sections, rows. Hairlines separate; a card frames only what is one
+//! object of its own (a QR code, a sign-in, a question).
+
+use nsh_core::LiveRegion;
+use nsh_core::prelude::*;
+use nsh_design::{
+    BadgeVariant, badge, empty_content, empty_header, empty_media, empty_title, icon, item_media,
+};
+
+use super::i18n::tr;
+use super::typography::{caption, heading, label_strong, page_title};
+
+/// A settings page: one readable column under a serif title.
+pub fn page(
+    test_id: &'static str,
+    title: &'static str,
+    trailing: impl IntoElement,
+    body: impl IntoElement,
+) -> impl IntoElement {
+    scroll().test_id(test_id).app_class("flex-1").child(
+        view()
+            .app_class("w-full max-w-3xl self-center gap-8 px-8 pt-10 pb-12")
+            .child(
+                view()
+                    .app_class("flex-row items-center justify-between gap-4")
+                    .child(page_title(move || tr(title)))
+                    .child(trailing),
+            )
+            .child(body),
+    )
+}
+
+/// The line over a conversation, a channel or a pane: what it is, then what can be done with it.
+pub fn bar() -> View {
+    view().app_class("min-h-14 shrink-0 flex-row items-center gap-1 border-b border-border px-3")
+}
+
+/// The name in a [`bar`].
+pub fn bar_title(title: impl IntoReactive<SharedString>) -> impl IntoElement {
+    text(title)
+        .role(AccessibilityRole::Header)
+        .accessibility_level(1)
+        .app_class("min-w-0 flex-1 px-1 text-sm font-semibold text-foreground line-clamp-1")
+}
+
+/// The reading column under a [`bar`]. `more` lays out what is in it: a second `app_class` on a
+/// view takes the place of the first.
+pub fn column(more: &str) -> View {
+    view().app_class(format!("w-full max-w-3xl self-center px-6 {more}"))
+}
+
+/// A titled group.
+pub fn section(title: &'static str, body: impl IntoElement) -> impl IntoElement {
+    section_with(title, view(), body)
+}
+
+/// A titled group with its action on the title's line.
+pub fn section_with(
+    title: &'static str,
+    trailing: impl IntoElement,
+    body: impl IntoElement,
+) -> impl IntoElement {
+    view()
+        .app_class("gap-2")
+        .child(
+            view()
+                .app_class("min-h-8 flex-row items-center justify-between gap-2")
+                .child(heading(move || tr(title)))
+                .child(trailing),
+        )
+        .child(body)
+}
+
+/// The frame of a list of [`row`]s: a hairline above and below.
+pub fn rows() -> View {
+    view().app_class("border-y border-border")
+}
+
+/// One thing and what can be done with it. Rows part with a hairline.
+pub fn row() -> View {
+    view().app_class(
+        "min-h-14 flex-row flex-wrap items-center gap-3 border-t border-border py-3 first:border-t-0",
+    )
+}
+
+/// A row's name and, under it, its state.
+pub fn row_text(
+    title: impl IntoReactive<SharedString>,
+    detail: impl IntoReactive<SharedString>,
+) -> impl IntoElement {
+    let detail = memo(detail);
+    view()
+        .app_class("min-w-0 flex-1 gap-0.5")
+        .child(label_strong(title))
+        .child(when(
+            move || detail.with(|d| !d.is_empty()),
+            move || caption(detail),
+        ))
+}
+
+pub(super) fn memo(value: impl IntoReactive<SharedString>) -> Memo<SharedString> {
+    match value.into_reactive() {
+        Reactive::Static(value) => computed(move || value.clone()),
+        Reactive::Bound(read) => computed(move || read()),
+    }
+}
+
+/// The square that leads a row.
+pub fn icon_tile(name: impl IntoReactive<SharedString>) -> impl IntoElement {
+    let name = memo(name);
+    item_media()
+        .icon(true)
+        .app_class("self-center")
+        .child(icon().name(name).size(16.0))
+}
+
+/// A list with nothing in it yet, and the way to put something there.
+pub fn empty(
+    icon_name: &'static str,
+    title: &'static str,
+    action: impl IntoElement,
+) -> impl IntoElement {
+    nsh_design::empty()
+        .app_class("py-12")
+        .child(
+            empty_header()
+                .child(
+                    empty_media()
+                        .icon(true)
+                        .child(icon().name(icon_name).size(20.0)),
+                )
+                .child(
+                    empty_title()
+                        .text(move || Some(tr(title)))
+                        .app_class("text-base"),
+                ),
+        )
+        .child(empty_content().child(action))
+}
+
+/// One object of its own on a page: a sign-in, a pairing code.
+pub fn panel(test_id: &'static str) -> View {
+    view()
+        .test_id(test_id)
+        .app_class("gap-4 rounded-xl border border-border bg-card p-5")
+}
+
+/// A [`panel`] whose content stands in the middle: a code to scan and what to do with it.
+pub fn centered_panel(test_id: &'static str) -> View {
+    view()
+        .test_id(test_id)
+        .app_class("items-center gap-4 rounded-xl border border-border bg-card p-5")
+}
+
+/// A state that needs reading before going on: one line and, at most, one button.
+pub fn notice(
+    test_id: &'static str,
+    icon_name: &'static str,
+    urgent: bool,
+    message: impl IntoReactive<SharedString>,
+    action: impl IntoElement,
+) -> impl IntoElement {
+    view()
+        .test_id(test_id)
+        .accessibility_live_region(move || if urgent {
+            LiveRegion::Assertive
+        } else {
+            LiveRegion::Polite
+        })
+        .app_class(if urgent {
+            "min-h-11 flex-row items-center gap-2.5 rounded-lg border border-warning/40 bg-warning/10 px-3 py-2"
+        } else {
+            "min-h-11 flex-row items-center gap-2.5 rounded-lg bg-muted px-3 py-2"
+        })
+        .child(
+            view()
+                .accessibility_elements_hidden(true)
+                .child(icon().name(icon_name).size(16.0).icon_class(if urgent {
+                    "text-warning"
+                } else {
+                    "text-muted-foreground"
+                })),
+        )
+        .child(text(message).app_class("min-w-0 flex-1 text-sm text-foreground"))
+        .child(action)
+}
+
+/// A short state in a pill.
+pub fn badge_text(
+    test_id: &'static str,
+    variant: BadgeVariant,
+    value: impl IntoReactive<SharedString>,
+) -> impl IntoElement {
+    badge()
+        .badge_test_id(test_id)
+        .variant(variant)
+        .child(text(value))
+}

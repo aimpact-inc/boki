@@ -1,12 +1,12 @@
 # Boki
 
-Boki（波奇）是基于 [byok-rust](https://github.com/aimpact-inc/byok-rust) 的公版个人 AI Agent 客户端，采用纯 Rust **NSH `0.11.0`** 与 **`nsh-design` `0.6.0`**，在同一仓库交付 Desktop（macOS / Windows / Linux）与 Mobile Remote（iOS / Android）。
+Boki（波奇）是基于 [byok-rust](https://github.com/aimpact-inc/byok-rust) 的公版个人 AI Agent 客户端，采用纯 Rust **NSH `0.11.0`** 与 **`nsh-design` `0.7.0`**，在同一仓库交付 Desktop（macOS / Windows / Linux）与 Mobile Remote（iOS / Android）。
 
 ![Boki 正坐、站立、侧走和趴卧](brand/boki/artwork/Turnaround.png)
 
-从左侧 **+** 创建独立 Bot，在 **Groups** 建群，点击 **@** 选择 Lead 与专家。可在 **All bots** 指派 Chief、查看待办。详见[协作与复验](docs/research/bot-collaboration.md)。
+从左侧 **+** 创建独立 Bot，在 **Channels** 新建频道，点击 **@** 选择 Lead 与专家。可在 **All bots** 指派 Chief、查看待办。详见[协作与复验](docs/research/bot-collaboration.md)。
 
-打开对话顶栏的模型菜单可以为当前 Bot 选择默认模型。线程菜单提供记忆搜索、观察模式与上下文操作。设置中的 **Routines** 管理定时任务和夜间记忆整理。按 Cmd/Ctrl + K 可搜索 Bot、群组、话题及线程。见[原版页面与 Rust 对照](docs/research/desktop-parity.md)。
+打开对话顶栏的模型菜单可以为当前 Bot 选择默认模型。线程菜单提供记忆搜索、观察模式与上下文操作。设置中的 **Routines** 管理定时任务和夜间记忆整理。按 Cmd/Ctrl + K 可搜索 Bot、频道、话题及线程。见[原版页面与 Rust 对照](docs/research/desktop-parity.md)。
 
 ## 架构与工作区
 
@@ -36,6 +36,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy --workspace --lib --target aarch64-apple-ios-sim -- -D warnings
 cargo build -p boki-worker --locked && cargo test --workspace --locked
 nsh test
+nsh run gallery   # every screen with made-up data
 ```
 
 ## 三端完整打包

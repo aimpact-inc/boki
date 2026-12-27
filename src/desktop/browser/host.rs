@@ -510,6 +510,79 @@ async fn stream(
     Ok(())
 }
 
+// The report renderer uses a separate private target. No user profile,
+// network navigation, external subresources or persistent preview URL.
+pub(crate) async fn print_report(html: &str) -> Result<Vec<u8>> {
+    use base64::Engine as _;
+    let tab = Browser::default().tab();
+    timeout(Duration::from_secs(30), async {
+        let (mut socket, session) = tab.attach().await?;
+        async fn command(
+            socket: &mut Chrome,
+            session: &str,
+            id: u64,
+            method: &str,
+            params: Value,
+        ) -> Result<Value> {
+            socket
+                .send(Message::text(
+                    json!({"id":id,"sessionId":session,"method":method,"params":params})
+                        .to_string(),
+                ))
+                .await?;
+            while let Some(frame) = socket.next().await {
+                let frame = frame?;
+                if !frame.is_text() {
+                    continue;
+                }
+                let message: Value = serde_json::from_str(frame.to_text()?)?;
+                if message["id"] == id {
+                    return message
+                        .get("result")
+                        .cloned()
+                        .ok_or_else(|| "Report rendering failed".into());
+                }
+            }
+            Err("Report renderer closed".into())
+        }
+        command(
+            &mut socket,
+            &session,
+            30,
+            "Emulation.setScriptExecutionDisabled",
+            json!({"value":true}),
+        )
+        .await?;
+        let tree = command(&mut socket, &session, 31, "Page.getFrameTree", json!({})).await?;
+        let frame = tree["frameTree"]["frame"]["id"]
+            .as_str()
+            .ok_or("Missing report frame")?;
+        command(
+            &mut socket,
+            &session,
+            32,
+            "Page.setDocumentContent",
+            json!({"frameId":frame,"html":html}),
+        )
+        .await?;
+        let pdf = command(
+            &mut socket,
+            &session,
+            33,
+            "Page.printToPDF",
+            json!({"preferCSSPageSize":true,"printBackground":true}),
+        )
+        .await?;
+        let data = base64::engine::general_purpose::STANDARD
+            .decode(pdf["data"].as_str().ok_or("No PDF returned")?)?;
+        if !data.starts_with(b"%PDF-") {
+            return Err("Invalid report PDF".into());
+        }
+        Result::Ok(data)
+    })
+    .await?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -585,6 +658,13 @@ mod tests {
         timeout(Duration::from_secs(5), tx.closed())
             .await
             .map_err(|_| "Viewer did not release the tab")?;
+        let draft = crate::board::reports::Draft {
+            title: "季度回顾".into(),
+            markdown: "First **revision**".into(),
+            ..Default::default()
+        };
+        let pdf = print_report(&draft.html()).await?;
+        assert!(pdf.starts_with(b"%PDF-") && pdf.windows(5).any(|w| w == b"%%EOF"));
         Ok(())
     }
 }
