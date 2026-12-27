@@ -2,7 +2,7 @@
 //! Bot and account of the approved card and never retried after an uncertain response.
 use super::{Provider, cloud};
 use crate::{
-    board::{GroupsStore, sha256_hex},
+    board::{ChannelsStore, sha256_hex},
     bridge::SharedSecrets,
 };
 use async_trait::async_trait;
@@ -33,7 +33,7 @@ pub(crate) fn enabled(keys: &SharedSecrets, value: &str) -> bool {
 }
 #[derive(Clone)]
 pub(crate) struct Outlook {
-    pub board: GroupsStore,
+    pub board: ChannelsStore,
     pub keys: SharedSecrets,
 }
 
@@ -230,7 +230,7 @@ impl Tool for Outlook {
 // The SDK includes the connection in the card digest. Changing accounts,
 // revoking a Bot or reattaching its tools invalidates earlier proposals.
 pub(crate) async fn account(
-    board: &GroupsStore,
+    board: &ChannelsStore,
     keys: &SharedSecrets,
     bot: &BotId,
 ) -> Option<Account> {

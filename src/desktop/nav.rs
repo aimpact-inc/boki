@@ -4,7 +4,7 @@ use byok_bot_collaboration::rules::Standing;
 use nsh_core::element::LinkedSignal;
 use nsh_core::prelude::*;
 
-use crate::board::{Agent, Board, BoardAction, Control, GroupRow, TopicRow};
+use crate::board::{Agent, Board, BoardAction, ChannelRow, Control, TopicRow};
 use crate::store::{BokiState, BokiStore, DesktopTab};
 use crate::ui::pane_btn;
 
@@ -12,7 +12,7 @@ use crate::ui::pane_btn;
 #[derive(Clone, PartialEq, Eq)]
 pub enum Editor {
     Bot(Option<Agent>),
-    Group(Option<GroupRow>),
+    Channel(Option<ChannelRow>),
     /// A new chat with this bot.
     Thread(String),
     /// How much a topic may use.
@@ -24,8 +24,8 @@ pub struct Nav {
     pub store: BokiStore,
     pub board: Memo<Board>,
     pub reports: super::reports::Desk,
-    /// The group and the topic shown in the main pane; none: home.
-    pub group: Signal<Option<String>>,
+    /// The channel and the topic shown in the main pane; none: home.
+    pub channel: Signal<Option<String>>,
     pub topic: Signal<Option<String>>,
     /// The chats beside the main pane.
     pub inspect: Signal<bool>,
@@ -35,7 +35,7 @@ pub struct Nav {
     pub editor: Signal<Option<Editor>>,
     /// The bot being put away.
     pub leaving: Signal<Option<String>>,
-    /// What is being written to a group.
+    /// What is being written to a channel.
     pub draft: Signal<SharedString>,
     pub post_id: Signal<Option<String>>,
     pub tag: Signal<Option<String>>,
@@ -43,8 +43,8 @@ pub struct Nav {
 }
 
 impl Nav {
-    pub fn open_group(self, group: Option<String>, topic: Option<String>) {
-        self.group.set(group);
+    pub fn open_channel(self, channel: Option<String>, topic: Option<String>) {
+        self.channel.set(channel);
         self.topic.set(topic);
         self.draft.set(SharedString::default());
         self.post_id.set(None);
@@ -53,18 +53,18 @@ impl Nav {
     }
 
     pub fn open_home(self) {
-        self.open_group(None, None);
+        self.open_channel(None, None);
     }
 
     pub fn open_topic(self, id: &str) {
-        let group = self.board.with_untracked(|b| {
+        let channel = self.board.with_untracked(|b| {
             b.topics
                 .iter()
                 .find(|t| t.id == id)
-                .map(|t| t.group_id.clone())
+                .map(|t| t.channel_id.clone())
         });
-        if let Some(group) = group {
-            self.open_group(Some(group), Some(id.to_owned()));
+        if let Some(channel) = channel {
+            self.open_channel(Some(channel), Some(id.to_owned()));
         }
     }
 

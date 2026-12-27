@@ -156,7 +156,7 @@ test("desktop relay and LAN direct controls default off and blank URL pairing fa
   await mobile.waitFor("id:mobile-route-badge", { state: "gone" });
 });
 
-test("desktop creates an independent bot and posts to a group from the board", async () => {
+test("desktop creates an independent bot and posts to a channel from the board", async () => {
   const app = await open(".", { width: 1280, height: 900, colorScheme: "dark", platform: "macos" });
   await app.waitFor("Ready");
   await app.press("id:bot-new");
@@ -170,16 +170,16 @@ test("desktop creates an independent bot and posts to a group from the board", a
   await app.press("id:inspector-toggle");
   await app.waitFor("id:inspector-close");
   await app.press("id:inspector-close");
-  await app.press("id:group-new");
-  await app.type("id:group-dialog-name", "Research desk");
-  await app.type("id:group-dialog-announcement", "Review quarterly results");
-  await app.press("id:group-dialog-save");
-  await app.waitFor("id:group-dialog", { state: "gone" });
-  await app.waitFor("id:group-screen");
+  await app.press("id:channel-new");
+  await app.type("id:channel-dialog-name", "Research desk");
+  await app.type("id:channel-dialog-announcement", "Review quarterly results");
+  await app.press("id:channel-dialog-save");
+  await app.waitFor("id:channel-dialog", { state: "gone" });
+  await app.waitFor("id:channel-screen");
   await app.waitFor("Review quarterly results");
-  await app.type("id:group-composer-input", "Check quarterly results @Research");
+  await app.type("id:channel-composer-input", "Check quarterly results @Research");
   await app.waitFor("To Research");
-  await app.press("id:group-send");
+  await app.press("id:channel-send");
   await app.waitFor("id:topic-screen");
   expect(app.texts().join("\n")).toContain("Lead: Research");
   expect(app.texts().join("\n")).toContain("Check quarterly results");
@@ -255,7 +255,7 @@ test("desktop private tabs and searchable settings retain the active workspace",
   await app.waitFor("飞书文档");
   await app.waitFor("钉钉文档");
   await app.waitFor("Notion");
-  await app.press("id:nav-tab-channels");
+  await app.press("id:nav-tab-messaging");
   await app.waitFor("微信");
   await app.waitFor("在自己的微信里和 Boki 聊天");
   await app.press("id:nav-tab-general");

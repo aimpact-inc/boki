@@ -1,4 +1,4 @@
-//! The desktop window: bots and groups in the sidebar, or settings in the same place; one page
+//! The desktop window: bots and channels in the sidebar, or settings in the same place; one page
 //! beside it; and, when asked for, reports, a browser or more chats at the right.
 #![cfg(not(any(target_os = "ios", target_os = "android")))]
 
@@ -10,8 +10,8 @@ pub(crate) mod browser;
 mod channels;
 mod chat;
 mod general;
-mod groups;
 mod home;
+mod messaging;
 mod nav;
 mod phones;
 mod reports;
@@ -45,7 +45,7 @@ pub fn desktop_shell() -> impl IntoElement {
         store,
         board: computed(move || store.read(|s| s.board.clone())),
         reports: reports::Desk::install(store),
-        group: signal(None),
+        channel: signal(None),
         topic: signal(None),
         inspect: signal(false),
         browser: linked_signal(move || {
@@ -120,13 +120,13 @@ fn follow_receipts(nav: Nav) {
                     }
                 }
                 Some(Editor::Thread(_)) => nav.open_chat(&id),
-                Some(Editor::Group(_)) => nav.open_group(Some(id), None),
+                Some(Editor::Channel(_)) => nav.open_channel(Some(id), None),
                 Some(Editor::Limit(_)) => {}
                 None if nav.leaving.get_untracked().as_ref() == Some(&id) => nav.open_home(),
                 None if nav.post_id.get_untracked().is_some()
                     && nav.board.with(|b| b.topics.iter().any(|t| t.id == id)) =>
                 {
-                    nav.open_group(nav.group.get_untracked(), Some(id));
+                    nav.open_channel(nav.channel.get_untracked(), Some(id));
                 }
                 None => {}
             }
@@ -184,19 +184,19 @@ fn panes(nav: Nav, tab: Memo<DesktopTab>) -> impl IntoElement {
 
 fn main_pane(nav: Nav, tab: Memo<DesktopTab>) -> impl IntoElement {
     let store = nav.store;
-    let in_group = computed(move || nav.group.with(Option::is_some));
+    let in_channel = computed(move || nav.channel.with(Option::is_some));
     view()
         .app_class("min-w-0 flex-1 bg-background")
         .child(dynamic(move || {
             let tab = tab.get();
-            let in_group = tab == DesktopTab::Team && in_group.get();
+            let in_channel = tab == DesktopTab::Team && in_channel.get();
             untracked(move || match tab {
                 DesktopTab::Chat => chat::chat_view(nav, false).into_element(),
-                DesktopTab::Team if in_group => groups::group_view(nav).into_element(),
+                DesktopTab::Team if in_channel => channels::channel_view(nav).into_element(),
                 DesktopTab::Team => home::home_page(nav).into_element(),
                 DesktopTab::General => general::general_page(store).into_element(),
                 DesktopTab::Connections => apps::apps_page(store).into_element(),
-                DesktopTab::Channels => channels::channels_page(store).into_element(),
+                DesktopTab::Messaging => messaging::messaging_page(store).into_element(),
                 DesktopTab::Abilities => abilities::abilities_page(store).into_element(),
                 DesktopTab::Automation => automation::automation_page(nav).into_element(),
                 DesktopTab::Remote => phones::phones_page(store).into_element(),
@@ -265,12 +265,12 @@ fn keychain_access(_store: BokiStore) -> AnyElement {
     view().into_element()
 }
 
-/// Bots and groups, home over them, and what the computer is doing at the foot.
+/// Bots and channels, home over them, and what the computer is doing at the foot.
 fn main_sidebar(nav: Nav) -> impl IntoElement {
     let store = nav.store;
     let ready = computed(move || store.read(|s| s.tray_ready));
     let at_home = computed(move || {
-        store.read(|s| s.desktop_tab == DesktopTab::Team) && nav.group.with(Option::is_none)
+        store.read(|s| s.desktop_tab == DesktopTab::Team) && nav.channel.with(Option::is_none)
     });
     let waiting = computed(move || nav.board.with(|b| b.inbox.len()));
     let bots = computed(move || {
@@ -316,7 +316,7 @@ fn main_sidebar(nav: Nav) -> impl IntoElement {
                             move |bot, _| bots::bot_row(nav, computed(move || Some(bot.get()))),
                         ))),
                 )
-                .child(groups::group_list(nav)),
+                .child(channels::channel_list(nav)),
         )
         .child(
             sidebar_footer().child(
@@ -436,9 +436,9 @@ const PAGES: [&[Place]; 5] = [
             "notion feishu lark dingtalk google drive onedrive outlook 飞书 钉钉 文档 飛書 釘釘 文件",
         ),
         place(
-            DesktopTab::Channels,
-            "nav-tab-channels",
-            "nav.channels",
+            DesktopTab::Messaging,
+            "nav-tab-messaging",
+            "nav.messaging",
             "send",
             "wechat wecom feishu lark dingtalk 微信 企业微信 飞书 钉钉 企業微信 飛書 釘釘",
         ),
@@ -495,7 +495,7 @@ fn settings_sidebar(store: BokiStore) -> impl IntoElement {
         })))
 }
 
-/// Bots, groups, topics, chats and settings by name.
+/// Bots, channels, topics, chats and settings by name.
 fn search_dialog(nav: Nav) -> impl IntoElement {
     let store = nav.store;
     let open = nav.searching;
@@ -508,8 +508,9 @@ fn search_dialog(nav: Nav) -> impl IntoElement {
             items.extend(nav::bots(b).map(|a| {
                 CommandItem::new(format!("chat/{}", a.main), a.name.clone()).group(tr("nav.bots"))
             }));
-            items.extend(b.groups.iter().map(|g| {
-                CommandItem::new(format!("group/{}", g.id), g.name.clone()).group(tr("nav.groups"))
+            items.extend(b.channels.iter().map(|g| {
+                CommandItem::new(format!("channel/{}", g.id), g.name.clone())
+                    .group(tr("nav.channels"))
             }));
             items.extend(b.topics.iter().filter(|t| !t.archived).map(|t| {
                 CommandItem::new(format!("topic/{}", t.id), t.title.clone())
@@ -551,7 +552,7 @@ fn search_dialog(nav: Nav) -> impl IntoElement {
             };
             match kind {
                 "chat" => nav.open_chat(id),
-                "group" => nav.open_group(Some(id.to_owned()), None),
+                "channel" => nav.open_channel(Some(id.to_owned()), None),
                 "topic" => nav.open_topic(id),
                 "home" => nav.open_home(),
                 _ => {

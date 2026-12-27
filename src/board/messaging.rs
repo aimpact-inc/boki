@@ -1,16 +1,16 @@
 //! Owner-only, outbound final answers. The SDK owns routes and durable delivery attempts.
 use async_trait::async_trait;
-use byok_bot_collaboration::channel::{Channel, Content, Found, Outgoing, Sent, To};
+use byok_bot_collaboration::messaging::{Content, Found, Outgoing, Platform, Sent, To};
 use byok_kernel::TenantId;
 
 use std::process::Stdio;
 use tokio::{io::AsyncWriteExt, process::Command};
 
-use super::GroupError;
+use super::ChannelError;
 use crate::bridge::SharedSecrets;
 use byok_bot_collaboration::{
     BotId, PersonId,
-    channel::{Allowed, Channels},
+    messaging::{Allowed, Messaging},
 };
 use byok_device::identity::Secrets;
 use serde_json::{Value, json};
@@ -25,7 +25,7 @@ pub struct FeishuRoute {
     pub recipient: String,
 }
 impl FeishuRoute {
-    pub(super) fn encode(&self) -> Result<String, GroupError> {
+    pub(super) fn encode(&self) -> Result<String, ChannelError> {
         if !valid_recipient(&self.recipient)
             || !valid_recipient(&self.owner)
             || self.app_id.is_empty()
@@ -109,14 +109,14 @@ fn receipt(ok: bool, bytes: &[u8]) -> Sent {
 }
 
 #[async_trait]
-impl Channel for Platforms {
+impl Platform for Platforms {
     async fn send(&self, message: Outgoing<'_>) -> Sent {
         let (To::Push { target }, Content::Answer { text }) = (message.to, message.content) else {
             return refused("Only final answers can be delivered.");
         };
         let (text, _) = crate::board::split_reply(text);
-        if message.channel != "feishu" {
-            return robot_send(&self.0, message.channel, target, text, message.delivery).await;
+        if message.platform != "feishu" {
+            return robot_send(&self.0, message.platform, target, text, message.delivery).await;
         }
         let Ok(route) = serde_json::from_str::<FeishuRoute>(target) else {
             return refused("Reconnect Feishu and authorize the recipient again.");
@@ -172,8 +172,8 @@ struct Target {
 fn slot(target: &str) -> String {
     format!("boki.push.{}", super::sha256_hex(target.as_bytes()))
 }
-fn problem(msg: &str) -> GroupError {
-    GroupError::InvalidParams(msg.into())
+fn problem(msg: &str) -> ChannelError {
+    ChannelError::InvalidParams(msg.into())
 }
 // Persist the public slot fingerprint before either side of a non-atomic route/key change.
 // Only a route that is still active may keep its credential after a restart.
@@ -184,16 +184,22 @@ struct Pending {
 }
 const AREA: &str = "boki.channel.cleanup";
 const ROW: &str = "route";
-impl super::GroupsStore {
-    async fn pending_route(&self) -> Result<Option<super::Versioned<Option<Pending>>>, GroupError> {
+impl super::ChannelsStore {
+    async fn pending_route(
+        &self,
+    ) -> Result<Option<super::Versioned<Option<Pending>>>, ChannelError> {
         super::load_json(&*self.store, &self.tenant, AREA, ROW).await
     }
-    async fn mark(&self, version: Option<u64>, value: Option<Pending>) -> Result<(), GroupError> {
+    async fn mark(&self, version: Option<u64>, value: Option<Pending>) -> Result<(), ChannelError> {
         let change = super::json_change(AREA, ROW.into(), version, &value, vec![])?;
         super::write_rows(&*self.store, &self.tenant, vec![], vec![change]).await?;
         Ok(())
     }
-    pub(crate) async fn remember_route(&self, bot: &BotId, target: &str) -> Result<(), GroupError> {
+    pub(crate) async fn remember_route(
+        &self,
+        bot: &BotId,
+        target: &str,
+    ) -> Result<(), ChannelError> {
         let old = self.pending_route().await?;
         if old.as_ref().is_some_and(|r| r.value.is_some()) {
             return Err(problem(
@@ -212,8 +218,8 @@ impl super::GroupsStore {
     pub(crate) async fn reconcile_route(
         &self,
         keys: &SharedSecrets,
-        routes: &Channels,
-    ) -> Result<(), GroupError> {
+        routes: &Messaging,
+    ) -> Result<(), ChannelError> {
         let Some(row) = self.pending_route().await? else {
             return Ok(());
         };
@@ -232,11 +238,11 @@ impl Robot {
     pub(crate) async fn connect(
         &self,
         keys: &SharedSecrets,
-        routes: &Channels,
-        board: &super::GroupsStore,
+        routes: &Messaging,
+        board: &super::ChannelsStore,
         owner: &PersonId,
         bot: &BotId,
-    ) -> Result<(), GroupError> {
+    ) -> Result<(), ChannelError> {
         let tenant = &board.tenant;
         if self.secret.trim().is_empty()
             || [&self.account, &self.recipient]
@@ -272,7 +278,7 @@ impl Robot {
 }
 
 pub(crate) fn label(route: &Allowed) -> String {
-    if route.channel == "feishu" {
+    if route.platform == "feishu" {
         return match serde_json::from_str::<FeishuRoute>(&route.target) {
             Ok(bound) => format!("{} · {}", "Feishu", bound.recipient),
             Err(_) => "Sign in again".into(),
@@ -284,7 +290,7 @@ pub(crate) fn label(route: &Allowed) -> String {
 }
 async fn robot_send(
     keys: &SharedSecrets,
-    channel: &str,
+    platform: &str,
     target: &str,
     text: &str,
     delivery: &str,
@@ -292,7 +298,7 @@ async fn robot_send(
     let Ok(t) = serde_json::from_str::<Target>(target) else {
         return refused("Invalid route.");
     };
-    if t.service.name() != channel {
+    if t.service.name() != platform {
         return refused("Route mismatch.");
     }
     let Ok(Some(secret)) = keys.read(&slot(target)) else {

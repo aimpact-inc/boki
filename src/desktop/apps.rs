@@ -232,7 +232,7 @@ fn sign_in(p: Provider, url: String) -> impl IntoElement {
     centered_panel("connector-challenge")
         .child(label(move || {
             tr(if p.device_code() {
-                "channels.scan"
+                "messaging.scan"
             } else {
                 "apps.finishInBrowser"
             })
@@ -340,7 +340,7 @@ fn files_dialog(store: BokiStore, files: Files) -> impl IntoElement {
                             ))
                             .child(quiet_btn(
                                 "stop-file-sync",
-                                move || tr("channels.stop"),
+                                move || tr("messaging.stop"),
                                 false,
                                 move || load_files(store, p, Some(file.key.clone()), files),
                             ))

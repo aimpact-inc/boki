@@ -59,6 +59,7 @@
 | 对话、话题、报告、首页的正文宽度 | `column` | `surface.rs` |
 | 标签 | `badge_text` | `surface.rs` |
 | 自成一件的东西（登录、配对码） | `panel` | `surface.rs` |
+| 只有一件事的整页（首次启动、手机配对） | `centered_panel` | `surface.rs` |
 | 需要先看到的事 | `notice`，最多带一个按钮 | `surface.rs` |
 | 主按钮 / 次按钮 / 图标按钮 | `primary_btn` / `quiet_btn` / `icon_btn` | `action.rs` |
 | 收起、打开旁边的面板 | `pane_btn` | `action.rs` |
@@ -73,7 +74,7 @@
 | 选文件夹 | `folder_input` | `form.rs` |
 | 侧栏里的去处和对话 | `nav_row` `nav_item` `search_row` `host_status` | `nav.rs` |
 | 两行的列表：对话、话题、报告 | `line_row` `thread_line` | `nav.rs` |
-| 机器人、群组的头像 | `face`，取名字的第一个字 | `nav.rs` |
+| 机器人、频道的头像 | `face`，取名字的第一个字 | `nav.rs` |
 | 手机底栏 | `tab_bar` | `nav.rs` |
 | 对话 | `owner_bubble` `remark` `composer` `turn_progress` `chat_empty` | `chat.rs` |
 | 机器人写的正文 | `prose` | `prose.rs` |

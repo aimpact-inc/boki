@@ -2551,7 +2551,7 @@ async fn killed_personal_host_recovers_the_interrupted_attempt_without_reexecuti
         })
         .await
         .unwrap();
-        host.board_action(Group {
+        host.board_action(Channel {
             id: "checkpoint".into(),
             name: "Checkpoints".into(),
             announcement: String::new(),
@@ -2559,7 +2559,7 @@ async fn killed_personal_host_recovers_the_interrupted_attempt_without_reexecuti
         .await
         .unwrap();
         let post = |topic, action: &str| Post {
-            group: "checkpoint".into(),
+            channel: "checkpoint".into(),
             topic,
             action: action.into(),
             text: format!("Check {action} @reviewer"),
@@ -2591,7 +2591,7 @@ async fn killed_personal_host_recovers_the_interrupted_attempt_without_reexecuti
                 .unwrap();
         }
         pending
-            .board_action(Group {
+            .board_action(Channel {
                 id: "review".into(),
                 name: "Review".into(),
                 announcement: String::new(),
@@ -2600,7 +2600,7 @@ async fn killed_personal_host_recovers_the_interrupted_attempt_without_reexecuti
             .unwrap();
         let id = pending
             .board_action(Post {
-                group: "review".into(),
+                channel: "review".into(),
                 topic: None,
                 action: "deferred".into(),
                 text: "Review evidence".into(),
@@ -2635,7 +2635,8 @@ async fn killed_personal_host_recovers_the_interrupted_attempt_without_reexecuti
             .await
             .unwrap();
         let store = byok_store::SqliteStore::open(&separate.join("host/byok.sqlite")).unwrap();
-        let board = boki_app::board::GroupsStore::new(Arc::new(store), pending.tenant_id().clone());
+        let board =
+            boki_app::board::ChannelsStore::new(Arc::new(store), pending.tenant_id().clone());
         let owner = byok_bot_collaboration::PersonId::new("owner").unwrap();
         let coordinator = boki_app::board::Coordinator {
             board: &board,
@@ -3816,7 +3817,7 @@ async fn bbs_independent_bot_delivery_and_chief() {
         .await
         .unwrap();
     }
-    host.board_action(Group {
+    host.board_action(Channel {
         id: "team".into(),
         name: "Team".into(),
         announcement: "Profit analysis".into(),
@@ -3824,13 +3825,13 @@ async fn bbs_independent_bot_delivery_and_chief() {
     .await
     .unwrap();
     host.board_action(Chief {
-        group: None,
+        channel: None,
         bot: Some("boki".into()),
     })
     .await
     .unwrap();
     let action = Post {
-        group: "team".into(),
+        channel: "team".into(),
         topic: None,
         action: "profit".into(),
         text: "Margin analysis @sales".into(),
@@ -4051,14 +4052,14 @@ async fn bbs_independent_bot_delivery_and_chief() {
     assert_eq!(board.topics[0].lead_bot_id.as_str(), "new");
     again
         .board_action(Chief {
-            group: None,
+            channel: None,
             bot: Some("cost".into()),
         })
         .await
         .unwrap();
     again
         .board_action(Chief {
-            group: None,
+            channel: None,
             bot: None,
         })
         .await
@@ -4145,7 +4146,7 @@ async fn local_model_team() {
             "reporter"
         );
     }
-    host.board_action(Group {
+    host.board_action(Channel {
         id: "team".into(),
         name: "Analysis".into(),
         announcement: String::new(),
@@ -4153,7 +4154,7 @@ async fn local_model_team() {
     .await
     .unwrap();
     host.board_action(Chief {
-        group: None,
+        channel: None,
         bot: Some("boki".into()),
     })
     .await
@@ -4186,7 +4187,7 @@ async fn local_model_team() {
         assert_eq!(config.models["boki"], "local-openai");
         assert_eq!(config.chief_models["boki"], "brief-local");
     }
-    host.board_action(Post{group:"team".into(),topic:None,action:"earnings".into(),text:"What figures do you know for this quarter? Specialists, give only your own figure. Lead, give revenue minus cost from both reports. One line from memory, no other tasks or tools. /no_think".into(),targets:members,pinned:false,budget:None}).await.unwrap();
+    host.board_action(Post{channel:"team".into(),topic:None,action:"earnings".into(),text:"What figures do you know for this quarter? Specialists, give only your own figure. Lead, give revenue minus cost from both reports. One line from memory, no other tasks or tools. /no_think".into(),targets:members,pinned:false,budget:None}).await.unwrap();
     let mut n = 0;
     let mut asked = false;
     let start = tokio::time::Instant::now();
@@ -4256,18 +4257,18 @@ async fn local_model_team() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
-async fn channel_local_owner_roundtrip() {
+async fn messaging_local_owner_roundtrip() {
     use boki_app::board::{BoardAction, Control};
     use boki_app::bridge::MemorySecrets;
-    use byok_bot_collaboration::{PersonId, ThreadId, channel::*, rules::Coalesce};
+    use byok_bot_collaboration::{PersonId, ThreadId, messaging::*, rules::Coalesce};
     struct Sink(tokio::sync::mpsc::UnboundedSender<String>);
     #[async_trait::async_trait]
-    impl Channel for Sink {
+    impl Platform for Sink {
         async fn send(&self, m: Outgoing<'_>) -> Sent {
             let To::Push { target } = m.to else {
                 panic!("Expected push")
             };
-            let route: boki_app::board::channel::FeishuRoute =
+            let route: boki_app::board::messaging::FeishuRoute =
                 serde_json::from_str(target).unwrap();
             assert_eq!(route.recipient, "ou_isolated");
             assert_eq!(route.owner, "ou_local");
@@ -4318,7 +4319,7 @@ async fn channel_local_owner_roundtrip() {
     }
     let isolated = Isolated::default();
     let (key, keys) = boki_app::bridge::load_or_generate_host_keys(&isolated).unwrap();
-    let host = PersonalHostBridge::open_with_channel(
+    let host = PersonalHostBridge::open_with_platform(
         cfg.clone(),
         keys,
         key,
@@ -4342,16 +4343,16 @@ async fn channel_local_owner_roundtrip() {
             recipient,
         })
     };
-    host.board_action(route(Some(boki_app::board::channel::FeishuRoute {
+    host.board_action(route(Some(boki_app::board::messaging::FeishuRoute {
         recipient: "ou_isolated".into(),
         owner: "ou_local".into(),
         app_id: "fixture".into(),
     })))
     .await
     .unwrap();
-    let channels = host.channels();
+    let messaging = host.messaging();
     let incoming = Incoming {
-        channel: "feishu".into(),
+        platform: "feishu".into(),
         message: "question01".into(),
         thread: ThreadId::new("thread-main").unwrap(),
         group: None,
@@ -4361,7 +4362,7 @@ async fn channel_local_owner_roundtrip() {
         reply: None,
     };
     let receive = || {
-        channels.receive(
+        messaging.receive(
             host.turns(),
             host.tenant_id(),
             incoming.clone(),
@@ -4380,7 +4381,7 @@ async fn channel_local_owner_roundtrip() {
     let snapshot = host.snapshot().await.unwrap();
     assert!(snapshot.board.automation.routes.is_empty());
     assert_eq!(snapshot.board.automation.deliveries["boki"].len(), 1);
-    use boki_app::board::channel::{Robot, Service};
+    use boki_app::board::messaging::{Robot, Service};
     host.board_action(BoardAction::Manage(Control::Robot {
         bot: "boki".into(),
         config: Robot {
@@ -4406,11 +4407,11 @@ async fn channel_local_owner_roundtrip() {
     );
     assert!(isolated.read(&slot).unwrap().is_some());
     host.shutdown().await;
-    drop(channels);
+    drop(messaging);
     drop(host);
     isolated.locked.store(false, Ordering::SeqCst);
     let (key, keys) = boki_app::bridge::load_or_generate_host_keys(&isolated).unwrap();
-    let reopened = PersonalHostBridge::open_with_channel(
+    let reopened = PersonalHostBridge::open_with_platform(
         cfg,
         keys,
         key,

@@ -42,7 +42,7 @@ pub(crate) async fn act(turns: &Turns, approval: &Approved) -> Result<(), BotErr
     ORIGIN.scope(origin, turns.act(approval)).await
 }
 pub(crate) struct ReaderTool {
-    pub store: GroupsStore,
+    pub store: ChannelsStore,
     pub owner: PersonId,
 }
 pub(crate) fn read_definition() -> Definition {
@@ -153,7 +153,7 @@ enum RequestBody {
     New(layout::Layout),
     Patch(layout::Patch),
 }
-fn parse(action: &str, raw: &str) -> Result<RequestBody, GroupError> {
+fn parse(action: &str, raw: &str) -> Result<RequestBody, ChannelError> {
     if raw.len() > 16 * 1024 {
         return Err(layout::bad("payload limit"));
     }
@@ -175,11 +175,11 @@ struct Quota {
     patches: u8,
 }
 pub(crate) struct Write {
-    pub store: GroupsStore,
+    pub store: ChannelsStore,
     pub action: &'static str,
 }
 impl Write {
-    async fn commit(&self, origin: Origin, call: ApprovedCall<'_>) -> Result<String, GroupError> {
+    async fn commit(&self, origin: Origin, call: ApprovedCall<'_>) -> Result<String, ChannelError> {
         let b = &self.store;
         let previous = load_json::<Quota>(&*b.store, &b.tenant, LIMITS, &origin.turn).await?;
         let expected = previous.as_ref().map(|v| v.revision);
@@ -206,10 +206,10 @@ impl Write {
                 let mut r = b
                     .report(&p.report_id)
                     .await?
-                    .ok_or(GroupError::NotFound)?
+                    .ok_or(ChannelError::NotFound)?
                     .value;
                 if r.thread != origin.thread || r.bot != origin.bot {
-                    return Err(GroupError::NotFound);
+                    return Err(ChannelError::NotFound);
                 }
                 if r.rev != p.base_rev {
                     return Err(conflict());
@@ -271,7 +271,7 @@ impl Action for Write {
         };
         match self.commit(origin, call).await {
             Ok(receipt) => Outcome::Done { receipt },
-            Err(GroupError::Store(StoreError::Uncertain(_))) => self.find(call).await,
+            Err(ChannelError::Store(StoreError::Uncertain(_))) => self.find(call).await,
             Err(e) => Outcome::NotDone { why: e.to_string() },
         }
     }

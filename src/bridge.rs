@@ -99,7 +99,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 use zeroize::Zeroizing;
 
-use crate::board::{self, Agent, Board, BoardAction, Coordinator, GroupsStore};
+use crate::board::{self, Agent, Board, BoardAction, ChannelsStore, Coordinator};
 use crate::store::ProviderKeyState;
 use byok_bot_collaboration::rules::{Audience, Standing};
 use byok_device::{
@@ -1060,7 +1060,7 @@ pub struct HostUiSnapshot {
 struct BokiSeat {
     keys: SharedSecrets,
     remote_mcp: RemoteMcpStore,
-    board: GroupsStore,
+    board: ChannelsStore,
     installation: Mutex<Option<InstallationId>>,
     providers: Arc<Providers>,
     accounts: Arc<Accounts>,
@@ -1483,7 +1483,7 @@ pub struct HostRemoteHandler {
     turns: Turns,
     views: Views,
     tenant: TenantId,
-    board: GroupsStore,
+    board: ChannelsStore,
     owner_id: PersonId,
     main_thread_id: ThreadId,
     default_harness_id: String,
@@ -1514,7 +1514,7 @@ impl HostRemoteHandler {
         turns: Turns,
         views: Views,
         tenant: TenantId,
-        board: GroupsStore,
+        board: ChannelsStore,
         owner_id: PersonId,
         main_thread_id: ThreadId,
         default_harness_id: String,
@@ -2710,7 +2710,7 @@ struct RuntimeHandles {
 /// Complete in-process Desktop Personal Host paired with default-off `MobileRemoteService`,
 /// SQLite-backed `Turns`/`Views`, and optional embedded `byok-device` runtime.
 pub struct PersonalHostBridge {
-    channel_keys: SharedSecrets,
+    messaging_keys: SharedSecrets,
     route_lock: tokio::sync::Mutex<()>,
     config: PersonalHostConfig,
     device_dir: PathBuf,
@@ -2773,22 +2773,22 @@ impl PersonalHostBridge {
     ) -> Result<Self, BridgeError> {
         let cli_root = config.storage_root.clone();
         let keys = SharedSecrets::new(Arc::from(secrets));
-        Self::open_with_channel(
+        Self::open_with_platform(
             config,
             host_keys,
             host_sign_key,
             Box::new(keys.clone()),
-            Arc::new(board::channel::Platforms(keys, cli_root)),
+            Arc::new(board::messaging::Platforms(keys, cli_root)),
         )
     }
 
-    /// Embedding entry point for a platform-specific delivery adapter.
-    pub fn open_with_channel(
+    /// Embedding entry point for another way to reach chat platforms.
+    pub fn open_with_platform(
         config: PersonalHostConfig,
         host_keys: Arc<HostKeys>,
         host_sign_key: P256PrivateKey,
         secrets: Box<dyn Secrets>,
-        channel: Arc<dyn byok_bot_collaboration::channel::Channel>,
+        platform: Arc<dyn byok_bot_collaboration::messaging::Platform>,
     ) -> Result<Self, BridgeError> {
         if host_sign_key.public_key() != *host_keys.identity().signing_key() {
             return Err(BridgeError::Remote(ListenerError::InvalidPairing(
@@ -2848,12 +2848,12 @@ impl PersonalHostBridge {
             .map_err(|e| BridgeError::Bootstrap(e.to_string()))?;
 
         let store = Arc::new(SqliteStore::open(&host_dir.join("byok.sqlite"))?);
-        let board = GroupsStore::new(store.clone(), config.tenant_id.clone());
+        let board = ChannelsStore::new(store.clone(), config.tenant_id.clone());
         let mut registry = ExtensionRegistry::default();
         registry
-            .add_action(byok_bot_collaboration::channel::send_action(
+            .add_action(byok_bot_collaboration::messaging::send_action(
                 store.clone(),
-                channel,
+                platform,
             ))
             .map_err(|e| BridgeError::Bootstrap(e.to_string()))?;
         registry
@@ -3002,7 +3002,7 @@ impl PersonalHostBridge {
         let (desktop_changes_tx, _) = watch::channel(0_u64);
 
         Ok(Self {
-            channel_keys: shared_secrets,
+            messaging_keys: shared_secrets,
             route_lock: tokio::sync::Mutex::new(()),
             config,
             device_dir,
@@ -3065,10 +3065,10 @@ impl PersonalHostBridge {
             if let Err(e) = self
                 .seat
                 .board
-                .reconcile_route(&self.channel_keys, &self.channels())
+                .reconcile_route(&self.messaging_keys, &self.messaging())
                 .await
             {
-                log::warn!("Pending channel credential cleanup: {e}");
+                log::warn!("Pending messaging credential cleanup: {e}");
             }
         }
         // 1. Durable in-process device enrollment (reuse stored pairing across restarts).
@@ -3403,30 +3403,30 @@ impl PersonalHostBridge {
                 if let Err(e) = turns.actions().advance().await {
                     log::warn!("action recovery: {e}")
                 }
-                match timers.channels.advance().await {
+                match timers.messaging.advance().await {
                     Ok(errors) => {
                         for (_, err) in errors {
-                            log::warn!("Channel recovery: {err}")
+                            log::warn!("Platform recovery: {err}")
                         }
                     }
-                    Err(err) => log::warn!("Channel recovery: {err}"),
+                    Err(err) => log::warn!("Platform recovery: {err}"),
                 }
-                match timers.channels.due().await {
+                match timers.messaging.due().await {
                     Ok(due) => {
                         for row in due {
-                            let channels = timers.channels.clone();
+                            let messaging = timers.messaging.clone();
                             let wake = wake_tx.clone();
                             let acting = admission.clone();
                             tokio::spawn(async move {
                                 let _permit = acting;
-                                if let Err(err) = channels.send(&row).await {
-                                    log::warn!("Channel delivery: {err}")
+                                if let Err(err) = messaging.send(&row).await {
+                                    log::warn!("Platform delivery: {err}")
                                 }
                                 wake.notify_one();
                             });
                         }
                     }
-                    Err(err) => log::warn!("Channel queue: {err}"),
+                    Err(err) => log::warn!("Platform queue: {err}"),
                 }
                 match turns.advance(now_ms).await {
                     Ok(round) => {
@@ -3628,8 +3628,8 @@ impl PersonalHostBridge {
         &self.turns
     }
 
-    pub fn channels(&self) -> byok_bot_collaboration::channel::Channels {
-        byok_bot_collaboration::channel::Channels::new(
+    pub fn messaging(&self) -> byok_bot_collaboration::messaging::Messaging {
+        byok_bot_collaboration::messaging::Messaging::new(
             self.store.clone(),
             self.turns.actions().clone(),
         )
@@ -4699,9 +4699,9 @@ impl PersonalHostBridge {
         self.remote_handler.admission.clone().write_owned().await
     }
 
-    pub(crate) async fn stop_feishu_routes(&self) -> Result<(), board::GroupError> {
+    pub(crate) async fn stop_feishu_routes(&self) -> Result<(), board::ChannelError> {
         let _lock = self.route_lock.lock().await;
-        let channels = self.channels();
+        let messaging = self.messaging();
         let owner = &self.owner_id;
         let list = Coordinator {
             board: &self.seat.board,
@@ -4712,17 +4712,17 @@ impl PersonalHostBridge {
         .roster()
         .await?;
         for bot in list {
-            let id = BotId::new(bot.id).map_err(|_| board::GroupError::NotFound)?;
-            if channels
+            let id = BotId::new(bot.id).map_err(|_| board::ChannelError::NotFound)?;
+            if messaging
                 .allowed(self.tenant_id(), &id)
                 .await?
-                .is_some_and(|r| r.channel == "feishu")
+                .is_some_and(|r| r.platform == "feishu")
             {
-                channels
+                messaging
                     .disallow(self.tenant_id(), owner, &id)
                     .await
                     .map_err(|_| {
-                        board::GroupError::Conflict("Could not revoke forwarding".into())
+                        board::ChannelError::Conflict("Could not revoke forwarding".into())
                     })?;
             }
         }
@@ -4730,16 +4730,16 @@ impl PersonalHostBridge {
         Ok(())
     }
 
-    pub async fn set_suggestions(&self, enabled: bool) -> Result<(), board::GroupError> {
+    pub async fn set_suggestions(&self, enabled: bool) -> Result<(), board::ChannelError> {
         self.seat.board.suggest.store(enabled, Ordering::Release);
         Ok(())
     }
-    pub async fn board_action(&self, action: BoardAction) -> Result<String, board::GroupError> {
+    pub async fn board_action(&self, action: BoardAction) -> Result<String, board::ChannelError> {
         let _permit = self
             .remote_handler
             .admission
             .try_read()
-            .map_err(|_| board::GroupError::Conflict("Maintenance in progress".into()))?;
+            .map_err(|_| board::ChannelError::Conflict("Maintenance in progress".into()))?;
         let _profile = if matches!(action, BoardAction::Bot { .. }) {
             Some(self.seat.board.profile_lock.lock().await)
         } else {
@@ -4752,26 +4752,26 @@ impl PersonalHostBridge {
             let lock = self.route_lock.lock().await;
             self.seat
                 .board
-                .reconcile_route(&self.channel_keys, &self.channels())
+                .reconcile_route(&self.messaging_keys, &self.messaging())
                 .await?;
             Some(lock)
         } else {
             None
         };
         if let BoardAction::Manage(board::Control::Robot { bot, config }) = &action {
-            let id = BotId::new(bot).map_err(|_| board::GroupError::NotFound)?;
+            let id = BotId::new(bot).map_err(|_| board::ChannelError::NotFound)?;
             if self
                 .turns
                 .profile(self.tenant_id(), &id)
                 .await?
                 .is_none_or(|p| p.owner != self.owner_id)
             {
-                return Err(board::GroupError::NotFound);
+                return Err(board::ChannelError::NotFound);
             }
             config
                 .connect(
-                    &self.channel_keys,
-                    &self.channels(),
+                    &self.messaging_keys,
+                    &self.messaging(),
                     &self.seat.board,
                     &self.owner_id,
                     &id,
@@ -4781,9 +4781,9 @@ impl PersonalHostBridge {
             return Ok(bot.clone());
         }
         if let BoardAction::Manage(board::Control::Feishu { bot, .. }) = &action {
-            let id = BotId::new(bot).map_err(|_| board::GroupError::NotFound)?;
-            if let Some(old) = self.channels().allowed(self.tenant_id(), &id).await?
-                && matches!(old.channel.as_str(), "WeCom" | "DingTalk")
+            let id = BotId::new(bot).map_err(|_| board::ChannelError::NotFound)?;
+            if let Some(old) = self.messaging().allowed(self.tenant_id(), &id).await?
+                && matches!(old.platform.as_str(), "WeCom" | "DingTalk")
             {
                 self.seat.board.remember_route(&id, &old.target).await?;
             }
@@ -4795,17 +4795,17 @@ impl PersonalHostBridge {
             ..
         }) = &action
             && !(if id == outlook::ID {
-                outlook::enabled(&self.channel_keys, url)
+                outlook::enabled(&self.messaging_keys, url)
             } else {
                 !reserved_toolset(id)
                     && self
                         .remote_mcp
                         .get_server(id)
-                        .map_err(|e| board::GroupError::InvalidParams(e.to_string()))?
+                        .map_err(|e| board::ChannelError::InvalidParams(e.to_string()))?
                         .is_some_and(|s| s.url == *url)
             })
         {
-            return Err(board::GroupError::NotFound);
+            return Err(board::ChannelError::NotFound);
         }
         if let BoardAction::Manage(
             board::Control::ChiefModel {
@@ -4823,7 +4823,7 @@ impl PersonalHostBridge {
                 .iter()
                 .any(|p| p.binding.profile_ref.as_str() == value)
         {
-            return Err(board::GroupError::InvalidParams(
+            return Err(board::ChannelError::InvalidParams(
                 "Select an available provider".into(),
             ));
         }
@@ -4846,7 +4846,7 @@ impl PersonalHostBridge {
         if _route.is_some() {
             self.seat
                 .board
-                .reconcile_route(&self.channel_keys, &self.channels())
+                .reconcile_route(&self.messaging_keys, &self.messaging())
                 .await?;
         }
         if retry {

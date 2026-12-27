@@ -1644,11 +1644,11 @@ fn desktop_workbench_device_panels_end_to_end() -> Result<(), String> {
     app.press("id:theme-system")?;
 
     // Messaging: Feishu needs its account first, and there is a way to it.
-    app.press("id:nav-tab-channels")?;
-    app.press("id:channel-add")?;
-    app.wait_for("id:channel-dialog")?;
-    assert!(!app.screen().enabled("id:channel-enable")?);
-    app.press("id:channel-connect-account")?;
+    app.press("id:nav-tab-messaging")?;
+    app.press("id:messaging-add")?;
+    app.wait_for("id:messaging-dialog")?;
+    assert!(!app.screen().enabled("id:messaging-enable")?);
+    app.press("id:messaging-connect-account")?;
     app.wait_for("id:connector-services")?;
 
     // Accounts: this computer itself is no account.

@@ -80,7 +80,7 @@ pub fn bot_row(nav: Nav, bot: Memo<Option<Agent>>) -> impl IntoElement {
     )
 }
 
-/// Which model answers for the bot of this chat, and which one sums up its groups for it.
+/// Which model answers for the bot of this chat, and which one sums up its channels for it.
 pub fn model_pick(nav: Nav) -> impl IntoElement {
     let store = nav.store;
     dynamic(move || {
@@ -428,7 +428,7 @@ fn memory_dialog(store: BokiStore, bot: Signal<Option<String>>) -> impl IntoElem
     )
 }
 
-/// The forms that make or change a bot, a group, a chat or a topic's limit.
+/// The forms that make or change a bot, a channel, a chat or a topic's limit.
 pub fn editor(nav: Nav) -> impl IntoElement {
     dynamic(move || match nav.editor.get() {
         Some(editor) => untracked(move || editor_form(nav, editor).into_element()),
@@ -439,7 +439,7 @@ pub fn editor(nav: Nav) -> impl IntoElement {
 fn editor_form(nav: Nav, editor: Editor) -> impl IntoElement {
     let (name, words) = match &editor {
         Editor::Bot(Some(bot)) => (bot.name.clone(), bot.instructions.clone()),
-        Editor::Group(Some(group)) => (group.name.clone(), group.announcement.clone()),
+        Editor::Channel(Some(channel)) => (channel.name.clone(), channel.announcement.clone()),
         Editor::Limit(topic) => (
             topic.budget.map(|n| n.to_string()).unwrap_or_default(),
             String::new(),
@@ -451,15 +451,15 @@ fn editor_form(nav: Nav, editor: Editor) -> impl IntoElement {
     let (dialog_id, title, submit) = match &editor {
         Editor::Bot(None) => ("bot-dialog", "bots.new", ("bot-save", "action.create")),
         Editor::Bot(Some(_)) => ("bot-dialog", "bots.edit", ("bot-save", "action.save")),
-        Editor::Group(None) => (
-            "group-dialog",
-            "groups.new",
-            ("group-dialog-save", "action.create"),
+        Editor::Channel(None) => (
+            "channel-dialog",
+            "channels.new",
+            ("channel-dialog-save", "action.create"),
         ),
-        Editor::Group(Some(_)) => (
-            "group-dialog",
-            "groups.edit",
-            ("group-dialog-save", "action.save"),
+        Editor::Channel(Some(_)) => (
+            "channel-dialog",
+            "channels.edit",
+            ("channel-dialog-save", "action.save"),
         ),
         Editor::Thread(_) => (
             "thread-dialog",
@@ -483,24 +483,24 @@ fn editor_form(nav: Nav, editor: Editor) -> impl IntoElement {
                 "bots.role",
                 text_area("bot-instructions", "bots.role", "bots.roleExample", words),
             )),
-        Editor::Group(_) => view()
+        Editor::Channel(_) => view()
             .app_class("gap-4")
             .child(form_field(
-                "groups.name",
+                "channels.name",
                 text_input(
-                    "group-dialog-name",
-                    "groups.name",
-                    "groups.nameExample",
+                    "channel-dialog-name",
+                    "channels.name",
+                    "channels.nameExample",
                     false,
                     name,
                 ),
             ))
             .child(form_field(
-                "groups.about",
+                "channels.about",
                 text_area(
-                    "group-dialog-announcement",
-                    "groups.about",
-                    "groups.aboutExample",
+                    "channel-dialog-announcement",
+                    "channels.about",
+                    "channels.aboutExample",
                     words,
                 ),
             )),
@@ -562,8 +562,8 @@ fn editor_form(nav: Nav, editor: Editor) -> impl IntoElement {
                     instructions: words,
                     edit: bot.is_some(),
                 },
-                Editor::Group(group) => BoardAction::Group {
-                    id: group.as_ref().map_or(id, |g| g.id.clone()),
+                Editor::Channel(channel) => BoardAction::Channel {
+                    id: channel.as_ref().map_or(id, |g| g.id.clone()),
                     name,
                     announcement: words,
                 },
@@ -644,21 +644,21 @@ pub fn bot_pick(
     )
 }
 
-/// Which bot sums up a group, or every group, for the owner.
-pub fn chief_pick(nav: Nav, group: Option<String>) -> impl IntoElement {
+/// Which bot sums up a channel, or every channel, for the owner.
+pub fn chief_pick(nav: Nav, channel: Option<String>) -> impl IntoElement {
     use crate::board::BoardScope;
     dynamic(move || {
-        let scope = group
+        let scope = channel
             .clone()
-            .map_or(BoardScope::Global, |group_id| BoardScope::Group {
-                group_id,
+            .map_or(BoardScope::Global, |channel_id| BoardScope::Channel {
+                channel_id,
             });
         let picks_of = |now: Option<String>| {
             let set = |bot: Option<String>| {
-                let group = group.clone();
+                let channel = channel.clone();
                 move || {
                     nav.act(BoardAction::Chief {
-                        group: group.clone(),
+                        channel: channel.clone(),
                         bot: bot.clone(),
                     });
                 }

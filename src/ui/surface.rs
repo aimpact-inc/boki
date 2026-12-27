@@ -30,7 +30,7 @@ pub fn page(
     )
 }
 
-/// The line over a conversation, a group or a pane: what it is, then what can be done with it.
+/// The line over a conversation, a channel or a pane: what it is, then what can be done with it.
 pub fn bar() -> View {
     view().app_class("min-h-14 shrink-0 flex-row items-center gap-1 border-b border-border px-3")
 }

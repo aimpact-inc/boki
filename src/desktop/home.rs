@@ -383,7 +383,7 @@ fn finished(nav: Nav) -> impl IntoElement {
                             Line {
                                 title: computed(move || title.clone()),
                                 detail: computed(move || summary.clone()),
-                                look: computed(move || super::groups::topic_look(status)),
+                                look: computed(move || super::channels::topic_look(status)),
                                 unread: quiet(),
                                 selected: quiet(),
                             },

@@ -172,18 +172,18 @@ pub fn bbs_inspect(
     topic: Option<&TopicRow>,
     posts: &[TopicPostRecord],
     input: &BbsInspectInput,
-) -> Result<BbsInspectOutput, GroupError> {
+) -> Result<BbsInspectOutput, ChannelError> {
     if *tenant != auth.tenant {
-        return Err(GroupError::NotFound);
+        return Err(ChannelError::NotFound);
     }
     let Some(topic) = topic.filter(|topic| topic.id == input.topic_id) else {
-        return Err(GroupError::NotFound);
+        return Err(ChannelError::NotFound);
     };
-    let scope = BoardScope::Group {
-        group_id: topic.group_id.clone(),
+    let scope = BoardScope::Channel {
+        channel_id: topic.channel_id.clone(),
     };
     if !auth.allows_scope(&scope) {
-        return Err(GroupError::NotFound);
+        return Err(ChannelError::NotFound);
     }
     let max_bytes = input
         .max_bytes
@@ -203,7 +203,7 @@ pub fn bbs_inspect(
                 || cursor.since_seq != since_seq
                 || cursor.snapshot_seq > snapshot_seq
             {
-                return Err(GroupError::InvalidParams(
+                return Err(ChannelError::InvalidParams(
                     "cursor does not match query".into(),
                 ));
             }
@@ -278,7 +278,7 @@ pub fn bbs_inspect(
         break;
     }
     if !fits(&page) {
-        return Err(GroupError::InvalidParams(
+        return Err(ChannelError::InvalidParams(
             "max_bytes too small for a topic reference".into(),
         ));
     }
@@ -294,14 +294,14 @@ pub fn bbs_search(
     topics: &[TopicRow],
     snapshot: Option<&PersistedBbsSnapshot>,
     input: &BbsSearchInput,
-) -> Result<BbsSearchOutput, GroupError> {
+) -> Result<BbsSearchOutput, ChannelError> {
     if *tenant != auth.tenant {
-        return Err(GroupError::NotFound);
+        return Err(ChannelError::NotFound);
     }
     if let Some(scope_id) = &input.scope {
-        let scope = BoardScope::from_group_id(scope_id)?;
+        let scope = BoardScope::from_channel_id(scope_id)?;
         if !auth.allows_scope(&scope) {
-            return Err(GroupError::NotFound);
+            return Err(ChannelError::NotFound);
         }
     }
     let limit = input.limit.unwrap_or(10).clamp(1, SEARCH_MAX_LIMIT);
@@ -338,7 +338,7 @@ pub fn bbs_search(
                 || cursor.query_digest != query_digest
                 || cursor.snapshot_seq > snapshot_seq
             {
-                return Err(GroupError::InvalidParams(
+                return Err(ChannelError::InvalidParams(
                     "cursor does not match query".into(),
                 ));
             }
@@ -348,14 +348,14 @@ pub fn bbs_search(
 
     let mut ranked: Vec<(usize, BbsSearchMatch)> = Vec::new();
     for topic in topics {
-        let scope = BoardScope::Group {
-            group_id: topic.group_id.clone(),
+        let scope = BoardScope::Channel {
+            channel_id: topic.channel_id.clone(),
         };
         if !auth.allows_scope(&scope) {
             continue;
         }
         if let Some(scope_filter) = &input.scope
-            && topic.group_id != *scope_filter
+            && topic.channel_id != *scope_filter
         {
             continue;
         }
@@ -432,7 +432,7 @@ pub fn bbs_search(
             truncated: true,
         };
         let encoded_len = serde_json::to_vec(&probe)
-            .map_err(|error| GroupError::InvalidParams(error.to_string()))?
+            .map_err(|error| ChannelError::InvalidParams(error.to_string()))?
             .len();
         if encoded_len <= SEARCH_MAX_BYTES || matches.is_empty() {
             matches.push(item.clone());
@@ -472,9 +472,9 @@ fn drain_omitted_snapshot(
     snapshot: Option<&PersistedBbsSnapshot>,
     cursor: &SnapshotOmittedCursor,
     limit: usize,
-) -> Result<BbsSearchOutput, GroupError> {
+) -> Result<BbsSearchOutput, ChannelError> {
     let Some(snapshot) = snapshot else {
-        return Err(GroupError::NotFound);
+        return Err(ChannelError::NotFound);
     };
     if snapshot.tenant != *tenant
         || snapshot.tenant != auth.tenant
@@ -483,7 +483,7 @@ fn drain_omitted_snapshot(
         || snapshot.snapshot_ref != cursor.snapshot_ref
         || snapshot.snapshot_seq != cursor.snapshot_seq
     {
-        return Err(GroupError::NotFound);
+        return Err(ChannelError::NotFound);
     }
     let by_id: BTreeMap<&str, &TopicRow> = topics
         .iter()
@@ -532,7 +532,7 @@ fn drain_omitted_snapshot(
             truncated: true,
         };
         let encoded_len = serde_json::to_vec(&probe)
-            .map_err(|error| GroupError::InvalidParams(error.to_string()))?
+            .map_err(|error| ChannelError::InvalidParams(error.to_string()))?
             .len();
         if encoded_len <= SEARCH_MAX_BYTES || matches.is_empty() {
             matches.push(item.clone());

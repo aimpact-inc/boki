@@ -1,4 +1,4 @@
-//! Made-up bots, groups, reports and everything that waits.
+//! Made-up bots, channels, reports and everything that waits.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -161,19 +161,19 @@ pub fn full() -> Board {
             })
         ),
     ]));
-    let group = |id: &str, name: &str, announcement: &str| {
+    let channel = |id: &str, name: &str, announcement: &str| {
         json!({
             "id": id, "name": name, "announcement": announcement, "archived": false,
             "createdAt": NOW, "updatedAt": NOW,
         })
     };
-    board.groups = read(json!([
-        group(
+    board.channels = read(json!([
+        channel(
             "desk",
             "Spring launch",
             "Everything for 1 June. Keep prices in euros."
         ),
-        group("home", "家里的事", ""),
+        channel("home", "家里的事", ""),
     ]));
     board.topics = read(json!([
         topic(

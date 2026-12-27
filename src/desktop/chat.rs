@@ -203,7 +203,7 @@ fn onboarding(store: BokiStore) -> impl IntoElement {
     )
 }
 
-/// The newest result in the groups this bot sums up. It shows at once, before the bot gets to it.
+/// The newest result in the channels this bot sums up. It shows at once, before the bot gets to it.
 fn latest_result(nav: Nav) -> impl IntoElement {
     let store = nav.store;
     let latest = computed(move || {
@@ -222,7 +222,9 @@ fn latest_result(nav: Nav) -> impl IntoElement {
                                 .is_some_and(|id| id.as_str() == bot.id)
                                 && match &chief.scope {
                                     BoardScope::Global => true,
-                                    BoardScope::Group { group_id } => group_id == &topic.group_id,
+                                    BoardScope::Channel { channel_id } => {
+                                        channel_id == &topic.channel_id
+                                    }
                                 }
                         })
                 })

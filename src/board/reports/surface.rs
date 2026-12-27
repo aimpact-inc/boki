@@ -26,9 +26,9 @@ impl Data {
     pub fn refreshable(&self) -> bool {
         self.file.is_some()
     }
-    pub fn read_csv(path: &std::path::Path) -> Result<Self, GroupError> {
+    pub fn read_csv(path: &std::path::Path) -> Result<Self, ChannelError> {
         use std::io::Read;
-        let error = || GroupError::SourceUnavailable;
+        let error = || ChannelError::SourceUnavailable;
         if !path.is_absolute()
             || !path
                 .extension()
@@ -66,7 +66,7 @@ impl Data {
     pub(super) fn public(&self) -> Value {
         json!({"name":self.name,"columns":self.columns,"rows":self.rows})
     }
-    fn project(&self, el: &Element) -> Result<Data, GroupError> {
+    fn project(&self, el: &Element) -> Result<Data, ChannelError> {
         if el.kind == "data_block" {
             return Ok(self.clone());
         }
@@ -130,13 +130,13 @@ impl Report {
         all
     }
 }
-impl GroupsStore {
+impl ChannelsStore {
     pub(super) async fn available_sources(
         &self,
         bot: &str,
         thread: &str,
         turn: &str,
-    ) -> Result<BTreeMap<String, Data>, GroupError> {
+    ) -> Result<BTreeMap<String, Data>, ChannelError> {
         let mut out = BTreeMap::new();
         let mut last = None;
         loop {
@@ -167,7 +167,7 @@ impl Surface {
         spec: Layout,
         previous: Option<&Self>,
         available: &BTreeMap<String, Data>,
-    ) -> Result<Self, GroupError> {
+    ) -> Result<Self, ChannelError> {
         spec.validate()?;
         let mut bindings = previous.map(|v| v.bindings.clone()).unwrap_or_default();
         let mut retired = previous.map(|v| v.retired.clone()).unwrap_or_default();
@@ -230,7 +230,7 @@ impl Surface {
         result.check()?;
         Ok(result)
     }
-    pub(super) fn check(&self) -> Result<(), GroupError> {
+    pub(super) fn check(&self) -> Result<(), ChannelError> {
         if serde_json::to_vec(self).map_err(|_| invalid())?.len() > MAX_BYTES {
             return Err(bad("payload_limit"));
         }
@@ -474,8 +474,8 @@ impl Surface {
     pub(super) fn refreshed(
         &self,
         id: &str,
-        new: Result<Data, GroupError>,
-    ) -> Result<Self, GroupError> {
+        new: Result<Data, ChannelError>,
+    ) -> Result<Self, ChannelError> {
         let old = self
             .retryable(id)
             .ok_or_else(|| bad("retry unavailable or limit reached"))?;
@@ -520,13 +520,13 @@ type SharedAttempt = tokio::sync::OnceCell<std::result::Result<String, String>>;
 pub(crate) struct Retries(
     std::sync::Mutex<BTreeMap<(String, u64, String), std::sync::Weak<SharedAttempt>>>,
 );
-impl GroupsStore {
+impl ChannelsStore {
     pub(super) async fn refresh_report(
         &self,
         r: Report,
         element: String,
         now: u64,
-    ) -> Result<String, GroupError> {
+    ) -> Result<String, ChannelError> {
         let key = (r.id.clone(), r.rev, element.clone());
         let cell = {
             let mut entries = self.retries.0.lock().map_err(|_| invalid())?;
@@ -545,9 +545,14 @@ impl GroupsStore {
         })
         .await
         .clone()
-        .map_err(GroupError::InvalidParams)
+        .map_err(ChannelError::InvalidParams)
     }
-    async fn reload(&self, mut report: Report, id: String, now: u64) -> Result<String, GroupError> {
+    async fn reload(
+        &self,
+        mut report: Report,
+        id: String,
+        now: u64,
+    ) -> Result<String, ChannelError> {
         let path = if let Some(surface) = &report.layout {
             surface.retryable(&id).and_then(|s| s.data.file.clone())
         } else if id == "table" {
@@ -559,8 +564,8 @@ impl GroupsStore {
         let result = tokio::task::spawn_blocking(move || Data::read_csv(&path))
             .await
             .map_err(|_| bad("source unavailable"))?;
-        if matches!(result, Err(GroupError::SourceUnavailable)) {
-            return Err(GroupError::SourceUnavailable);
+        if matches!(result, Err(ChannelError::SourceUnavailable)) {
+            return Err(ChannelError::SourceUnavailable);
         }
         if let Some(surface) = &report.layout {
             let updated = surface.refreshed(&id, result)?;
@@ -578,7 +583,7 @@ impl Report {
     pub(super) fn spec(&self, turn: &str) -> Option<Layout> {
         self.as_surface(turn).ok().map(|s| s.spec)
     }
-    pub(super) fn as_surface(&self, turn: &str) -> Result<Surface, GroupError> {
+    pub(super) fn as_surface(&self, turn: &str) -> Result<Surface, ChannelError> {
         if let Some(surface) = &self.layout {
             return Ok(surface.clone());
         }

@@ -1,418 +1,790 @@
-//! Settings → Messaging: a bot's answers sent on to where the owner reads messages, and the
-//! owner's own WeChat.
+//! Channels: where several bots work on a topic together. A channel lists its topics; a topic reads
+//! like a chat.
 
+use byok_bot_collaboration::rules::Standing;
 use nsh_core::prelude::*;
-use nsh_design::{ButtonVariant, spinner};
-
-use super::bots::bot_pick;
-use super::nav::board_busy;
-use super::settings::list_or_empty;
-use crate::board::channel::{FeishuRoute, Robot, Service};
-use crate::board::{BoardAction, Control, DeliveryRow};
-use crate::connectors::{Provider, State as Link};
-use crate::store::{BokiStore, DesktopTab};
-use crate::ui::{
-    btn, centered_panel, choice_input, empty, form_dialog, form_field, icon_tile, label, notice,
-    page, primary_btn, qr_code, quiet_btn, row, row_text, rows, say, say_each, secret_input,
-    section, section_with, text_input, tr, when_at,
+use nsh_design::{
+    AvatarSize, ButtonSize, ButtonVariant, avatar, button, dropdown_menu, dropdown_menu_item, icon,
+    sidebar_group, sidebar_group_label, toast_error,
 };
-use crate::wechat::{Command, State as Wechat};
 
-fn manage(store: BokiStore, control: Control) {
-    store.board_action(BoardAction::Manage(control));
+use super::apps;
+use super::bots::chief_pick;
+use super::nav::{Editor, Nav, active_bots, bot_name, new_id, sidebar_btn};
+use crate::board::{
+    Board, BoardAction, ChannelRow, SimilarTopicCandidate, TopicPostKind, TopicPostRecord,
+    TopicRow, TopicStatus, similar_topics, topic_effective_status, topic_mentions,
+};
+use crate::store::{DesktopTab, ThreadStatus};
+use crate::trf;
+use crate::ui::{
+    Composer, ComposerIds, Line, MenuAction, Pick, StatusLook, bar, bar_title, btn, caption,
+    column, composer, copy_icon, empty, face, icon_btn, icon_tile, label_strong, line_row,
+    nav_item, notice, owner_bubble, pick_btn, prose, row_menu, say, status_glyph, thread_look, tr,
+    when_at,
+};
+
+/// The look of a topic's state: the same as a chat's.
+pub fn topic_look(status: TopicStatus) -> StatusLook {
+    thread_look(match status {
+        TopicStatus::NeedsYou => ThreadStatus::NeedsYou,
+        TopicStatus::Failed => ThreadStatus::Failed,
+        TopicStatus::Blocked => ThreadStatus::Blocked,
+        TopicStatus::Working => ThreadStatus::Working,
+        TopicStatus::Waiting => ThreadStatus::Waiting,
+        TopicStatus::ReadyForReview => ThreadStatus::ReadyForReview,
+        TopicStatus::Resolved | TopicStatus::Archived => ThreadStatus::Resolved,
+    })
 }
 
-pub fn channels_page(store: BokiStore) -> impl IntoElement {
-    let adding = signal(false);
-    let (bot, pick) = bot_pick("channel-bot", store, || {});
-    let id = computed(move || bot.with(|b| b.as_ref().map(|b| b.id.clone())));
-    let route = computed(move || {
-        let id = id.get()?;
-        store.read(|s| {
-            s.board
-                .automation
-                .routes
-                .get(&id)
-                .map(|r| SharedString::from(crate::board::channel::label(r)))
+/// The channels in the sidebar.
+pub fn channel_list(nav: Nav) -> impl IntoElement {
+    let channels = computed(move || {
+        nav.board.with(|b| {
+            b.channels
+                .iter()
+                .filter(|g| !g.archived)
+                .map(|g| (g.id.clone(), SharedString::from(g.name.clone())))
+                .collect::<Vec<_>>()
         })
     });
-    let sent = computed(move || {
-        id.get()
-            .and_then(|id| store.read(|s| s.board.automation.deliveries.get(&id).cloned()))
-            .unwrap_or_default()
-    });
-    let add = move || {
-        primary_btn(
-            "channel-add",
-            move || tr("channels.add"),
-            move || board_busy(store) || id.with(Option::is_none),
-            move || adding.set(true),
+    sidebar_group()
+        .test_id("channel-list")
+        .child(
+            sidebar_group_label()
+                .text(move || Some(tr("nav.channels")))
+                .child(icon_btn(
+                    "channel-new",
+                    "plus",
+                    "channels.new",
+                    move || nav.busy(),
+                    move || nav.editor.set(Some(Editor::Channel(None))),
+                )),
         )
-    };
-    page(
-        "settings-page-channels",
-        "nav.channels",
-        view(),
-        view()
-            .app_class("gap-8")
-            .child(wechat(store))
-            .child(section_with(
-                "channels.forward",
-                pick,
-                dynamic(move || match route.get() {
-                    None => untracked(|| empty("send", "channels.empty", add()).into_element()),
-                    Some(route) => untracked(move || {
-                        rows()
-                            .child(
-                                row()
-                                    .child(icon_tile("send"))
-                                    .child(row_text(say_each(&route), move || tr("phones.on")))
-                                    .child(btn(
-                                        "channel-disable",
-                                        move || tr("channels.stop"),
-                                        ButtonVariant::Outline,
-                                        move || board_busy(store),
-                                        move || {
-                                            if let Some(bot) = id.get_untracked() {
-                                                manage(
-                                                    store,
-                                                    Control::Feishu {
-                                                        bot,
-                                                        recipient: None,
-                                                    },
-                                                );
-                                            }
-                                        },
-                                    )),
-                            )
-                            .into_element()
-                    }),
-                }),
-            ))
-            .child(when(
-                move || sent.with(|s| !s.is_empty()),
-                move || {
-                    section(
-                        "channels.sent",
-                        list_or_empty(
-                            sent,
-                            move |d| delivery_row(store, d, route.with_untracked(Option::is_some)),
-                            view,
-                        ),
-                    )
-                },
-            ))
-            .child(route_form(store, id, adding)),
-    )
-}
-
-fn delivery_row(store: BokiStore, delivery: DeliveryRow, routed: bool) -> impl IntoElement {
-    let id = delivery.id;
-    let (state, at) = (delivery.state, delivery.at);
-    row()
-        .child(row_text(move || say(state), move || when_at(at)))
-        .child((delivery.resend && routed).then(|| {
-            quiet_btn(
-                "channel-resend",
-                move || tr("channels.resend"),
-                move || board_busy(store),
-                move || manage(store, Control::Resend(id.clone())),
-            )
-            .into_element()
+        .child(dynamic(move || {
+            let channels = channels.get();
+            untracked(move || {
+                view()
+                    .app_class("gap-0.5")
+                    .children(channels.into_iter().map(|(id, name)| {
+                        let (here, needs) = (id.clone(), id.clone());
+                        nav_item(
+                            "channel-row",
+                            "hash",
+                            move || name.clone(),
+                            computed(move || {
+                                nav.store.read(|s| s.desktop_tab == DesktopTab::Team)
+                                    && nav.channel.with(|g| g.as_ref() == Some(&here))
+                            }),
+                            computed(move || {
+                                nav.board.with(|b| {
+                                    b.topics
+                                        .iter()
+                                        .filter(|t| {
+                                            t.channel_id == needs
+                                                && topic_effective_status(t)
+                                                    == TopicStatus::NeedsYou
+                                        })
+                                        .count()
+                                })
+                            }),
+                            move || nav.open_channel(Some(id.clone()), None),
+                        )
+                    }))
+            })
         }))
 }
 
-/// Where a bot's answers go: Feishu through the account that is connected, or a robot of the
-/// owner's.
-fn route_form(store: BokiStore, bot: Memo<Option<String>>, open: Signal<bool>) -> impl IntoElement {
-    let service = signal(SharedString::from("feishu"));
-    let account = signal(SharedString::default());
-    let secret = signal(SharedString::default());
-    let recipient = signal(SharedString::default());
-    let robot = computed(move || match service.get().as_ref() {
-        "dingtalk" => Some(Service::DingTalk),
-        "wecom" => Some(Service::WeCom),
-        _ => None,
+pub fn channel_view(nav: Nav) -> impl IntoElement {
+    let place = computed(move || {
+        let id = nav.channel.get()?;
+        let channel = nav
+            .board
+            .with(|b| b.channels.iter().find(|g| g.id == id).cloned())?;
+        Some((channel, nav.topic.get()))
     });
-    let feishu = computed(move || {
-        store.read(|s| match s.connections.get(&Provider::Feishu) {
-            Some(Link::Connected { account, profile }) => Some((account.clone(), profile.clone())),
-            _ => None,
+    dynamic(move || {
+        let place = place.get();
+        untracked(move || match place {
+            Some((channel, Some(topic))) => topic_page(nav, channel, topic).into_element(),
+            Some((channel, None)) => channel_page(nav, channel).into_element(),
+            None => view().into_element(),
         })
-    });
-    effect(move || {
-        let _ = (service.get(), open.get());
-        for field in [account, secret, recipient] {
-            field.set(SharedString::default());
+    })
+}
+
+fn channel_page(nav: Nav, channel: ChannelRow) -> impl IntoElement {
+    let id = channel.id.clone();
+    let edit = channel.clone();
+    let about = channel.announcement.clone();
+    let none = computed({
+        let id = id.clone();
+        move || {
+            nav.board
+                .with(|b| !b.topics.iter().any(|t| t.channel_id == id))
         }
     });
-    let blank = |value: Signal<SharedString>| value.with(|v| v.trim().is_empty());
-    let services = [
-        ("feishu", "channels.feishu"),
-        ("dingtalk", "channels.dingtalk"),
-        ("wecom", "channels.wecom"),
-    ];
-    form_dialog(
-        "channel-dialog",
-        "channels.add",
-        open,
-        ("channel-enable", "action.add"),
-        move || {
-            board_busy(store)
-                || blank(recipient)
-                || match robot.get() {
-                    None => feishu.with(Option::is_none),
-                    Some(_) => blank(account) || secret.with(|s| s.is_empty()),
-                }
-        },
-        move || {
-            let Some(bot) = bot.get_untracked() else {
-                return;
-            };
-            let to = recipient.get_untracked().trim().to_owned();
-            let control = match robot.get_untracked() {
-                Some(service) => Control::Robot {
-                    bot,
-                    config: Robot {
-                        service,
-                        account: account.get_untracked().trim().to_owned(),
-                        recipient: to,
-                        secret: zeroize::Zeroizing::new(secret.get_untracked().to_string()),
-                    },
-                },
-                None => {
-                    let Some((owner, app_id)) = feishu.get_untracked() else {
-                        return;
-                    };
-                    Control::Feishu {
-                        bot,
-                        recipient: Some(FeishuRoute {
-                            owner,
-                            app_id,
-                            recipient: to,
-                        }),
-                    }
-                }
-            };
-            manage(store, control);
-        },
-        view()
-            .app_class("gap-4")
-            .child(dynamic(move || {
-                let options = services.map(|(id, key)| (id.into(), tr(key))).into();
-                untracked(|| {
-                    form_field(
-                        "accounts.service",
-                        choice_input("channel-service", "accounts.service", options, service),
-                    )
-                    .into_element()
-                })
-            }))
-            .child(dynamic(move || {
-                let robot = robot.get();
-                let linked = feishu.get();
-                untracked(move || {
-                    let fields = view().app_class("gap-4");
-                    match (robot, linked) {
-                        (None, None) => fields
-                            .child(notice(
-                                "channel-needs-account",
-                                "link-2",
-                                false,
-                                move || tr("channels.connectFirst"),
-                                quiet_btn(
-                                    "channel-connect-account",
-                                    move || tr("apps.connect"),
-                                    false,
-                                    move || {
-                                        open.set(false);
-                                        store.set_desktop_tab(DesktopTab::Connections);
-                                    },
-                                ),
-                            ))
-                            .into_element(),
-                        (None, Some((me, _))) => fields
-                            .child(address(recipient, "channels.openId"))
-                            .child(view().app_class("flex-row").child(quiet_btn(
-                                "channel-use-account",
-                                move || tr("channels.toMe"),
-                                false,
-                                move || recipient.set(me.clone().into()),
-                            )))
-                            .into_element(),
-                        (Some(service), _) => {
-                            let (app, to) = match service {
-                                Service::DingTalk => ("channels.appKey", "channels.staffId"),
-                                Service::WeCom => ("channels.botId", "channels.chatId"),
-                            };
-                            fields
-                                .child(form_field(
-                                    app,
-                                    text_input("channel-account", app, "", true, account),
-                                ))
-                                .child(form_field(
-                                    "channels.secret",
-                                    secret_input("channel-secret", "channels.secret", secret),
-                                ))
-                                .child(address(recipient, to))
+    view()
+        .test_id("channel-screen")
+        .flex_1()
+        .child(
+            bar()
+                .child(sidebar_btn(nav))
+                .child(bar_title(SharedString::from(format!("# {}", channel.name))))
+                .child(chief_pick(nav, Some(channel.id)))
+                .child(icon_btn(
+                    "channel-edit",
+                    "pencil",
+                    "channels.edit",
+                    move || nav.busy(),
+                    move || nav.editor.set(Some(Editor::Channel(Some(edit.clone())))),
+                )),
+        )
+        .child(
+            scroll()
+                .keyboard_taps(KeyboardTaps::Handled)
+                .app_class("flex-1")
+                .child(
+                    column("gap-4 py-6")
+                        .child((!about.is_empty()).then(|| {
+                            view()
+                                .test_id("channel-announcement")
+                                .child(caption(SharedString::from(about)))
                                 .into_element()
-                        }
-                    }
-                })
-            })),
+                        }))
+                        .child(when(
+                            move || none.get(),
+                            || empty("hash", "channels.empty", view()),
+                        ))
+                        .child(topic_list(nav, id)),
+                ),
+        )
+        .child(
+            column("gap-2 pb-5")
+                .child(similar(nav))
+                .child(post_box(nav, true)),
+        )
+}
+
+fn topic_list(nav: Nav, channel: String) -> impl IntoElement {
+    let topics = computed(move || {
+        nav.board.with(|b| {
+            let mut topics: Vec<_> = b
+                .topics
+                .iter()
+                .filter(|t| t.channel_id == channel)
+                .cloned()
+                .collect();
+            topics.sort_by_key(|t| {
+                (
+                    t.archived,
+                    topic_effective_status(t) != TopicStatus::NeedsYou,
+                    !t.pinned,
+                    std::cmp::Reverse(t.changed_seq),
+                )
+            });
+            topics
+        })
+    });
+    dynamic(move || {
+        let topics = topics.get();
+        let tag = nav.tag.get();
+        let all = nav.archived.get();
+        let put_away = topics.iter().filter(|t| t.archived).count();
+        let tags: std::collections::BTreeSet<_> =
+            topics.iter().flat_map(|t| t.tags.iter().cloned()).collect();
+        untracked(move || {
+            view()
+                .test_id("channel-topics")
+                .app_class("gap-3")
+                .child((!tags.is_empty()).then(|| {
+                    view()
+                        .app_class("flex-row flex-wrap gap-1")
+                        .children(tags.into_iter().map(|name| {
+                            let on = tag.as_ref() == Some(&name);
+                            let title = format!("#{name}");
+                            button()
+                                .test_id("topic-tag")
+                                .size(ButtonSize::Xs)
+                                .variant(if on {
+                                    ButtonVariant::Secondary
+                                } else {
+                                    ButtonVariant::Ghost
+                                })
+                                .on_press(move |_: &()| {
+                                    nav.tag.set((!on).then(|| name.clone()));
+                                })
+                                .child(text(title))
+                        }))
+                        .into_element()
+                }))
+                .child(
+                    view().app_class("-mx-2 gap-0.5").children(
+                        topics
+                            .into_iter()
+                            .filter(|t| {
+                                (all || !t.archived)
+                                    && nav.tag.with(|tag| {
+                                        tag.as_ref().is_none_or(|tag| t.tags.contains(tag))
+                                    })
+                            })
+                            .map(|t| topic_row(nav, t)),
+                    ),
+                )
+                .child((put_away > 0).then(|| {
+                    view()
+                        .app_class("flex-row")
+                        .child(btn(
+                            "channel-archived",
+                            move || {
+                                if all {
+                                    tr("channels.hideArchived")
+                                } else {
+                                    trf!("channels.archived", count = put_away)
+                                }
+                            },
+                            ButtonVariant::Ghost,
+                            false,
+                            move || nav.archived.set(!nav.archived.get_untracked()),
+                        ))
+                        .into_element()
+                }))
+        })
+    })
+}
+
+fn topic_row(nav: Nav, topic: TopicRow) -> impl IntoElement {
+    let id = topic.id.clone();
+    let title = SharedString::from(topic.title.clone());
+    let look = topic_look(topic_effective_status(&topic));
+    let (lead, replies) = nav.board.with(|b| {
+        (
+            bot_name(b, topic.lead_bot_id.as_str()),
+            b.posts
+                .iter()
+                .filter(|p| p.topic_id == topic.id && p.kind != TopicPostKind::Post)
+                .count(),
+        )
+    });
+    let detail = SharedString::from(
+        if topic.summary.is_empty() || topic.summary == topic.title {
+            format!("{lead} · {}", look.word())
+        } else {
+            topic.summary.clone()
+        },
+    );
+    line_row(
+        "topic-row",
+        Line {
+            title: computed(move || title.clone()),
+            detail: computed(move || detail.clone()),
+            look: computed(move || look),
+            unread: computed(move || topic.changed_seq > topic.viewed_seq),
+            selected: computed(|| false),
+        },
+        false,
+        icon_tile(if topic.pinned {
+            "star"
+        } else {
+            "message-square"
+        }),
+        view().child((replies > 0).then(|| {
+            view()
+                .app_class("flex-row items-center gap-1")
+                .child(
+                    icon()
+                        .name("reply")
+                        .size(12.0)
+                        .icon_class("text-muted-foreground"),
+                )
+                .child(caption(replies.to_string()))
+                .into_element()
+        })),
+        move || nav.open_channel(nav.channel.get_untracked(), Some(id.clone())),
     )
 }
 
-fn address(value: Signal<SharedString>, title: &'static str) -> impl IntoElement {
-    form_field(title, text_input("channel-address", title, "", true, value))
+/// Topics like the one being written, so that it is not started twice.
+fn similar(nav: Nav) -> impl IntoElement {
+    let found = computed(move || {
+        let draft = nav.draft.get();
+        if draft.chars().count() < 6 {
+            return Vec::new();
+        }
+        let channel = nav.channel.get();
+        let candidates = nav.board.with(|b| {
+            b.topics
+                .iter()
+                .filter(|t| Some(&t.channel_id) == channel.as_ref())
+                .map(|t| SimilarTopicCandidate {
+                    topic_id: t.id.clone(),
+                    title: t.title.clone(),
+                    first_post: b
+                        .posts
+                        .iter()
+                        .find(|p| p.topic_id == t.id)
+                        .map(|p| p.text.clone())
+                        .unwrap_or_default(),
+                    archived: t.archived,
+                    at: t.updated_at,
+                })
+                .collect::<Vec<_>>()
+        });
+        similar_topics(&candidates, &draft)
+            .into_iter()
+            .map(|t| (t.topic_id.clone(), t.title.clone()))
+            .collect::<Vec<_>>()
+    });
+    dynamic(move || {
+        let found = found.get();
+        view()
+            .app_class("flex-row flex-wrap gap-1.5")
+            .children(found.into_iter().map(|(id, title)| {
+                button()
+                    .test_id("similar-topic")
+                    .variant(ButtonVariant::Outline)
+                    .size(ButtonSize::Sm)
+                    .app_class("max-w-80 rounded-full")
+                    .on_press(move |_: &()| nav.open_topic(&id))
+                    .child(icon().name("arrow-up-right").size(12.0))
+                    .child(text(title).app_class("min-w-0 shrink line-clamp-1"))
+            }))
+    })
 }
 
-/// The owner's own WeChat: sign in by phone, then send notes to oneself.
-fn wechat(store: BokiStore) -> impl IntoElement {
-    let note = signal(SharedString::default());
-    let state = computed(move || store.read(|s| s.wechat.clone()));
-    // A sign-in nobody looks at any more ends.
-    cleanup(move || {
-        if store.read_untracked(|s| {
-            matches!(
-                s.wechat,
-                Wechat::Starting | Wechat::Challenge(_) | Wechat::Scanned
-            )
-        }) {
-            store.wechat(Command::Cancel);
-        }
+fn topic_page(nav: Nav, channel: ChannelRow, id: String) -> impl IntoElement {
+    let topic = computed(move || {
+        nav.board
+            .with(|b| b.topics.iter().find(|t| t.id == id).cloned())
     });
-    let locked = computed(move || store.read(|s| s.maintenance_lock.blocks_mutations()));
-    let ask = move |id: &'static str, key: &'static str, command: fn() -> Command| {
-        btn(
-            id,
-            move || tr(key),
-            ButtonVariant::Outline,
-            locked,
-            move || store.wechat(command()),
-        )
-    };
-    let line = |detail: Reactive<SharedString>, action: AnyElement| {
-        rows()
-            .child(
-                row()
-                    .child(icon_tile("message-circle"))
-                    .child(row_text(move || tr("channels.wechat"), detail))
-                    .child(action),
-            )
-            .into_element()
-    };
-    let word = |key: &'static str| (move || tr(key)).into_reactive();
-    let leave = move || {
-        quiet_btn(
-            "wechat-disconnect",
-            move || tr("mcp.remove"),
-            locked,
-            move || {
-                note.set(SharedString::default());
-                store.wechat(Command::Disconnect);
-            },
-        )
-    };
-    view().test_id("wechat-section").child(dynamic(move || {
-        let state = state.get();
-        untracked(move || match state {
-            Wechat::Off => line(
-                word("channels.wechatOff"),
-                ask("wechat-connect", "apps.connect", || Command::Connect).into_element(),
-            ),
-            Wechat::Expired => line(
-                word("accounts.signInNeeded"),
-                ask("wechat-connect", "accounts.signIn", || Command::Connect).into_element(),
-            ),
-            Wechat::Starting | Wechat::Challenge(_) | Wechat::Scanned => {
-                centered_panel("wechat-signin")
-                    .child(match state {
-                        Wechat::Challenge(code) => view()
-                            .app_class("items-center gap-3")
-                            .child(label(move || tr("channels.scan")))
-                            .child(qr_code(
-                                "wechat-signin-qr",
-                                computed(move || Some(SharedString::from(code.clone()))),
-                                180.0,
-                            ))
-                            .into_element(),
-                        Wechat::Scanned => label(move || tr("channels.confirm")).into_element(),
-                        _ => view()
-                            .test_id("wechat-loading")
-                            .child(spinner())
-                            .into_element(),
-                    })
-                    .child(ask("wechat-signin-cancel", "action.cancel", || {
-                        Command::Cancel
-                    }))
-                    .into_element()
-            }
-            Wechat::WaitingHello => line(word("channels.hello"), leave().into_element()),
-            Wechat::Locked | Wechat::Removing => {
-                let actions = view().app_class("flex-row items-center gap-1");
-                #[cfg(target_os = "macos")]
-                let actions = actions.child(ask("wechat-authorize", "stopped.unlock", || {
-                    Command::Authorize
-                }));
-                line(
-                    word(if matches!(state, Wechat::Removing) {
-                        "channels.removing"
-                    } else {
-                        "channels.locked"
-                    }),
-                    actions
-                        .child(ask("wechat-unlock-retry", "action.retry", || {
-                            Command::Retry
-                        }))
-                        .into_element(),
-                )
-            }
-            Wechat::Problem(reason) => line(
-                (move || say(reason)).into_reactive(),
-                view()
-                    .app_class("flex-row items-center gap-1")
-                    .child(leave())
-                    .child(ask("wechat-retry", "action.retry", || Command::Retry))
-                    .into_element(),
-            ),
-            Wechat::Connected | Wechat::Sent | Wechat::Sending => {
-                let sending = matches!(state, Wechat::Sending);
-                view()
-                    .app_class("gap-3")
-                    .child(line(
-                        word(match state {
-                            Wechat::Sent => "channels.wechatSent",
-                            _ => "phones.connected",
-                        }),
-                        leave().into_element(),
-                    ))
-                    .child(
-                        view()
-                            .app_class("flex-row items-center gap-2")
-                            .child(view().app_class("min-w-0 flex-1").child(text_input(
-                                "wechat-message",
-                                "channels.note",
-                                "channels.note",
-                                false,
-                                note,
-                            )))
-                            .child(btn(
-                                "wechat-send",
-                                move || tr("chat.send"),
-                                ButtonVariant::Outline,
-                                move || {
-                                    sending || locked.get() || note.with(|n| n.trim().is_empty())
-                                },
-                                move || {
-                                    store.wechat(Command::Send(
-                                        note.get_untracked().trim().to_owned(),
-                                    ));
-                                },
-                            )),
-                    )
-                    .into_element()
-            }
+    let posts = computed(move || {
+        let id = topic.with(|t| t.as_ref().map(|t| t.id.clone()));
+        nav.board.with(|b| {
+            b.posts
+                .iter()
+                .filter(|p| Some(&p.topic_id) == id.as_ref())
+                .cloned()
+                .collect::<Vec<_>>()
         })
-    }))
+    });
+    let open = computed(move || topic.with(|t| t.as_ref().is_some_and(|t| !t.archived)));
+    let trouble =
+        computed(move || topic.with(|t| t.as_ref().and_then(|t| t.conflict_or_anomaly.clone())));
+    let channel_id = channel.id;
+    view()
+        .test_id("topic-screen")
+        .flex_1()
+        .child(
+            bar()
+                .child(sidebar_btn(nav))
+                .child(icon_btn(
+                    "topic-back",
+                    "chevron-left",
+                    "action.back",
+                    false,
+                    move || nav.open_channel(Some(channel_id.clone()), None),
+                ))
+                .child(bar_title(move || {
+                    topic.with(|t| {
+                        SharedString::from(t.as_ref().map(|t| t.title.clone()).unwrap_or_default())
+                    })
+                }))
+                .child(dynamic(move || match topic.get() {
+                    Some(topic) => untracked(move || topic_tools(nav, topic).into_element()),
+                    None => view().into_element(),
+                })),
+        )
+        .child(workers(nav, topic))
+        .child(
+            list(
+                move || posts.with(Vec::len),
+                move |at| {
+                    let post = computed(move || posts.with(|p| p.get(at.index()).cloned()));
+                    column("").child(dynamic(move || match post.get() {
+                        Some(p) => untracked(move || post_view(nav, p)),
+                        None => view().into_element(),
+                    }))
+                },
+            )
+            .test_id("topic-posts")
+            .key_at(move |i| posts.with(|p| p[i].seq.to_string()))
+            .estimated_item_size(px(96.0))
+            .row_gap(px(20.0))
+            .content_padding_y(px(20.0))
+            .follow_end(Some(px(120.0)))
+            .flex_1(),
+        )
+        .child(
+            column("gap-3 pb-5")
+                .child(when(
+                    move || trouble.with(Option::is_some),
+                    move || {
+                        notice(
+                            "topic-trouble",
+                            "triangle-alert",
+                            true,
+                            move || trouble.with(|t| t.as_deref().map(say).unwrap_or_default()),
+                            view(),
+                        )
+                    },
+                ))
+                .child(when(move || open.get(), move || post_box(nav, false))),
+        )
+}
+
+fn topic_tools(nav: Nav, topic: TopicRow) -> impl IntoElement {
+    let lead = nav.board.with(|b| bot_name(b, topic.lead_bot_id.as_str()));
+    let picks = nav.board.with(|b| {
+        active_bots(b)
+            .map(|a| {
+                let action = BoardAction::Lead {
+                    topic: topic.id.clone(),
+                    bot: a.id.clone(),
+                    revision: topic.lead_revision,
+                };
+                Pick::choice(
+                    a.name.clone(),
+                    a.id == topic.lead_bot_id.as_str(),
+                    move || {
+                        nav.act(action.clone());
+                    },
+                )
+            })
+            .collect()
+    });
+    let set = |pinned: bool, archived: bool| {
+        let action = BoardAction::Options {
+            topic: topic.id.clone(),
+            pinned,
+            archived,
+            budget: topic.budget,
+        };
+        move || nav.act(action.clone())
+    };
+    let limited = topic.clone();
+    let held = move || nav.busy();
+    view()
+        .app_class("flex-row items-center gap-1")
+        .child(pick_btn(
+            "topic-lead",
+            true,
+            trf!("topics.lead", name = lead),
+            picks,
+        ))
+        .child(row_menu(
+            "topic-menu",
+            move || tr("action.more"),
+            vec![
+                MenuAction::new(
+                    "topic-pin",
+                    if topic.pinned {
+                        "topics.unpin"
+                    } else {
+                        "topics.pin"
+                    },
+                    "star",
+                    set(!topic.pinned, topic.archived),
+                )
+                .disabled(held),
+                MenuAction::new("topic-budget-menu", "topics.limit", "gauge", move || {
+                    nav.editor
+                        .set(Some(Editor::Limit(Box::new(limited.clone()))));
+                })
+                .disabled(held),
+                MenuAction::new(
+                    "topic-archive",
+                    if topic.archived {
+                        "topics.reopen"
+                    } else {
+                        "topics.archive"
+                    },
+                    if topic.archived {
+                        "rotate-ccw"
+                    } else {
+                        "archive"
+                    },
+                    set(topic.pinned, !topic.archived),
+                )
+                .disabled(held),
+            ],
+        ))
+}
+
+/// The bots on a topic and how far each is; a press shows the chat it works in.
+fn workers(nav: Nav, topic: Memo<Option<TopicRow>>) -> impl IntoElement {
+    let on_it = computed(move || {
+        nav.board.with(|b| {
+            topic.with(|t| {
+                let Some(t) = t else { return Vec::new() };
+                b.agents
+                    .iter()
+                    .filter_map(|a| {
+                        let worker = t.workers.iter().rev().find(|w| w.bot_id.as_str() == a.id)?;
+                        Some((
+                            SharedString::from(a.name.clone()),
+                            a.main.clone(),
+                            worker.status,
+                            a.standing == Standing::Archived,
+                        ))
+                    })
+                    .collect()
+            })
+        })
+    });
+    dynamic(move || {
+        let on_it = on_it.get();
+        if on_it.is_empty() {
+            return view().into_element();
+        }
+        column("flex-row flex-wrap gap-1.5 pt-3")
+            .children(on_it.into_iter().map(|(name, main, status, gone)| {
+                let look = topic_look(status);
+                let spoken = SharedString::from(format!("{name}, {}", look.word()));
+                button()
+                    .test_id("topic-worker")
+                    .variant(ButtonVariant::Outline)
+                    .size(ButtonSize::Sm)
+                    .app_class("rounded-full pl-1.5")
+                    .disabled(gone)
+                    .accessibility_label(Some(spoken))
+                    .on_press(move |_: &()| beside(nav, &main))
+                    .child(avatar().name(name.clone()).size(AvatarSize::Xs))
+                    .child(text(name))
+                    .child(status_glyph(move || look))
+            }))
+            .into_element()
+    })
+}
+
+/// Shows a bot's own chat beside the topic.
+fn beside(nav: Nav, thread: &str) {
+    nav.store.select_thread(thread);
+    nav.reports.hide();
+    nav.inspect.set(true);
+}
+
+fn post_view(nav: Nav, post: TopicPostRecord) -> AnyElement {
+    if post.kind == TopicPostKind::Post {
+        let to = nav
+            .board
+            .with(|b| names(b, post.targets.iter().map(|id| id.as_str())));
+        return owner_bubble(
+            post.text.into(),
+            computed(move || (!to.is_empty()).then(|| trf!("topics.to", names = to.clone()))),
+        )
+        .into_element();
+    }
+    let (name, main) = nav.board.with(|b| {
+        (
+            bot_name(b, &post.author),
+            b.agents
+                .iter()
+                .find(|a| a.id == post.author && a.standing != Standing::Archived)
+                .map(|a| a.main.clone()),
+        )
+    });
+    let result = post.kind == TopicPostKind::Synthesis && post.delivered;
+    let role = match post.kind {
+        TopicPostKind::Verify => Some("topics.checked"),
+        TopicPostKind::Synthesis if post.delivered => Some("topics.result"),
+        TopicPostKind::Synthesis => Some("topics.notes"),
+        _ => None,
+    };
+    let detail = move || {
+        let at = when_at(post.at);
+        role.map_or_else(
+            || at.clone(),
+            |role| SharedString::from(format!("{} · {at}", tr(role))),
+        )
+    };
+    let words = SharedString::from(if post.text.is_empty() {
+        tr("topics.noAnswer").to_string()
+    } else {
+        post.text
+    });
+    let copied = words.clone();
+    let identity = if result {
+        crate::connectors::documents::report_id(&post.topic_id, &post.author)
+    } else {
+        format!("board/{}/{}/{}", post.topic_id, post.author, post.seq)
+    };
+    let who = name.clone();
+    view()
+        .test_id("topic-post")
+        .app_class("flex-row items-start gap-3")
+        .child(
+            view()
+                .app_class("pt-0.5")
+                .child(face(computed(move || who.clone()), false)),
+        )
+        .child(
+            view()
+                .app_class("min-w-0 flex-1 gap-1")
+                .child(
+                    view()
+                        .app_class("flex-row items-center gap-2")
+                        .child(label_strong(name))
+                        .child(caption(detail)),
+                )
+                .child(prose(words.clone(), None))
+                .child(
+                    view()
+                        .app_class("-ml-2 flex-row items-center")
+                        .child(copy_icon("message-copy", copied))
+                        .child(apps::save_menu(identity, result.then_some(post.seq), words))
+                        .child(main.map(|main| {
+                            icon_btn(
+                                "topic-source",
+                                "messages-square",
+                                "topics.source",
+                                false,
+                                move || beside(nav, &main),
+                            )
+                            .into_element()
+                        })),
+                ),
+        )
+        .into_element()
+}
+
+fn names<'a>(board: &Board, ids: impl Iterator<Item = &'a str>) -> String {
+    ids.map(|id| bot_name(board, id).to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Who hears what is being written: the bots it names, else the ones already on the topic, else
+/// Boki.
+fn recipients(nav: Nav) -> Memo<SharedString> {
+    computed(move || {
+        let draft = nav.draft.get();
+        let topic = nav.topic.get();
+        nav.board.with(|b| {
+            let named = topic_mentions(&draft, &b.agents);
+            if !named.is_empty() {
+                return names(b, named.iter().map(|id| id.as_str())).into();
+            }
+            let topic = b.topics.iter().find(|t| Some(&t.id) == topic.as_ref());
+            active_bots(b)
+                .filter(|a| match topic {
+                    Some(t) => {
+                        a.id == t.lead_bot_id.as_str()
+                            || t.bot_roots.keys().any(|id| id.as_str() == a.id)
+                    }
+                    None => a.id == "boki",
+                })
+                .map(|a| a.name.clone())
+                .collect::<Vec<_>>()
+                .join(", ")
+                .into()
+        })
+    })
+}
+
+/// The box that starts a topic (`fresh`) or answers in one.
+fn post_box(nav: Nav, fresh: bool) -> impl IntoElement {
+    let to = recipients(nav);
+    let write = move |next: SharedString| {
+        nav.draft.set(next);
+        nav.post_id.set(None);
+    };
+    composer(
+        Composer {
+            ids: ComposerIds {
+                input: "channel-composer-input",
+                send: "channel-send",
+                stop: "channel-stop",
+            },
+            placeholder: computed(move || {
+                tr(if fresh {
+                    "channels.placeholder"
+                } else {
+                    "topics.placeholder"
+                })
+            }),
+            draft: computed(move || nav.draft.get()),
+            disabled: computed(move || nav.busy()),
+            running: computed(|| false),
+            on_change: write,
+            on_send: move || {
+                let Some(channel) = nav.channel.get_untracked() else {
+                    return;
+                };
+                if to.with_untracked(|to| to.is_empty()) {
+                    toast_error(tr("channels.nobody"));
+                    return;
+                }
+                // The same post keeps its name until it is written over, so that it lands once.
+                let id = match nav
+                    .post_id
+                    .get_untracked()
+                    .map_or_else(|| new_id("post"), Ok)
+                {
+                    Ok(id) => id,
+                    Err(err) => {
+                        toast_error(say(err));
+                        return;
+                    }
+                };
+                nav.post_id.set(Some(id.clone()));
+                nav.act(BoardAction::Post {
+                    channel,
+                    topic: nav.topic.get_untracked(),
+                    action: id,
+                    text: nav.draft.get_untracked().to_string(),
+                    targets: vec![],
+                    budget: None,
+                    pinned: false,
+                });
+            },
+            on_stop: Box::new(|| {}),
+            on_key: Box::new(|_| {}),
+        },
+        view()
+            .app_class("min-w-0 flex-1 flex-row items-center gap-1")
+            .child(mention_btn(nav, write))
+            .child(when(
+                move || to.with(|to| !to.is_empty()),
+                move || {
+                    view()
+                        .app_class("min-w-0 flex-1")
+                        .child(caption(move || trf!("topics.to", names = to.get())))
+                },
+            )),
+        view(),
+    )
+}
+
+fn mention_btn(nav: Nav, write: impl Fn(SharedString) + Copy + 'static) -> impl IntoElement {
+    let bots = computed(move || {
+        nav.board
+            .with(|b| active_bots(b).map(|a| a.name.clone()).collect::<Vec<_>>())
+    });
+    dynamic(move || {
+        let mut menu = dropdown_menu().trigger(
+            button()
+                .test_id("channel-mention")
+                .variant(ButtonVariant::Ghost)
+                .size(ButtonSize::IconSm)
+                .accessibility_label(move || Some(tr("channels.mention")))
+                .child(icon().name("at-sign").size(16.0)),
+        );
+        for name in bots.get() {
+            menu = menu.child(
+                dropdown_menu_item()
+                    .label(name.clone())
+                    .leading(avatar().size(AvatarSize::Xs).name(name.clone()))
+                    .on_select(move |_: &()| {
+                        let draft = nav.draft.get_untracked();
+                        let gap = if draft.is_empty() || draft.ends_with(char::is_whitespace) {
+                            ""
+                        } else {
+                            " "
+                        };
+                        write(format!("{draft}{gap}@{name} ").into());
+                    }),
+            );
+        }
+        menu
+    })
 }
