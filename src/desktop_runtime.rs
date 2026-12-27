@@ -529,7 +529,9 @@ impl StoreBackend for DesktopHostBackend {
                 return Err(SharedString::from("unknown approval choice"));
             };
             if from_mobile && choice.desktop_only {
-                return Err(SharedString::from("AlwaysAllow is desktop-only"));
+                return Err(SharedString::from(
+                    "That can only be done on your computer.",
+                ));
             }
             Ok((
                 choice.approve,
@@ -580,7 +582,7 @@ impl StoreBackend for DesktopHostBackend {
     fn mint_new_pairing_qr(&self) -> Result<(), SharedString> {
         self.tx
             .send(DesktopCmd::MintPairingQr)
-            .map_err(|_| SharedString::from("Desktop host stopped"))
+            .map_err(|_| SharedString::from("Boki isn’t ready yet."))
     }
 
     fn revoke_phone(&self, phone_id: &str) {
@@ -734,7 +736,7 @@ pub fn attach_desktop_backend(store: BokiStore) {
                     Err(err) => {
                         log::error!("Failed to open OS KeyStore: {err}");
                         let _ = worker_upd.send(DesktopUpdate::Notice(Some(format!(
-                            "OS KeyStore unavailable (refusing insecure fallback): {err}"
+                            "Boki can’t open this computer’s keychain: {err}"
                         ))));
                         return;
                     }
@@ -745,7 +747,7 @@ pub fn attach_desktop_backend(store: BokiStore) {
                     Err(err) => {
                         log::error!("Failed to open test FileSecrets: {err}");
                         let _ = worker_upd.send(DesktopUpdate::Notice(Some(format!(
-                            "Failed to open isolated secret store: {err}"
+                            "Boki can’t open this computer’s keychain: {err}"
                         ))));
                         return;
                     }
@@ -756,7 +758,7 @@ pub fn attach_desktop_backend(store: BokiStore) {
                 Err(err) => {
                     log::error!("Failed to load or generate host keys: {err}");
                     let _ = worker_upd.send(DesktopUpdate::Notice(Some(format!(
-                        "Failed to load host keys: {err}"
+                        "Boki couldn’t start: {err}"
                     ))));
                     return;
                 }
@@ -789,7 +791,7 @@ pub fn attach_desktop_backend(store: BokiStore) {
                 Err(err) => {
                     log::error!("Failed to open Personal Host: {err}");
                     let _ = worker_upd.send(DesktopUpdate::Notice(Some(format!(
-                        "Failed to open Personal Host: {err}"
+                        "Boki couldn’t start: {err}"
                     ))));
                     return;
                 }
@@ -797,7 +799,7 @@ pub fn attach_desktop_backend(store: BokiStore) {
             if let Err(err) = bridge.bootstrap_host().await {
                 log::error!("Failed to bootstrap Personal Host: {err}");
                 let _ = worker_upd.send(DesktopUpdate::Notice(Some(format!(
-                    "Failed to bootstrap Personal Host: {err}"
+                    "Boki couldn’t start: {err}"
                 ))));
                 return;
             }
@@ -871,7 +873,7 @@ pub fn attach_desktop_backend(store: BokiStore) {
                                 let trimmed = relay_url.trim();
                                 if trimmed.is_empty() {
                                     let _ = worker_upd.send(DesktopUpdate::Notice(Some(
-                                        "Enter a Relay URL (https://...) first.".to_owned(),
+                                        "Add a relay address first.".to_owned(),
                                     )));
                                 } else {
                                     match bridge.enable_relay(trimmed, allow_loopback_relay).await {
@@ -889,7 +891,7 @@ pub fn attach_desktop_backend(store: BokiStore) {
                                                     }
                                                 } else {
                                                     let _ = worker_upd.send(DesktopUpdate::Notice(Some(
-                                                        "Loopback HTTP relay connected; enter an HTTPS room URL above to mint a pairing QR.".to_owned(),
+                                                        "This relay has no web address your phone can open.".to_owned(),
                                                     )));
                                                 }
                                             }
@@ -977,12 +979,12 @@ pub fn attach_desktop_backend(store: BokiStore) {
                                     }
                                 } else if !loopback_on {
                                     let _ = worker_upd.send(DesktopUpdate::Notice(Some(
-                                        "Enable the loopback listener or connect a Relay first."
+                                        "Turn on a way for your phone to get here first."
                                             .to_owned(),
                                     )));
                                 } else {
                                     let _ = worker_upd.send(DesktopUpdate::Notice(Some(
-                                        "Enter an HTTPS tunnel URL to mint a pairing QR.".to_owned(),
+                                        "Add your web address first.".to_owned(),
                                     )));
                                 }
                             }
@@ -1131,7 +1133,7 @@ pub fn attach_desktop_backend(store: BokiStore) {
                                             None
                                         } else {
                                             Some(format!(
-                                                "Plugin installed with diagnostics: {}",
+                                                "Added, with problems: {}",
                                                 diagnostics.join("; ")
                                             ))
                                         };
@@ -1303,7 +1305,7 @@ pub fn attach_desktop_backend(store: BokiStore) {
                                     }
                                 } else {
                                     let _ = worker_upd.send(DesktopUpdate::Notice(Some(
-                                        "Loopback HTTP relay connected; enter an HTTPS room URL above to mint a pairing QR.".to_owned(),
+                                        "This relay has no web address your phone can open.".to_owned(),
                                     )));
                                 }
                             }

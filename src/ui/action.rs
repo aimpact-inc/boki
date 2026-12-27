@@ -115,7 +115,25 @@ pub fn copy_btn(
         }))
 }
 
-/// Opens `url` in the browser.
+/// Where a service signs people in: the only pages Boki opens in the browser (ADR-0001 D2).
+const SIGN_IN_ORIGINS: [&str; 5] = [
+    "https://claude.ai",
+    "https://console.anthropic.com",
+    "https://platform.claude.com",
+    "https://auth.openai.com",
+    "https://accounts.google.com",
+];
+
+/// Whether [`open_link`] opens `url`.
+pub fn may_open(url: &str) -> bool {
+    SIGN_IN_ORIGINS.iter().any(|origin| {
+        url.strip_prefix(origin)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#']))
+    })
+}
+
+/// Opens `url` in the browser. Every link out of the app goes through here; one that
+/// [`may_open`] refuses does nothing.
 pub fn open_link(
     test_id: &'static str,
     label: &'static str,
@@ -124,7 +142,11 @@ pub fn open_link(
     button()
         .test_id(test_id)
         .size(ButtonSize::Sm)
-        .on_press(move |_: &()| drop(open_url(url.to_string())))
+        .on_press(move |_: &()| {
+            if may_open(&url) {
+                drop(open_url(url.to_string()));
+            }
+        })
         .child(text(move || tr(label)))
         .child(icon().name("arrow-up-right").size(14.0))
 }
@@ -256,4 +278,24 @@ pub fn confirm(
             on_action();
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::may_open;
+
+    #[test]
+    fn only_sign_in_pages_open() {
+        assert!(may_open("https://claude.ai/oauth/authorize?code=true"));
+        assert!(may_open("https://auth.openai.com?x=1"));
+        for refused in [
+            "http://claude.ai/",
+            "https://claude.ai.example.com/",
+            "https://claude.ai@example.com/",
+            "https://claude.ai:8443/",
+            "https://example.com/https://claude.ai/",
+        ] {
+            assert!(!may_open(refused), "{refused}");
+        }
+    }
 }

@@ -47,7 +47,7 @@ pub fn initial_mobile_state() -> BokiState {
             state.mobile_screen = MobileScreen::Chat;
         } else {
             Storage::remove_item(MOBILE_PAIRING_STORAGE_KEY);
-            state.last_notice = Some("Saved pairing data was invalid and cleared.".into());
+            state.last_notice = Some("The saved pairing no longer works. Pair again.".into());
         }
     }
     state
@@ -175,7 +175,7 @@ pub fn apply_remote_snapshot_to_state(
                                 "turn-active".to_owned(),
                                 a.get("summary")
                                     .and_then(Value::as_str)
-                                    .unwrap_or("ToolGate approval")
+                                    .unwrap_or("A step that needs your OK")
                                     .to_owned(),
                             )
                         });
@@ -189,8 +189,7 @@ pub fn apply_remote_snapshot_to_state(
                             reason: NeedsYouReason::ToolApproval,
                             actor: "Boki Main".into(),
                             target: SharedString::from(summary),
-                            impact: "Single-shot ToolGate approval from paired desktop Host."
-                                .into(),
+                            impact: SharedString::default(),
                             tool_name: None,
                             choices: vec![
                                 ApprovalChoice {
@@ -456,22 +455,24 @@ impl StoreBackend for MobileRemoteBackend {
                 return Err(SharedString::from("Invalid mobile origin"));
             }
             if !s.mobile_connection.actions_enabled() {
-                return Err(SharedString::from("Host state not reconciled"));
+                return Err(SharedString::from("Still catching up with your computer."));
             }
             if s.approval_in_flight.is_some() {
-                return Err(SharedString::from("Approval request already in flight"));
+                return Err(SharedString::from("Your last answer is still on its way."));
             }
             let Some(approval) = s.pending_approvals.get(thread_id) else {
-                return Err(SharedString::from("No pending approval"));
+                return Err(SharedString::from("This question was already answered."));
             };
             if approval.approval_id.as_ref() != approval_id {
-                return Err(SharedString::from("Stale approval id"));
+                return Err(SharedString::from("This question was already answered."));
             }
             let Some(choice) = approval.choices.iter().find(|c| c.id.as_ref() == choice_id) else {
-                return Err(SharedString::from("Unknown approval choice"));
+                return Err(SharedString::from("This question was already answered."));
             };
             if choice.desktop_only {
-                return Err(SharedString::from("AlwaysAllow is desktop-only"));
+                return Err(SharedString::from(
+                    "That can only be done on your computer.",
+                ));
             }
             Ok((approval.attempt_id.to_string(), choice.approve))
         })?;
@@ -489,8 +490,9 @@ impl StoreBackend for MobileRemoteBackend {
     }
 
     fn pair_mobile(&self, tunnel_url: &str, qr_uri: &str) -> Result<(), SharedString> {
-        let qr = QrPayload::decode(qr_uri.trim())
-            .map_err(|_| SharedString::from("Invalid pairing QR payload"))?;
+        let qr = QrPayload::decode(qr_uri.trim()).map_err(|_| {
+            SharedString::from("That code doesn’t work. Copy it again from your computer.")
+        })?;
         let endpoint = resolve_pairing_endpoint(tunnel_url, &qr, self.allow_loopback_override)
             .map_err(|e| SharedString::from(e.to_string()))?;
         let loopback_override = match &endpoint {
@@ -579,7 +581,7 @@ async fn run_reconcile(
             || board.get("ok").and_then(Value::as_bool) != Some(true)
             || cards.get("ok").and_then(Value::as_bool) != Some(true)
         {
-            return Err(Ok("Host rejected reconciliation request".to_owned()));
+            return Err(Ok("Your computer didn’t accept that.".to_owned()));
         }
         Ok((
             status.get("result").cloned().unwrap_or(Value::Null),
@@ -590,7 +592,7 @@ async fn run_reconcile(
     .await;
     match res {
         Ok(inner) => inner,
-        Err(_) => Err(Ok("Host reconciliation timed out".to_owned())),
+        Err(_) => Err(Ok("Your computer took too long to answer.".to_owned())),
     }
 }
 
@@ -685,7 +687,9 @@ async fn connect_and_reconcile(
         Ok(Err(ClientError::Revoked { .. })) => return ConnectReconcileOutcome::Revoked,
         Ok(Err(err)) => return ConnectReconcileOutcome::Failed(err.to_string()),
         Err(_) => {
-            return ConnectReconcileOutcome::Failed("Timed out connecting to Host".to_owned());
+            return ConnectReconcileOutcome::Failed(
+                "Your computer took too long to answer.".to_owned(),
+            );
         }
     };
     match run_reconcile(&conn, active_thread).await {
@@ -767,7 +771,7 @@ fn spawn_inbound_forwarder(
                 PhoneInbound::Revoked { .. } => {
                     let _ = upd_tx.send(MobileUpdate::Revoked {
                         gen_id,
-                        message: "Device pairing was revoked by Desktop.".to_owned(),
+                        message: "This phone was removed. Pair it again to come back.".to_owned(),
                     });
                     break;
                 }
@@ -855,7 +859,7 @@ pub fn attach_mobile_backend(store: BokiStore) {
                                 pair_with_host(&endpoint, &qr, &keys, "Boki Mobile", now_unix_ms()),
                             )
                             .await
-                            .map_err(|_| Ok("Timed out pairing with Host".to_owned()))?
+                            .map_err(|_| Ok("Your computer took too long to answer.".to_owned()))?
                             .map_err(Err)?;
                             let stored_rec = StoredPhonePairing::new(
                                 &signing_key,
@@ -869,7 +873,7 @@ pub fn attach_mobile_backend(store: BokiStore) {
                                 connect_managed(&endpoint, &paired, Arc::clone(&keys), true),
                             )
                             .await
-                            .map_err(|_| Ok("Timed out connecting to Host".to_owned()))?
+                            .map_err(|_| Ok("Your computer took too long to answer.".to_owned()))?
                             .map_err(Err)?;
                             Ok::<_, Result<String, ClientError>>((
                                 (keys, paired, loopback_override),
@@ -931,7 +935,7 @@ pub fn attach_mobile_backend(store: BokiStore) {
                                         reconnect_scheduled_gen = None;
                                         let _ = upd_tx.send(MobileUpdate::Revoked {
                                             gen_id: my_gen,
-                                            message: "Device pairing was revoked by Desktop."
+                                            message: "This phone was removed. Pair it again to come back."
                                                 .to_owned(),
                                         });
                                     }
@@ -974,7 +978,8 @@ pub fn attach_mobile_backend(store: BokiStore) {
                                 reconnect_scheduled_gen = None;
                                 let _ = upd_tx.send(MobileUpdate::Revoked {
                                     gen_id: my_gen,
-                                    message: "Device pairing was revoked by Desktop.".to_owned(),
+                                    message: "This phone was removed. Pair it again to come back."
+                                        .to_owned(),
                                 });
                             }
                             Err(Err(err)) => {
@@ -1076,7 +1081,8 @@ pub fn attach_mobile_backend(store: BokiStore) {
                                 reconnect_scheduled_gen = None;
                                 let _ = upd_tx.send(MobileUpdate::Revoked {
                                     gen_id: my_gen,
-                                    message: "Device pairing was revoked by Desktop.".to_owned(),
+                                    message: "This phone was removed. Pair it again to come back."
+                                        .to_owned(),
                                 });
                             }
                             ConnectReconcileOutcome::Failed(reason) => {
@@ -1124,7 +1130,7 @@ pub fn attach_mobile_backend(store: BokiStore) {
                         }
                         let _ = upd_tx.send(MobileUpdate::Offline {
                             gen_id,
-                            reason: "Connection closed".to_owned(),
+                            reason: "The connection closed.".to_owned(),
                             return_to_pairing: false,
                         });
                     }
@@ -1206,7 +1212,8 @@ pub fn attach_mobile_backend(store: BokiStore) {
                                 reconnect_scheduled_gen = None;
                                 let _ = upd_tx.send(MobileUpdate::Revoked {
                                     gen_id: timer_gen,
-                                    message: "Device pairing was revoked by Desktop.".to_owned(),
+                                    message: "This phone was removed. Pair it again to come back."
+                                        .to_owned(),
                                 });
                             }
                             ConnectReconcileOutcome::Failed(reason) => {
@@ -1277,7 +1284,8 @@ pub fn attach_mobile_backend(store: BokiStore) {
                                 reconnect_scheduled_gen = None;
                                 let _ = upd_tx.send(MobileUpdate::Revoked {
                                     gen_id: my_gen,
-                                    message: "Device pairing was revoked by Desktop.".to_owned(),
+                                    message: "This phone was removed. Pair it again to come back."
+                                        .to_owned(),
                                 });
                             }
                             Err(Err(err)) => {
@@ -1343,7 +1351,7 @@ pub fn attach_mobile_backend(store: BokiStore) {
                             }
                             let _ = upd_tx.send(MobileUpdate::Offline {
                                 gen_id,
-                                reason: "Not connected to Host".to_owned(),
+                                reason: "The connection closed.".to_owned(),
                                 return_to_pairing: false,
                             });
                             continue;
@@ -1381,7 +1389,7 @@ pub fn attach_mobile_backend(store: BokiStore) {
                                     let reason = val
                                         .get("message")
                                         .and_then(Value::as_str)
-                                        .unwrap_or("Host rejected message")
+                                        .unwrap_or("Your computer didn’t accept that.")
                                         .to_owned();
                                     let _ = upd_tx.send(MobileUpdate::Receipt {
                                         gen_id: my_gen,
@@ -1402,7 +1410,8 @@ pub fn attach_mobile_backend(store: BokiStore) {
                                 reconnect_scheduled_gen = None;
                                 let _ = upd_tx.send(MobileUpdate::Revoked {
                                     gen_id: my_gen,
-                                    message: "Device pairing was revoked by Desktop.".to_owned(),
+                                    message: "This phone was removed. Pair it again to come back."
+                                        .to_owned(),
                                 });
                             }
                             Ok(Err(err)) => {
@@ -1445,7 +1454,7 @@ pub fn attach_mobile_backend(store: BokiStore) {
                                 }
                                 let _ = upd_tx.send(MobileUpdate::Offline {
                                     gen_id,
-                                    reason: "Timed out sending message to Host".to_owned(),
+                                    reason: "Your computer took too long to answer.".to_owned(),
                                     return_to_pairing: false,
                                 });
                             }
@@ -1459,7 +1468,7 @@ pub fn attach_mobile_backend(store: BokiStore) {
                         let Some(conn) = active_conn.clone() else {
                             let _ = upd_tx.send(MobileUpdate::ApprovalRefused {
                                 gen_id,
-                                message: "Not connected to Host".to_owned(),
+                                message: "The connection closed.".to_owned(),
                             });
                             continue;
                         };
@@ -1486,7 +1495,7 @@ pub fn attach_mobile_backend(store: BokiStore) {
                                 let msg = val
                                     .get("message")
                                     .and_then(Value::as_str)
-                                    .unwrap_or("Approval decision refused by Host")
+                                    .unwrap_or("Your computer didn’t accept that.")
                                     .to_owned();
                                 let _ = upd_tx.send(MobileUpdate::ApprovalRefused {
                                     gen_id: my_gen,
@@ -1505,7 +1514,8 @@ pub fn attach_mobile_backend(store: BokiStore) {
                                 reconnect_scheduled_gen = None;
                                 let _ = upd_tx.send(MobileUpdate::Revoked {
                                     gen_id: my_gen,
-                                    message: "Device pairing was revoked by Desktop.".to_owned(),
+                                    message: "This phone was removed. Pair it again to come back."
+                                        .to_owned(),
                                 });
                             }
                             Ok(Err(err)) => {
@@ -1552,7 +1562,7 @@ pub fn attach_mobile_backend(store: BokiStore) {
                                 }
                                 let _ = upd_tx.send(MobileUpdate::Offline {
                                     gen_id,
-                                    reason: "Timed out sending approval decision".to_owned(),
+                                    reason: "Your computer took too long to answer.".to_owned(),
                                     return_to_pairing: false,
                                 });
                             }
@@ -1570,7 +1580,7 @@ pub fn attach_mobile_backend(store: BokiStore) {
                             }
                             let _ = upd_tx.send(MobileUpdate::Offline {
                                 gen_id,
-                                reason: "Not connected to Host".to_owned(),
+                                reason: "The connection closed.".to_owned(),
                                 return_to_pairing: false,
                             });
                             continue;
@@ -1605,7 +1615,8 @@ pub fn attach_mobile_backend(store: BokiStore) {
                                 reconnect_scheduled_gen = None;
                                 let _ = upd_tx.send(MobileUpdate::Revoked {
                                     gen_id: my_gen,
-                                    message: "Device pairing was revoked by Desktop.".to_owned(),
+                                    message: "This phone was removed. Pair it again to come back."
+                                        .to_owned(),
                                 });
                             }
                             Ok(Err(err)) => {
@@ -1648,7 +1659,7 @@ pub fn attach_mobile_backend(store: BokiStore) {
                                 }
                                 let _ = upd_tx.send(MobileUpdate::Offline {
                                     gen_id,
-                                    reason: "Timed out cancelling turn".to_owned(),
+                                    reason: "Your computer took too long to answer.".to_owned(),
                                     return_to_pairing: false,
                                 });
                             }

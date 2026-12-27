@@ -5,7 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use boki_app::store::ThreadStatus;
 use boki_app::ui::i18n::locale_tables;
+use boki_app::ui::thread_look;
 use serde_json::Value;
 
 fn root() -> PathBuf {
@@ -75,6 +77,96 @@ fn every_key_a_screen_names_exists() {
         }
     }
     assert!(missing.is_empty(), "unknown words: {missing:#?}");
+}
+
+/// A name the icon set lacks draws an empty square, so each one is looked up here.
+#[test]
+fn every_icon_a_screen_names_exists() {
+    let mut files = Vec::new();
+    sources(&root().join("src"), &mut files);
+    let known: BTreeSet<&str> = nsh_design::icon_names().collect();
+    let mut seen = 0;
+    for (path, text) in &files {
+        for opener in [
+            "icon_tile(",
+            "icon_btn(",
+            " empty(",
+            "notice(",
+            "nav_row(",
+            "MenuAction::new(",
+            "(DesktopTab::",
+        ] {
+            for call in text.split(opener).skip(1) {
+                let arguments = call.split([';', '}']).next().expect("a first part");
+                let arguments = arguments.split("class(").next().expect("a first part");
+                // The icon is the first plain word: test ids name their screen, labels have a dot.
+                let named = arguments
+                    .split('"')
+                    .skip(1)
+                    .step_by(2)
+                    .take(6)
+                    .find(|word| {
+                        word.chars()
+                            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+                            && !["desktop-", "mobile-", "nav-", "chat-"]
+                                .iter()
+                                .any(|p| word.starts_with(p))
+                    });
+                if let Some(name) = named.filter(|name| !name.is_empty()) {
+                    seen += 1;
+                    assert!(known.contains(name), "{}: no icon {name:?}", path.display());
+                }
+            }
+        }
+    }
+    for opener in [".name(\"", ".icon(\"", "icon: \""] {
+        for (path, text) in &files {
+            for name in text
+                .split(opener)
+                .skip(1)
+                .filter_map(|rest| rest.split('"').next())
+            {
+                seen += 1;
+                assert!(known.contains(name), "{}: no icon {name:?}", path.display());
+            }
+        }
+    }
+    for status in [
+        ThreadStatus::Waiting,
+        ThreadStatus::Working,
+        ThreadStatus::NeedsYou,
+        ThreadStatus::ReadyForReview,
+        ThreadStatus::Resolved,
+        ThreadStatus::Failed,
+        ThreadStatus::Blocked,
+        ThreadStatus::Offline,
+    ] {
+        assert!(known.contains(thread_look(status).icon), "{status:?}");
+    }
+    assert!(seen > 30, "found only {seen} icons");
+}
+
+/// `say` finds a translation by the English sentence the app wrote, so the two must not drift.
+#[test]
+fn every_translated_sentence_is_one_the_app_says() {
+    let mut files = Vec::new();
+    sources(&root().join("src"), &mut files);
+    let en: BTreeMap<String, String> =
+        serde_json::from_str(&fs::read_to_string(root().join("locales/en.json")).expect("en"))
+            .expect("json");
+    for (key, english) in en.iter().filter(|(key, _)| key.starts_with("said.")) {
+        let spoken = english.split("%{value}").next().expect("a first part");
+        // An account's allowances are named by the library that reads them.
+        if key.starts_with("said.window") {
+            continue;
+        }
+        // What the source has right after the opening, a value's name, differs from the locale's.
+        let opening = spoken.trim_end();
+        assert!(
+            files.iter().any(|(_, text)| text.contains(opening)),
+            "nothing says {key}: {english:?}"
+        );
+    }
 }
 
 fn channel(value: u8) -> f64 {

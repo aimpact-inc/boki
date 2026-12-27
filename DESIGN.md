@@ -55,6 +55,7 @@
 | 设置页 | `page` → `section` → `rows` → `row` | `surface.rs` |
 | 一行的图标、名称和状态 | `icon_tile` `row_text` | `surface.rs` |
 | 空列表和它的下一步 | `empty` | `surface.rs` |
+| 自成一件的东西（登录、配对码） | `panel` | `surface.rs` |
 | 需要先看到的事 | `notice`，最多带一个按钮 | `surface.rs` |
 | 主按钮 / 次按钮 / 图标按钮 | `primary_btn` / `quiet_btn` / `icon_btn` | `action.rs` |
 | 一行的其他动作 | `row_menu`，删除类排最后、标红 | `action.rs` |
@@ -63,9 +64,10 @@
 | 新增、修改 | `form_dialog` + `form_field` | `form.rs` |
 | 密钥、口令 | `secret_input`，提交前先清空 | `form.rs` |
 | 选文件夹 | `folder_input` | `form.rs` |
-| 侧栏里的去处和对话 | `nav_row` `thread_row` `sidebar_search` `host_status` | `nav.rs` |
+| 侧栏里的去处和对话 | `nav_row` `thread_row` `search_row` `host_status` | `nav.rs` |
 | 手机底栏 | `tab_bar` | `nav.rs` |
 | 对话 | `bubble` `composer` `turn_progress` `chat_empty` | `chat.rs` |
+| 后端传来的话 | `say`，`said.*` 里有译文；时刻换成当地时间 | `i18n.rs` |
 | 等用户决定 | `approval_card` | `chat.rs` |
 | 配对码 | `qr_code` | `qr.rs` |
 
@@ -75,7 +77,8 @@
 
 | 状态 | 图形 | 颜色 |
 | --- | --- | --- |
-| 空闲、排队 | 虚线圆、暂停 | 灰 |
+| 空闲 | 没有，只显示最后一句 | |
+| 排队 | 暂停 | 灰 |
 | 进行中 | 转圈 | 灰 |
 | 等你 | 叹号 | 琥珀 |
 | 可以看了、完成 | 圆点、勾 | 绿 |
@@ -114,6 +117,7 @@
 ## 8. 提交前
 
 - 文案三种语言都有，占位符一致；屏幕上没有写死的文字。
-- 浅色、深色、840 × 560 和 390 × 844 都看过。
+- 浅色、深色、840 × 560 和 390 × 844 都看过。`nsh run gallery` 用假数据显示每个画面：F2 换画面，F3 换深浅，F4 换语言，窗口拖窄就是手机。
 - 只用键盘能走完；`Escape` 关弹窗；每个按钮、输入框和开关都有读屏名称。
+- 图标只用 `nsh-design` 图标集里有的，缺的加到上游。
 - 逐字输入（地址、代码、密钥）关闭自动纠正。

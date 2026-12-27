@@ -140,7 +140,7 @@ pub fn composer(
 /// One answer to an [`Approval`].
 pub struct ApprovalAction {
     pub test_id: &'static str,
-    pub label: SharedString,
+    pub label: Reactive<SharedString>,
     pub variant: ButtonVariant,
     pub on_press: Box<dyn Fn()>,
 }
@@ -148,7 +148,7 @@ pub struct ApprovalAction {
 /// What Boki stops to ask.
 pub struct Approval {
     pub test_id: &'static str,
-    pub title: SharedString,
+    pub title: Reactive<SharedString>,
     pub target: SharedString,
     pub detail: SharedString,
     pub actions: Vec<ApprovalAction>,

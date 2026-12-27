@@ -11,7 +11,7 @@ pub fn page_title(value: impl IntoReactive<SharedString>) -> impl IntoElement {
     text(value)
         .role(AccessibilityRole::Header)
         .accessibility_level(1)
-        .app_class("font-serif text-3xl font-semibold text-foreground")
+        .app_class("font-(family-name:--font-serif) text-3xl font-semibold text-foreground")
 }
 
 /// A group's title.

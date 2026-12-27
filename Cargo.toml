@@ -6,9 +6,10 @@ publish = false
 description = "Boki personal AI agent desktop and mobile client built with pure Rust NSH 0.11.0"
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 nsh-core = "0.11"
 nsh-base = { version = "0.11", default-features = false }
-nsh-design = { git = "https://github.com/aimpact-inc/nsh-design", rev = "f05b3cff1cdea7930831915cbb9c5f257dfab016" }
+nsh-design = { git = "https://github.com/aimpact-inc/nsh-design", rev = "40121a4f8b8eadb14d87fac232195052ab28c82d" }
 boki-remote = { path = "crates/boki-remote" }
 qrcodegen = "1.8"
 serde_json = "1"

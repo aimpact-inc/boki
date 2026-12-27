@@ -69,7 +69,7 @@ pub trait StoreBackend: 'static {
     fn set_manual_tailnet_addr(&self, _addr: SharedString) {}
 
     fn mint_new_pairing_qr(&self) -> Result<(), SharedString> {
-        Err("Remote listener unavailable".into())
+        Err("Turn on a way for your phone to get here first.".into())
     }
 
     fn revoke_phone(&self, _phone_id: &str) {}
@@ -118,7 +118,7 @@ pub trait StoreBackend: 'static {
     fn revoke_mcp_tool(&self, _server_url: &str, _tool_name: &str) {}
 
     fn pair_mobile(&self, _tunnel_url: &str, _qr_uri: &str) -> Result<(), SharedString> {
-        Err("Mobile transport unavailable".into())
+        Err("Boki isn’t ready yet.".into())
     }
 
     fn request_mobile_sync(&self) {}
@@ -260,10 +260,10 @@ impl BokiState {
             return Err("empty message");
         }
         if self.maintenance_lock.blocks_mutations() {
-            return Err("maintenance lock active");
+            return Err("Boki is updating. Try again in a moment.");
         }
         if from_mobile && !self.mobile_connection.actions_enabled() {
-            return Err("mobile host state not reconciled");
+            return Err("Still catching up with your computer.");
         }
 
         let request_key = RequestKey(self.alloc_id("req"));
@@ -378,27 +378,25 @@ impl BokiState {
         from_mobile: bool,
     ) -> Result<(), &'static str> {
         if self.maintenance_lock.blocks_mutations() {
-            return Err("maintenance lock active");
+            return Err("Boki is updating. Try again in a moment.");
         }
         if from_mobile && !self.mobile_connection.actions_enabled() {
-            return Err("mobile host state not reconciled");
+            return Err("Still catching up with your computer.");
         }
         let Some(approval) = self.pending_approvals.get(thread_id) else {
-            return Err("no pending approval");
+            return Err("This question was already answered.");
         };
         if approval.approval_id.as_ref() != approval_id {
-            return Err("stale approval id");
+            return Err("This question was already answered.");
         }
         let Some(choice) = approval.choices.iter().find(|c| c.id.as_ref() == choice_id) else {
-            return Err("unknown approval choice");
+            return Err("This question was already answered.");
         };
         if from_mobile && choice.desktop_only {
-            return Err("AlwaysAllow is desktop-only");
+            return Err("That can only be done on your computer.");
         }
 
-        let actor = approval.actor.clone();
         let target = approval.target.clone();
-        let label = choice.label.clone();
         let turn_id = approval.turn_id.clone();
         let approved = choice.approve;
         let desktop_only = choice.desktop_only;
@@ -427,7 +425,11 @@ impl BokiState {
             request_key: None,
             turn_id: Some(turn_id),
             author: MessageAuthor::System,
-            text: SharedString::from(format!("{actor} · {target} -> {label}")),
+            text: SharedString::from(if approved {
+                format!("Allowed: {target}")
+            } else {
+                format!("Not allowed: {target}")
+            }),
             delivery_note: None,
             entry_animated: false,
             coalesced: false,
@@ -439,19 +441,12 @@ impl BokiState {
     pub fn set_remote_listener_enabled(&mut self, enabled: bool) {
         self.pairing.listener_enabled = enabled;
         self.host_port_count = u16::from(enabled) + u16::from(self.lan_direct_enabled);
-        if enabled {
-            self.last_notice = Some("Starting loopback listener on 127.0.0.1".into());
-        } else {
+        if !enabled {
             self.pairing.bind_addr = "127.0.0.1:0".into();
             if !self.relay_enabled {
                 self.pairing.pairing_uri = None;
                 self.pairing.qr_expires_in_secs = 0;
             }
-            self.last_notice = Some(if self.host_port_count == 0 {
-                "Mobile Remote disabled (0 TCP ports)".into()
-            } else {
-                "Loopback listener disabled".into()
-            });
         }
     }
 
@@ -464,9 +459,6 @@ impl BokiState {
         {
             phone.revoked = true;
             phone.last_seen = "Revoked".into();
-            self.last_notice = Some(SharedString::from(format!(
-                "Revoked {phone_id} outside snapshot dir"
-            )));
         }
     }
 
@@ -917,7 +909,7 @@ impl BokiStore {
         if let Some(backend) = self.backend.with(|b| b.clone()) {
             return backend.mint_new_pairing_qr();
         }
-        Err("Remote listener unavailable".into())
+        Err("Turn on a way for your phone to get here first.".into())
     }
 
     pub fn revoke_phone(&self, phone_id: &str) {
@@ -936,6 +928,17 @@ impl BokiStore {
         self.state.update(|s| s.mobile_pairing_code = code);
     }
 
+    /// Fills in the pairing form from a link that opened the app. A phone that is already paired
+    /// keeps its computer.
+    pub fn receive_pairing_link(&self, link: String) {
+        self.state.update(|s| {
+            if !s.has_saved_mobile_pairing {
+                s.mobile_pairing_code = link.into();
+                s.last_notice = None;
+            }
+        });
+    }
+
     pub fn pair_mobile(&self) -> Result<(), SharedString> {
         let (tunnel_url, qr_uri) = self
             .state
@@ -943,7 +946,7 @@ impl BokiStore {
         if let Some(backend) = self.backend.with(|b| b.clone()) {
             return backend.pair_mobile(&tunnel_url, &qr_uri);
         }
-        Err("Mobile transport unavailable".into())
+        Err("Boki isn’t ready yet.".into())
     }
 
     pub fn request_mobile_sync(&self) {

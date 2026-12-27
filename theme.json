@@ -2,7 +2,14 @@
   "cssVars": {
     "theme": {
       "radius": "0.625rem",
+      "radius-sm": "calc(var(--radius) - 4px)",
+      "radius-md": "calc(var(--radius) - 2px)",
+      "radius-lg": "var(--radius)",
+      "radius-xl": "calc(var(--radius) + 4px)",
       "font-sans": "Geist, 'PingFang SC', 'Microsoft YaHei UI', 'Noto Sans CJK SC', system-ui, sans-serif",
+      "font-serif": "'Source Serif 4', 'Noto Serif SC', Georgia, serif",
+      "font-ui-hans": "Geist, 'PingFang SC', 'Microsoft YaHei UI', 'Noto Sans CJK SC', system-ui, sans-serif",
+      "font-ui-hant": "Geist, 'PingFang TC', 'Microsoft JhengHei UI', 'Noto Sans CJK TC', system-ui, sans-serif",
       "font-mono": "'JetBrains Mono', ui-monospace, 'SF Mono', Menlo, Consolas, monospace",
       "card-foreground": "var(--foreground)",
       "popover": "var(--card)",

@@ -263,6 +263,7 @@ async fn offer_and_start_run(
     (run, attempt)
 }
 
+#[cfg(target_os = "macos")]
 fn process_listening_tcp_ports() -> usize {
     let pid = std::process::id().to_string();
     let output = Command::new("lsof")
@@ -3105,7 +3106,7 @@ exit 1
             } = &snap.account_login
             {
                 assert_eq!(account_id, &acct_id);
-                assert!(summary.contains("Re-authenticated"), "got: {summary}");
+                assert!(summary.contains("Signed in"), "got: {summary}");
                 let managed = snap
                     .accounts
                     .iter()

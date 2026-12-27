@@ -10,6 +10,7 @@ use crate::store::ThreadStatus;
 /// How a state shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StatusLook {
+    /// Empty for a state with nothing to see.
     pub icon: &'static str,
     /// Text color class of the glyph.
     pub tone: &'static str,
@@ -27,7 +28,7 @@ impl StatusLook {
 /// The look of a thread's state.
 pub const fn thread_look(status: ThreadStatus) -> StatusLook {
     let (icon, tone, key) = match status {
-        ThreadStatus::Idle => ("circle-dashed", "text-status-idle", "status.idle"),
+        ThreadStatus::Idle => ("", "text-status-idle", "status.idle"),
         ThreadStatus::Waiting => ("circle-pause", "text-status-idle", "status.waiting"),
         ThreadStatus::Working => ("loader-circle", "text-status-working", "status.working"),
         ThreadStatus::NeedsYou => ("circle-alert", "text-status-attention", "status.needsYou"),
@@ -45,21 +46,28 @@ pub const fn thread_look(status: ThreadStatus) -> StatusLook {
     }
 }
 
-/// The glyph of a state, spinning while work runs. Decorative: its word stands beside it.
+/// The glyph of a state, spinning while work runs; nothing for a quiet one. Decorative: its word
+/// stands beside it.
 pub fn status_glyph(look: impl Fn() -> StatusLook + Copy + 'static) -> impl IntoElement {
-    view()
-        .accessibility_elements_hidden(true)
-        .app_class(move || {
-            Some(SharedString::from(if look().spins && !reduce_motion() {
-                "shrink-0 animate-spin"
-            } else {
-                "shrink-0"
-            }))
-        })
-        .child(
-            icon()
-                .name(move || SharedString::from(look().icon))
-                .size(14.0)
-                .icon_class(move || Some(SharedString::from(look().tone))),
-        )
+    let shows = computed(move || !look().icon.is_empty());
+    when(
+        move || shows.get(),
+        move || {
+            view()
+                .accessibility_elements_hidden(true)
+                .app_class(move || {
+                    Some(SharedString::from(if look().spins && !reduce_motion() {
+                        "shrink-0 animate-spin"
+                    } else {
+                        "shrink-0"
+                    }))
+                })
+                .child(
+                    icon()
+                        .name(move || SharedString::from(look().icon))
+                        .size(14.0)
+                        .icon_class(move || Some(SharedString::from(look().tone))),
+                )
+        },
+    )
 }

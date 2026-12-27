@@ -359,6 +359,7 @@ dependencies = [
  "byok-store",
  "byok-wire",
  "bytes",
+ "chrono",
  "futures-util",
  "getrandom 0.4.4",
  "http",
@@ -2539,7 +2540,7 @@ dependencies = [
 [[package]]
 name = "nsh-design"
 version = "0.6.0"
-source = "git+https://github.com/aimpact-inc/nsh-design?rev=f05b3cff1cdea7930831915cbb9c5f257dfab016#f05b3cff1cdea7930831915cbb9c5f257dfab016"
+source = "git+https://github.com/aimpact-inc/nsh-design?rev=40121a4f8b8eadb14d87fac232195052ab28c82d#40121a4f8b8eadb14d87fac232195052ab28c82d"
 dependencies = [
  "nsh-base",
  "nsh-core",

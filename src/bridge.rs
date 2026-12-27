@@ -1957,7 +1957,7 @@ fn approval_snapshot(
 ) -> HostApprovalSnapshot {
     let target = match &pa.request {
         AwaitApproval::Plain(plain) => plain.summary.clone(),
-        AwaitApproval::Sealed(_) => "Sealed ToolGate approval".to_owned(),
+        AwaitApproval::Sealed(_) => "A step that needs your OK".to_owned(),
     };
     HostApprovalSnapshot {
         thread_id: thread_id.to_owned(),
@@ -1966,7 +1966,7 @@ fn approval_snapshot(
         turn_id: turn_id.to_owned(),
         actor: actor.to_owned(),
         target,
-        impact: "Explicit single-shot ToolGate approval required.".to_owned(),
+        impact: String::new(),
         tool_name: None,
     }
 }
@@ -2000,22 +2000,22 @@ fn map_thread_status(
 fn format_block_reason(block: &Block) -> String {
     match block {
         Block::NoOffer { reason } => reason.clone(),
-        Block::BudgetExhausted => "Turn budget exhausted.".to_owned(),
+        Block::BudgetExhausted => "This took more steps than allowed.".to_owned(),
     }
 }
 
 fn format_turn_failure(failure: &TurnFailure) -> String {
     match failure {
         TurnFailure::Quota(q) => match q.resets_at.as_deref() {
-            Some(at) => format!("Provider quota exhausted (resets at {at})."),
-            None => "Provider quota exhausted.".to_owned(),
+            Some(at) => format!("This account’s limit is used up until {at}."),
+            None => "This account’s limit is used up.".to_owned(),
         },
-        TurnFailure::Declined => "Device declined the task.".to_owned(),
-        TurnFailure::Expired => "Task expired before the device started it.".to_owned(),
-        TurnFailure::NoResult => "Task result is no longer available.".to_owned(),
-        TurnFailure::Run { class, reason } => match reason.as_deref() {
-            Some(r) if !r.trim().is_empty() => format!("Turn failed ({class}): {r}"),
-            _ => format!("Turn failed ({class})."),
+        TurnFailure::Declined => "Boki couldn’t take this on.".to_owned(),
+        TurnFailure::Expired => "This waited too long to start.".to_owned(),
+        TurnFailure::NoResult => "The result is no longer here.".to_owned(),
+        TurnFailure::Run { reason, .. } => match reason.as_deref() {
+            Some(r) if !r.trim().is_empty() => format!("This didn’t finish: {r}"),
+            _ => "This didn’t finish.".to_owned(),
         },
     }
 }
@@ -3424,7 +3424,7 @@ impl PersonalHostBridge {
                     HostAccountLoginSnapshot::Completed {
                         runtime: runtime_owned,
                         account_id: acct.id.clone(),
-                        summary: format!("Re-authenticated {who}"),
+                        summary: format!("Signed in {who}"),
                     }
                 }
                 Ok(LoginOutcome::DefaultSignedIn(status)) => {
@@ -3440,16 +3440,13 @@ impl PersonalHostBridge {
                     HostAccountLoginSnapshot::Completed {
                         runtime: runtime_owned,
                         account_id: "default".to_owned(),
-                        summary: format!(
-                            "System default: {}",
-                            format_account_status_summary(&status)
-                        ),
+                        summary: format_account_status_summary(&status),
                     }
                 }
                 Ok(LoginOutcome::Cancelled { .. }) => HostAccountLoginSnapshot::Idle,
                 Ok(LoginOutcome::TimedOut { .. }) => HostAccountLoginSnapshot::Failed {
                     runtime: runtime_owned,
-                    message: "Sign-in timed out before authentication completed.".to_owned(),
+                    message: "Sign-in took too long.".to_owned(),
                 },
                 Ok(LoginOutcome::Failed { reason, .. }) => {
                     let message = match reason {
@@ -4480,11 +4477,10 @@ fn format_account_usage_summary(usage: &AccountUsage) -> String {
             }
             for w in windows {
                 let pct = (w.used_ratio.clamp(0.0, 1.0) * 100.0).round() as u32;
-                let mut item = format!("{}: {pct}% used", w.label);
-                if let Some(resets) = w.resets_at.as_deref().filter(|s| !s.is_empty()) {
-                    item.push_str(&format!(" (resets {resets})"));
+                parts.push(format!("{}: {pct}% used", w.label));
+                if let Some(at) = w.resets_at.as_deref().filter(|s| !s.is_empty()) {
+                    parts.push(format!("resets {at}"));
                 }
-                parts.push(item);
             }
             if let Some(credits) = credits.as_ref()
                 && credits.available

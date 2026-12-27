@@ -40,9 +40,9 @@ pub fn ensure_boki_theme() {
 pub fn ui_font_class() -> Option<SharedString> {
     let hant = super::tr("meta.script").as_str() == "hant";
     Some(SharedString::from(if hant {
-        "font-ui-hant"
+        "font-(family-name:--font-ui-hant)"
     } else {
-        "font-ui-hans"
+        "font-(family-name:--font-ui-hans)"
     }))
 }
 

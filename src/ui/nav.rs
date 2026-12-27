@@ -2,12 +2,9 @@
 
 use nsh_base::button as base_button;
 use nsh_core::prelude::*;
-use nsh_design::{
-    InputGroupAddonAlign, ItemSize, icon, input_group, input_group_addon, input_group_input, item,
-    kbd, sidebar_menu_button,
-};
+use nsh_design::{ItemSize, icon, item, kbd, sidebar_menu_button};
 
-use super::i18n::tr;
+use super::i18n::{say, tr};
 use super::status::{status_glyph, thread_look};
 use super::theme::MOBILE_TOUCH_MIN_PT;
 use crate::store::{ThreadKind, ThreadStatus, ThreadSummary};
@@ -53,11 +50,13 @@ pub fn thread_row(
                 ) && !t.subtitle.is_empty()
                     && t.subtitle != "Ready" =>
             {
-                t.subtitle.clone()
+                say(&t.subtitle)
             }
+            Some(t) if t.status == ThreadStatus::Idle => SharedString::default(),
             _ => word.clone(),
         })
     };
+    let detail = computed(detail);
     item()
         .test_id(test_id)
         .size(ItemSize::Sm)
@@ -73,7 +72,7 @@ pub fn thread_row(
                 "{}, {}, {}",
                 title(),
                 look().word(),
-                detail()
+                detail.get()
             )))
         })
         .on_press(move |_: &()| {
@@ -95,16 +94,19 @@ pub fn thread_row(
                         },
                     )))
                 }))
-                .child(
-                    view()
-                        .app_class("flex-row items-center gap-1.5")
-                        .child(status_glyph(look))
-                        .child(text(detail).app_class(if roomy {
-                            "min-w-0 flex-1 text-sm text-muted-foreground line-clamp-1"
-                        } else {
-                            "min-w-0 flex-1 text-xs text-muted-foreground line-clamp-1"
-                        })),
-                ),
+                .child(when(
+                    move || detail.with(|d| !d.is_empty()),
+                    move || {
+                        view()
+                            .app_class("flex-row items-center gap-1.5")
+                            .child(status_glyph(look))
+                            .child(text(detail).app_class(if roomy {
+                                "min-w-0 flex-1 text-sm text-muted-foreground line-clamp-1"
+                            } else {
+                                "min-w-0 flex-1 text-xs text-muted-foreground line-clamp-1"
+                            }))
+                    },
+                )),
         )
         .child(when(
             move || unread.get(),
@@ -125,36 +127,18 @@ pub fn thread_title(thread: &ThreadSummary) -> SharedString {
     }
 }
 
-/// The sidebar's search field, with the keys that reach it.
-pub fn sidebar_search(
-    test_id: &'static str,
-    label: &'static str,
-    value: Signal<SharedString>,
-) -> impl IntoElement {
-    input_group()
-        .app_class("h-8 bg-background")
-        .child(
-            input_group_addon()
-                .align(InputGroupAddonAlign::InlineStart)
-                .child(
-                    icon()
-                        .name("search")
-                        .size(14.0)
-                        .icon_class("text-muted-foreground"),
-                ),
-        )
-        .child(
-            input_group_input()
-                .test_id(test_id)
-                .accessibility_label(move || Some(tr(label)))
-                .placeholder(move || Some(tr(label)))
-                .value(move || Some(value.get()))
-                .on_change(move |next: &SharedString| value.set(next.clone())),
-        )
+/// Opens the search over chats and settings, with the keys that do the same.
+pub fn search_row(test_id: &'static str, on_press: impl Fn() + 'static) -> impl IntoElement {
+    sidebar_menu_button()
+        .test_id(test_id)
+        .label(move || Some(tr("nav.search")))
+        .icon("search")
+        .on_press(move |_: &()| on_press())
+        .child(shortcut("K"))
 }
 
 /// A keyboard shortcut, written the way this computer writes it.
-pub fn shortcut(key: &'static str) -> impl IntoElement {
+fn shortcut(key: &'static str) -> impl IntoElement {
     let mac = matches!(try_os(), Some(nsh_core::platform::Os::MacOs));
     kbd().child(if mac {
         format!("⌘{key}")

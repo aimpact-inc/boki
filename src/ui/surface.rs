@@ -119,6 +119,13 @@ pub fn empty(
         .child(empty_content().child(action))
 }
 
+/// One object of its own on a page: a sign-in, a pairing code.
+pub fn panel(test_id: &'static str) -> View {
+    view()
+        .test_id(test_id)
+        .app_class("gap-4 rounded-xl border border-border bg-card p-5")
+}
+
 /// A state that needs reading before going on: one line and, at most, one button.
 pub fn notice(
     test_id: &'static str,

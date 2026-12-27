@@ -1,7 +1,7 @@
 .DS_Store
 node_modules/
 /brand/boki/source/Boki-Motion/
-target/
-/.nsh
+target
+.nsh
 /scratch/
 *.log

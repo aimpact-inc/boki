@@ -25,38 +25,12 @@ pub enum ThreadStatus {
     Offline,
 }
 
-impl ThreadStatus {
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Idle => "Ready",
-            Self::Waiting => "Waiting",
-            Self::Working => "Working",
-            Self::NeedsYou => "Needs you",
-            Self::ReadyForReview => "Ready for review",
-            Self::Resolved => "Resolved",
-            Self::Failed => "Failed",
-            Self::Blocked => "Blocked",
-            Self::Offline => "Offline",
-        }
-    }
-}
-
 /// Explicit reason triggering `needs-you` (other failures stay in status alerts).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NeedsYouReason {
     Question,
     Card,
     ToolApproval,
-}
-
-impl NeedsYouReason {
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Question => "Question",
-            Self::Card => "Card decision",
-            Self::ToolApproval => "Tool approval",
-        }
-    }
 }
 
 /// Three-tier approval boundary aligned with Host ADR-0019.
@@ -164,17 +138,6 @@ impl MaintenanceLockState {
     pub const fn blocks_mutations(&self) -> bool {
         matches!(self, Self::Draining { .. } | Self::ReadyForHandover { .. })
     }
-
-    pub fn label(&self) -> SharedString {
-        match self {
-            Self::Unlocked => SharedString::from("Unlocked"),
-            Self::Draining { reason } => SharedString::from(format!("Draining: {reason}")),
-            Self::ReadyForHandover { version } => {
-                SharedString::from(format!("Ready to install {version}"))
-            }
-            Self::Failed { message } => SharedString::from(format!("Handover failed: {message}")),
-        }
-    }
 }
 
 /// Key custody status projected to Desktop UI without exposing secret key bytes.
@@ -183,16 +146,6 @@ pub enum ProviderKeyState {
     Stored,
     Missing,
     NotNeeded,
-}
-
-impl ProviderKeyState {
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Stored => "Key stored",
-            Self::Missing => "Key missing",
-            Self::NotNeeded => "No key needed",
-        }
-    }
 }
 
 /// Interactive desktop sign-in lifecycle state (desktop-only; never projected to mobile).
@@ -323,18 +276,6 @@ pub enum RelayUiState {
     Offline { reason: SharedString },
 }
 
-impl RelayUiState {
-    pub fn label(&self) -> SharedString {
-        match self {
-            Self::Disabled => SharedString::from("Disabled"),
-            Self::Connecting => SharedString::from("Connecting"),
-            Self::Connected { .. } => SharedString::from("Connected"),
-            Self::Superseded => SharedString::from("Superseded"),
-            Self::Offline { reason } => SharedString::from(format!("Offline: {reason}")),
-        }
-    }
-}
-
 /// Mobile client connection and foreground reconciliation state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MobileConnectionState {
@@ -353,17 +294,6 @@ pub enum MobileConnectionState {
 impl MobileConnectionState {
     pub const fn actions_enabled(&self) -> bool {
         matches!(self, Self::Ready)
-    }
-
-    pub fn label(&self) -> SharedString {
-        match self {
-            Self::Unpaired => SharedString::from("Not paired"),
-            Self::Connecting => SharedString::from("Connecting"),
-            Self::Reconciling => SharedString::from("Syncing Host state"),
-            Self::Ready => SharedString::from("Connected"),
-            Self::Offline { reason } => SharedString::from(format!("Offline: {reason}")),
-            Self::Revoked => SharedString::from("Device revoked"),
-        }
     }
 }
 
@@ -402,19 +332,6 @@ impl DesktopTab {
             Self::Mcp => "mcp",
             Self::Remote => "remote",
             Self::Updates => "updates",
-        }
-    }
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Chat => "Chat",
-            Self::Accounts => "Accounts",
-            Self::Providers => "Providers",
-            Self::Skills => "Skills",
-            Self::Plugins => "Plugins",
-            Self::Mcp => "MCP",
-            Self::Remote => "Mobile Remote",
-            Self::Updates => "Updates",
         }
     }
 
