@@ -3,13 +3,13 @@ name = "boki-app"
 version = "0.1.0"
 edition = "2024"
 publish = false
-description = "Boki personal AI agent desktop and mobile client built with pure Rust NSH 0.11.0"
+description = "Boki personal AI agent desktop and mobile client built with pure Rust NSH 0.11.1"
 
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 getrandom = "0.4"
-nsh-core = "0.11"
-nsh-base = { version = "0.11", default-features = false, features = ["rich-editor"] }
+nsh-core = "0.11.1"
+nsh-base = { version = "0.11.1", default-features = false, features = ["rich-editor"] }
 nsh-design = { git = "https://github.com/aimpact-inc/nsh-design", rev = "f1202846658dbc4b7aa295c284f61f8c1b9baf1f" }
 boki-remote = { path = "crates/boki-remote" }
 qrcodegen = "1.8"
@@ -30,8 +30,8 @@ uuid = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 subtle = { version = "2.6", default-features = false }
 base64 = "0.22"
-nsh-updater = "=0.11.0"
-nsh-extra = { version = "=0.11.0", default-features = false, features = ["speech"] }
+nsh-updater = "=0.11.1"
+nsh-extra = { version = "=0.11.1", default-features = false, features = ["speech"] }
 tempfile = "3"
 url = "2"
 serde = { version = "1", features = ["derive"] }
@@ -60,8 +60,8 @@ url = "2"
 [dev-dependencies]
 ed25519-dalek="3"
 sha2 = "0.11"
-nsh-engine = { version = "0.11", default-features = false }
-nsh-testing = { version = "0.11", default-features = false }
+nsh-engine = { version = "0.11.1", default-features = false }
+nsh-testing = { version = "0.11.1", default-features = false }
 p256 = { version = "0.14", default-features = false, features = ["ecdh", "ecdsa"] }
 tempfile = "3"
 
