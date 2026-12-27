@@ -129,7 +129,8 @@ mod tests {
         .map_err(|e| e.to_string())?;
         app.wait_for("id:keychain-recover")?;
         app.press("id:keychain-recover")?;
-        app.wait_for("Remote listeners · 0")?;
+        // The Host is open, and no phone can reach it.
+        app.wait_for("id:desktop-tray-badge >> text:Ready")?;
         app.wait_for("id:desktop-composer-input")?;
         Ok(())
     }
