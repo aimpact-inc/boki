@@ -15,7 +15,7 @@ Usage: scripts/package-macos.sh [OPTIONS]
 Packages Boki.app via `nsh package --target macos`, bundles `boki-worker` and
 the SHA-256-pinned `pi-runtime` inside `Contents/MacOS/`, signs sidecars and
 the outer app inside-out with Hardened Runtime (and `--timestamp` for non-`-`
-identities), and verifies the bundle.
+identities), and verifies the signed app and its Boki.zip readback.
 
 Options:
   --out <DIR>        Output directory (default: .nsh/out)
@@ -97,7 +97,7 @@ fi
 
 code_sha="$(jq -er --arg t "$rust_target" '.archives | to_entries[] | select(.value.target == $t) | .value.codeSha256' "$manifest")"
 
-for tool in jq shasum unzip curl codesign xattr nsh cargo; do
+for tool in jq shasum unzip curl codesign xattr nsh cargo ditto; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "error: required tool not found in PATH: $tool" >&2
     exit 1
@@ -239,6 +239,20 @@ codesign "${sign_flags[@]}" --sign "$sign_id" "$app_bundle"
 codesign --verify --strict --verbose=2 "${macos_dir}/pi-runtime"
 codesign --verify --strict --verbose=2 "${macos_dir}/boki-worker"
 codesign --verify --deep --strict --verbose=2 "$app_bundle"
+
+# Archive only after signing the complete tree. A bare NSH archive cannot run the agent.
+scratch="$(mktemp -d "${out_dir}/.boki-verify.XXXXXXXX")"
+trap 'rm -rf -- "$scratch"' EXIT
+# The updater extracts ZIP members literally. AppleDouble entries invalidate the seal.
+ditto -c -k --norsrc --noextattr --noacl --keepParent "$app_bundle" "$scratch/Boki.zip"
+unzip -q "$scratch/Boki.zip" -d "$scratch/check"
+readback="$scratch/check/$(basename "$app_bundle")"
+codesign --verify --deep --strict "$readback"
+for file in "$bundle_exe_name" boki-worker pi-runtime; do
+  test -x "$readback/Contents/MacOS/$file"
+  cmp "$macos_dir/$file" "$readback/Contents/MacOS/$file"
+done
+mv "$scratch/Boki.zip" "$out_dir/Boki.zip"
 
 echo "Packaged: ${app_bundle}"
 echo "Executable: ${macos_dir}/${bundle_exe_name}"

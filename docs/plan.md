@@ -59,6 +59,8 @@ Host 与 Device 仍说 wire v9。手机与 Host 用 direct-channel v1 建立加�
 
 **通过条件**　macOS、Windows 和 Linux 分别用打包产物从空目录走通上述路径。包含后台驻留、重复启动、凭据隔离和升级失败回滚。使用虚拟列表与稳定消息身份。Headless 验证状态更新范围，真机另测长会话的帧耗时和内存。120 Hz 是支持该刷新率设备上的测量目标。
 
+**多 Bot 协作单独验收。** 按[能力基线](research/p0-capability-baseline.md)和 [#21](https://github.com/aimpact-inc/boki/issues/21) 验证多 Bot 切换、群组 BBS、Topic Lead 改派、专家回报、可选 Chief 的态势差量与只读查询。单 Bot 的 Main 和工作线程通过后，这项仍须单列。手机远程权限维持 [ADR-0003](adr/0003-mobile-remote-security-boundary.md) 的边界。
+
 ### P3　恢复进展、发送回执与审批
 
 - 进展按租户、Run 和当前 Attempt 隔离。缓存上限为每次尝试 16 条、64 KiB，进程默认 16 MiB。仅明文允许提取 Todo，密文保持不透明。先读 Run，再处理缺口和增量。丢失缓存、切换实例或重启后，显示持久状态，不拼造丢失的输出。

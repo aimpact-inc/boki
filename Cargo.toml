@@ -6,6 +6,7 @@ publish = false
 description = "Boki personal AI agent desktop and mobile client built with pure Rust NSH 0.11.0"
 
 [dependencies]
+getrandom = "0.4"
 nsh-core = "0.11"
 nsh-base = { version = "0.11", default-features = false }
 nsh-design = { git = "https://github.com/aimpact-inc/nsh-design", rev = "22dcaf0445b73869fd0e636e1b1347ce28493636" }
@@ -24,7 +25,6 @@ byok-runtime = { git = "https://github.com/aimpact-inc/byok-rust", rev = "638a7e
 byok-store = { git = "https://github.com/aimpact-inc/byok-rust", rev = "638a7e6486d218386a223a78a29477757f900da3", features = ["files", "sqlite"] }
 byok-wire = { git = "https://github.com/aimpact-inc/byok-rust", rev = "638a7e6486d218386a223a78a29477757f900da3" }
 bytes = "1"
-getrandom = "0.4"
 http = "1"
 http-body-util = "0.1"
 log = "0.4"

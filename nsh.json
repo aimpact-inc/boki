@@ -1,5 +1,6 @@
 {
   "name": "Boki",
+  "singleInstance": true,
   "id": "com.aimpact.boki",
   "version": "0.1.0",
   "icon": "brand/boki/icon.svg",
