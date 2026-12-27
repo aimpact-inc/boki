@@ -572,6 +572,14 @@ fn search_reaches_chats_and_settings_from_the_keyboard() -> Result<(), String> {
     app.type_text("id:desktop-quick-dialog", "trip")?;
     app.press_key("Enter")?;
     app.wait_for("id:desktop-approval-bar")?;
+    app.press_key("Meta+k")?;
+    app.wait_for("id:desktop-quick-dialog")?;
+    app.press_key("Escape")?;
+    app.wait_for_gone("id:desktop-quick-dialog", Duration::from_secs(5))?;
+    app.press_key("Meta+n")?;
+    app.wait_for("id:bot-dialog")?;
+    app.press_key("Escape")?;
+    app.wait_for_gone("id:bot-dialog", Duration::from_secs(5))?;
     Ok(())
 }
 

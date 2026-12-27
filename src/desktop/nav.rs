@@ -8,6 +8,9 @@ use crate::board::{Agent, Board, BoardAction, ChannelRow, Control, TopicRow};
 use crate::store::{BokiState, BokiStore, DesktopTab};
 use crate::ui::pane_btn;
 
+/// The least width, in points, for the sidebar, a page and the panel side by side.
+const THREE_PANES: f32 = 976.0;
+
 /// The form open over the window.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Editor {
@@ -86,6 +89,77 @@ impl Nav {
         })
     }
 
+    /// Something shows on the right; settings have nothing there.
+    pub fn panel_shown(self) -> bool {
+        self.store
+            .read(|s| matches!(s.desktop_tab, DesktopTab::Chat | DesktopTab::Team))
+            && (self.inspect.get() || self.browser.get() || self.reports.visible())
+    }
+
+    /// In a narrow window the sidebar gives its place to the panel.
+    pub fn sidebar_shown(self) -> bool {
+        self.sidebar.get() && !(self.panel_shown() && window().width.0 < THREE_PANES)
+    }
+
+    pub fn toggle_sidebar(self) {
+        if untracked(|| self.sidebar_shown()) {
+            self.sidebar.set(false);
+            return;
+        }
+        self.sidebar.set(true);
+        if !untracked(|| self.sidebar_shown()) {
+            self.close_panel();
+        }
+    }
+
+    fn close_panel(self) {
+        self.reports.hide();
+        self.browser.set(false);
+        self.inspect.set(false);
+    }
+
+    /// Shows the chats of the bot at hand on the right, or puts away what is there.
+    fn toggle_panel(self) {
+        if untracked(|| self.panel_shown()) {
+            self.close_panel();
+            return;
+        }
+        if let Some(chat) = untracked(|| self.chat_beside()) {
+            self.store.select_thread(&chat);
+        }
+        self.inspect.set(true);
+    }
+
+    /// The chat to change to before the panel opens: beside a topic, one that works on it.
+    fn chat_beside(self) -> Option<String> {
+        let now = self.store.read(|s| s.active_thread_id.clone());
+        let topic = self
+            .store
+            .read(|s| s.desktop_tab == DesktopTab::Team)
+            .then(|| self.topic.get())
+            .flatten();
+        let bot = self.active();
+        self.board.with(|b| {
+            let topic = topic.and_then(|id| b.topics.iter().find(|t| t.id == id));
+            match topic {
+                Some(t) => {
+                    let on_it = b.agents.iter().any(|a| {
+                        a.main == now.as_ref()
+                            && t.workers.iter().any(|w| w.bot_id.as_str() == a.id)
+                    });
+                    if on_it {
+                        return None;
+                    }
+                    let lead = t.lead_bot_id.as_str();
+                    b.agents.iter().find(|a| a.id == lead)
+                }
+                None if bot.is_some() => None,
+                None => active_bots(b).next(),
+            }
+            .map(|a| a.main.clone())
+        })
+    }
+
     pub fn busy(self) -> bool {
         board_busy(self.store)
     }
@@ -136,12 +210,28 @@ pub fn bot_name(board: &Board, id: &str) -> SharedString {
 
 /// Shows or hides the sidebar.
 pub fn sidebar_btn(nav: Nav) -> impl IntoElement {
-    let shown = nav.sidebar;
     pane_btn(
         "sidebar-toggle",
         "panel-left",
         "nav.sidebar",
         computed(|| false),
-        move || shown.set(!shown.get_untracked()),
+        move || nav.toggle_sidebar(),
+    )
+}
+
+/// Shows or hides the panel on the right, whatever it holds. Last in every bar.
+pub fn panel_btn(nav: Nav) -> impl IntoElement {
+    let any_bot = computed(move || nav.board.with(|b| bots(b).next().is_some()));
+    when(
+        move || any_bot.get(),
+        move || {
+            pane_btn(
+                "inspector-toggle",
+                "panel-right",
+                "nav.panel",
+                computed(move || nav.panel_shown()),
+                move || nav.toggle_panel(),
+            )
+        },
     )
 }

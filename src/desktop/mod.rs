@@ -66,12 +66,17 @@ pub fn desktop_shell() -> impl IntoElement {
     on_key("mod+k", move |_| {
         nav.searching.set(!nav.searching.get_untracked());
     });
-    on_key("escape", move |_| nav.searching.set(false));
+    // A bound Escape never reaches a dialog, so it is bound only while search is open.
+    effect(move || {
+        if nav.searching.get() {
+            on_key("escape", move |_| nav.searching.set(false));
+        }
+    });
     on_key("mod+,", move |_| store.set_desktop_tab(DesktopTab::General));
     on_key("mod+n", move |_| nav.editor.set(Some(Editor::Bot(None))));
     on_key("mod+b", move |_| {
         if !nav.reports.editing() {
-            nav.sidebar.set(!nav.sidebar.get_untracked());
+            nav.toggle_sidebar();
         }
     });
 
@@ -138,9 +143,6 @@ fn follow_receipts(nav: Nav) {
 
 fn panes(nav: Nav, tab: Memo<DesktopTab>) -> impl IntoElement {
     let in_settings = computed(move || !matches!(tab.get(), DesktopTab::Chat | DesktopTab::Team));
-    let beside = computed(move || {
-        !in_settings.get() && (nav.inspect.get() || nav.browser.get() || nav.reports.visible())
-    });
     resizable_panel_group()
         .test_id("desktop-panes")
         .direction(ResizableDirection::Horizontal)
@@ -153,7 +155,7 @@ fn panes(nav: Nav, tab: Memo<DesktopTab>) -> impl IntoElement {
                 .min_size(px(208.0))
                 .max_size(px(400.0))
                 .fixed(true)
-                .visible(nav.sidebar)
+                .visible(computed(move || nav.sidebar_shown()))
                 .child(view().test_id("desktop-sidebar").flex_1().child(
                     sidebar().app_class("border-r-0").child(dynamic(move || {
                         if in_settings.get() {
@@ -177,7 +179,7 @@ fn panes(nav: Nav, tab: Memo<DesktopTab>) -> impl IntoElement {
                 .min_size(px(320.0))
                 .max_size(px(960.0))
                 .fixed(true)
-                .visible(beside)
+                .visible(computed(move || nav.panel_shown()))
                 .child(side_pane(nav, tab)),
         )
 }

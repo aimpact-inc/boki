@@ -4,7 +4,7 @@
 use nsh_core::prelude::*;
 use nsh_design::{ButtonSize, ButtonVariant, button, icon};
 
-use super::nav::{Editor, Nav, bot_name, sidebar_btn};
+use super::nav::{Editor, Nav, bot_name, panel_btn, sidebar_btn};
 use super::{apps, bots, general, reports, voice};
 use crate::board::{BoardScope, TopicPostKind, split_reply};
 use crate::conversation::{ChatIds, Conversation};
@@ -123,21 +123,8 @@ fn toolbar(nav: Nav, chat: Conversation) -> impl IntoElement {
                 nav.browser.set(!shown);
             },
         ))
-        .child(pane_btn(
-            "inspector-toggle",
-            "messages-square",
-            "nav.chats",
-            computed(move || nav.inspect.get() && !nav.browser.get() && !nav.reports.visible()),
-            move || {
-                let shown = nav.inspect.get_untracked()
-                    && !nav.browser.get_untracked()
-                    && !untracked(|| nav.reports.visible());
-                nav.reports.hide();
-                nav.browser.set(false);
-                nav.inspect.set(!shown);
-            },
-        ))
         .child(bots::chat_menu(nav))
+        .child(panel_btn(nav))
 }
 
 /// Under an answer: copy it, keep it as a report or a document, and the reports made from it.

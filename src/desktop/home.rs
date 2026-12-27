@@ -5,7 +5,7 @@ use nsh_core::prelude::*;
 use nsh_design::ButtonVariant;
 
 use super::bots::chief_pick;
-use super::nav::{Nav, bot_name, sidebar_btn};
+use super::nav::{Nav, bot_name, panel_btn, sidebar_btn};
 use super::thread_row;
 use crate::board::{BoardAction, topic_effective_status};
 use crate::conversation::thread_name;
@@ -28,7 +28,8 @@ pub fn home_page(nav: Nav) -> impl IntoElement {
             bar()
                 .child(sidebar_btn(nav))
                 .child(bar_title(move || tr("nav.home")))
-                .child(chief_pick(nav, None)),
+                .child(chief_pick(nav, None))
+                .child(panel_btn(nav)),
         )
         .child(
             scroll()

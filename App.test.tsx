@@ -170,6 +170,12 @@ test("desktop creates an independent bot and posts to a channel from the board",
   await app.press("id:inspector-toggle");
   await app.waitFor("id:inspector-close");
   await app.press("id:inspector-close");
+  await app.press("id:shell-all");
+  await app.waitFor("id:home-page");
+  await app.press("id:inspector-toggle");
+  await app.waitFor("id:inspector-close");
+  await app.press("id:inspector-toggle");
+  await app.waitFor("id:inspector-close", { state: "gone" });
   await app.press("id:channel-new");
   await app.type("id:channel-dialog-name", "Research desk");
   await app.type("id:channel-dialog-announcement", "Review quarterly results");
@@ -272,9 +278,9 @@ test("desktop private tabs and searchable settings retain the active workspace",
   await app.waitFor("id:abilities-page");
   await app.press("id:nav-tab-connections");
   await app.waitFor("id:connector-services");
-  await app.pressKey("Meta+k");
+  await app.keyboard.press("Meta+k");
   await app.type("id:desktop-quick-dialog", "WeChat");
-  await app.pressKey("Enter");
+  await app.keyboard.press("Enter");
   await app.waitFor("id:wechat-connect");
 });
 

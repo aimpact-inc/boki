@@ -1038,4 +1038,12 @@ fn channels_stored_as_groups_still_open() {
     assert_eq!(serde_json::to_value(&team).unwrap(), scope);
     assert_eq!(team.key(), "group:team");
     assert_eq!(CHANNEL_AREA, "boki.group");
+    let topic: TopicRow = serde_json::from_value(json!({
+        "id": "t1", "groupId": "team", "title": "Prices", "pinned": false, "archived": false,
+        "leadBotId": "lead", "leadRevision": 1, "budget": null, "budgetSpent": 0,
+        "createdAt": 1, "updatedAt": 1, "changedSeq": 1, "viewedSeq": 0, "toMain": false,
+    }))
+    .unwrap();
+    assert_eq!(topic.channel_id, "team");
+    assert_eq!(serde_json::to_value(&topic).unwrap()["groupId"], "team");
 }

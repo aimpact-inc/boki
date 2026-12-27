@@ -55,7 +55,11 @@ impl Voice {
                 voice.release(false);
             }
         });
-        on_key("escape", move |_| voice.release(true));
+        effect(move || {
+            if voice.listening.get() {
+                on_key("escape", move |_| voice.release(true));
+            }
+        });
         cleanup(move || {
             voice.current.try_with(Option::take);
         });

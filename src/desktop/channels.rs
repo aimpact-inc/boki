@@ -10,7 +10,7 @@ use nsh_design::{
 
 use super::apps;
 use super::bots::chief_pick;
-use super::nav::{Editor, Nav, active_bots, bot_name, new_id, sidebar_btn};
+use super::nav::{Editor, Nav, active_bots, bot_name, new_id, panel_btn, sidebar_btn};
 use crate::board::{
     Board, BoardAction, ChannelRow, SimilarTopicCandidate, TopicPostKind, TopicPostRecord,
     TopicRow, TopicStatus, similar_topics, topic_effective_status, topic_mentions,
@@ -138,7 +138,8 @@ fn channel_page(nav: Nav, channel: ChannelRow) -> impl IntoElement {
                     "channels.edit",
                     move || nav.busy(),
                     move || nav.editor.set(Some(Editor::Channel(Some(edit.clone())))),
-                )),
+                ))
+                .child(panel_btn(nav)),
         )
         .child(
             scroll()
@@ -266,18 +267,17 @@ fn topic_row(nav: Nav, topic: TopicRow) -> impl IntoElement {
                 .count(),
         )
     });
-    let detail = SharedString::from(
-        if topic.summary.is_empty() || topic.summary == topic.title {
-            format!("{lead} · {}", look.word())
-        } else {
-            topic.summary.clone()
-        },
-    );
+    let summary = (!topic.summary.is_empty() && topic.summary != topic.title)
+        .then(|| SharedString::from(topic.summary.clone()));
     line_row(
         "topic-row",
         Line {
             title: computed(move || title.clone()),
-            detail: computed(move || detail.clone()),
+            detail: computed(move || {
+                summary
+                    .clone()
+                    .unwrap_or_else(|| format!("{lead} · {}", look.word()).into())
+            }),
             look: computed(move || look),
             unread: computed(move || topic.changed_seq > topic.viewed_seq),
             selected: computed(|| false),
@@ -392,7 +392,8 @@ fn topic_page(nav: Nav, channel: ChannelRow, id: String) -> impl IntoElement {
                 .child(dynamic(move || match topic.get() {
                     Some(topic) => untracked(move || topic_tools(nav, topic).into_element()),
                     None => view().into_element(),
-                })),
+                }))
+                .child(panel_btn(nav)),
         )
         .child(workers(nav, topic))
         .child(

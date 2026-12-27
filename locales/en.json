@@ -390,6 +390,7 @@
   "nav.messaging": "Messaging",
   "nav.automation": "Schedule",
   "nav.sidebar": "Show or hide the sidebar",
+  "nav.panel": "Show or hide the panel on the right",
   "nav.resize": "Drag to change the width",
   "nav.waiting": "%{count} waiting for you",
   "onboarding.title": "Give Boki something to think with",

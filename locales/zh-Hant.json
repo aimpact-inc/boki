@@ -390,6 +390,7 @@
   "nav.messaging": "訊息",
   "nav.automation": "排程",
   "nav.sidebar": "顯示或隱藏側邊欄",
+  "nav.panel": "顯示或隱藏右側面板",
   "nav.resize": "拖曳調整寬度",
   "nav.waiting": "%{count} 件等你處理",
   "onboarding.title": "先幫 Boki 接上一個 AI",
