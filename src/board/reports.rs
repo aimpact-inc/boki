@@ -14,8 +14,32 @@ pub struct Data {
     pub name: String,
     pub columns: Vec<String>,
     pub rows: Vec<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) file: Option<std::path::PathBuf>,
 }
 impl Data {
+    fn markdown(&self) -> String {
+        let mut result = String::new();
+        let line = |row: &[String]| {
+            format!(
+                "| {} |\n",
+                row.iter()
+                    .map(|s| s
+                        .replace('\\', "\\\\")
+                        .replace('|', "\\|")
+                        .replace(['\r', '\n'], " "))
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            )
+        };
+
+        result.push_str(&line(&self.columns));
+        result.push_str(&line(&vec!["---".to_string(); self.columns.len()]));
+        for row in &self.rows {
+            result.push_str(&line(row))
+        }
+        result
+    }
     pub fn parse(name: String, raw: &[u8]) -> Result<Self, GroupError> {
         if raw.len() > MAX_BYTES {
             return Err(invalid());
@@ -29,6 +53,7 @@ impl Data {
             .collect::<Result<Vec<_>, _>>()?;
         let result = Self {
             name,
+            file: None,
             columns,
             rows,
         };
@@ -106,24 +131,8 @@ impl Draft {
         }
         result.push_str(&self.markdown);
         if let Some(data) = &self.data {
-            let line = |row: &[String]| {
-                format!(
-                    "| {} |\n",
-                    row.iter()
-                        .map(|s| s
-                            .replace('\\', "\\\\")
-                            .replace('|', "\\|")
-                            .replace(['\r', '\n'], " "))
-                        .collect::<Vec<_>>()
-                        .join(" | ")
-                )
-            };
             result.push_str("\n\n");
-            result.push_str(&line(&data.columns));
-            result.push_str(&line(&vec!["---".to_string(); data.columns.len()]));
-            for row in &data.rows {
-                result.push_str(&line(row))
-            }
+            result.push_str(&data.markdown());
         }
         result
     }
@@ -143,6 +152,8 @@ pub struct Report {
     pub origin: Option<String>,
     pub rev: u64,
     pub draft: Draft,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layout: Option<surface::Surface>,
 }
 impl Report {
     pub fn identity(&self) -> String {
@@ -164,6 +175,22 @@ pub enum Change {
         base: u64,
         draft: Draft,
     },
+    Dashboard {
+        id: String,
+        base: u64,
+    },
+    Refresh {
+        id: String,
+        element: String,
+        base: u64,
+    },
+    EditBlock {
+        id: String,
+        base: u64,
+        element: String,
+        heading: String,
+        body: String,
+    },
     Pin {
         id: String,
         pinned: bool,
@@ -182,7 +209,22 @@ fn conflict() -> GroupError {
 }
 impl GroupsStore {
     pub async fn report(&self, id: &str) -> Result<Option<Versioned<Report>>, GroupError> {
-        load_json(&*self.store, &self.tenant, REPORTS, id).await
+        let row = load_json::<Report>(&*self.store, &self.tenant, REPORTS, id).await?;
+        if let Some(s) = row.as_ref().and_then(|r| r.value.layout.as_ref()) {
+            s.spec.validate()?;
+            if s.sources
+                .values()
+                .any(|slot| slot.data.validate().is_err() || !(1..=4).contains(&slot.attempts))
+                || s.sources.len() != s.spec.sources.len()
+                || s.spec
+                    .sources
+                    .iter()
+                    .any(|src| !s.sources.contains_key(&src.source_id))
+            {
+                return Err(invalid());
+            }
+        }
+        Ok(row)
     }
     async fn pins(&self, bot: &str) -> Result<Option<Versioned<Vec<String>>>, GroupError> {
         load_json(&*self.store, &self.tenant, PINS, bot).await
@@ -234,7 +276,15 @@ impl GroupsStore {
         now: u64,
         mut changes: Vec<RowChange>,
     ) -> Result<String, GroupError> {
-        r.draft.validate()?;
+        if let Some(surface) = &r.layout {
+            surface.spec.validate()?;
+            if surface.project(&surface.defaults(), "") != r.draft {
+                return Err(invalid());
+            }
+        } else {
+            r.draft.validate()?;
+        }
+
         if r.id.is_empty() || r.id.len() > 160 || r.rev == 0 || r.rev > 100 {
             return Err(invalid());
         }
@@ -291,6 +341,12 @@ impl Coordinator<'_> {
                     .map_err(StoreError::from)?;
                 let bot = tv.thread.bot();
                 self.active(bot).await?;
+                if base > 0
+                    && let Some(row) = b.report(&id).await?
+                    && row.value.layout.as_ref().is_some_and(|d| !d.simple())
+                {
+                    return Err(conflict());
+                }
                 b.commit_report(
                     Report {
                         id,
@@ -299,11 +355,91 @@ impl Coordinator<'_> {
                         origin,
                         rev: base.checked_add(1).ok_or_else(invalid)?,
                         draft,
+                        layout: None,
                     },
                     self.now,
                     vec![],
                 )
                 .await
+            }
+            Change::Dashboard { id, base } => {
+                let mut r = b.report(&id).await?.ok_or(GroupError::NotFound)?.value;
+                self.active(&BotId::new(&r.bot).map_err(|_| invalid())?)
+                    .await?;
+                if r.rev != base || r.layout.is_some() {
+                    return Err(conflict());
+                }
+                let mut layout = r.as_surface("owner")?;
+                if layout.sources.is_empty() {
+                    return Err(invalid());
+                }
+                let root = &mut layout.spec.elements[0];
+                root.props.insert("layout".into(), json!("dashboard"));
+                root.children = Some(vec!["views".into()]);
+                let tabs=serde_json::from_value::<Vec<layout::Element>>(json!([
+                    {"id":"views","type":"tabs","props":{"defaultTabId":"overview"},"children":["overview","figures"]},
+                    {"id":"overview","type":"tab_panel","props":{"label":l("Summary")},"children":["body"]},
+                    {"id":"figures","type":"tab_panel","props":{"label":l("Data")},"children":["table"]}
+                ])).map_err(|_|invalid())?;
+                layout.spec.elements.extend(tabs);
+                layout.spec.validate()?;
+                r.draft = layout.project(&layout.defaults(), "");
+                r.layout = Some(layout);
+                r.rev += 1;
+                b.commit_report(r, self.now, vec![]).await
+            }
+            Change::Refresh { id, element, base } => {
+                let old = b.report(&id).await?.ok_or(GroupError::NotFound)?.value;
+                self.active(&BotId::new(&old.bot).map_err(|_| invalid())?)
+                    .await?;
+                if old.rev != base {
+                    return Err(conflict());
+                }
+                b.refresh_report(old, element, self.now).await
+            }
+            Change::EditBlock {
+                id,
+                element,
+                base,
+                heading,
+                body,
+            } => {
+                let mut r = b.report(&id).await?.ok_or(GroupError::NotFound)?.value;
+                self.active(&BotId::new(&r.bot).map_err(|_| invalid())?)
+                    .await?;
+                if r.rev != base {
+                    return Err(conflict());
+                }
+                let surface = r.layout.as_mut().ok_or_else(invalid)?;
+                let node = surface
+                    .spec
+                    .elements
+                    .iter_mut()
+                    .find(|e| e.id == element)
+                    .ok_or_else(invalid)?;
+                if let Some(field) = node.prose() {
+                    node.props.insert(field.into(), json!(body));
+                    if node.kind == "callout" {
+                        node.props.insert("title".into(), json!(heading));
+                    }
+                } else {
+                    let (title, desc) = match node.kind.as_str() {
+                        "report_root" => ("title", "subtitle"),
+                        "section" => ("heading", "description"),
+                        _ => return Err(invalid()),
+                    };
+                    node.props.insert(title.into(), json!(heading));
+                    if body.trim().is_empty() {
+                        node.props.remove(desc);
+                    } else {
+                        node.props.insert(desc.into(), json!(body));
+                    }
+                }
+                surface.spec.validate()?;
+                surface.check()?;
+                r.draft = surface.project(&surface.defaults(), "");
+                r.rev += 1;
+                b.commit_report(r, self.now, vec![]).await
             }
             Change::Subscribe {
                 bot,
@@ -348,4 +484,6 @@ impl Coordinator<'_> {
         }
     }
 }
+pub mod layout;
+pub mod surface;
 pub(crate) mod tools;

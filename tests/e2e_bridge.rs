@@ -3943,6 +3943,20 @@ async fn bbs_independent_bot_delivery_and_chief() {
             );
             assert_eq!(board.posts[0].bot_calls_used, 1);
             assert!(snap.messages.iter().all(|m| m.thread_id != "thread-main"));
+            host.save_provider(
+                "brief-local",
+                "openai-chat",
+                &format!("http://127.0.0.1:{}/v1", mock.port),
+                "gpt-4.1",
+                "bbs-local",
+            )
+            .unwrap();
+            host.board_action(Manage(boki_app::board::Control::ChiefModel {
+                bot: "boki".into(),
+                provider: Some("brief-local".into()),
+            }))
+            .await
+            .unwrap();
             host.submit_owner_message(
                 "thread-main",
                 "chief-status",
@@ -3991,6 +4005,17 @@ async fn bbs_independent_bot_delivery_and_chief() {
                 "New desk"
             );
             let last = requests.last().unwrap();
+            let system = last["messages"][0]["content"].as_str().unwrap();
+            assert_eq!(last["model"], "gpt-4.1");
+            assert_eq!(lead["model"], "gpt-4.1-mini");
+            assert!(system.contains("[Boki Chief]") && !system.contains("Margin is 28."));
+            assert!(
+                !last["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m["role"] == "user" && m.to_string().contains("[Boki Chief]"))
+            );
             let calls = last["messages"].to_string();
             assert!(
                 calls.contains("bbs_search")
@@ -4133,6 +4158,34 @@ async fn local_model_team() {
     })
     .await
     .unwrap();
+    if let Ok(brief) = std::env::var("BOKI_DELTA_MODEL") {
+        use boki_app::board::Control;
+        host.save_provider(
+            "brief-local",
+            "openai-chat",
+            &format!("http://127.0.0.1:{port}/v1"),
+            &brief,
+            "local-only",
+        )
+        .unwrap();
+        for bot in members.iter().map(String::as_str).chain(["boki"]) {
+            host.board_action(Manage(Control::Model {
+                bot: bot.into(),
+                provider: Some("local-openai".into()),
+            }))
+            .await
+            .unwrap();
+        }
+        host.board_action(Manage(Control::ChiefModel {
+            bot: "boki".into(),
+            provider: Some("brief-local".into()),
+        }))
+        .await
+        .unwrap();
+        let config = host.snapshot().await.unwrap().board.automation;
+        assert_eq!(config.models["boki"], "local-openai");
+        assert_eq!(config.chief_models["boki"], "brief-local");
+    }
     host.board_action(Post{group:"team".into(),topic:None,action:"earnings".into(),text:"What figures do you know for this quarter? Specialists, give only your own figure. Lead, give revenue minus cost from both reports. One line from memory, no other tasks or tools. /no_think".into(),targets:members,pinned:false,budget:None}).await.unwrap();
     let mut n = 0;
     let mut asked = false;
@@ -4153,6 +4206,14 @@ async fn local_model_team() {
             );
         }
         n = board.posts.len();
+        if let Some(request) = snap.pending_approvals.first() {
+            panic!(
+                "ToolGate waiting for owner in {} after {:.2}s. No decision made. Requested action: {}",
+                request.thread_id,
+                start.elapsed().as_secs_f32(),
+                request.target
+            );
+        }
         assert!(
             tokio::time::Instant::now() < deadline,
             "210s deadline reached, waiting for {}, posts={n}",
@@ -4702,7 +4763,9 @@ async fn reports_use_scoped_sdk_actions_and_stale_edits_cannot_overwrite() {
     }));
     let r = host.snapshot().await.unwrap().board.reports.items[0].clone();
     let mut draft = r.draft.clone();
-    let data = Data::parse("sales.csv".into(), b"Name,Value\nDemo,42\nOther,1\n").unwrap();
+    let path = tmp.path().canonicalize().unwrap().join("sales.csv");
+    std::fs::write(&path, b"Name,Value\nDemo,42\nOther,1\n").unwrap();
+    let data = Data::read_csv(&path).unwrap();
     assert_eq!(data.filtered("demo").rows.len(), 1);
     draft.data = Some(data);
     let save = Act::Report(Box::new(Change::Save {
@@ -4727,7 +4790,145 @@ async fn reports_use_scoped_sdk_actions_and_stale_edits_cannot_overwrite() {
     let lib = host.snapshot().await.unwrap().board.reports;
     assert_eq!(lib.items.len(), 1);
     assert_eq!(lib.items[0].rev, 3);
-    assert_eq!(lib.pins["boki"], vec![id]);
+    assert_eq!(lib.pins["boki"], vec![id.clone()]);
     assert_eq!(lib.items[0].draft.data.as_ref().unwrap().rows.len(), 2);
+    let change = |edit| Act::Report(Box::new(edit));
+    host.board_action(change(Change::Dashboard {
+        id: id.clone(),
+        base: 3,
+    }))
+    .await
+    .unwrap();
+    let refresh = |base| {
+        change(Change::Refresh {
+            id: id.clone(),
+            element: "table".into(),
+            base,
+        })
+    };
+    std::fs::write(&path, b"Invalid,Invalid\nDemo,999\n").unwrap();
+    host.board_action(refresh(4)).await.unwrap();
+    let failed = host.snapshot().await.unwrap().board.reports.items[0].clone();
+    let layout = failed.layout.as_ref().unwrap();
+    assert_eq!(layout.status()["table"], "failed");
+    assert!(!failed.draft.render().contains("999"));
+    assert!(layout.tables(&layout.defaults(), "").is_empty());
+    std::fs::write(&path, b"Name,Value\nDemo,72\n").unwrap();
+    assert!(host.board_action(refresh(4)).await.is_err());
+    host.board_action(refresh(5)).await.unwrap();
+    host.board_action(change(Change::EditBlock {
+        id: id.clone(),
+        base: 6,
+        element: "body".into(),
+        heading: String::new(),
+        body: "Audit complete".into(),
+    }))
+    .await
+    .unwrap();
+    let ok = host.snapshot().await.unwrap().board.reports.items[0].clone();
+    let layout = ok.layout.as_ref().unwrap();
+    assert_eq!(layout.sources["s_csv"].attempts, 3);
+    assert_eq!(layout.spec.element("views").unwrap().kind, "tabs");
+    assert!(ok.draft.render().contains("Audit complete"));
+    assert!(ok.draft.render().contains("72"));
+    assert!(!ok.draft.render().contains("42"));
+    host.board_action(refresh(7)).await.unwrap();
+    assert!(host.board_action(refresh(8)).await.is_err());
     host.shutdown().await;
+}
+
+#[test]
+fn dashboard_filters_and_atomic_patch_set() {
+    use boki_app::board::reports::{
+        Data,
+        layout::{Layout, Patch},
+        surface::Surface,
+    };
+    let doc:Layout=serde_json::from_value(json!({
+        "schemaVersion":"dynamic_report.v2","root":"front","elements":[
+         {"id":"front","type":"report_root","props":{"title":"Results","layout":"dashboard"},"children":["filters","grid","notes"]},
+         {"id":"filters","type":"filter_bar","props":{"filters":[{"id":"region","label":"Region","defaultValue":"north","options":[{"value":"north","label":"North"},{"value":"south","label":"South"}]}]}},
+         {"id":"grid","type":"grid","children":["summary","table"],"props":{"columns":2}},
+         {"id":"summary","type":"section","props":{"heading":"Trends"},"children":["north","south"]},
+         {"id":"north","type":"narrative","props":{"markdown":"North grew"},"visibleWhen":{"filter":"region","in":["north"]}},
+         {"id":"south","type":"callout","props":{"title":"South","body":"Flat","tone":"caution"},"visibleWhen":{"filter":"region","in":["south"]}},
+         {"id":"table","type":"table","props":{"sourceId":"s_a","columns":["Amount"]}},
+         {"id":"notes","type":"narrative","props":{"markdown":"Draft"}}],
+         "sources":[{"sourceId":"s_a","kind":"data_table","binding":{"widgetId":"w2"}}]})).unwrap();
+    let sources = [
+        (
+            "w2".into(),
+            Data::parse("North.csv".into(), b"Name,Amount\nDemo,17\n").unwrap(),
+        ),
+        (
+            "w3".into(),
+            Data::parse("South.csv".into(), b"Name,Amount\nDemo,31\n").unwrap(),
+        ),
+    ]
+    .into();
+    let base = Surface::admit(doc, None, &sources).unwrap();
+    {
+        use nsh_core::element::EngineContext;
+        use nsh_core::prelude::*;
+        use nsh_engine::EngineConfig;
+        use nsh_testing::{Headless, windowed_root};
+        struct ReportWindow;
+        impl Component for ReportWindow {
+            type Props = ();
+            type Event = NoEvent;
+            fn view(_: (), _: Scope<NoEvent>) -> impl IntoElement {
+                let s = engine_context::<Surface>().unwrap();
+                gen_ui_nsh::gen_ui_surface()
+                    .bot_id("tester")
+                    .item_key("doc")
+                    .surface(Some(s.model("doc", "")))
+                    .actions_enabled(false)
+            }
+        }
+        let mut app = Headless::start(EngineConfig {
+            viewport: Size::new(Points(1200.), Points(1800.)),
+            context: EngineContext::default().with(base.clone()),
+            ..EngineConfig::new(windowed_root::<ReportWindow>())
+        })
+        .unwrap();
+        app.wait_for("text:North grew").unwrap();
+        assert!(app.shows("17") && !app.shows("Flat"));
+        app.press("id:a2ui-doc-F_region-option-south").unwrap();
+        app.wait_for("text:Flat").unwrap();
+        assert!(!app.shows("North grew"));
+    }
+    let standard = base.project(&base.defaults(), "").render();
+    assert!(
+        standard.contains("North grew")
+            && !standard.contains("Flat")
+            && !standard.contains("Demo")
+            && standard.contains("17")
+    );
+    let south = base
+        .project(&[("region".into(), "south".into())].into(), "")
+        .render();
+    assert!(south.contains("Flat") && !south.contains("North grew"));
+    let patch = |ops| {
+        serde_json::from_value::<Patch>(json!({"reportId":"r","baseRev":1,"ops":ops}))
+            .unwrap()
+            .apply(&base.spec)
+    };
+    let invalid = patch(
+        json!([{"op":"update_element","elementId":"notes","props":{"markdown":"discard"}},
+       {"op":"remove_source","sourceId":"s_a"}]),
+    );
+    assert!(invalid.is_err());
+    assert_eq!(base.spec.element("notes").unwrap().get("markdown"), "Draft");
+    let spec=patch(json!([
+      {"op":"remove_element","elementId":"table"},{"op":"remove_source","sourceId":"s_a"},
+      {"op":"add_source","source":{"sourceId":"s_b","kind":"data_table","binding":{"widgetId":"w3"}}},
+      {"op":"add_element","parentId":"grid","index":0,"element":{"id":"next","type":"data_block","props":{"sourceId":"s_b","emphasis":"primary"}}},
+      {"op":"set_children","elementId":"front","children":["filters","notes","grid"]},
+      {"op":"update_element","elementId":"notes","props":{"markdown":"Amount 31","citations":["s_b"]}}
+    ])).unwrap();
+    assert!(Surface::admit(spec.clone(), Some(&base), &Default::default()).is_err());
+    let updated = Surface::admit(spec, Some(&base), &sources).unwrap();
+    let output = updated.project(&updated.defaults(), "").render();
+    assert!(output.contains("Amount 31") && !output.contains("17"));
+    assert!(Surface::admit(base.spec.clone(), Some(&updated), &sources).is_err());
 }

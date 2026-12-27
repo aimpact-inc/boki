@@ -2,6 +2,7 @@ use super::*;
 /// Product-namespace SQLite persistence over `byok-store` `extension_rows` (`Format::version = 8`).
 #[derive(Clone)]
 pub struct GroupsStore {
+    pub(super) retries: Arc<reports::surface::Retries>,
     pub(crate) profile_lock: Arc<tokio::sync::Mutex<()>>,
     pub(crate) suggest: Arc<std::sync::atomic::AtomicBool>,
     pub store: Arc<SqliteStore>,
@@ -14,6 +15,7 @@ impl GroupsStore {
             store,
             tenant,
             suggest: Arc::default(),
+            retries: Arc::default(),
             profile_lock: Arc::default(),
         }
     }
@@ -929,8 +931,8 @@ fn bbs_tool_definition(kind: BbsToolKind) -> Definition {
     match kind {
         BbsToolKind::Inspect => Definition {
             name: "bbs_inspect".into(),
-            description: "Reads one group topic's metadata, workers, decisions, and paginated \
-                posts inside your authorized scopes."
+            description: "Request approval to read additional records of an authorized topic. \
+                Use only when the attached BBS summary lacks a required detail."
                 .into(),
             input_schema: bbs_inspect_schema().to_string(),
         },

@@ -358,6 +358,15 @@ pub(super) async fn prepare_report(
     automatic: bool,
 ) -> Result<Option<Preview>> {
     let scope = scope(p, state)?;
+    if automatic
+        && r.layout.as_ref().is_some_and(|v| {
+            v.sources
+                .values()
+                .any(|s| s.status != gen_ui_host::upgrade::BlockStatus::Ready)
+        })
+    {
+        return Ok(None);
+    }
     let (ext, source) = match format {
         Format::Csv if p.cloud() => (
             "csv",

@@ -293,42 +293,43 @@ impl SaveDialog {
         });
     }
 }
-pub fn export(identity: String, revision: Option<u64>, body: SharedString) -> impl IntoElement {
+pub fn export(
+    identity: impl FnOnce() -> String,
+    revision: Option<u64>,
+    reply: &SharedString,
+) -> Option<AnyElement> {
     let form = use_context::<SaveDialog>().expect("desktop save dialog");
     let choices = form.choices;
-    let source = identity.clone();
-    let reply = body.clone();
-    view().child(dynamic(move || {
-        if choices.with(Vec::is_empty) {
-            return view().into_element();
-        }
-        let mut menu = dropdown_menu().trigger(
-            button()
-                .variant(ButtonVariant::Ghost)
-                .size(ButtonSize::Sm)
-                .child(l("Save to…")),
+    if choices.with(Vec::is_empty) {
+        return None;
+    }
+    let source = identity();
+    let mut menu = dropdown_menu().trigger(
+        button()
+            .variant(ButtonVariant::Ghost)
+            .size(ButtonSize::Sm)
+            .child(l("Save to…")),
+    );
+    for p in choices.get() {
+        let id = source.clone();
+        let content = reply.clone();
+        menu = menu.child(
+            dropdown_menu_item()
+                .label(l(p.title()))
+                .on_select(move |_: &()| {
+                    form.open(
+                        p,
+                        Source {
+                            identity: id.clone(),
+                            revision,
+                            text: content.to_string(),
+                            attachment: None,
+                        },
+                    )
+                }),
         );
-        for p in choices.get() {
-            let id = source.clone();
-            let content = reply.clone();
-            menu = menu.child(
-                dropdown_menu_item()
-                    .label(l(p.title()))
-                    .on_select(move |_: &()| {
-                        form.open(
-                            p,
-                            Source {
-                                identity: id.clone(),
-                                revision,
-                                text: content.to_string(),
-                                attachment: None,
-                            },
-                        )
-                    }),
-            );
-        }
-        menu.into_element()
-    }))
+    }
+    Some(menu.into_element())
 }
 
 // A virtualized message may leave the tree while the provider or native file

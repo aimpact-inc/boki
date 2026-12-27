@@ -10,6 +10,7 @@ use byok_bot_collaboration::{
 };
 use byok_host::schedule::{Fields, Schedule};
 pub(crate) const TOOLS: &str = "boki.tools";
+const BRIEFING: &str = "boki.chief_provider";
 const MODEL: &str = "boki.preferred_provider";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,6 +29,10 @@ pub enum Control {
         id: String,
         url: String,
         attach: bool,
+    },
+    ChiefModel {
+        bot: String,
+        provider: Option<String>,
     },
     Model {
         bot: String,
@@ -76,6 +81,7 @@ pub struct Automation {
     pub routines: Vec<Routine>,
     pub dreams: BTreeMap<BotId, Dream>,
     pub rules: Vec<Rule>,
+    pub chief_models: BTreeMap<String, String>,
     pub models: BTreeMap<String, String>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -110,10 +116,51 @@ impl GroupsStore {
     ) -> Result<Option<Versioned<Option<String>>>, GroupError> {
         load_json(&*self.store, &self.tenant, MODEL, id.as_str()).await
     }
+    async fn briefing(&self, id: &BotId) -> Result<Option<Versioned<Option<String>>>, GroupError> {
+        load_json(&*self.store, &self.tenant, BRIEFING, id.as_str()).await
+    }
     pub async fn model_and_basis(
         &self,
         id: &BotId,
+        next: Option<&TurnId>,
     ) -> Result<(Option<String>, Vec<RowCheck>), GroupError> {
+        // Only the exact main turn to which this assignment bound a BBS page
+        // can use the briefing profile. Other conversations keep their selection.
+        if let Some(turn) = next
+            && let Some(selected) = self.briefing(id).await?
+            && selected.value.is_some()
+        {
+            for (scope, rev) in self.list_chief_scopes_for_bot(id).await? {
+                let cursor = self.load_chief_cursor(&scope, id).await?;
+                if cursor.value.pending.as_ref().is_some_and(|page| {
+                    page.in_flight_turn_id.as_ref() == Some(turn) && page.assignment_revision == rev
+                }) && let Some(a) = self.load_chief_assignment(&scope).await?
+                    && a.value.bot_id.as_ref() == Some(id)
+                    && a.value.revision == rev
+                {
+                    return Ok((
+                        selected.value,
+                        vec![
+                            RowCheck {
+                                area: BRIEFING.into(),
+                                key: id.to_string(),
+                                revision: selected.revision,
+                            },
+                            RowCheck {
+                                area: CHIEF_CURSOR_AREA.into(),
+                                key: cursor.value.key(),
+                                revision: cursor.revision,
+                            },
+                            RowCheck {
+                                area: CHIEF_AREA.into(),
+                                key: scope.key(),
+                                revision: a.revision,
+                            },
+                        ],
+                    ));
+                }
+            }
+        }
         Ok(match self.preferred(id).await? {
             None => (None, vec![]),
             Some(v) => (
@@ -219,6 +266,9 @@ impl Coordinator<'_> {
             if let Some(v) = self.board.preferred(&id).await?.and_then(|row| row.value) {
                 out.models.insert(a.id.clone(), v);
             }
+            if let Some(v) = self.board.briefing(&id).await?.and_then(|row| row.value) {
+                out.chief_models.insert(a.id.clone(), v);
+            }
             let mut after = None;
             loop {
                 let page = views
@@ -305,7 +355,12 @@ impl Coordinator<'_> {
                 write_rows(&*self.board.store, t, vec![], vec![change]).await?;
                 return Ok(bot.to_string());
             }
-            Control::Model { bot, provider } => {
+            op @ (Control::Model { .. } | Control::ChiefModel { .. }) => {
+                let (area, bot, provider) = match op {
+                    Control::ChiefModel { bot, provider } => (BRIEFING, bot, provider),
+                    Control::Model { bot, provider } => (MODEL, bot, provider),
+                    _ => unreachable!(),
+                };
                 let id = BotId::new(bot).map_err(problem)?;
                 if self
                     .turns
@@ -315,8 +370,11 @@ impl Coordinator<'_> {
                 {
                     return Err(GroupError::NotFound);
                 }
-                let revision = self.board.preferred(&id).await?.map(|r| r.revision);
-                let change = json_change(MODEL, id.to_string(), revision, &provider, vec![])?;
+                let revision =
+                    load_json::<Option<String>>(&*self.board.store, t, area, id.as_str())
+                        .await?
+                        .map(|r| r.revision);
+                let change = json_change(area, id.to_string(), revision, &provider, vec![])?;
                 write_rows(&*self.board.store, t, vec![], vec![change]).await?;
                 return Ok(id.to_string());
             }
