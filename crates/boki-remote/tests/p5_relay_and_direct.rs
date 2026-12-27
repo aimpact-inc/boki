@@ -1,33 +1,30 @@
 #![allow(clippy::unwrap_used)]
 
 use std::future::Future;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use boki_relay::{MemoryWakeRecorder, PushWakeReason, RelayServer, sign_host_hello};
-use boki_remote::{
-    ActiveTransportRoute, AuthError, CLOSE_CODE_SUPERSEDED, ChunkReassembler, ClientError,
-    DirectRoute, DualPriorityScheduler, HostKeys, HostReady, InMemoryPhoneStore, LanDirectConfig,
-    ListenerConfig, MOBILE_REMOTE_PAIR_PATH, MobileRemoteService, P256PrivateKey, PairedPhoneStore,
-    PhoneConnectionOptions, PhoneId, PhoneInbound, PhoneRemoteMethod, Priority, PushWakeProvider,
-    PushWakeTarget, QrPayload, RELAY_PROTOCOL_VERSION, Reassembled, RelayConfig,
-    RelayConnectionState, RelayError, RemoteBridgeHandler, RemoteEndpoint, RemoteRpcResult,
-    RouteKind, SCHEDULER_CHUNK_BYTES, SCHEDULER_WATERMARK_BYTES, SchedulerError, build_host_hello,
-    classify_direct_ip, connect_managed, connect_managed_with_options, generate_phone_keypair,
-    is_valid_instance_id, make_ping_frame, now_unix_ms, pair_with_host, parse_ping_frame,
-    relay_room_urls, resolve_pairing_endpoint, split_utf8_chunks, verify_host_hello,
+use boki_relay::{MemoryWakeRecorder, PushWakeReason, RelayServer};
+use boki_remote::{BokiPhones, PhoneRemoteMethod, RemoteBridgeHandler, RemoteRpcResult};
+use byok_relay_wire::{
+    CLOSE_CODE_SUPERSEDED, HostReady, PushWakeProvider, PushWakeTarget, host_ws_url,
+    sign_host_hello,
 };
+use byok_remote::{
+    InMemoryPhoneStore, ListenerConfig, MOBILE_REMOTE_PAIR_PATH, MobileRemoteService,
+    PairedPhoneStore, PhoneInbound, RelayConfig, RelayConnectionState, RemoteEndpoint,
+    RevocationStore, connect_managed, generate_phone_keypair, now_unix_ms, pair_with_host,
+    resolve_pairing_endpoint,
+};
+use byok_wire::direct_channel::{HostKeys, PhoneId, QrPayload};
+use byok_wire::hpke::P256PrivateKey;
 use futures_util::{SinkExt, StreamExt};
 use p256::elliptic_curve::rand_core::{TryCryptoRng, TryRng};
-use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{Notify, mpsc};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 struct TestRng;
@@ -66,7 +63,6 @@ fn new_host_pair() -> (P256PrivateKey, Arc<HostKeys>) {
 #[derive(Default)]
 struct TestBridge {
     large_report: bool,
-    status_gate: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
 }
 
 impl RemoteBridgeHandler for TestBridge {
@@ -77,16 +73,7 @@ impl RemoteBridgeHandler for TestBridge {
         _params: Value,
     ) -> Pin<Box<dyn Future<Output = RemoteRpcResult> + Send + 'a>> {
         let large_report = self.large_report;
-        let gate = if method == PhoneRemoteMethod::Status {
-            self.status_gate.lock().take()
-        } else {
-            None
-        };
         Box::pin(async move {
-            if let Some((entered, release)) = gate {
-                entered.notify_one();
-                release.notified().await;
-            }
             match method {
                 PhoneRemoteMethod::Status => Ok(json!({
                     "state": "running",
@@ -126,279 +113,6 @@ impl RemoteBridgeHandler for TestBridge {
 }
 
 #[tokio::test]
-async fn scheduler_preempts_64kib_low_priority_on_32kib_per_sec_stream_under_450ms() {
-    // Verify 16 KiB watermark gate directly first.
-    let mut gate_sched =
-        DualPriorityScheduler::new(SCHEDULER_CHUNK_BYTES, SCHEDULER_WATERMARK_BYTES);
-    let large_utf8 = json!({
-        "kind": "rpc_result",
-        "id": 99,
-        "result": {
-            "text": "こんにちは🌍".repeat(6200),
-        }
-    });
-    let large_bytes = serde_json::to_vec(&large_utf8).unwrap();
-    assert!(large_bytes.len() > 64 * 1024);
-
-    assert_eq!(
-        gate_sched.enqueue_auto(large_bytes.clone()).unwrap(),
-        Priority::Low
-    );
-    assert!(gate_sched.pop_next(SCHEDULER_WATERMARK_BYTES).is_none());
-    let ping = make_ping_frame(1_798_190_000_000);
-    gate_sched.enqueue_control(&ping).unwrap();
-    let (prio, frame) = gate_sched
-        .pop_next(SCHEDULER_WATERMARK_BYTES)
-        .expect("high-priority ping bypasses low-priority watermark");
-    assert_eq!(prio, Priority::High);
-    assert_eq!(
-        parse_ping_frame(&serde_json::from_slice(&frame).unwrap()),
-        Some(1_798_190_000_000)
-    );
-
-    // Confirm every chunk is <= 8 KiB and valid UTF-8.
-    let chunks = split_utf8_chunks("msg-utf8", &large_bytes, SCHEDULER_CHUNK_BYTES).unwrap();
-    assert!(chunks.len() > 8);
-    for chunk in &chunks {
-        assert!(chunk.len() <= SCHEDULER_CHUNK_BYTES);
-        assert!(std::str::from_utf8(chunk).is_ok());
-    }
-
-    // Deterministic 32 KiB/s throttled stream simulation.
-    let scheduler = Arc::new(Mutex::new(DualPriorityScheduler::default()));
-    scheduler.lock().enqueue_auto(large_bytes.clone()).unwrap();
-
-    let (wire_tx, mut wire_rx) = mpsc::unbounded_channel::<(Priority, Vec<u8>, Instant)>();
-    let sender_sched = Arc::clone(&scheduler);
-    let start = Instant::now();
-    let writer = tokio::spawn(async move {
-        let bytes_per_sec = 32.0 * 1024.0;
-        loop {
-            let next = sender_sched.lock().pop_next(0);
-            let Some((prio, bytes)) = next else {
-                break;
-            };
-            let tx_duration = Duration::from_secs_f64(bytes.len() as f64 / bytes_per_sec);
-            tokio::time::sleep(tx_duration).await;
-            wire_tx.send((prio, bytes, Instant::now())).unwrap();
-        }
-    });
-
-    // Enqueue a high-priority ping while chunk 0 (~250 ms) is in flight.
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    let ping_enqueued_at = Instant::now();
-    scheduler.lock().enqueue_control(&ping).unwrap();
-
-    let mut reassembler = ChunkReassembler::default();
-    let mut seq = Vec::new();
-    let mut ping_latency = None;
-    let mut reassembled_large = None;
-
-    while let Some((prio, bytes, arrived_at)) = wire_rx.recv().await {
-        seq.push(prio);
-        match reassembler.feed_bytes(&bytes).unwrap() {
-            Reassembled::Pending => {}
-            Reassembled::Complete(val) => {
-                if parse_ping_frame(&val) == Some(1_798_190_000_000) {
-                    ping_latency = Some(arrived_at.duration_since(ping_enqueued_at));
-                } else {
-                    reassembled_large = Some(val);
-                }
-            }
-        }
-    }
-    writer.await.unwrap();
-
-    assert_eq!(seq[0], Priority::Low, "chunk 0 was already in flight");
-    assert_eq!(
-        seq[1],
-        Priority::High,
-        "high-priority ping MUST preempt immediately after chunk 0"
-    );
-    let latency = ping_latency.expect("ping arrived");
-    assert!(
-        latency < Duration::from_millis(450),
-        "expected ping latency < 450ms at 32 KiB/s, got {latency:?} (total {:?})",
-        start.elapsed()
-    );
-    assert_eq!(reassembled_large.unwrap(), large_utf8);
-}
-
-#[test]
-fn chunk_reassembler_enforces_limits_and_allows_unchunked_frames() {
-    let mut r = ChunkReassembler::new(1024, 8);
-    let plain = json!({ "kind": "event", "seq": 1 });
-    assert_eq!(
-        r.feed_bytes(&serde_json::to_vec(&plain).unwrap()).unwrap(),
-        Reassembled::Complete(plain)
-    );
-
-    // Out-of-order reassembly.
-    let c1 = json!({ "__bokiChunk": 1, "msgId": "ooo", "index": 1, "total": 2, "part": "\"ok\"}" });
-    let c0 = json!({ "__bokiChunk": 1, "msgId": "ooo", "index": 0, "total": 2, "part": "{\"a\":" });
-    assert_eq!(r.feed_value(c1).unwrap(), Reassembled::Pending);
-    assert_eq!(
-        r.feed_value(c0).unwrap(),
-        Reassembled::Complete(json!({ "a": "ok" }))
-    );
-    assert_eq!(r.buffered_bytes(), 0);
-    assert_eq!(r.active_messages(), 0);
-
-    // Max 8 concurrent incomplete messages.
-    for i in 0..8 {
-        let chunk = json!({ "__bokiChunk": 1, "msgId": format!("m{i}"), "index": 0, "total": 2, "part": "x" });
-        assert_eq!(r.feed_value(chunk).unwrap(), Reassembled::Pending);
-    }
-    let ninth = json!({ "__bokiChunk": 1, "msgId": "m8", "index": 0, "total": 2, "part": "x" });
-    assert_eq!(
-        r.feed_value(ninth),
-        Err(SchedulerError::TooManyConcurrentChunks)
-    );
-
-    // Duplicate chunk index fails closed.
-    let dup = json!({ "__bokiChunk": 1, "msgId": "m0", "index": 0, "total": 2, "part": "y" });
-    assert!(matches!(
-        r.feed_value(dup),
-        Err(SchedulerError::MalformedChunk(_))
-    ));
-
-    // Global byte cap enforced.
-    let huge = json!({ "__bokiChunk": 1, "msgId": "m0", "index": 1, "total": 2, "part": "z".repeat(1025) });
-    assert_eq!(r.feed_value(huge), Err(SchedulerError::PayloadTooLarge));
-}
-
-#[test]
-fn relay_host_hello_auth_contract_and_url_resolution() {
-    let (sign_key, host_keys) = new_host_pair();
-    let host_key_id = host_keys.identity().id().to_string();
-    assert_eq!(host_key_id.len(), 43);
-    assert!(!host_key_id.contains('='));
-
-    let now = 1_798_190_000_000u64;
-    let hello = build_host_hello(&host_keys, &sign_key, "desk-instance-1", now).unwrap();
-    let encoded = serde_json::to_value(&hello).unwrap();
-    assert_eq!(encoded["type"], "host_hello");
-    assert_eq!(hello.version, RELAY_PROTOCOL_VERSION);
-    assert!(!hello.host_sign_public_key.contains('='));
-    assert!(!hello.host_kem_public_key.contains('='));
-    assert!(!hello.signature.contains('='));
-    assert_eq!(
-        URL_SAFE_NO_PAD
-            .decode(&hello.host_sign_public_key)
-            .unwrap()
-            .len(),
-        65
-    );
-    assert_eq!(
-        URL_SAFE_NO_PAD
-            .decode(&hello.host_kem_public_key)
-            .unwrap()
-            .len(),
-        65
-    );
-    assert_eq!(URL_SAFE_NO_PAD.decode(&hello.signature).unwrap().len(), 64);
-
-    assert!(verify_host_hello(&hello, &host_key_id, now + 300_000).is_ok());
-    assert_eq!(
-        verify_host_hello(&hello, &host_key_id, now + 300_001),
-        Err(AuthError::ClockSkewExceeded)
-    );
-    assert_eq!(
-        verify_host_hello(&hello, "wrong-host-id", now),
-        Err(AuthError::InvalidHostKeyId)
-    );
-
-    let mut tampered = hello.clone();
-    tampered.instance_id = "other-instance".to_owned();
-    assert_eq!(
-        verify_host_hello(&tampered, &host_key_id, now),
-        Err(AuthError::SignatureVerificationFailed)
-    );
-
-    assert!(!is_valid_instance_id(""));
-    assert!(!is_valid_instance_id("has space"));
-    assert!(!is_valid_instance_id(&"a".repeat(65)));
-    assert!(is_valid_instance_id(&"a".repeat(64)));
-
-    // Wrong signing key refused.
-    let mut rng = TestRng;
-    let other_sign = P256PrivateKey::generate(&mut rng);
-    assert_eq!(
-        build_host_hello(&host_keys, &other_sign, "inst-1", now),
-        Err(RelayError::SigningKeyMismatch)
-    );
-
-    // Relay base URL checks.
-    assert!(relay_room_urls("http://relay.example", &host_key_id, true).is_err());
-    assert!(relay_room_urls("http://127.0.0.1:8787", &host_key_id, false).is_err());
-    let (ws, http) = relay_room_urls("http://127.0.0.1:8787/", &host_key_id, true).unwrap();
-    assert_eq!(
-        ws,
-        format!("ws://127.0.0.1:8787/relay/v1/room/{host_key_id}/host")
-    );
-    assert_eq!(
-        http,
-        format!("http://127.0.0.1:8787/relay/v1/room/{host_key_id}")
-    );
-    let (wss, https) = relay_room_urls("https://relay.example", &host_key_id, false).unwrap();
-    assert_eq!(
-        wss,
-        format!("wss://relay.example/relay/v1/room/{host_key_id}/host")
-    );
-    assert_eq!(
-        https,
-        format!("https://relay.example/relay/v1/room/{host_key_id}")
-    );
-
-    // QR blank URL auto-use and loopback relay path matching.
-    let secret = boki_remote::PairingSecret::from_bytes([9u8; 16]);
-    let qr_url = format!("https://relay.example/relay/v1/room/{host_key_id}");
-    let qr = QrPayload::new(&qr_url, host_keys.identity().clone(), secret).unwrap();
-    assert_eq!(
-        resolve_pairing_endpoint("", &qr, false).unwrap(),
-        RemoteEndpoint::from_wss_url(&qr_url).unwrap()
-    );
-    assert_eq!(
-        resolve_pairing_endpoint(
-            &format!("http://127.0.0.1:8787/relay/v1/room/{host_key_id}"),
-            &qr,
-            true
-        )
-        .unwrap(),
-        RemoteEndpoint::LoopbackRelay {
-            port: 8787,
-            room_path: format!("/relay/v1/room/{host_key_id}"),
-        }
-    );
-    assert!(matches!(
-        resolve_pairing_endpoint(
-            &format!("http://127.0.0.1:8787/relay/v1/room/{host_key_id}"),
-            &qr,
-            false
-        ),
-        Err(ClientError::InvalidEndpoint(_))
-    ));
-    assert!(matches!(
-        resolve_pairing_endpoint("http://127.0.0.1:8787/relay/v1/room/wrong", &qr, true),
-        Err(ClientError::InvalidEndpoint(_))
-    ));
-    assert!(matches!(
-        resolve_pairing_endpoint("http://192.168.1.5:8787/relay/v1/room/wrong", &qr, true),
-        Err(ClientError::InvalidEndpoint(_))
-    ));
-    let loopback_qr_url = format!("http://127.0.0.1:8787/relay/v1/room/{host_key_id}");
-    assert!(
-        QrPayload::new(
-            &loopback_qr_url,
-            host_keys.identity().clone(),
-            boki_remote::PairingSecret::from_bytes([10u8; 16]),
-        )
-        .is_err(),
-        "byok-wire QR URIs must remain strictly HTTPS"
-    );
-}
-
-#[tokio::test]
 async fn relay_pairing_rpc_events_revocation_and_wake_against_real_server() {
     let dir = tempfile::tempdir().unwrap();
     let (sign_key, host_keys) = new_host_pair();
@@ -414,18 +128,15 @@ async fn relay_pairing_rpc_events_revocation_and_wake_against_real_server() {
     let relay_base = format!("http://127.0.0.1:{}", relay_addr.port());
 
     let store = Arc::new(InMemoryPhoneStore::new());
-    let bridge = Arc::new(TestBridge {
-        large_report: true,
-        status_gate: Mutex::new(None),
-    });
+    let bridge = Arc::new(TestBridge { large_report: true });
     let svc = MobileRemoteService::new(
         dir.path(),
         Arc::clone(&host_keys),
+        RevocationStore::open(dir.path()).unwrap(),
         Arc::clone(&store) as Arc<dyn PairedPhoneStore>,
-        Arc::clone(&bridge) as Arc<dyn RemoteBridgeHandler>,
+        Arc::new(BokiPhones(bridge)),
         ListenerConfig::default(),
-    )
-    .unwrap();
+    );
 
     let mut cfg = RelayConfig::new(&relay_base, sign_key);
     cfg.allow_loopback_relay = true;
@@ -534,16 +245,16 @@ async fn relay_4000_supersede_enters_standby_with_zero_auto_reconnect_until_resu
         .await
         .unwrap();
     let relay_base = format!("http://127.0.0.1:{}", relay.local_addr().port());
-    let (host_ws, _) = relay_room_urls(&relay_base, &host_key_id, true).unwrap();
+    let host_ws = host_ws_url(&relay_base, &host_key_id).unwrap();
 
     let svc = MobileRemoteService::new(
         dir.path(),
         Arc::clone(&host_keys),
+        RevocationStore::open(dir.path()).unwrap(),
         Arc::new(InMemoryPhoneStore::new()),
-        Arc::new(TestBridge::default()),
+        Arc::new(BokiPhones(Arc::new(TestBridge::default()))),
         ListenerConfig::default(),
-    )
-    .unwrap();
+    );
 
     let mut cfg = RelayConfig::new(&relay_base, sign_key.clone());
     cfg.allow_loopback_relay = true;
@@ -624,211 +335,4 @@ async fn relay_4000_supersede_enters_standby_with_zero_auto_reconnect_until_resu
 
     svc.disable_relay().await;
     relay.shutdown().await;
-}
-
-#[tokio::test]
-async fn lan_direct_and_tailnet_classification_ws_only_hot_swap_and_fallback() {
-    // Exhaustive IP classification checks.
-    assert_eq!(
-        classify_direct_ip(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1))),
-        Some(RouteKind::Tailnet)
-    );
-    assert_eq!(
-        classify_direct_ip(IpAddr::V4(Ipv4Addr::new(100, 127, 255, 254))),
-        Some(RouteKind::Tailnet)
-    );
-    assert_eq!(
-        classify_direct_ip(IpAddr::V4(Ipv4Addr::new(100, 63, 255, 255))),
-        None
-    );
-    assert_eq!(
-        classify_direct_ip(IpAddr::V4(Ipv4Addr::new(100, 128, 0, 0))),
-        None
-    );
-    assert_eq!(
-        classify_direct_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10))),
-        Some(RouteKind::Lan)
-    );
-    assert_eq!(
-        classify_direct_ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))),
-        Some(RouteKind::Lan)
-    );
-    assert_eq!(
-        classify_direct_ip(IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1))),
-        Some(RouteKind::Lan)
-    );
-    assert_eq!(
-        classify_direct_ip(IpAddr::V4(Ipv4Addr::new(172, 31, 255, 255))),
-        Some(RouteKind::Lan)
-    );
-    assert_eq!(
-        classify_direct_ip(IpAddr::V4(Ipv4Addr::new(172, 32, 0, 1))),
-        None
-    );
-    assert_eq!(classify_direct_ip(IpAddr::V4(Ipv4Addr::LOCALHOST)), None);
-    assert_eq!(
-        classify_direct_ip(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))),
-        None
-    );
-    assert_eq!(
-        classify_direct_ip(IpAddr::V6("2606:4700::1".parse::<Ipv6Addr>().unwrap())),
-        Some(RouteKind::Ipv6)
-    );
-    assert_eq!(
-        classify_direct_ip(IpAddr::V6("2001:db8::1".parse::<Ipv6Addr>().unwrap())),
-        None
-    );
-    assert_eq!(
-        classify_direct_ip(IpAddr::V6("fe80::1".parse::<Ipv6Addr>().unwrap())),
-        None
-    );
-    assert_eq!(classify_direct_ip(IpAddr::V6(Ipv6Addr::LOCALHOST)), None);
-
-    // Default OFF.
-    assert!(!LanDirectConfig::default().enabled);
-
-    let dir = tempfile::tempdir().unwrap();
-    let (_sign_key, host_keys) = new_host_pair();
-    let bridge = Arc::new(TestBridge::default());
-    let svc = MobileRemoteService::new(
-        dir.path(),
-        host_keys,
-        Arc::new(InMemoryPhoneStore::new()),
-        Arc::clone(&bridge) as Arc<dyn RemoteBridgeHandler>,
-        ListenerConfig::default(),
-    )
-    .unwrap();
-
-    let tunnel_addr = svc.enable().await.unwrap();
-    assert!(svc.lan_direct_routes().is_empty());
-
-    // Opt-in with manual userspace Tailnet IP (`100.64.10.20:49152`).
-    let direct_addr = svc
-        .enable_lan_direct(LanDirectConfig {
-            enabled: true,
-            preferred_port: 0,
-            manual_tailnet_addr: Some("100.64.10.20:49152".to_owned()),
-        })
-        .await
-        .unwrap()
-        .expect("direct listener binds when enabled");
-    assert!(
-        svc.lan_direct_routes()
-            .iter()
-            .any(|r| r.addr == "100.64.10.20:49152" && r.kind == RouteKind::Tailnet)
-    );
-
-    // Direct listener MUST reject `/remote/v1/pair` with `404` (WS-only).
-    let mut sock = TcpStream::connect((Ipv4Addr::LOCALHOST, direct_addr.port()))
-        .await
-        .unwrap();
-    let req = format!(
-        "POST {MOBILE_REMOTE_PAIR_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
-        direct_addr.port()
-    );
-    sock.write_all(req.as_bytes()).await.unwrap();
-    let mut resp = String::new();
-    sock.read_to_string(&mut resp).await.unwrap();
-    assert!(resp.starts_with("HTTP/1.1 404 "), "got: {resp}");
-
-    // Pair over loopback tunnel and connect with fast heartbeat & loopback direct enabled.
-    let pairing = svc.start_pairing("https://tunnel.example").unwrap();
-    let qr = QrPayload::decode(&pairing.qr_uri).unwrap();
-    let endpoint = RemoteEndpoint::LoopbackWs {
-        port: tunnel_addr.port(),
-    };
-    let (_pk, phone_keys) = generate_phone_keypair();
-    let paired = pair_with_host(&endpoint, &qr, &phone_keys, "Direct Phone", now_unix_ms())
-        .await
-        .unwrap();
-
-    // Clear routes first so initial route stays TunnelOrRelay.
-    svc.push_direct_routes(Vec::new());
-    let (conn, _rx) = connect_managed_with_options(
-        &endpoint,
-        &paired,
-        Arc::clone(&phone_keys),
-        true,
-        PhoneConnectionOptions {
-            heartbeat_interval: Duration::from_millis(200),
-            heartbeat_timeout: Duration::from_millis(600),
-            direct_probe_timeout: Duration::from_secs(2),
-            enable_direct_upgrade: true,
-            allow_loopback_direct: true,
-        },
-    )
-    .await
-    .unwrap();
-    let mut route_rx = conn.subscribe_route();
-    assert_eq!(conn.active_route(), ActiveTransportRoute::TunnelOrRelay);
-
-    // Hold one RPC in flight to prove hot-swap waits for the idle window (`in_flight_rpcs == 0`).
-    let entered = Arc::new(Notify::new());
-    let release = Arc::new(Notify::new());
-    *bridge.status_gate.lock() = Some((Arc::clone(&entered), Arc::clone(&release)));
-    let call_conn = conn.clone();
-    let in_flight = tokio::spawn(async move { call_conn.call("status", json!({})).await });
-    entered.notified().await;
-
-    let direct_sock = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), direct_addr.port());
-    svc.push_direct_routes(vec![DirectRoute {
-        addr: direct_sock.to_string(),
-        kind: RouteKind::Tailnet,
-    }]);
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(
-        conn.active_route(),
-        ActiveTransportRoute::TunnelOrRelay,
-        "must not hot-swap while an RPC is in flight"
-    );
-
-    release.notify_one();
-    assert_eq!(in_flight.await.unwrap().unwrap()["ok"], true);
-
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while *route_rx.borrow() != ActiveTransportRoute::TailnetDirect(direct_sock) {
-            route_rx.changed().await.unwrap();
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(conn.call("status", json!({})).await.unwrap()["ok"], true);
-
-    // Drop Direct listener -> seamless fallback to TunnelOrRelay; RPCs continue working.
-    svc.disable_lan_direct().await;
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while *route_rx.borrow() != ActiveTransportRoute::TunnelOrRelay {
-            route_rx.changed().await.unwrap();
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(conn.call("status", json!({})).await.unwrap()["ok"], true);
-
-    // Also verify LAN route maps to ActiveTransportRoute::LanDirect.
-    let lan_addr = svc
-        .enable_lan_direct(LanDirectConfig {
-            enabled: true,
-            preferred_port: 0,
-            manual_tailnet_addr: None,
-        })
-        .await
-        .unwrap()
-        .unwrap();
-    let lan_sock = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), lan_addr.port());
-    svc.push_direct_routes(vec![DirectRoute {
-        addr: lan_sock.to_string(),
-        kind: RouteKind::Lan,
-    }]);
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while !matches!(*route_rx.borrow(), ActiveTransportRoute::LanDirect(s) if s.port() == lan_addr.port()) {
-            route_rx.changed().await.unwrap();
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(conn.call("status", json!({})).await.unwrap()["ok"], true);
-
-    conn.close();
-    svc.disable().await;
 }

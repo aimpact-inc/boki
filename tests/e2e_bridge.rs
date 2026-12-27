@@ -23,10 +23,6 @@ use boki_app::store::{
     BokiState, HostReceipt, MessageAuthor, ReceiptReply, ThreadKind, ThreadStatus, ThreadSummary,
     TurnId,
 };
-use boki_remote::{
-    HostKeys, P256PrivateKey, PhoneClient, PhoneKeys, QrPayload, RemoteEndpoint, pair_with_host,
-    revocations_path,
-};
 use byok_bot_collaboration::rules::{
     Coalesce, Command as BotCommand, Decision as BotDecision, Reply as BotReply, Row as BotRow,
     Title, decide as bot_decide,
@@ -37,7 +33,10 @@ use byok_host::http::{Owner, Seen};
 use byok_host::runs::{ApprovalVerdict, Work};
 use byok_kernel::run::{Home, Retry};
 use byok_kernel::{AttemptId, InstallationId, RunId, TenantId};
+use byok_remote::{PhoneClient, RemoteEndpoint, pair_with_host, revocations_path};
 use byok_store::Applied;
+use byok_wire::direct_channel::{HostKeys, PhoneKeys, QrPayload};
+use byok_wire::hpke::P256PrivateKey;
 use byok_wire::v9::{MessageType, Payload};
 use bytes::Bytes;
 use http::{Method, Request, StatusCode, header};
@@ -935,7 +934,7 @@ async fn live_tunnel_p4_round_trip_when_configured() {
         .expect("revocation timeout")
         .expect("revocation frame");
     assert!(
-        matches!(inbound, boki_remote::PhoneInbound::Revoked { .. }),
+        matches!(inbound, byok_remote::PhoneInbound::Revoked { .. }),
         "expected signed RevocationNotice over WSS tunnel, got {inbound:?}"
     );
     eprintln!(
@@ -947,7 +946,7 @@ async fn live_tunnel_p4_round_trip_when_configured() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn phone_connection_exercises_full_bootstrap_workspace_schemas() {
-    use boki_remote::{connect_managed, generate_phone_keypair};
+    use byok_remote::{connect_managed, generate_phone_keypair};
     let _guard = lock_tcp_port_test().await;
 
     let tmp = TempDir::new().expect("tempdir");
@@ -982,7 +981,7 @@ async fn phone_connection_exercises_full_bootstrap_workspace_schemas() {
         &qr,
         &phone_keys,
         "Workspace Phone",
-        boki_remote::now_unix_ms(),
+        byok_remote::now_unix_ms(),
     )
     .await
     .expect("pair");
@@ -1114,12 +1113,12 @@ async fn live_p5_relay_blank_url_direct_hot_swap_supersede_and_revocation() {
     let _guard = lock_tcp_port_test().await;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-    use boki_relay::{HostReady, RelayServer, sign_host_hello};
-    use boki_remote::{
-        ActiveTransportRoute, CLOSE_CODE_SUPERSEDED, DirectRoute, LanDirectConfig,
-        PhoneConnectionOptions, PhoneInbound, RelayConnectionState, RouteKind,
-        connect_managed_with_options, generate_phone_keypair, now_unix_ms, relay_room_urls,
-        resolve_pairing_endpoint,
+    use boki_relay::RelayServer;
+    use byok_relay_wire::{CLOSE_CODE_SUPERSEDED, HostReady, host_ws_url, sign_host_hello};
+    use byok_remote::{
+        ActiveTransportRoute, DirectRoute, LanDirectConfig, PhoneConnectionOptions, PhoneInbound,
+        RelayConnectionState, RouteKind, connect_managed_with_options, generate_phone_keypair,
+        now_unix_ms, resolve_pairing_endpoint,
     };
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -1204,7 +1203,7 @@ async fn live_p5_relay_blank_url_direct_hot_swap_supersede_and_revocation() {
     let qr = QrPayload::decode(&pairing.qr_uri).expect("decode qr");
     assert_eq!(
         resolve_pairing_endpoint("", &qr, false).expect("blank url endpoint"),
-        boki_remote::RemoteEndpoint::from_wss_url(&qr_room_url).expect("wss endpoint")
+        byok_remote::RemoteEndpoint::from_wss_url(&qr_room_url).expect("wss endpoint")
     );
     let endpoint = resolve_pairing_endpoint(&room_url, &qr, true).expect("loopback relay endpoint");
     let (_phone_sk, phone_keys) = generate_phone_keypair();
@@ -1272,7 +1271,7 @@ async fn live_p5_relay_blank_url_direct_hot_swap_supersede_and_revocation() {
     assert_eq!(status["ok"], true, "{status}");
 
     // Simulate a competing Host superseding our Host WS -> 4000 standby, zero auto-reconnect.
-    let (host_ws, _) = relay_room_urls(&relay_base, &host_key_id, true).expect("host ws url");
+    let host_ws = host_ws_url(&relay_base, &host_key_id).expect("host ws url");
     let (mut other_host, _) = tokio_tungstenite::connect_async(&host_ws)
         .await
         .expect("connect competing host");
@@ -1359,8 +1358,8 @@ async fn desktop_restart_preserves_host_identity_phones_revocation_and_device_st
     let _guard = lock_tcp_port_test().await;
     use boki_app::bridge::{FileSecrets, SharedSecrets, load_or_generate_host_keys};
     use boki_app::store::ProviderKeyState;
-    use boki_remote::{ClientError, generate_phone_keypair, now_unix_ms, phones_path};
     use byok_device::plugins::{MCP_SCHEMA_1_1_0, PLUGIN_SCHEMA_1_1_0};
+    use byok_remote::{ClientError, generate_phone_keypair, now_unix_ms, phones_path};
 
     let tmp = TempDir::new().expect("tempdir");
     let root = tmp.path().canonicalize().expect("canonicalize tempdir");
@@ -1528,7 +1527,7 @@ async fn desktop_restart_preserves_host_identity_phones_revocation_and_device_st
     })
     .await
     .unwrap();
-    let now = boki_remote::now_unix_ms();
+    let now = byok_remote::now_unix_ms();
     let hour = (((now / 3600000) + 3) % 24) as i8;
     let schedule = Control::Schedule {
         bot: bot.clone(),
@@ -2635,7 +2634,7 @@ async fn killed_personal_host_recovers_the_interrupted_attempt_without_reexecuti
             "crash-request",
             None,
             "Run p7 diagnostic",
-            boki_remote::now_unix_ms(),
+            byok_remote::now_unix_ms(),
         )
         .await
         .unwrap();
@@ -2742,7 +2741,7 @@ async fn killed_personal_host_recovers_the_interrupted_attempt_without_reexecuti
             board: &board,
             turns: pending.turns(),
             owner: &owner,
-            now: boki_remote::now_unix_ms(),
+            now: byok_remote::now_unix_ms(),
         };
         assert!(coordinator.advance().await.unwrap());
         let work = pending.snapshot().await.unwrap().board;
@@ -2880,7 +2879,7 @@ async fn killed_personal_host_recovers_the_interrupted_attempt_without_reexecuti
 async fn real_boki_worker_pi_provider_live_toolgate_and_sqlite_restart_persistence() {
     let _guard = lock_tcp_port_test().await;
     use boki_app::store::ProviderKeyState;
-    use boki_remote::{connect_managed, generate_phone_keypair, now_unix_ms};
+    use byok_remote::{connect_managed, generate_phone_keypair, now_unix_ms};
 
     const SECRET_KEY: &str = "sk-p7-real-worker-key";
 
@@ -3192,7 +3191,7 @@ async fn bridge_cancel_turn_stops_held_gated_runtime_and_returns_idle() {
             "rk-cancel-1",
             None,
             "Hold this turn [[hold]]",
-            boki_remote::now_unix_ms(),
+            byok_remote::now_unix_ms(),
         )
         .await
         .expect("submit held turn");
@@ -3250,7 +3249,7 @@ async fn bridge_cancel_turn_stops_held_gated_runtime_and_returns_idle() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn macos_app_bundle_sidecars_discovered_by_auto_worker_without_env_or_cache() {
     use boki_app::bridge::{FileSecrets, SharedSecrets, load_or_generate_host_keys};
-    use boki_remote::now_unix_ms;
+    use byok_remote::now_unix_ms;
     use std::os::unix::fs::PermissionsExt as _;
 
     const SECRET_KEY: &str = "sk-p9-bundle-sidecar-key";
@@ -4109,7 +4108,7 @@ async fn bbs_independent_bot_delivery_and_chief() {
                 "chief-status",
                 None,
                 "Show the latest report",
-                boki_remote::now_unix_ms(),
+                byok_remote::now_unix_ms(),
             )
             .await
             .unwrap();
@@ -4455,7 +4454,7 @@ async fn local_model_team() {
             eprintln!("Lead: {}", p.text);
             assert!(p.text.contains(&profit), "{}", p.text);
             asked = true;
-            host.submit_owner_message("thread-main","review",None,"Chief, what was the reported profit? Answer with the number from the BBS update. /no_think",boki_remote::now_unix_ms()).await.unwrap();
+            host.submit_owner_message("thread-main","review",None,"Chief, what was the reported profit? Answer with the number from the BBS update. /no_think",byok_remote::now_unix_ms()).await.unwrap();
         }
         if asked
             && let Some(answer) = snap
@@ -4677,7 +4676,7 @@ async fn next_prompt_preference_only_changes_trusted_instructions() {
             &format!("note-{idx}"),
             None,
             &text,
-            boki_remote::now_unix_ms(),
+            byok_remote::now_unix_ms(),
         )
         .await
         .unwrap();
@@ -4889,7 +4888,7 @@ async fn outlook_approved_account_and_read_only_calendar() {
         "ask-draft",
         None,
         "Prepare a local Outlook draft",
-        boki_remote::now_unix_ms(),
+        byok_remote::now_unix_ms(),
     )
     .await
     .unwrap();
@@ -4974,7 +4973,7 @@ async fn reports_use_scoped_sdk_actions_and_stale_edits_cannot_overwrite() {
             &format!("report-{rev}"),
             None,
             &text,
-            boki_remote::now_unix_ms(),
+            byok_remote::now_unix_ms(),
         )
         .await
         .unwrap();
@@ -5325,7 +5324,7 @@ async fn report_plugin_replays_the_pinned_mcp_request_after_restart() {
         "tools-bound",
         None,
         "Bind the plugin table",
-        boki_remote::now_unix_ms(),
+        byok_remote::now_unix_ms(),
     )
     .await
     .unwrap();

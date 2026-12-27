@@ -15,7 +15,7 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use url::Url;
 
-use crate::wire::{PushWakeProvider, PushWakeTarget, validate_wake_target};
+use byok_relay_wire::{PushWakeProvider, PushWakeTarget, validate_wake_target};
 
 /// Default timeout for outbound webhook wake calls.
 pub const DEFAULT_WAKE_TIMEOUT: Duration = Duration::from_secs(5);

@@ -12,6 +12,7 @@
   - `byok-sdk/examples/mobile-remote-app/src/transport/origin-gate.ts:1-154`
   - `byok-sdk/examples/mobile-remote-app/src/platform/lifecycle.ts:1-23`
   - `byok-sdk/examples/mobile-remote-app/src/state/store.ts:382,477,776`
+- **实现位置**：D1–D3 与 D5 的监听、限流、会话和撤销在 SDK 的 `byok-remote`（[SDK ADR-0026](https://github.com/aimpact-inc/byok-rust/blob/eb1ca74df177c1f36374f7cfbcf6d4e078a8f568/docs/adr/0026-remote-crates.md)）。D4 的方法清单和 D6 的过滤在本仓 `crates/boki-remote`，由 `BokiPhones` 接上
 - **加密权威**：`byok-rust/crates/byok-wire/src/direct_channel.rs:1-67`（**零修改复用**）
 - **关联文档**：[p0-capability-baseline.md](../research/p0-capability-baseline.md)、[ADR-0001](0001-pure-rust-nsh-and-shell.md)、[ADR-0002](0002-client-identities-and-testing.md)。
 
@@ -70,7 +71,7 @@
 ### D5. `PhoneCommitCoordinator` 撤销线性化与快照外撤销账本
 
 1. **内存提交围栏（`commit-fence.ts:33-154`）**：
-   - `beginRevocation(phoneId)` **同步**将 `phoneId` 加入 `#fenced` 集合、中止该手机全部活跃会话的 `AbortController`，并仅等待已经进入短临界区（SQLite/文件）的 `activeLocalCommits`；绝不阻塞于慢 handler 或无关本地桌面任务。
+   - `beginRevocation(phoneId)` **同步**将 `phoneId` 加入 `#fenced` 集合、中止该手机全部活跃会话的 `AbortController`，并先把撤销写进磁盘，再等这支手机正在执行的写入结束；不等读取，也不等其他手机或本地桌面任务。
    - `runLocalCommitUnderPhoneFence` 保护 `approve`/`reject` 等短提交；`guardPhoneLedgerTransaction` 只守护该手机发起的初始账本事务，一旦同步提交即置 `ledgerCommitted = true`，防止后续后台 Bot 推进因手机掉线/被撤销而受影响。
    - 任何撤销赢下竞态的调用必须 fail closed（`phone_revoked`），不写入存储，也不向被撤销手机发送回复或推送事件。
 2. **快照外部的持久化单调撤销账本（`mobile-revocations.ts:11-249`）**：

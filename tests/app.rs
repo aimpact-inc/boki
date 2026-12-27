@@ -622,8 +622,9 @@ fn a_scanned_code_fills_the_form_and_pairs_nothing_by_itself() -> Result<(), Str
 #[test]
 fn mobile_shell_reconciliation_and_no_admin_controls() -> Result<(), String> {
     use boki_app::bridge::{MemorySecrets, PersonalHostBridge, PersonalHostConfig, RuntimeSource};
-    use boki_remote::{HostKeys, P256PrivateKey};
     use byok_kernel::TenantId;
+    use byok_wire::direct_channel::HostKeys;
+    use byok_wire::hpke::P256PrivateKey;
 
     let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
     let tmp = tempfile::TempDir::new().map_err(|e| e.to_string())?;
@@ -654,7 +655,7 @@ fn mobile_shell_reconciliation_and_no_admin_controls() -> Result<(), String> {
                 "rk-mob-ui-1",
                 None,
                 "Approve [[gate]]",
-                boki_remote::now_unix_ms(),
+                byok_remote::now_unix_ms(),
             )
             .await
             .map_err(|e| e.to_string())?;
@@ -1286,18 +1287,21 @@ fn device_subsystems_round_trip_and_restart_persistence() -> Result<(), String> 
         prepare_input: false,
     };
 
-    let open_bridge = || -> Result<(PersonalHostBridge, boki_remote::HostKeyId), String> {
-        let file_secrets = Arc::new(FileSecrets::open(&secrets_dir).map_err(|e| e.to_string())?);
-        let shared = SharedSecrets::new(file_secrets);
-        let (sign, host_keys) = load_or_generate_host_keys(&shared).map_err(|e| e.to_string())?;
-        let host_id = host_keys.identity().id();
-        let tenant = TenantId::new("tenant-boki-device").map_err(|e| e.to_string())?;
-        let cfg = PersonalHostConfig::new(root.clone(), "boki-desktop", tenant)
-            .with_account_descriptors(vec![descriptor.clone()]);
-        let bridge = PersonalHostBridge::open(cfg, host_keys, sign, Box::new(shared))
-            .map_err(|e| e.to_string())?;
-        Ok((bridge, host_id))
-    };
+    let open_bridge =
+        || -> Result<(PersonalHostBridge, byok_wire::direct_channel::HostKeyId), String> {
+            let file_secrets =
+                Arc::new(FileSecrets::open(&secrets_dir).map_err(|e| e.to_string())?);
+            let shared = SharedSecrets::new(file_secrets);
+            let (sign, host_keys) =
+                load_or_generate_host_keys(&shared).map_err(|e| e.to_string())?;
+            let host_id = host_keys.identity().id();
+            let tenant = TenantId::new("tenant-boki-device").map_err(|e| e.to_string())?;
+            let cfg = PersonalHostConfig::new(root.clone(), "boki-desktop", tenant)
+                .with_account_descriptors(vec![descriptor.clone()]);
+            let bridge = PersonalHostBridge::open(cfg, host_keys, sign, Box::new(shared))
+                .map_err(|e| e.to_string())?;
+            Ok((bridge, host_id))
+        };
 
     let (bridge, host_id_1) = open_bridge()?;
 

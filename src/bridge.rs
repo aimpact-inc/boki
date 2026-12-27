@@ -9,7 +9,7 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::future::Future;
 use std::io::{self, ErrorKind, Read as _, Write as _};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -19,13 +19,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::board::reports::tools as report_tools;
 use crate::connectors::outlook;
 use async_trait::async_trait;
-use boki_remote::{
-    ActivePairingView, DirectRoute, FilePhoneStore, HostKeyMaterial, HostKeys, LanDirectConfig,
-    ListenerConfig, ListenerError, MobileRemoteService, P256PrivateKey, PairedPhoneStore, PhoneId,
-    PhoneRemoteMethod, PhoneStoreError, RelayConfig, RelayConnectionState, RemoteBridgeHandler,
-    RemoteEventSender, RemoteRpcError, RemoteRpcResult, RevocationRecord, RevocationStore,
-    now_unix_ms,
-};
+use boki_remote::{PhoneRemoteMethod, RemoteBridgeHandler, RemoteRpcError, RemoteRpcResult};
 use byok_bot_collaboration::content::Model as BotModel;
 use byok_bot_collaboration::rules::{
     Account as BotAccount, Block, Bot, Coalesce, Command as BotCommand, Decision as BotDecision,
@@ -76,6 +70,12 @@ use byok_kernel::retention::Keep;
 use byok_kernel::{AttemptId, Digest, InstallationId, RunId, TenantId};
 use byok_platform::directory::{Directory, Kind};
 use byok_platform::key_store::{KeyStoreError, MAX_SECRET_BYTES};
+use byok_remote::{
+    ActivePairingView, DirectRoute, FilePhoneStore, HostKeyMaterial, LanDirectConfig,
+    ListenerConfig, ListenerError, MobileRemoteService, PairedPhoneStore, PhoneStoreError,
+    RelayConfig, RelayConnectionState, RemoteEventSender, RevocationRecord, RevocationStore,
+    now_unix_ms,
+};
 use byok_runtime::{
     AccountStatus, AccountUsage, Descriptor, Launch, Runtime as _, probe as probe_runtime,
 };
@@ -85,6 +85,8 @@ use byok_store::{
     Applied, FileBlobs, Mailbox, SqliteJournal, SqliteMailbox, SqliteProfileStore, SqliteStore,
     StoreError,
 };
+use byok_wire::direct_channel::{HostKeys, PhoneId};
+use byok_wire::hpke::P256PrivateKey;
 use byok_wire::v9::common::{HarnessId, SkillId};
 use byok_wire::v9::event::{
     AgentEvent, HARNESS_TODO_TOOLS, ReceivedEvent, ToolValue, is_readable_todo_result,
@@ -702,7 +704,7 @@ fn open_identity(
         if let Some((root, _)) = profile
             && (pinned.is_some()
                 || root.join("host/byok.sqlite").try_exists()?
-                || boki_remote::phones_path(root).try_exists()?)
+                || byok_remote::phones_path(root).try_exists()?)
         {
             return Err(BridgeError::HostKeys("This profile already has a host. Restore access to the original system key store and reopen Boki. No new identity was created.".into()));
         }
@@ -3000,18 +3002,15 @@ impl PersonalHostBridge {
             config.host_approves,
             Arc::clone(&wake_tx),
         ));
-        let listener_config = ListenerConfig {
-            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            port: None,
-            ..ListenerConfig::default()
-        };
+        let listener_config = ListenerConfig::default();
         let remote = MobileRemoteService::new(
             &config.storage_root,
             Arc::clone(&host_keys),
+            revocations,
             phones.clone(),
-            remote_handler.clone(),
+            Arc::new(boki_remote::BokiPhones(remote_handler.clone())),
             listener_config,
-        )?;
+        );
         remote_handler.set_event_sender(remote.event_sender());
 
         let initial_candidates = match &config.runtime_source {

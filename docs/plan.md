@@ -13,15 +13,15 @@ Boki 让用户在自己的电脑上运行 Agent，离开电脑后，仍能用手
 | Desktop | Pure Rust NSH、nsh-design、托盘、配置、设备授权、本地 SQLite 和 Personal Host | 不把设备控制接口开放给浏览器或手机 |
 | Mobile | 同一工程内的 iOS / Android 布局、配对、远程操作、前台同步 | 不运行 Agent，不持有模型凭据，不改长期权限 |
 | boki-worker | 独立进程运行 CLI 或固定版本的 Pi，使用 SDK 的进程树与管道 | 不决定 Run 状态 |
-| boki-remote | 13 个手机方法、响应字段过滤、撤销与写入顺序、直连和中继调度 | 不提供通用 Host HTTP 代理 |
-| boki-relay | 官方 Cloudflare Workers + Durable Objects 与自托管 Rust 服务共用 Relay Contract v1 | 不持有会话解密密钥，不执行工具，不保存对话正文 |
+| boki-remote | 13 个手机方法、响应字段过滤。配对、监听、撤销与写入顺序、直连和中继连接由 SDK 的 `byok-remote` 负责 | 不提供通用 Host HTTP 代理 |
+| boki-relay | 官方 Cloudflare Workers + Durable Objects 与自托管 Rust 服务共用 Relay Contract v1，Rust 侧的权威是 SDK 的 `byok-relay-wire` | 不持有会话解密密钥，不执行工具，不保存对话正文 |
 
 桌面和移动按编译目标隔离依赖。许可、配对、会话记录和工具裁决以桌面 Host 的持久状态为准。行业数据、专有报表和连接器留给插件或下游产品。直接连接 SaaS Host 需要产品自己的登录和授权契约，当前手机验收只覆盖 Personal Host。
 
 ```mermaid
 flowchart LR
   UI[Desktop] --> Bridge[PersonalHostBridge]
-  Phone[Mobile] -->|用户隧道或可选直连| Remote[boki-remote]
+  Phone[Mobile] -->|用户隧道或可选直连| Remote[byok-remote + boki-remote]
   Phone -->|选择一条路径| Relay[官方或自托管 Relay]
   Remote -->|桌面主动建立 WSS| Relay
   Remote -->|手机方法子集| Bridge
@@ -33,7 +33,7 @@ flowchart LR
   Worker --> Agent[用户的 Agent]
 ```
 
-Host 与 Device 仍说 wire v9。手机与 Host 用 direct-channel v1 建立加密会话，业务请求受手机 RPC 合约约束。Relay 只处理路由、连接与转发。分片、心跳、地址选择归应用，避免把 Relay 部署细节带进 SDK 或另造一个 wire major。
+Host 与 Device 仍说 wire v9。手机与 Host 用 direct-channel v1 建立加密会话，业务请求受手机 RPC 合约约束。Relay 只处理路由、连接与转发。分片、心跳、直连地址的选择和连接中继由 SDK 的 `byok-remote` 负责，不改 wire major。用哪个中继、怎样部署由应用决定。
 
 ## 六阶段验收
 
@@ -89,7 +89,7 @@ Host 与 Device 仍说 wire v9。手机与 Host 用 direct-channel v1 建立加�
 
 **隐私和运维**　运营方能看到房间标识、IP、时序及帧大小。唤醒目标属于路由元数据，登记须可撤销。上线前验证清理期限、日志字段、连接和流量上限，按活跃房间、请求量、时长、存储和流量分别估算成本。APNs/FCM 目前为占位适配器，单独验收真实投递。核心操作必须能靠主动重连完成。通知只提示刷新，客户端从 Host 重新获取内容。
 
-**弱网验收**　复用 [现有调度器](../crates/boki-remote/src/scheduler.rs) 的 8 KiB 分片、16 KiB 水位与控制消息优先级。在 32 KiB/s 下，一个满分片仅传输就要 250 ms，两个分片需要 500 ms，尚未计入 RTT 与协议开销。并发传输大消息和审批时记录排队字节、RTT、控制请求 p50/p95、心跳误断与峰值内存。测量后再定窗口。大于单条重组上限的负载用连续合法消息模拟，不假设手机已有文件下载权限。
+**弱网验收**　复用 [SDK 的调度器](https://github.com/aimpact-inc/byok-rust/blob/eb1ca74df177c1f36374f7cfbcf6d4e078a8f568/crates/byok-remote/src/scheduler.rs) 的 8 KiB 分片与控制消息优先级，会话一次只发一帧。在 32 KiB/s 下，一个满分片仅传输就要 250 ms，两个分片需要 500 ms，尚未计入 RTT 与协议开销。并发传输大消息和审批时记录排队字节、RTT、控制请求 p50/p95、心跳误断与峰值内存。测量后再定窗口。大于单条重组上限的负载用连续合法消息模拟，不假设手机已有文件下载权限。
 
 **上线和回退**　官方部署须单独获得生产授权。先在获准的测试环境与自托管实例上跑相同用例，分别留存版本、配置和回退记录。故障时可关闭对应入口，保留设备本地数据、配对和撤销账本。禁用 Relay 不改变用户已选的信任边界，不回退到明文。
 
@@ -100,6 +100,7 @@ Host 与 Device 仍说 wire v9。手机与 Host 用 direct-channel v1 建立加�
 ```bash
 # byok-rust
 cargo test -p byok-host --locked --test in_process
+cargo test -p byok-remote -p byok-relay-wire --locked
 
 # boki，先按 scripts/pi-runtime-manifest.json 准备对应平台的 Pi
 cargo build --locked -p boki-worker
