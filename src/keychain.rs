@@ -128,8 +128,9 @@ mod tests {
         })
         .map_err(|e| e.to_string())?;
         app.wait_for("id:keychain-recover")?;
+        assert!(!app.screen().shows("Ready"));
         app.press("id:keychain-recover")?;
-        app.wait_for("Remote listeners · 0")?;
+        app.wait_for_within("Ready", std::time::Duration::from_secs(5))?;
         app.wait_for("id:desktop-composer-input")?;
         Ok(())
     }
