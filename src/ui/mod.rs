@@ -1,20 +1,44 @@
-//! App-owned UI foundation wrapping `nsh-design` controls, semantic theme tokens, and
-//! reduced-motion-aware motion tokens.
+//! Boki's design system: tokens, type, and the components every screen is built from.
+//!
+//! Screens compose this kit. They never pick a color, a font size, a radius or a raw control on
+//! their own; `DESIGN.md` says which piece to use when, and `gallery/` draws all of them.
 
+pub mod action;
+pub mod chat;
 pub mod controls;
+pub mod form;
+pub mod i18n;
 pub mod motion;
+pub mod nav;
+pub mod qr;
+pub mod status;
+pub mod surface;
 pub mod theme;
+pub mod typography;
 
-pub use controls::{
-    action_button, body_text, caption_text, card_section, divider, field_group_input,
-    field_group_textarea, icon_action, inline_notice, key_hint, loading_spinner, mono_text,
-    progress_bar, section_heading, setting_switch, status_chip, status_dot, touch_button_height,
+pub use action::{
+    MenuAction, btn, confirm, copy_btn, icon_btn, open_link, primary_btn, quiet_btn, row_menu,
+    toggle,
 };
-pub use motion::{
-    BASE_MS, DIST_LG, DIST_MD, DIST_SM, FAST_MS, INSTANT_MS, SCALE_ENTER, SCALE_ICON_PRESS,
-    SCALE_PRESS, SLOW_MS, SLOWER_MS, effective_duration_ms, motion_enabled, press_scale_class,
+pub use chat::{
+    Approval, ApprovalAction, ComposerIds, approval_card, bubble, chat_empty, composer, hairline,
+    turn_progress,
+};
+pub use controls::*;
+pub use form::{
+    choice_input, folder_input, form_dialog, form_field, secret_input, text_input, text_input_bound,
+};
+pub use i18n::{l, lo, tr};
+pub use nav::{
+    TabItem, host_status, nav_row, shortcut, sidebar_search, tab_bar, thread_row, thread_title,
+};
+pub use qr::{qr_code, qr_svg};
+pub use status::{StatusLook, status_glyph, thread_look};
+pub use surface::{
+    badge_text, empty, icon_tile, notice, page, row, row_text, rows, section, section_with,
 };
 pub use theme::{
     MOBILE_BREAKPOINT_PT, MOBILE_TOUCH_MIN_PT, ensure_boki_theme, is_compact_layout,
-    is_mobile_platform,
+    is_mobile_platform, ui_font_class,
 };
+pub use typography::{caption, heading, label, label_strong, mono, page_title};

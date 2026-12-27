@@ -5,6 +5,19 @@
   "icon": "brand/boki/icon.svg",
   "appearance": "system",
   "theme": "theme.json",
+  "tailwind": {
+    "fontFamily": {
+      "ui-hans": "Geist, PingFang SC, Microsoft YaHei UI, Noto Sans CJK SC",
+      "ui-hant": "Geist, PingFang TC, Microsoft JhengHei UI, Noto Sans CJK TC",
+      "serif": "Source Serif 4, Noto Serif SC"
+    },
+    "radius": {
+      "sm": 6,
+      "md": 8,
+      "lg": 10,
+      "xl": 14
+    }
+  },
   "rust": ".",
   "root": "App",
   "capabilities": {

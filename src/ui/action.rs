@@ -1,0 +1,259 @@
+//! Things you press. One solid `primary` button per view; everything else is quieter, and what is
+//! rarely used or cannot be undone waits in a row's ⋯ menu.
+
+use std::rc::Rc;
+use std::time::Duration;
+
+use nsh_core::element::IntoProp;
+use nsh_core::prelude::*;
+use nsh_design::{
+    ButtonSize, ButtonVariant, MenuItemVariant, SwitchSize, alert_dialog, button, dropdown_menu,
+    dropdown_menu_item, dropdown_menu_separator, icon, icon_button, show_alert_dialog, switch,
+};
+
+use super::i18n::tr;
+use super::theme::{MOBILE_TOUCH_MIN_PT, is_compact_layout};
+
+/// A labelled button in any variant, small on a desktop and a full touch target on a phone.
+pub fn btn<M>(
+    test_id: &'static str,
+    label: impl IntoReactive<SharedString>,
+    variant: ButtonVariant,
+    disabled: impl IntoProp<bool, M>,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    let compact = untracked(is_compact_layout);
+    let el = button()
+        .test_id(test_id)
+        .variant(variant)
+        .size(if compact {
+            ButtonSize::Default
+        } else {
+            ButtonSize::Sm
+        })
+        .disabled(disabled)
+        .on_press(move |_: &()| on_press())
+        .child(text(label));
+    if compact {
+        el.min_h(px(MOBILE_TOUCH_MIN_PT))
+    } else {
+        el
+    }
+}
+
+/// The one solid button of a view.
+pub fn primary_btn<M>(
+    test_id: &'static str,
+    label: impl IntoReactive<SharedString>,
+    disabled: impl IntoProp<bool, M>,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    btn(test_id, label, ButtonVariant::Default, disabled, on_press)
+}
+
+/// Any other button.
+pub fn quiet_btn<M>(
+    test_id: &'static str,
+    label: impl IntoReactive<SharedString>,
+    disabled: impl IntoProp<bool, M>,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    btn(test_id, label, ButtonVariant::Outline, disabled, on_press)
+}
+
+/// An icon alone, its name in a tooltip and for screen readers.
+pub fn icon_btn<M>(
+    test_id: &'static str,
+    icon_name: &'static str,
+    label: &'static str,
+    disabled: impl IntoProp<bool, M>,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    icon_button()
+        .test_id(test_id)
+        .icon(icon_name)
+        .label(move || tr(label))
+        .size(Some(16.0))
+        .compact(!untracked(is_compact_layout))
+        .disabled(disabled)
+        .on_press(move |_: &()| on_press())
+}
+
+/// Copies `value`; its own words say that it did.
+pub fn copy_btn(
+    test_id: &'static str,
+    label: &'static str,
+    value: impl Fn() -> Option<SharedString> + 'static,
+) -> impl IntoElement {
+    let copied = signal(false);
+    let reset = stored(None::<Spawned<()>>);
+    button()
+        .test_id(test_id)
+        .variant(ButtonVariant::Outline)
+        .size(ButtonSize::Sm)
+        .on_press(move |_: &()| {
+            let Some(value) = untracked(&value) else {
+                return;
+            };
+            drop(set_clipboard_text(value.to_string()));
+            copied.set(true);
+            announce_for_accessibility(tr("action.copied").to_string());
+            if let Some(task) = reset.replace(None) {
+                task.cancel();
+            }
+            reset.replace(Some(set_timeout(Duration::from_secs(2), move || {
+                copied.set(false);
+            })));
+        })
+        .child(
+            icon()
+                .name(move || SharedString::from(if copied.get() { "check" } else { "copy" }))
+                .size(14.0),
+        )
+        .child(text(move || {
+            tr(if copied.get() { "action.copied" } else { label })
+        }))
+}
+
+/// Opens `url` in the browser.
+pub fn open_link(
+    test_id: &'static str,
+    label: &'static str,
+    url: SharedString,
+) -> impl IntoElement {
+    button()
+        .test_id(test_id)
+        .size(ButtonSize::Sm)
+        .on_press(move |_: &()| drop(open_url(url.to_string())))
+        .child(text(move || tr(label)))
+        .child(icon().name("arrow-up-right").size(14.0))
+}
+
+/// On or off, now. The row beside it says what.
+pub fn toggle<M1, M2>(
+    test_id: &'static str,
+    label: &'static str,
+    checked: impl IntoProp<bool, M1>,
+    disabled: impl IntoProp<bool, M2>,
+    on_change: impl Fn(bool) + 'static,
+) -> impl IntoElement {
+    switch()
+        .test_id(test_id)
+        .size(if untracked(is_compact_layout) {
+            SwitchSize::Lg
+        } else {
+            SwitchSize::Default
+        })
+        .accessibility_label(move || Some(tr(label)))
+        .checked(checked)
+        .disabled(disabled)
+        .on_change(move |next: &bool| on_change(*next))
+}
+
+/// One entry of [`row_menu`].
+#[derive(Clone)]
+pub struct MenuAction {
+    test_id: &'static str,
+    label: &'static str,
+    icon: &'static str,
+    destructive: bool,
+    disabled: Rc<dyn Fn() -> bool>,
+    on_select: Rc<dyn Fn()>,
+}
+
+impl MenuAction {
+    pub fn new(
+        test_id: &'static str,
+        label: &'static str,
+        icon: &'static str,
+        on_select: impl Fn() + 'static,
+    ) -> Self {
+        Self {
+            test_id,
+            label,
+            icon,
+            destructive: false,
+            disabled: Rc::new(|| false),
+            on_select: Rc::new(on_select),
+        }
+    }
+
+    /// Takes something away: drawn in red, last, after a hairline.
+    pub fn destructive(mut self) -> Self {
+        self.destructive = true;
+        self
+    }
+
+    pub fn disabled(mut self, disabled: impl Fn() -> bool + 'static) -> Self {
+        self.disabled = Rc::new(disabled);
+        self
+    }
+}
+
+/// A row's ⋯ menu: everything that is not the row's one main action.
+pub fn row_menu(
+    test_id: &'static str,
+    label: impl Fn() -> SharedString + 'static,
+    actions: Vec<MenuAction>,
+) -> impl IntoElement {
+    let first_destructive = actions
+        .iter()
+        .position(|a| a.destructive)
+        .filter(|at| *at > 0);
+    let mut menu = dropdown_menu().align(Align::End).trigger(
+        button()
+            .test_id(test_id)
+            .variant(ButtonVariant::Ghost)
+            .size(if untracked(is_compact_layout) {
+                ButtonSize::IconLg
+            } else {
+                ButtonSize::IconSm
+            })
+            .accessibility_label(move || Some(label()))
+            .child(icon().name("ellipsis").size(16.0)),
+    );
+    for (at, action) in actions.into_iter().enumerate() {
+        if first_destructive == Some(at) {
+            menu = menu.child(dropdown_menu_separator());
+        }
+        let (key, disabled, select) = (action.label, action.disabled, action.on_select);
+        menu = menu.child(
+            dropdown_menu_item()
+                .test_id(action.test_id)
+                .label(move || tr(key))
+                .icon(action.icon)
+                .variant(if action.destructive {
+                    MenuItemVariant::Destructive
+                } else {
+                    MenuItemVariant::Default
+                })
+                .disabled(move || disabled())
+                .on_select(move |_: &()| select()),
+        );
+    }
+    menu
+}
+
+/// Asks before something that cannot be undone, in the platform's own dialog, then does it.
+pub fn confirm(
+    title: SharedString,
+    description: Option<SharedString>,
+    action: SharedString,
+    on_action: impl Fn() + 'static,
+) {
+    let mut options = alert_dialog()
+        .title(title)
+        .cancel("cancel", tr("action.cancel"))
+        .destructive("confirm", action);
+    if let Some(description) = description {
+        options = options.description(description);
+    }
+    let answer = show_alert_dialog(options);
+    spawn(async move {
+        if let Ok(result) = answer.await
+            && result.action.as_deref() == Some("confirm")
+        {
+            on_action();
+        }
+    });
+}

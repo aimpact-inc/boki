@@ -370,6 +370,7 @@ dependencies = [
  "nsh-engine",
  "nsh-testing",
  "p256",
+ "qrcodegen",
  "serde_json",
  "tempfile",
  "thiserror",
@@ -2538,7 +2539,7 @@ dependencies = [
 [[package]]
 name = "nsh-design"
 version = "0.6.0"
-source = "git+https://github.com/aimpact-inc/nsh-design?rev=22dcaf0445b73869fd0e636e1b1347ce28493636#22dcaf0445b73869fd0e636e1b1347ce28493636"
+source = "git+https://github.com/aimpact-inc/nsh-design?rev=f05b3cff1cdea7930831915cbb9c5f257dfab016#f05b3cff1cdea7930831915cbb9c5f257dfab016"
 dependencies = [
  "nsh-base",
  "nsh-core",
@@ -2990,6 +2991,12 @@ name = "pxfm"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "26c301690eb006f320690710c034b16ae9951e083276b5c0adc6dce26be3d1ae"
+
+[[package]]
+name = "qrcodegen"
+version = "1.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4339fc7a1021c9c1621d87f5e3505f2805c8c105420ba2f2a4df86814590c142"
 
 [[package]]
 name = "quick-error"
@@ -3981,7 +3988,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
