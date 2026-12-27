@@ -29,18 +29,18 @@ pub fn remote_panel(store: BokiStore) -> impl IntoElement {
             .test_id("desktop-remote-panel")
             .p_6()
             .gap_4()
-            .child(section_heading("Mobile Remote", 1))
+            .child(section_heading(crate::ui::locale::l("Mobile Remote"), 1))
             .child(inline_notice(
                 "desktop-remote-security-note",
                 AlertVariant::Default,
-                "Default-off remote transports",
-                "Remote access is off by default. Loopback and LAN can listen for connections. Relay is outbound. Local tools may use a separate gateway.",
+                crate::ui::locale::l("Default-off remote transports"),
+                crate::ui::locale::l("Remote access is off by default. Loopback and LAN can listen for connections. Relay is outbound. Local tools may use a separate gateway."),
                 false,
             ))
             .child(card_section(
                 "desktop-relay-card",
-                "Encrypted Relay",
-                Some("Outbound WebSocket relay (0 listening ports; stores no keys or plaintext).".into()),
+                crate::ui::locale::l("Encrypted Relay"),
+                Some(crate::ui::locale::l("Outbound WebSocket relay (0 listening ports; stores no keys or plaintext).").into()),
                 CardVariant::Default,
                 CardSize::Sm,
                 view()
@@ -53,7 +53,7 @@ pub fn remote_panel(store: BokiStore) -> impl IntoElement {
                             .gap_2()
                             .child(setting_switch(
                                 "desktop-remote-relay-switch",
-                                "Enable Encrypted Relay",
+                                crate::ui::locale::l("Enable Encrypted Relay"),
                                 move || store.read(|s| s.relay_enabled),
                                 false,
                                 move |checked: &bool| store.set_relay_enabled(*checked),
@@ -72,9 +72,9 @@ pub fn remote_panel(store: BokiStore) -> impl IntoElement {
                     )
                     .child(field_group_input(
                         "desktop-remote-relay-input",
-                        "Relay URL (HTTPS/WSS)",
+                        crate::ui::locale::l("Relay URL (HTTPS/WSS)"),
                         "https://relay.example",
-                        Some("Room URL is derived from this Host's P-256 identity."),
+                        Some(crate::ui::locale::l("Room URL is derived from this Host's P-256 identity.")),
                         true,
                         move || Some(store.read(|s| s.relay_url.clone())),
                         false,
@@ -103,13 +103,13 @@ pub fn remote_panel(store: BokiStore) -> impl IntoElement {
                                 .child(inline_notice(
                                     "desktop-relay-superseded-banner",
                                     AlertVariant::Warning,
-                                    "Relay superseded",
-                                    "Another host claimed this room. Standby uses zero auto-reconnect until you resume.",
+                                    crate::ui::locale::l("Relay superseded"),
+                                    crate::ui::locale::l("Another host claimed this room. Standby uses zero auto-reconnect until you resume."),
                                     true,
                                 ))
                                 .child(view().flex_row().child(action_button(
                                     "desktop-remote-resume-relay-btn",
-                                    "Resume Relay",
+                                    crate::ui::locale::l("Resume Relay"),
                                     ButtonVariant::Default,
                                     ButtonSize::Sm,
                                     Some("refresh-cw"),
@@ -121,24 +121,24 @@ pub fn remote_panel(store: BokiStore) -> impl IntoElement {
             ))
             .child(card_section(
                 "desktop-lan-direct-card",
-                "LAN / Tailnet Direct",
-                Some("Opt-in /remote/v1/ws-only fast path for same-LAN or Tailscale devices.".into()),
+                crate::ui::locale::l("LAN / Tailnet Direct"),
+                Some(crate::ui::locale::l("Opt-in /remote/v1/ws-only fast path for same-LAN or Tailscale devices.").into()),
                 CardVariant::Default,
                 CardSize::Sm,
                 view()
                     .gap_3()
                     .child(setting_switch(
                         "desktop-lan-direct-switch",
-                        "Allow LAN / Tailnet Direct",
+                        crate::ui::locale::l("Allow LAN / Tailnet Direct"),
                         move || store.read(|s| s.lan_direct_enabled),
                         false,
                         move |checked: &bool| store.set_lan_direct_enabled(*checked),
                     ))
                     .child(field_group_input(
                         "desktop-tailnet-addr-input",
-                        "Tailscale address",
+                        crate::ui::locale::l("Tailscale address"),
                         "100.101.7.3",
-                        Some("Optional userspace Tailscale address (ip or ip:port)."),
+                        Some(crate::ui::locale::l("Optional userspace Tailscale address (ip or ip:port).")),
                         true,
                         move || Some(store.read(|s| s.manual_tailnet_addr.clone())),
                         false,
@@ -148,7 +148,7 @@ pub fn remote_panel(store: BokiStore) -> impl IntoElement {
                         let routes = discovered_routes.get();
                         untracked(move || {
                             if routes.is_empty() {
-                                return caption_text("No direct routes advertised.")
+                                return caption_text(crate::ui::locale::l("No direct routes advertised."))
                                     .into_element();
                             }
                             view()
@@ -160,24 +160,24 @@ pub fn remote_panel(store: BokiStore) -> impl IntoElement {
             ))
             .child(card_section(
                 "desktop-remote-toggle-card",
-                "Loopback listener",
-                Some("Opt-in P4 user-owned HTTPS/WSS tunnel.".into()),
+                crate::ui::locale::l("Loopback listener"),
+                Some(crate::ui::locale::l("Opt-in P4 user-owned HTTPS/WSS tunnel.").into()),
                 CardVariant::Default,
                 CardSize::Sm,
                 view()
                     .gap_3()
                     .child(setting_switch(
                         "desktop-remote-enable-switch",
-                        "Enable 127.0.0.1 remote listener",
+                        crate::ui::locale::l("Enable 127.0.0.1 remote listener"),
                         move || store.read(|s| s.pairing.listener_enabled),
                         false,
                         move |checked: &bool| store.set_remote_listener_enabled(*checked),
                     ))
                     .child(field_group_input(
                         "desktop-remote-tunnel-input",
-                        "Tunnel URL (HTTPS/WSS)",
+                        crate::ui::locale::l("Tunnel URL (HTTPS/WSS)"),
                         "https://your-tunnel.example",
-                        Some("User-owned tunnel endpoint embedded in the pairing QR."),
+                        Some(crate::ui::locale::l("User-owned tunnel endpoint embedded in the pairing QR.")),
                         true,
                         move || Some(store.read(|s| s.pairing.tunnel_url.clone())),
                         false,
@@ -195,8 +195,8 @@ pub fn remote_panel(store: BokiStore) -> impl IntoElement {
                 move || {
                     card_section(
                         "desktop-pairing-qr-card",
-                        "Pairing QR & URI",
-                        Some("429 scanner noise never consumes or invalidates the active QR.".into()),
+                        crate::ui::locale::l("Pairing QR & URI"),
+                        Some(crate::ui::locale::l("429 scanner noise never consumes or invalidates the active QR.").into()),
                         CardVariant::Default,
                         CardSize::Sm,
                         view()
@@ -210,17 +210,17 @@ pub fn remote_panel(store: BokiStore) -> impl IntoElement {
                                     .bg(move || theme().muted)
                                     .gap_1()
                                     .accessible(true)
-                                    .label("Pairing QR payload")
+                                    .label(crate::ui::locale::l("Pairing QR payload"))
                                     .child(dynamic(move||match store.read(|s|s.pairing.pairing_uri.clone()){
-                                        Some(uri)=>super::qr("desktop-pairing-qr","Scan to pair a phone",&uri,2),
+                                        Some(uri)=>super::qr("desktop-pairing-qr",crate::ui::locale::l("Scan to pair a phone"),&uri,2),
                                         None=>view().into_element(),
                                     }))
                                     .child(body_text(move || {
                                         if store.read(|s| s.pairing.pairing_uri.is_some()) {
-                                            SharedString::from("QR Pairing Ready")
+                                            SharedString::from(crate::ui::locale::l("QR Pairing Ready"))
                                         } else {
                                             SharedString::from(
-                                                "Single-use QR redeemed or waiting for HTTPS tunnel / Relay room URL",
+                                                crate::ui::locale::l("Single-use QR redeemed or waiting for HTTPS tunnel / Relay room URL"),
                                             )
                                         }
                                     }))
@@ -239,19 +239,16 @@ pub fn remote_panel(store: BokiStore) -> impl IntoElement {
                                                 RelayUiState::Connected { .. }
                                             );
                                             if s.pairing.listener_enabled {
-                                                SharedString::from(format!(
-                                                    "Bind {} · expires in {}s",
+                                                SharedString::from(crate::ui::locale::local_format!("Bind {} · expires in {}s","监听 {} · {} 秒后过期","監聽 {} · {} 秒後過期",
                                                     s.pairing.bind_addr,
                                                     s.pairing.qr_expires_in_secs
                                                 ))
                                             } else if relay_connected {
-                                                SharedString::from(format!(
-                                                    "Relay room · expires in {}s",
+                                                SharedString::from(crate::ui::locale::local_format!("Relay room · expires in {}s","中继房间 · {} 秒后过期","中繼房間 · {} 秒後過期",
                                                     s.pairing.qr_expires_in_secs
                                                 ))
                                             } else {
-                                                SharedString::from(format!(
-                                                    "Expires in {}s",
+                                                SharedString::from(crate::ui::locale::local_format!("Expires in {}s","{} 秒后过期","{} 秒後過期",
                                                     s.pairing.qr_expires_in_secs
                                                 ))
                                             }
@@ -265,7 +262,7 @@ pub fn remote_panel(store: BokiStore) -> impl IntoElement {
                                     .gap_2()
                                     .child(action_button(
                                         "desktop-copy-pairing-uri",
-                                        "Copy pairing URI",
+                                        crate::ui::locale::l("Copy pairing URI"),
                                         ButtonVariant::Outline,
                                         ButtonSize::Sm,
                                         Some("copy"),
@@ -277,13 +274,13 @@ pub fn remote_panel(store: BokiStore) -> impl IntoElement {
                                             let uri_owned = uri.to_string();
                                             spawn(async move {
                                                 let _ = set_clipboard_text(uri_owned).await;
-                                                toast_info("Pairing URI copied");
+                                                toast_info(crate::ui::locale::l("Pairing URI copied"));
                                             });
                                         },
                                     ))
                                     .child(action_button(
                                         "desktop-new-pairing-qr-btn",
-                                        "New pairing QR",
+                                        crate::ui::locale::l("New pairing QR"),
                                         ButtonVariant::Secondary,
                                         ButtonSize::Sm,
                                         Some("refresh-cw"),
@@ -308,15 +305,15 @@ pub fn remote_panel(store: BokiStore) -> impl IntoElement {
             ))
             .child(card_section(
                 "desktop-paired-phones-card",
-                "Active paired phones",
-                Some("Revocation persists outside snapshot backups with 0600 mode.".into()),
+                crate::ui::locale::l("Active paired phones"),
+                Some(crate::ui::locale::l("Revocation persists outside snapshot backups with 0600 mode.").into()),
                 CardVariant::Default,
                 CardSize::Sm,
                 dynamic(move || {
                     let phones = paired_phones.get();
                     untracked(move || {
                         if phones.is_empty() {
-                            return caption_text("No paired phones yet.").into_element();
+                            return caption_text(crate::ui::locale::l("No paired phones yet.")).into_element();
                         }
                         view()
                             .gap_2()
@@ -343,14 +340,14 @@ pub fn remote_panel(store: BokiStore) -> impl IntoElement {
                                     .child(if phone.revoked {
                                         status_chip(
                                             "desktop-phone-revoked-chip",
-                                            "Revoked",
+                                            crate::ui::locale::l("Revoked"),
                                             BadgeVariant::Destructive,
                                         )
                                         .into_element()
                                     } else {
                                         action_button(
                                             "desktop-revoke-phone-btn",
-                                            "Revoke",
+                                            crate::ui::locale::l("Revoke"),
                                             ButtonVariant::Destructive,
                                             ButtonSize::Sm,
                                             Some("x"),

@@ -32,7 +32,7 @@ pub fn workbench_view(store: BokiStore, tab: DesktopTab) -> impl IntoElement {
                         inline_notice(
                             "desktop-workbench-notice",
                             AlertVariant::Warning,
-                            "Notice",
+                            crate::ui::locale::l("Notice"),
                             move || notice.get().unwrap_or_default(),
                             true,
                         )
@@ -92,9 +92,9 @@ fn accounts_panel(store: BokiStore) -> impl IntoElement {
     view()
         .test_id("desktop-accounts-panel")
         .gap_3()
-        .child(section_heading("Accounts (M4-13)", 1))
+        .child(section_heading(crate::ui::locale::l("Accounts (M4-13)"), 1))
         .child(caption_text(
-            "Personal Host runs in-process on desktop with single-writer DeviceRoot ownership.",
+            crate::ui::locale::l("Personal Host runs in-process on desktop with single-writer DeviceRoot ownership."),
         ))
         .child(dynamic(move || {
             let runtimes = supported.get();
@@ -109,7 +109,7 @@ fn accounts_panel(store: BokiStore) -> impl IntoElement {
                     .join(", ");
                 status_chip(
                     "desktop-account-runtimes-chip",
-                    format!("Multi-account runtimes: {list}"),
+                    crate::ui::locale::local_format!("Multi-account runtimes: {list}","多账号运行时：{list}","多帳號執行環境：{list}"),
                     BadgeVariant::Outline,
                 )
                 .into_element()
@@ -129,17 +129,17 @@ fn accounts_panel(store: BokiStore) -> impl IntoElement {
                 } => {
                     let title = match account_id {
                         Some(id) if id.as_ref() == "default" => {
-                            format!("Signing in system default ({runtime})")
+                            crate::ui::locale::local_format!("Signing in system default ({runtime})","正在登录系统默认账号（{runtime}）","正在登入系統預設帳號（{runtime}）")
                         }
-                        Some(_) => format!("Re-authenticating account ({runtime})"),
-                        None => format!("Signing in new account ({runtime})"),
+                        Some(_) => crate::ui::locale::local_format!("Re-authenticating account ({runtime})","正在重新验证账号（{runtime}）","正在重新驗證帳號（{runtime}）"),
+                        None => crate::ui::locale::local_format!("Signing in new account ({runtime})","正在登录新账号（{runtime}）","正在登入新帳號（{runtime}）"),
                     };
                     let status_copy = if code_submitted {
-                        "Authorization code submitted; verifying account identity…"
+                        crate::ui::locale::l("Authorization code submitted; verifying account identity…")
                     } else if url.is_some() {
-                        "Open the verified HTTPS sign-in link in your browser to continue."
+                        crate::ui::locale::l("Open the verified HTTPS sign-in link in your browser to continue.")
                     } else {
-                        "Waiting for sign-in link from runtime…"
+                        crate::ui::locale::l("Waiting for sign-in link from runtime…")
                     };
                     let has_url = url.is_some();
                     let body = view()
@@ -151,7 +151,7 @@ fn accounts_panel(store: BokiStore) -> impl IntoElement {
                                 .gap_2()
                                 .child(loading_spinner(
                                     "desktop-account-login-spinner",
-                                    "Sign-in in progress",
+                                    crate::ui::locale::l("Sign-in in progress"),
                                 ))
                                 .child(caption_text(status_copy)),
                         )
@@ -163,7 +163,7 @@ fn accounts_panel(store: BokiStore) -> impl IntoElement {
                                     .child(mono_text(login_url))
                                     .child(view().flex_row().child(action_button(
                                         "desktop-account-login-copy-url-btn",
-                                        "Copy sign-in URL",
+                                        crate::ui::locale::l("Copy sign-in URL"),
                                         ButtonVariant::Outline,
                                         ButtonSize::Sm,
                                         Some("copy"),
@@ -172,7 +172,7 @@ fn accounts_panel(store: BokiStore) -> impl IntoElement {
                                             let url_owned = url_copy.clone();
                                             spawn(async move {
                                                 let _ = set_clipboard_text(url_owned).await;
-                                                toast_info("Sign-in URL copied");
+                                                toast_info(crate::ui::locale::l("Sign-in URL copied"));
                                             });
                                         },
                                     ))),
@@ -183,10 +183,10 @@ fn accounts_panel(store: BokiStore) -> impl IntoElement {
                             v.child(
                                 view()
                                     .gap_2()
-                                    .child(mono_text(format!("Verification code: {code_str}")))
+                                    .child(mono_text(crate::ui::locale::local_format!("Verification code: {code_str}","验证码：{code_str}","驗證碼：{code_str}")))
                                     .child(view().flex_row().child(action_button(
                                         "desktop-account-login-copy-code-btn",
-                                        "Copy code",
+                                        crate::ui::locale::l("Copy code"),
                                         ButtonVariant::Outline,
                                         ButtonSize::Sm,
                                         Some("copy"),
@@ -195,7 +195,7 @@ fn accounts_panel(store: BokiStore) -> impl IntoElement {
                                             let code_owned = code_copy.clone();
                                             spawn(async move {
                                                 let _ = set_clipboard_text(code_owned).await;
-                                                toast_info("Verification code copied");
+                                                toast_info(crate::ui::locale::l("Verification code copied"));
                                             });
                                         },
                                     ))),
@@ -207,13 +207,13 @@ fn accounts_panel(store: BokiStore) -> impl IntoElement {
                                     .gap_2()
                                     .child(secret_field_input(
                                         "desktop-account-login-code-input",
-                                        "Authorization code (if prompted)",
-                                        "Paste one-time authorization code",
+                                        crate::ui::locale::l("Authorization code (if prompted)"),
+                                        crate::ui::locale::l("Paste one-time authorization code"),
                                         auth_code_val,
                                     ))
                                     .child(view().flex_row().gap_2().child(action_button(
                                         "desktop-account-login-submit-code-btn",
-                                        "Submit code",
+                                        crate::ui::locale::l("Submit code"),
                                         ButtonVariant::Default,
                                         ButtonSize::Sm,
                                         Some("shield-check"),
@@ -228,7 +228,7 @@ fn accounts_panel(store: BokiStore) -> impl IntoElement {
                         })
                         .child(view().flex_row().child(action_button(
                             "desktop-account-login-cancel-btn",
-                            "Cancel sign-in",
+                            crate::ui::locale::l("Cancel sign-in"),
                             ButtonVariant::Outline,
                             ButtonSize::Sm,
                             Some("x"),
@@ -242,7 +242,7 @@ fn accounts_panel(store: BokiStore) -> impl IntoElement {
                         "desktop-account-login-active-card",
                         title,
                         Some(
-                            "Only HTTPS sign-in links matching the runtime descriptor's login origins are displayed."
+                            crate::ui::locale::l("Only HTTPS sign-in links matching the runtime descriptor's login origins are displayed.")
                                 .into(),
                         ),
                         CardVariant::Default,
@@ -256,13 +256,13 @@ fn accounts_panel(store: BokiStore) -> impl IntoElement {
                     .child(inline_notice(
                         "desktop-account-login-completed",
                         AlertVariant::Default,
-                        "Account signed in",
+                        crate::ui::locale::l("Account signed in"),
                         summary,
                         true,
                     ))
                     .child(view().flex_row().child(action_button(
                         "desktop-account-login-dismiss-btn",
-                        "Dismiss",
+                        crate::ui::locale::l("Dismiss"),
                         ButtonVariant::Outline,
                         ButtonSize::Sm,
                         Some("x"),
@@ -278,13 +278,13 @@ fn accounts_panel(store: BokiStore) -> impl IntoElement {
                     .child(inline_notice(
                         "desktop-account-login-failed",
                         AlertVariant::Destructive,
-                        format!("Sign-in failed ({runtime})"),
+                        crate::ui::locale::local_format!("Sign-in failed ({runtime})","登录失败（{runtime}）","登入失敗（{runtime}）"),
                         message,
                         true,
                     ))
                     .child(view().flex_row().child(action_button(
                         "desktop-account-login-dismiss-btn",
-                        "Dismiss",
+                        crate::ui::locale::l("Dismiss"),
                         ButtonVariant::Outline,
                         ButtonSize::Sm,
                         Some("x"),
@@ -306,9 +306,9 @@ fn accounts_panel(store: BokiStore) -> impl IntoElement {
                 let runtimes_for_pills = runtimes.clone();
                 card_section(
                     "desktop-account-add-card",
-                    "Add managed account",
+                    crate::ui::locale::l("Add managed account"),
                     Some(
-                        "Each managed account uses an isolated 0700 home directory under DeviceRoot."
+                        crate::ui::locale::l("Each managed account uses an isolated 0700 home directory under DeviceRoot.")
                             .into(),
                     ),
                     CardVariant::Default,
@@ -318,7 +318,7 @@ fn accounts_panel(store: BokiStore) -> impl IntoElement {
                         .child(
                             view()
                                 .gap_1()
-                                .child(caption_text("Runtime"))
+                                .child(caption_text(crate::ui::locale::l("Runtime")))
                                 .child(dynamic(move || {
                                     let current = selected_runtime.get();
                                     let active = if !current.is_empty()
@@ -357,9 +357,9 @@ fn accounts_panel(store: BokiStore) -> impl IntoElement {
                         )
                         .child(field_group_input(
                             "desktop-account-new-label-input",
-                            "Optional display label",
-                            "Work Account",
-                            Some("Leave blank to use the account email reported after sign-in."),
+                            crate::ui::locale::l("Optional display label"),
+                            crate::ui::locale::l("Work Account"),
+                            Some(crate::ui::locale::l("Leave blank to use the account email reported after sign-in.")),
                             false,
                             move || Some(new_label_val.get()),
                             false,
@@ -367,7 +367,7 @@ fn accounts_panel(store: BokiStore) -> impl IntoElement {
                         ))
                         .child(view().flex_row().child(action_button(
                             "desktop-account-start-login-btn",
-                            "Sign in new account",
+                            crate::ui::locale::l("Sign in new account"),
                             ButtonVariant::Default,
                             ButtonSize::Sm,
                             Some("shield-check"),
@@ -401,7 +401,7 @@ fn accounts_panel(store: BokiStore) -> impl IntoElement {
             let items = accounts.get();
             untracked(move || {
                 if items.is_empty() {
-                    return caption_text("No accounts loaded yet.").into_element();
+                    return caption_text(crate::ui::locale::l("No accounts loaded yet.")).into_element();
                 }
                 view()
                     .gap_3()
@@ -419,13 +419,13 @@ fn accounts_panel(store: BokiStore) -> impl IntoElement {
                         let next_paused = !acct.paused;
                         let draft_label = signal(acct.display_name.clone());
                         let (status_label, status_variant) = if acct.verification_required {
-                            ("Needs re-auth", BadgeVariant::Warning)
+                            (crate::ui::locale::l("Needs re-auth"), BadgeVariant::Warning)
                         } else if acct.paused {
-                            ("Paused", BadgeVariant::Warning)
+                            (crate::ui::locale::l("Paused"), BadgeVariant::Warning)
                         } else if acct.active {
-                            ("Active", BadgeVariant::Success)
+                            (crate::ui::locale::l("Active"), BadgeVariant::Success)
                         } else {
-                            ("Inactive", BadgeVariant::Secondary)
+                            (crate::ui::locale::l("Inactive"), BadgeVariant::Secondary)
                         };
                         let quota_summary = acct.quota_summary.clone();
                         let body = view()
@@ -450,14 +450,14 @@ fn accounts_panel(store: BokiStore) -> impl IntoElement {
                                             .gap_2()
                                             .child(status_chip(
                                                 "desktop-account-default-chip",
-                                                "System default",
+                                                crate::ui::locale::l("System default"),
                                                 BadgeVariant::Outline,
                                             ))
                                             .when(acct.supports_quota_probe, |v| {
                                                 let rt_q = runtime_quota.clone();
                                                 v.child(action_button(
                                                     "desktop-account-default-quota-btn",
-                                                    "Check quota",
+                                                    crate::ui::locale::l("Check quota"),
                                                     ButtonVariant::Outline,
                                                     ButtonSize::Sm,
                                                     Some("refresh-cw"),
@@ -471,7 +471,7 @@ fn accounts_panel(store: BokiStore) -> impl IntoElement {
                                                 let rt_l = runtime_login.clone();
                                                 v.child(action_button(
                                                     "desktop-account-default-login-btn",
-                                                    "Sign in default",
+                                                    crate::ui::locale::l("Sign in default"),
                                                     ButtonVariant::Outline,
                                                     ButtonSize::Sm,
                                                     Some("shield-check"),
@@ -493,7 +493,7 @@ fn accounts_panel(store: BokiStore) -> impl IntoElement {
                                             .gap_2()
                                             .child(action_button(
                                                 "desktop-account-quota-btn",
-                                                "Check quota",
+                                                crate::ui::locale::l("Check quota"),
                                                 ButtonVariant::Outline,
                                                 ButtonSize::Sm,
                                                 Some("refresh-cw"),
@@ -507,7 +507,7 @@ fn accounts_panel(store: BokiStore) -> impl IntoElement {
                                             ))
                                             .child(action_button(
                                                 "desktop-account-reauth-btn",
-                                                "Re-authenticate",
+                                                crate::ui::locale::l("Re-authenticate"),
                                                 if acct.verification_required {
                                                     ButtonVariant::Default
                                                 } else {
@@ -526,7 +526,7 @@ fn accounts_panel(store: BokiStore) -> impl IntoElement {
                                             ))
                                             .child(action_button(
                                                 "desktop-account-pause-btn",
-                                                if acct.paused { "Resume" } else { "Pause" },
+                                                if acct.paused { crate::ui::locale::l("Resume") } else { crate::ui::locale::l("Pause") },
                                                 ButtonVariant::Secondary,
                                                 ButtonSize::Sm,
                                                 None,
@@ -541,7 +541,7 @@ fn accounts_panel(store: BokiStore) -> impl IntoElement {
                                             ))
                                             .child(action_button(
                                                 "desktop-account-delete-btn",
-                                                "Delete",
+                                                crate::ui::locale::l("Delete"),
                                                 ButtonVariant::Destructive,
                                                 ButtonSize::Sm,
                                                 Some("trash-2"),
@@ -560,8 +560,8 @@ fn accounts_panel(store: BokiStore) -> impl IntoElement {
                                         .gap_2()
                                         .child(view().flex_1().child(field_group_input(
                                             "desktop-account-rename-input",
-                                            "Display label",
-                                            "Work Account",
+                                            crate::ui::locale::l("Display label"),
+                                            crate::ui::locale::l("Work Account"),
                                             None,
                                             false,
                                             move || Some(draft_label.get()),
@@ -570,7 +570,7 @@ fn accounts_panel(store: BokiStore) -> impl IntoElement {
                                         )))
                                         .child(action_button(
                                             "desktop-account-rename-btn",
-                                            "Rename",
+                                            crate::ui::locale::l("Rename"),
                                             ButtonVariant::Secondary,
                                             ButtonSize::Sm,
                                             None,
@@ -610,15 +610,15 @@ fn providers_panel(store: BokiStore) -> impl IntoElement {
     view()
         .test_id("desktop-providers-panel")
         .gap_3()
-        .child(section_heading("Providers", 1))
+        .child(section_heading(crate::ui::locale::l("Providers"), 1))
         .child(caption_text(
-            "Provider keys remain desktop-only in OS KeyStore and are never projected to mobile or UI state.",
+            crate::ui::locale::l("Provider keys remain desktop-only in OS KeyStore and are never projected to mobile or UI state."),
         ))
         .child(card_section(
             "desktop-provider-form-card",
-            "Add or update provider",
+            crate::ui::locale::l("Add or update provider"),
             Some(
-                "Supports OpenAI Chat, OpenAI Responses, Anthropic Messages, and Google Generative AI with SSRF endpoint checks."
+                crate::ui::locale::l("Supports OpenAI Chat, OpenAI Responses, Anthropic Messages, and Google Generative AI with SSRF endpoint checks.")
                     .into(),
             ),
             CardVariant::Default,
@@ -627,9 +627,9 @@ fn providers_panel(store: BokiStore) -> impl IntoElement {
                 .gap_3()
                 .child(field_group_input(
                     "desktop-provider-name-input",
-                    "Profile ref",
+                    crate::ui::locale::l("Profile ref"),
                     "openai-main",
-                    Some("Lowercase slug (letters, digits, hyphens, underscores)."),
+                    Some(crate::ui::locale::l("Lowercase slug (letters, digits, hyphens, underscores).")),
                     true,
                     move || Some(name_val.get()),
                     false,
@@ -638,7 +638,7 @@ fn providers_panel(store: BokiStore) -> impl IntoElement {
                 .child(
                     view()
                         .gap_1()
-                        .child(caption_text("Protocol"))
+                        .child(caption_text(crate::ui::locale::l("Protocol")))
                         .child(dynamic(move || {
                             let current = protocol_val.get();
                             untracked(move || {
@@ -692,7 +692,7 @@ fn providers_panel(store: BokiStore) -> impl IntoElement {
                 )
                 .child(field_group_input(
                     "desktop-provider-url-input",
-                    "Base URL",
+                    crate::ui::locale::l("Base URL"),
                     "https://api.openai.com/v1",
                     None,
                     true,
@@ -702,7 +702,7 @@ fn providers_panel(store: BokiStore) -> impl IntoElement {
                 ))
                 .child(field_group_input(
                     "desktop-provider-model-input",
-                    "Model",
+                    crate::ui::locale::l("Model"),
                     "gpt-4.1",
                     None,
                     true,
@@ -712,13 +712,13 @@ fn providers_panel(store: BokiStore) -> impl IntoElement {
                 ))
                 .child(secret_field_input(
                     "desktop-provider-key-input",
-                    "API key",
-                    "Optional API key (cleared immediately on save)",
+                    crate::ui::locale::l("API key"),
+                    crate::ui::locale::l("Optional API key (cleared immediately on save)"),
                     key_val,
                 ))
                 .child(view().flex_row().child(action_button(
                     "desktop-provider-save-btn",
-                    "Save provider",
+                    crate::ui::locale::l("Save provider"),
                     ButtonVariant::Default,
                     ButtonSize::Sm,
                     Some("check"),
@@ -738,7 +738,7 @@ fn providers_panel(store: BokiStore) -> impl IntoElement {
             let items = providers.get();
             untracked(move || {
                 if items.is_empty() {
-                    return caption_text("No provider profiles configured.").into_element();
+                    return caption_text(crate::ui::locale::l("No provider profiles configured.")).into_element();
                 }
                 view()
                     .gap_3()
@@ -768,7 +768,7 @@ fn providers_panel(store: BokiStore) -> impl IntoElement {
                                 ))
                                 .child(action_button(
                                     "desktop-provider-remove-btn",
-                                    "Remove",
+                                    crate::ui::locale::l("Remove"),
                                     ButtonVariant::Destructive,
                                     ButtonSize::Sm,
                                     Some("trash-2"),
@@ -790,21 +790,26 @@ fn skills_panel(store: BokiStore) -> impl IntoElement {
     view()
         .test_id("desktop-skills-panel")
         .gap_3()
-        .child(section_heading("Skills", 1))
-        .child(caption_text(
+        .child(section_heading(crate::ui::locale::l("Skills"), 1))
+        .child(caption_text(crate::ui::locale::l(
             "Validates SKILL.md frontmatter and pins SHA-256 digests with symlink rejection.",
-        ))
+        )))
         .child(card_section(
             "desktop-skill-form-card",
-            "Pin local skill",
-            Some("Provide an absolute path to a directory containing SKILL.md.".into()),
+            crate::ui::locale::l("Pin local skill"),
+            Some(
+                crate::ui::locale::l(
+                    "Provide an absolute path to a directory containing SKILL.md.",
+                )
+                .into(),
+            ),
             CardVariant::Default,
             CardSize::Sm,
             view()
                 .gap_3()
                 .child(field_group_input(
                     "desktop-skill-id-input",
-                    "Skill ID",
+                    crate::ui::locale::l("Skill ID"),
                     "daily-summary",
                     None,
                     true,
@@ -814,7 +819,7 @@ fn skills_panel(store: BokiStore) -> impl IntoElement {
                 ))
                 .child(field_group_input(
                     "desktop-skill-path-input",
-                    "Skill directory path",
+                    crate::ui::locale::l("Skill directory path"),
                     "/absolute/path/to/skill",
                     None,
                     true,
@@ -824,7 +829,7 @@ fn skills_panel(store: BokiStore) -> impl IntoElement {
                 ))
                 .child(view().flex_row().child(action_button(
                     "desktop-skill-pin-btn",
-                    "Pin skill",
+                    crate::ui::locale::l("Pin skill"),
                     ButtonVariant::Default,
                     ButtonSize::Sm,
                     Some("plus"),
@@ -840,7 +845,7 @@ fn skills_panel(store: BokiStore) -> impl IntoElement {
             let items = skills.get();
             untracked(move || {
                 if items.is_empty() {
-                    return caption_text("No skills pinned.").into_element();
+                    return caption_text(crate::ui::locale::l("No skills pinned.")).into_element();
                 }
                 view()
                     .gap_3()
@@ -859,11 +864,16 @@ fn skills_panel(store: BokiStore) -> impl IntoElement {
                             CardSize::Sm,
                             view()
                                 .gap_2()
-                                .child(caption_text(format!("{} files", skill.files)))
+                                .child(caption_text(crate::ui::locale::local_format!(
+                                    "{} files",
+                                    "{} 个文件",
+                                    "{} 個檔案",
+                                    skill.files
+                                )))
                                 .child(mono_text(skill.digest))
                                 .child(view().flex_row().child(action_button(
                                     "desktop-skill-remove-btn",
-                                    "Remove",
+                                    crate::ui::locale::l("Remove"),
                                     ButtonVariant::Destructive,
                                     ButtonSize::Sm,
                                     Some("trash-2"),
@@ -884,21 +894,26 @@ fn plugins_panel(store: BokiStore) -> impl IntoElement {
     view()
         .test_id("desktop-plugins-panel")
         .gap_3()
-        .child(section_heading("Plugins", 1))
-        .child(caption_text(
+        .child(section_heading(crate::ui::locale::l("Plugins"), 1))
+        .child(caption_text(crate::ui::locale::l(
             "Installs Agent Plugins 1.1.0 folders via preview -> copy -> digest verification.",
-        ))
+        )))
         .child(card_section(
             "desktop-plugin-form-card",
-            "Install plugin package",
-            Some("Provide an absolute path to a plugin directory containing plugin.json.".into()),
+            crate::ui::locale::l("Install plugin package"),
+            Some(
+                crate::ui::locale::l(
+                    "Provide an absolute path to a plugin directory containing plugin.json.",
+                )
+                .into(),
+            ),
             CardVariant::Default,
             CardSize::Sm,
             view()
                 .gap_3()
                 .child(field_group_input(
                     "desktop-plugin-path-input",
-                    "Plugin directory path",
+                    crate::ui::locale::l("Plugin directory path"),
                     "/absolute/path/to/plugin",
                     None,
                     true,
@@ -908,7 +923,7 @@ fn plugins_panel(store: BokiStore) -> impl IntoElement {
                 ))
                 .child(view().flex_row().child(action_button(
                     "desktop-plugin-install-btn",
-                    "Install plugin",
+                    crate::ui::locale::l("Install plugin"),
                     ButtonVariant::Default,
                     ButtonSize::Sm,
                     Some("download"),
@@ -923,15 +938,20 @@ fn plugins_panel(store: BokiStore) -> impl IntoElement {
             let items = plugins.get();
             untracked(move || {
                 if items.is_empty() {
-                    return caption_text("No plugins installed.").into_element();
+                    return caption_text(crate::ui::locale::l("No plugins installed."))
+                        .into_element();
                 }
                 view()
                     .gap_3()
                     .children(items.into_iter().map(move |plugin| {
                         let name_rm = plugin.name.clone();
-                        let summary = SharedString::from(format!(
+                        let summary = SharedString::from(crate::ui::locale::local_format!(
                             "Version {} · {} skills · {} MCP servers",
-                            plugin.version, plugin.skill_count, plugin.mcp_count
+                            "版本 {} · {} 项技能 · {} 个 MCP 服务",
+                            "版本 {} · {} 項技能 · {} 個 MCP 服務",
+                            plugin.version,
+                            plugin.skill_count,
+                            plugin.mcp_count
                         ));
                         let diag_lines = plugin.diagnostics;
                         card_section(
@@ -951,7 +971,7 @@ fn plugins_panel(store: BokiStore) -> impl IntoElement {
                                 })
                                 .child(view().flex_row().child(action_button(
                                     "desktop-plugin-remove-btn",
-                                    "Remove",
+                                    crate::ui::locale::l("Remove"),
                                     ButtonVariant::Destructive,
                                     ButtonSize::Sm,
                                     Some("trash-2"),
@@ -977,27 +997,27 @@ fn mcp_panel(store: BokiStore) -> impl IntoElement {
     view()
         .test_id("desktop-mcp-panel")
         .gap_3()
-        .child(section_heading("MCP & RemoteApprover", 1))
+        .child(section_heading(crate::ui::locale::l("MCP & RemoteApprover"), 1))
         .child(inline_notice(
             "desktop-mcp-policy-notice",
             AlertVariant::Default,
-            "Desktop-only AlwaysAllow",
-            "Paired phones can only approve or reject single ToolGate requests; AlwaysAllow lives strictly on desktop.",
+            crate::ui::locale::l("Desktop-only AlwaysAllow"),
+            crate::ui::locale::l("Paired phones can only approve or reject single ToolGate requests; AlwaysAllow lives strictly on desktop."),
             false,
         ))
         .child(card_section(
             "desktop-mcp-form-card",
-            "Register remote MCP server",
-            Some("Streamable HTTP only (HTTPS or loopback HTTP; no fixed headers).".into()),
+            crate::ui::locale::l("Register remote MCP server"),
+            Some(crate::ui::locale::l("Streamable HTTP only (HTTPS or loopback HTTP; no fixed headers).").into()),
             CardVariant::Default,
             CardSize::Sm,
             view()
                 .gap_3()
                 .child(field_group_input(
                     "desktop-mcp-name-input",
-                    "Server name",
+                    crate::ui::locale::l("Server name"),
                     "docs",
-                    Some("Letters, digits, underscores, or hyphens."),
+                    Some(crate::ui::locale::l("Letters, digits, underscores, or hyphens.")),
                     true,
                     move || Some(name_val.get()),
                     false,
@@ -1005,7 +1025,7 @@ fn mcp_panel(store: BokiStore) -> impl IntoElement {
                 ))
                 .child(field_group_input(
                     "desktop-mcp-url-input",
-                    "Server URL",
+                    crate::ui::locale::l("Server URL"),
                     "https://mcp.example/mcp",
                     None,
                     true,
@@ -1015,13 +1035,13 @@ fn mcp_panel(store: BokiStore) -> impl IntoElement {
                 ))
                 .child(secret_field_input(
                     "desktop-mcp-token-input",
-                    "Bearer token",
-                    "Optional bearer token (stored in KeyStore)",
+                    crate::ui::locale::l("Bearer token"),
+                    crate::ui::locale::l("Optional bearer token (stored in KeyStore)"),
                     token_val,
                 ))
                 .child(view().flex_row().child(action_button(
                     "desktop-mcp-add-btn",
-                    "Add MCP server",
+                    crate::ui::locale::l("Add MCP server"),
                     ButtonVariant::Default,
                     ButtonSize::Sm,
                     Some("plus"),
@@ -1040,7 +1060,7 @@ fn mcp_panel(store: BokiStore) -> impl IntoElement {
             let items = servers.get();
             untracked(move || {
                 if items.is_empty() {
-                    return caption_text("No remote MCP servers registered.").into_element();
+                    return caption_text(crate::ui::locale::l("No remote MCP servers registered.")).into_element();
                 }
                 view()
                     .gap_3()
@@ -1064,7 +1084,7 @@ fn mcp_panel(store: BokiStore) -> impl IntoElement {
                                         .gap_2()
                                         .child(action_button(
                                             "desktop-mcp-select-btn",
-                                            "Target for allowlist",
+                                            crate::ui::locale::l("Target for allowlist"),
                                             ButtonVariant::Outline,
                                             ButtonSize::Sm,
                                             None,
@@ -1073,7 +1093,7 @@ fn mcp_panel(store: BokiStore) -> impl IntoElement {
                                         ))
                                         .child(action_button(
                                             "desktop-mcp-remove-btn",
-                                            "Remove",
+                                            crate::ui::locale::l("Remove"),
                                             ButtonVariant::Destructive,
                                             ButtonSize::Sm,
                                             Some("trash-2"),
@@ -1089,16 +1109,16 @@ fn mcp_panel(store: BokiStore) -> impl IntoElement {
         .child(super::actions::disconnected_tools(store))
         .child(card_section(
             "desktop-mcp-allowlist-card",
-            "Tool allowlist (ADR-0013)",
-            Some("Bound to (canonical_server_url, tool_name). Defaults to the first registered server if URL is blank.".into()),
+            crate::ui::locale::l("Tool allowlist (ADR-0013)"),
+            Some(crate::ui::locale::l("Bound to (canonical_server_url, tool_name). Defaults to the first registered server if URL is blank.").into()),
             CardVariant::Default,
             CardSize::Sm,
             view()
                 .gap_3()
                 .child(field_group_input(
                     "desktop-mcp-allow-url-input",
-                    "Server URL override",
-                    "Leave blank to use first registered server",
+                    crate::ui::locale::l("Server URL override"),
+                    crate::ui::locale::l("Leave blank to use first registered server"),
                     None,
                     true,
                     move || Some(allow_url_val.get()),
@@ -1107,7 +1127,7 @@ fn mcp_panel(store: BokiStore) -> impl IntoElement {
                 ))
                 .child(field_group_input(
                     "desktop-mcp-allow-tool-input",
-                    "Tool name",
+                    crate::ui::locale::l("Tool name"),
                     "search_docs",
                     None,
                     true,
@@ -1117,7 +1137,7 @@ fn mcp_panel(store: BokiStore) -> impl IntoElement {
                 ))
                 .child(view().flex_row().child(action_button(
                     "desktop-mcp-allow-btn",
-                    "Allow tool",
+                    crate::ui::locale::l("Allow tool"),
                     ButtonVariant::Secondary,
                     ButtonSize::Sm,
                     Some("shield-check"),
@@ -1144,7 +1164,7 @@ fn mcp_panel(store: BokiStore) -> impl IntoElement {
             let entries = allowlist.get();
             untracked(move || {
                 if entries.is_empty() {
-                    return caption_text("No allowlisted MCP tools.").into_element();
+                    return caption_text(crate::ui::locale::l("No allowlisted MCP tools.")).into_element();
                 }
                 view()
                     .gap_2()
@@ -1159,7 +1179,7 @@ fn mcp_panel(store: BokiStore) -> impl IntoElement {
                             CardSize::Sm,
                             view().flex_row().child(action_button(
                                 "desktop-mcp-revoke-btn",
-                                "Revoke",
+                                crate::ui::locale::l("Revoke"),
                                 ButtonVariant::Destructive,
                                 ButtonSize::Sm,
                                 Some("x"),
@@ -1176,22 +1196,22 @@ fn mcp_panel(store: BokiStore) -> impl IntoElement {
 fn updates_panel(store: BokiStore) -> impl IntoElement {
     let lock = computed(move || store.read(|s| s.maintenance_lock.clone()));
     view().test_id("desktop-updates-panel").gap_4()
-        .child(section_heading("Software update",1))
+        .child(section_heading(crate::ui::locale::l("Software update"),1))
         .child(body_text(format!("Boki {}",crate::updates::VERSION)))
-        .child(caption_text(if crate::updates::configured(){"Only signed, complete application bundles are accepted."}else{"This local build has no configured release channel. Automatic updates are off."}))
-        .child(when(crate::updates::configured,move||action_button("check-updates","Check for updates",ButtonVariant::Default,ButtonSize::Sm,Some("refresh-cw"),move||lock.get().blocks_mutations(),move||store.check_update())))
-        .child(section_heading("Maintenance",2))
+        .child(caption_text(if crate::updates::configured(){crate::ui::locale::l("Only signed, complete application bundles are accepted.")}else{crate::ui::locale::l("This local build has no configured release channel. Automatic updates are off.")}))
+        .child(when(crate::updates::configured,move||action_button("check-updates",crate::ui::locale::l("Check for updates"),ButtonVariant::Default,ButtonSize::Sm,Some("refresh-cw"),move||lock.get().blocks_mutations(),move||store.check_update())))
+        .child(section_heading(crate::ui::locale::l("Maintenance"),2))
         .child(body_text(move||lock.get().label()))
-        .child(caption_text("Pause new desktop requests before maintenance. Existing work must finish before installation."))
+        .child(caption_text(crate::ui::locale::l("Pause new desktop requests before maintenance. Existing work must finish before installation.")))
         .child(dynamic(move||match lock.get(){
             MaintenanceLockState::Checking|MaintenanceLockState::Installing=>view().into_element(),
-            MaintenanceLockState::Unlocked|MaintenanceLockState::Failed{..}=>action_button("desktop-lock-drain","Pause new requests",ButtonVariant::Outline,ButtonSize::Sm,Some("clock"),false,move||store.set_maintenance_lock(MaintenanceLockState::Draining{reason:"Preparing native package handover".into()})).into_element(),
+            MaintenanceLockState::Unlocked|MaintenanceLockState::Failed{..}=>action_button("desktop-lock-drain",crate::ui::locale::l("Pause new requests"),ButtonVariant::Outline,ButtonSize::Sm,Some("clock"),false,move||store.set_maintenance_lock(MaintenanceLockState::Draining{reason:crate::ui::locale::l("Preparing native package handover").into()})).into_element(),
             state=>{
                 let mut buttons=view().flex_row().gap_2();
                 if matches!(state,MaintenanceLockState::ReadyForHandover{..}){
-                    buttons=buttons.child(action_button("install-update","Install and restart",ButtonVariant::Default,ButtonSize::Sm,Some("download"),false,move||store.set_maintenance_lock(MaintenanceLockState::Installing)));
+                    buttons=buttons.child(action_button("install-update",crate::ui::locale::l("Install and restart"),ButtonVariant::Default,ButtonSize::Sm,Some("download"),false,move||store.set_maintenance_lock(MaintenanceLockState::Installing)));
                 }
-                buttons.child(action_button("desktop-lock-unlock","Resume without installing",ButtonVariant::Outline,ButtonSize::Sm,None,false,move||store.set_maintenance_lock(MaintenanceLockState::Unlocked))).into_element()
+                buttons.child(action_button("desktop-lock-unlock",crate::ui::locale::l("Resume without installing"),ButtonVariant::Outline,ButtonSize::Sm,None,false,move||store.set_maintenance_lock(MaintenanceLockState::Unlocked))).into_element()
             }
         }))
 }

@@ -4,6 +4,8 @@
 pub mod board;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod bridge;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub mod connectors;
 pub mod corgi;
 pub mod desktop;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -106,13 +108,21 @@ fn install_desktop_lifecycle(store: BokiStore) {
     effect(move || {
         let (tray_ready, host_port_count, pending_count, lock_label) = tray_state.get();
         let status_line = if !tray_ready {
-            "Host initializing…".to_owned()
+            crate::ui::locale::l("Host initializing…").to_owned()
         } else if pending_count > 0 {
-            format!("Remote listeners · {host_port_count} · {pending_count} pending")
+            crate::ui::locale::local_format!(
+                "Remote listeners · {host_port_count} · {pending_count} pending",
+                "远程监听 · {host_port_count} · {pending_count} 项待处理",
+                "遠程監聽 · {host_port_count} · {pending_count} 項待處理"
+            )
         } else {
-            format!("Remote listeners · {host_port_count}")
+            crate::ui::locale::local_format!(
+                "Remote listeners · {host_port_count}",
+                "远程监听 · {host_port_count}",
+                "遠程監聽 · {host_port_count}"
+            )
         };
-        let tooltip = if lock_label == "Unlocked" {
+        let tooltip = if lock_label == crate::ui::locale::l("Unlocked") {
             format!("Boki · {status_line}")
         } else {
             format!("Boki · {lock_label}")
@@ -126,13 +136,13 @@ fn install_desktop_lifecycle(store: BokiStore) {
             .menu([
                 MenuItem::new(status_line).disabled(true),
                 MenuItem::separator(),
-                MenuItem::new("Open Boki").on_select(move || chat.focus()),
-                MenuItem::new("Mobile Remote").on_select(move || {
+                MenuItem::new(crate::ui::locale::l("Open Boki")).on_select(move || chat.focus()),
+                MenuItem::new(crate::ui::locale::l("Mobile Remote")).on_select(move || {
                     store.set_desktop_tab(DesktopTab::Remote);
                     remote.focus();
                 }),
                 MenuItem::separator(),
-                MenuItem::new("Quit Boki").on_select(move || {
+                MenuItem::new(crate::ui::locale::l("Quit Boki")).on_select(move || {
                     store.request_quit();
                 }),
             ]);

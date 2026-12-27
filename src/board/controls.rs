@@ -20,7 +20,7 @@ pub enum Control {
     },
     Feishu {
         bot: String,
-        recipient: Option<String>,
+        recipient: Option<channel::FeishuRoute>,
     },
     Resend(String),
     Tool {
@@ -259,12 +259,11 @@ impl Coordinator<'_> {
             Control::Feishu { bot, recipient } => {
                 let id = BotId::new(&bot).map_err(problem)?;
                 match recipient {
-                    Some(target) if channel::valid_recipient(&target) => timers
+                    Some(target) => timers
                         .channels
-                        .allow(t, owner, &id, "feishu".into(), target)
+                        .allow(t, owner, &id, "feishu".into(), target.encode()?)
                         .await
                         .map_err(problem)?,
-                    Some(_) => return Err(problem("Enter a Feishu Open ID starting with ou_.")),
                     None => timers
                         .channels
                         .disallow(t, owner, &id)

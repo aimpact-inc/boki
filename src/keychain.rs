@@ -29,7 +29,9 @@ impl Recovery {
             return;
         }
         self.available.set(false);
-        store.set_notice(Some("Waiting for Keychain access…".into()));
+        store.set_notice(Some(
+            crate::ui::locale::l("Waiting for Keychain access…").into(),
+        ));
         self.owner
             .run(|| crate::desktop_runtime::attach_backend(store, self, true));
     }

@@ -19,27 +19,7 @@ use crate::ui::{
     status_chip,
 };
 
-// Only the model-owned, trailing marker is a suggestion. Never infer one from prose.
-fn split_reply(text: &str) -> (&str, Option<&str>) {
-    let Some((body, tail)) = text
-        .trim_end()
-        .strip_suffix("-->")
-        .and_then(|s| s.rsplit_once("<!--"))
-    else {
-        return (text, None);
-    };
-    let Some(value) = tail.trim_start_matches([' ', '\t']).strip_prefix("next:") else {
-        return (text, None);
-    };
-    if value.contains(['\r', '\n']) {
-        return (text, None);
-    }
-    let value = value.trim();
-    (
-        body.trim_end(),
-        (!value.is_empty() && value.chars().count() <= 200).then_some(value),
-    )
-}
+use crate::board::split_reply;
 
 /// Active thread chat screen on desktop.
 pub fn chat_view(store: BokiStore) -> impl IntoElement {
@@ -91,7 +71,7 @@ pub fn chat_view(store: BokiStore) -> impl IntoElement {
     let status_text = computed(move || {
         active_thread.with(|opt| match opt {
             Some(t) => SharedString::from(format!("{} · {}", t.title, t.subtitle)),
-            None => SharedString::from("No thread selected"),
+            None => SharedString::from(crate::ui::locale::l("No thread selected")),
         })
     });
     let thread_messages = computed(move || store.read(|s| s.messages.index(&s.active_thread_id)));
@@ -218,7 +198,7 @@ pub fn chat_view(store: BokiStore) -> impl IntoElement {
                             untracked(move || match target {
                                 Some((thread_id, turn_id)) => action_button(
                                     "desktop-cancel-turn-btn",
-                                    "Cancel turn",
+                                    crate::ui::locale::l("Cancel turn"),
                                     ButtonVariant::Outline,
                                     ButtonSize::Sm,
                                     Some("square"),
@@ -233,14 +213,23 @@ pub fn chat_view(store: BokiStore) -> impl IntoElement {
                             "desktop-runtime-chip",
                             move || {
                                 active_thread.with(|opt| match opt {
-                                    Some(t) if t.tool_gate_supported => SharedString::from(
-                                        format!("{} · ToolGate", t.runtime_label),
-                                    ),
-                                    Some(t) => SharedString::from(format!(
-                                        "{} · Ask/Card only",
-                                        t.runtime_label
-                                    )),
-                                    None => SharedString::from("No runtime"),
+                                    Some(t) if t.tool_gate_supported => {
+                                        SharedString::from(crate::ui::locale::local_format!(
+                                            "{} · ToolGate",
+                                            "{} · 工具审批",
+                                            "{} · 工具審批",
+                                            t.runtime_label
+                                        ))
+                                    }
+                                    Some(t) => {
+                                        SharedString::from(crate::ui::locale::local_format!(
+                                            "{} · Ask/Card only",
+                                            "{} · 仅支持提问与卡片",
+                                            "{} · 僅支援提問與卡片",
+                                            t.runtime_label
+                                        ))
+                                    }
+                                    None => SharedString::from(crate::ui::locale::l("No runtime")),
                                 })
                             },
                             BadgeVariant::Outline,
@@ -253,7 +242,7 @@ pub fn chat_view(store: BokiStore) -> impl IntoElement {
                 inline_notice(
                     "desktop-maintenance-banner",
                     AlertVariant::Warning,
-                    "Update handover lock active",
+                    crate::ui::locale::l("Update handover lock active"),
                     move || store.read(|s| s.maintenance_lock.label()),
                     true,
                 )
@@ -280,8 +269,10 @@ pub fn chat_view(store: BokiStore) -> impl IntoElement {
                                 move || {
                                     todo_summary.with(|t| {
                                         t.as_ref().map(|(done, total, _, turn)| {
-                                            SharedString::from(format!(
+                                            SharedString::from(crate::ui::locale::local_format!(
                                                 "{} · {done}/{total} todos",
+                                                "{} · {done}/{total} 项待办",
+                                                "{} · {done}/{total} 項待辦",
                                                 turn.as_str()
                                             ))
                                         })
@@ -300,10 +291,16 @@ pub fn chat_view(store: BokiStore) -> impl IntoElement {
                     )
                     .child(caption_text(move || {
                         active_live.with(|opt| match opt {
-                            Some(step) => {
-                                SharedString::from(format!("Live #{}: {}", step.seq, step.summary))
+                            Some(step) => SharedString::from(crate::ui::locale::local_format!(
+                                "Live #{}: {}",
+                                "实时进度 #{} · {}",
+                                "實時進度 #{} · {}",
+                                step.seq,
+                                step.summary
+                            )),
+                            None => {
+                                SharedString::from(crate::ui::locale::l("Waiting for live steps"))
                             }
-                            None => SharedString::from("Waiting for live steps"),
                         })
                     }))
             },
@@ -350,7 +347,7 @@ pub fn chat_view(store: BokiStore) -> impl IntoElement {
                             let name = if m.author == MessageAuthor::Assistant {
                                 store.read(|s| s.speaker(&m.thread_id))
                             } else {
-                                "System".into()
+                                crate::ui::locale::l("System").into()
                             };
                             line = line
                                 .child(
@@ -386,7 +383,9 @@ pub fn chat_view(store: BokiStore) -> impl IntoElement {
             })
             .estimated_item_size(px(72.0))
             .row_gap(px(8.0))
-            .empty(caption_text("No messages in this thread yet."))
+            .empty(caption_text(crate::ui::locale::l(
+                "No messages in this thread yet.",
+            )))
             .flex_1(),
         )
         // 0..=1 head approval bar with explicit actor, target, impact, and choice labels.
@@ -414,9 +413,11 @@ pub fn chat_view(store: BokiStore) -> impl IntoElement {
                             .child(
                                 nsh_design::input_group_textarea()
                                     .test_id("desktop-composer-input")
-                                    .accessibility_label("Message")
+                                    .accessibility_label(crate::ui::locale::l("Message"))
                                     .placeholder(move || {
-                                        offered.get().unwrap_or_else(|| "Write a message…".into())
+                                        offered.get().unwrap_or_else(|| {
+                                            crate::ui::locale::l("Write a message…").into()
+                                        })
                                     })
                                     .value(move || Some(draft.get()))
                                     .disabled(lock_blocks)
@@ -448,7 +449,7 @@ pub fn chat_view(store: BokiStore) -> impl IntoElement {
                                                     | crate::store::PendingRequestStatus::Retrying
                                             )
                                         }) {
-                                            SharedString::from("Sending…")
+                                            SharedString::from(crate::ui::locale::l("Sending…"))
                                         } else {
                                             SharedString::default()
                                         }
@@ -459,7 +460,7 @@ pub fn chat_view(store: BokiStore) -> impl IntoElement {
                                     move || {
                                         action_button(
                                             "accept-next-prompt",
-                                            "Use suggestion",
+                                            crate::ui::locale::l("Use suggestion"),
                                             ButtonVariant::Ghost,
                                             ButtonSize::Sm,
                                             None,
@@ -471,7 +472,7 @@ pub fn chat_view(store: BokiStore) -> impl IntoElement {
                                 .child(voice.controls(lock_blocks))
                                 .child(action_button(
                                     "desktop-send-btn",
-                                    "Send",
+                                    crate::ui::locale::l("Send"),
                                     ButtonVariant::Default,
                                     ButtonSize::Sm,
                                     Some("arrow-up"),
@@ -519,9 +520,16 @@ fn desktop_approval_bar(
         CardSize::Sm,
         view()
             .gap_2()
-            .child(body_text(format!("Impact: {}", item.impact)))
-            .child(caption_text(format!(
+            .child(body_text(crate::ui::locale::local_format!(
+                "Impact: {}",
+                "影响范围：{}",
+                "影響範圍：{}",
+                item.impact
+            )))
+            .child(caption_text(crate::ui::locale::local_format!(
                 "Turn {} · Attempt {} · single head PendingApproval",
+                "执行轮次 {} · 尝试 {} · 当前待审批",
+                "執行輪次 {} · 嘗試 {} · 當前待審批",
                 item.turn_id.as_str(),
                 item.attempt_id
             )))
@@ -568,6 +576,7 @@ fn desktop_approval_bar(
 
 pub(super) fn markdown(value: SharedString) -> impl IntoElement {
     let copy = value.clone();
+    let save = super::connections::export(crate::store::boki_store(), copy.clone());
     view()
         .gap_1()
         .child(
@@ -578,11 +587,14 @@ pub(super) fn markdown(value: SharedString) -> impl IntoElement {
                 .text_sm(),
         )
         .child(
-            view().flex_row().child(
-                nsh_design::copy_button()
-                    .compact(true)
-                    .value(copy)
-                    .label("Copy message"),
-            ),
+            view()
+                .flex_row()
+                .child(
+                    nsh_design::copy_button()
+                        .compact(true)
+                        .value(copy)
+                        .label(crate::ui::locale::l("Copy message")),
+                )
+                .child(save),
         )
 }

@@ -53,16 +53,16 @@ fn manage(
 }
 
 pub fn device(store: BokiStore) -> impl IntoElement {
-    view().test_id("device-panel").gap_4().child(section_heading("Device",1))
+    view().test_id("device-panel").gap_4().child(section_heading(crate::ui::locale::l("Device"),1))
     .child(body_text(format!("{} · {}",std::env::consts::OS,std::env::consts::ARCH)))
     .child(dynamic(move||store.read(|s|{
-        let mut panel=view().gap_2().child(body_text(if s.tray_ready{"Personal Host running"}else{"Personal Host unavailable"}))
-          .child(caption_text(format!("{} bots · {} threads · {} pending approvals",s.board.agents.len(),s.threads.len(),s.pending_approvals.len())))
-          .child(body_text(format!("Mobile Remote · {} listeners",s.host_port_count)))
-          .child(caption_text("This count covers remote pairing and LAN connections. Tools can open a separate temporary local gateway."))
-          .child(section_heading("Models and tools",2))
-          .child(body_text(format!("{} providers · {} skills · {} plugins · {} MCP servers",s.providers.len(),s.skills.len(),s.plugins.len(),s.mcp_servers.len())));
-        for (tab,name) in [(DesktopTab::Providers,"Manage providers"),(DesktopTab::Accounts,"Manage accounts"),(DesktopTab::Remote,"Mobile Remote")]{
+        let mut panel=view().gap_2().child(body_text(if s.tray_ready{crate::ui::locale::l("Personal Host running")}else{crate::ui::locale::l("Personal Host unavailable")}))
+          .child(caption_text(crate::ui::locale::local_format!("{} bots · {} threads · {} pending approvals","{} 个机器人 · {} 个会话 · {} 项待审批","{} 個機器人 · {} 個會話 · {} 項待審批",s.board.agents.len(),s.threads.len(),s.pending_approvals.len())))
+          .child(body_text(crate::ui::locale::local_format!("Mobile Remote · {} listeners","手机远程 · {} 个监听端口","手機遠程 · {} 個監聽端口",s.host_port_count)))
+          .child(caption_text(crate::ui::locale::l("This count covers remote pairing and LAN connections. Tools can open a separate temporary local gateway.")))
+          .child(section_heading(crate::ui::locale::l("Models and tools"),2))
+          .child(body_text(crate::ui::locale::local_format!("{} providers · {} skills · {} plugins · {} MCP servers","{} 个模型服务 · {} 项技能 · {} 个插件 · {} 个 MCP 服务","{} 個模型服務 · {} 項技能 · {} 個外掛 · {} 個 MCP 服務",s.providers.len(),s.skills.len(),s.plugins.len(),s.mcp_servers.len())));
+        for (tab,name) in [(DesktopTab::Providers,crate::ui::locale::l("Manage providers")),(DesktopTab::Accounts,crate::ui::locale::l("Manage accounts")),(DesktopTab::Remote,crate::ui::locale::l("Mobile Remote"))]{
             panel=panel.child(action_button("device-navigate",name,ButtonVariant::Outline,ButtonSize::Sm,Some(tab.icon()),false,move||store.set_desktop_tab(tab)));
         }
         let report=serde_json::json!({"version":env!("CARGO_PKG_VERSION"),"os":std::env::consts::OS,"arch":std::env::consts::ARCH,
@@ -70,12 +70,12 @@ pub fn device(store: BokiStore) -> impl IntoElement {
             "plugins":s.plugins.len(),"skills":s.skills.len(),"mcp":s.mcp_servers.len(),"pending_approvals":s.pending_approvals.len()});
         panel=panel.child(view().flex_row().gap_2()
          .child(nsh_design::copy_button().test_id("device-copy-report").value(report.to_string()))
-         .child(caption_text("Copy diagnostics · version, system and counts only")))
-         .child(section_heading("Standing rules",2));
-        if s.board.automation.rules.is_empty(){panel=panel.child(caption_text("No standing rules."))}
+         .child(caption_text(crate::ui::locale::l("Copy diagnostics · version, system and counts only"))))
+         .child(section_heading(crate::ui::locale::l("Standing rules"),2));
+        if s.board.automation.rules.is_empty(){panel=panel.child(caption_text(crate::ui::locale::l("No standing rules.")))}
         for rule in &s.board.automation.rules{
             panel=panel.child(view().flex_row().gap_2().items_center().child(body_text(format!("{:?} · {} · {:?}",rule.scope(),rule.action(),rule.target())))
-               .child(manage(store,"rule-revoke","Revoke",Control::Revoke(rule.clone()))))
+               .child(manage(store,"rule-revoke",crate::ui::locale::l("Revoke"),Control::Revoke(rule.clone()))))
         }
         panel
     })))
@@ -83,10 +83,15 @@ pub fn device(store: BokiStore) -> impl IntoElement {
 
 fn clock(time: Field, zone: Field) -> Result<Nightly, String> {
     let v = time.get_untracked();
-    let (h, m) = v.trim().split_once(':').ok_or("Enter the time as HH:MM")?;
+    let (h, m) = v
+        .trim()
+        .split_once(':')
+        .ok_or(crate::ui::locale::l("Enter the time as HH:MM"))?;
     Nightly::new(
-        h.parse().map_err(|_| "Invalid hour")?,
-        m.parse().map_err(|_| "Invalid minute")?,
+        h.parse()
+            .map_err(|_| crate::ui::locale::l("Invalid hour"))?,
+        m.parse()
+            .map_err(|_| crate::ui::locale::l("Invalid minute"))?,
         zone.get_untracked().trim().to_owned(),
     )
     .map_err(|e| e.to_string())
@@ -124,28 +129,29 @@ pub fn automation(store: BokiStore) -> impl IntoElement {
     view()
         .test_id("automation-panel")
         .gap_3()
-        .child(section_heading("Routines", 1))
+        .child(section_heading(crate::ui::locale::l("Routines"), 1))
         .child(menu)
         .child(
             view()
                 .flex_row()
                 .gap_3()
-                .child(
-                    view()
-                        .flex_1()
-                        .child(field("schedule-time", "Daily at", "09:00", time)),
-                )
+                .child(view().flex_1().child(field(
+                    "schedule-time",
+                    crate::ui::locale::l("Daily at"),
+                    "09:00",
+                    time,
+                )))
                 .child(view().flex_1().child(field(
                     "schedule-zone",
-                    "Time zone",
+                    crate::ui::locale::l("Time zone"),
                     "Asia/Hong_Kong",
                     zone,
                 ))),
         )
         .child(field_group_textarea(
             "schedule-prompt",
-            "Task",
-            "What should this bot do each day?",
+            crate::ui::locale::l("Task"),
+            crate::ui::locale::l("What should this bot do each day?"),
             move || Some(prompt.get()),
             busy,
             move |s: &SharedString| {
@@ -155,7 +161,7 @@ pub fn automation(store: BokiStore) -> impl IntoElement {
         ))
         .child(view().flex_row().child(action_button(
             "schedule-create",
-            "Schedule task",
+            crate::ui::locale::l("Schedule task"),
             ButtonVariant::Default,
             ButtonSize::Sm,
             Some("calendar-clock"),
@@ -218,8 +224,16 @@ pub fn automation(store: BokiStore) -> impl IntoElement {
                         .child(body_text(r.prompt.as_str().to_owned()))
                         .child(caption_text(
                             r.next
-                                .map(|n| format!("Next · {} · {}", r.schedule.local(n), fields.tz))
-                                .unwrap_or_else(|| "Paused".into()),
+                                .map(|n| {
+                                    crate::ui::locale::local_format!(
+                                        "Next · {} · {}",
+                                        "下次执行 · {} · {}",
+                                        "下次執行 · {} · {}",
+                                        r.schedule.local(n),
+                                        fields.tz
+                                    )
+                                })
+                                .unwrap_or_else(|| crate::ui::locale::l("Paused").into()),
                         ))
                         .child(
                             view()
@@ -228,7 +242,7 @@ pub fn automation(store: BokiStore) -> impl IntoElement {
                                 .gap_2()
                                 .child(action_button(
                                     "routine-open",
-                                    "Open thread",
+                                    crate::ui::locale::l("Open thread"),
                                     ButtonVariant::Ghost,
                                     ButtonSize::Sm,
                                     None,
@@ -241,10 +255,19 @@ pub fn automation(store: BokiStore) -> impl IntoElement {
                                 .child(manage(
                                     store,
                                     "routine-pause",
-                                    if paused { "Resume" } else { "Pause" },
+                                    if paused {
+                                        crate::ui::locale::l("Resume")
+                                    } else {
+                                        crate::ui::locale::l("Pause")
+                                    },
                                     edit(if paused { Edit::Resume } else { Edit::Pause }),
                                 ))
-                                .child(manage(store, "routine-end", "End task", edit(Edit::End))),
+                                .child(manage(
+                                    store,
+                                    "routine-end",
+                                    crate::ui::locale::l("End task"),
+                                    edit(Edit::End),
+                                )),
                         ),
                 );
             }
@@ -269,16 +292,18 @@ pub(super) fn dream_settings(store: BokiStore) -> impl IntoElement {
             view()
                 .flex_row()
                 .gap_2()
-                .child(
-                    view()
-                        .flex_1()
-                        .child(field("dream-time", "Daily at", "22:00", time)),
-                )
-                .child(
-                    view()
-                        .flex_1()
-                        .child(field("dream-zone", "Time zone", "UTC", zone)),
-                ),
+                .child(view().flex_1().child(field(
+                    "dream-time",
+                    crate::ui::locale::l("Daily at"),
+                    "22:00",
+                    time,
+                )))
+                .child(view().flex_1().child(field(
+                    "dream-zone",
+                    crate::ui::locale::l("Time zone"),
+                    "UTC",
+                    zone,
+                ))),
         )
         .child(dreaming(store, agent, data, busy, time, zone))
 }
@@ -320,7 +345,7 @@ fn dreaming(
     view()
         .test_id("settings-dreaming-form")
         .gap_2()
-        .child(section_heading("Dreaming", 2))
+        .child(section_heading(crate::ui::locale::l("Dreaming"), 2))
         .child(
             view()
                 .flex_row()
@@ -330,14 +355,16 @@ fn dreaming(
                 .child(
                     view()
                         .flex_1()
-                        .child(body_text("Consolidate memory overnight"))
-                        .child(caption_text(
+                        .child(body_text(crate::ui::locale::l(
+                            "Consolidate memory overnight",
+                        )))
+                        .child(caption_text(crate::ui::locale::l(
                             "Uses the selected bot’s model at the time and in the time zone above.",
-                        )),
+                        ))),
                 )
-                .child(setting_switch(
+                .child(labelled_switch(
                     "settings-dreaming-switch",
-                    "Consolidate memory overnight",
+                    crate::ui::locale::l("Consolidate memory overnight"),
                     move || value.with(Option::is_some),
                     busy,
                     move |next| save(*next),
@@ -346,8 +373,17 @@ fn dreaming(
         .child(body_text(move || {
             SharedString::from(value.with(|v| {
                 v.as_ref().map_or_else(
-                    || "Off".to_owned(),
-                    |n| format!("Enabled · {:02}:{:02} {}", n.hour(), n.minute(), n.tz()),
+                    || crate::ui::locale::l("Off").to_owned(),
+                    |n| {
+                        crate::ui::locale::local_format!(
+                            "Enabled · {:02}:{:02} {}",
+                            "已开启 · {:02}:{:02} {}",
+                            "已開啓 · {:02}:{:02} {}",
+                            n.hour(),
+                            n.minute(),
+                            n.tz()
+                        )
+                    },
                 )
             }))
         }))
@@ -356,7 +392,7 @@ fn dreaming(
             move || {
                 action_button(
                     "reschedule-dream",
-                    "Apply new time",
+                    crate::ui::locale::l("Apply new time"),
                     ButtonVariant::Outline,
                     ButtonSize::Sm,
                     None,
@@ -382,73 +418,73 @@ pub fn conversation(nav: Nav) -> impl IntoElement {
         let tid=store.read(|s|s.active_thread_id.to_string());
         let model=board.automation.models.get(&id);
         let mut models=dropdown_menu().trigger(button().test_id("bot-model").size(ButtonSize::Sm).variant(ButtonVariant::Ghost)
-            .child(model.cloned().unwrap_or_else(||"Default model".into())).child(icon().name("chevron-down").size(13.)));
+            .child(model.cloned().unwrap_or_else(||crate::ui::locale::l("Default model").into())).child(icon().name("chevron-down").size(13.)));
         let auto=id.clone();
-        models=models.child(dropdown_menu_item().label("Device default").on_select(move|_:&()|send(store,Control::Model{bot:auto.clone(),provider:None})));
+        models=models.child(dropdown_menu_item().label(crate::ui::locale::l("Device default")).on_select(move|_:&()|send(store,Control::Model{bot:auto.clone(),provider:None})));
         for p in store.read(|s|s.providers.clone()){
             let bot=id.clone();
             models=models.child(dropdown_menu_item().label(format!("{} · {}",p.name,p.model))
                 .disabled(p.key_state==ProviderKeyState::Missing)
                 .on_select(move|_:&()|send(store,Control::Model{bot:bot.clone(),provider:Some(p.name.to_string())})));
         }
-        models=models.child(dropdown_menu_item().label("Manage providers…").on_select(move|_:&()|store.set_desktop_tab(DesktopTab::Providers)));
+        models=models.child(dropdown_menu_item().label(crate::ui::locale::l("Manage providers…")).on_select(move|_:&()|store.set_desktop_tab(DesktopTab::Providers)));
         let read=id.clone();
         let mode=id;
         let observe=agent.mode==Mode::Observe;
-        let mut tools=dropdown_menu().trigger(button().test_id("thread-menu").size(ButtonSize::IconSm).variant(ButtonVariant::Ghost).accessibility_label("Thread and memory").child(icon().name("sliders-horizontal").size(16.)))
-            .child(dropdown_menu_item().label("Memory…").test_id("bot-memory").on_select(move|_:&()|{
+        let mut tools=dropdown_menu().trigger(button().test_id("thread-menu").size(ButtonSize::IconSm).variant(ButtonVariant::Ghost).accessibility_label(crate::ui::locale::l("Thread and memory")).child(icon().name("sliders-horizontal").size(16.)))
+            .child(dropdown_menu_item().label(crate::ui::locale::l("Memory…")).test_id("bot-memory").on_select(move|_:&()|{
                 query.set(SharedString::default());memory.set(Some(read.clone()));store.read_memory(read.clone(),String::new())
             }))
-            .child(dropdown_menu_item().label("Routines and dreaming").on_select(move|_:&()|store.set_desktop_tab(DesktopTab::Automation)))
-            .child(dropdown_menu_item().label(if observe{"Allow autonomous work"}else{"Observe only"}).on_select(move|_:&()|send(store,Control::Mode{bot:mode.clone(),mode:if observe{Mode::Auto}else{Mode::Observe}})));
+            .child(dropdown_menu_item().label(crate::ui::locale::l("Routines and dreaming")).on_select(move|_:&()|store.set_desktop_tab(DesktopTab::Automation)))
+            .child(dropdown_menu_item().label(if observe{crate::ui::locale::l("Allow autonomous work")}else{crate::ui::locale::l("Observe only")}).on_select(move|_:&()|send(store,Control::Mode{bot:mode.clone(),mode:if observe{Mode::Auto}else{Mode::Observe}})));
         if let Some(state)=board.thread_info.get(&tid){
             let thread=tid.clone();
             let label=store.read(|s|s.threads.iter().find(|t|t.id.as_ref()==tid).map(|t|t.title.clone()).unwrap_or_default());
             if tid!=agent.main{
-                tools=tools.child(dropdown_menu_item().label("Rename…").on_select(move|_:&()|{rename.set(Some(thread.clone()));title.set(label.clone())}));
+                tools=tools.child(dropdown_menu_item().label(crate::ui::locale::l("Rename…")).on_select(move|_:&()|{rename.set(Some(thread.clone()));title.set(label.clone())}));
                 let target=tid.clone();let open=state.open;
-                tools=tools.child(dropdown_menu_item().label(if open{"Close thread"}else{"Reopen thread"}).on_select(move|_:&()|send(store,Control::Thread{thread:target.clone(),op:if open{ThreadOp::Close}else{ThreadOp::Reopen}})));
+                tools=tools.child(dropdown_menu_item().label(if open{crate::ui::locale::l("Close thread")}else{crate::ui::locale::l("Reopen thread")}).on_select(move|_:&()|send(store,Control::Thread{thread:target.clone(),op:if open{ThreadOp::Close}else{ThreadOp::Reopen}})));
             }
             if let Some(v)=state.last.clone(){
                 let thread=tid.clone();
-                tools=tools.child(dropdown_menu_item().label("Mark result read").on_select(move|_:&()|send(store,Control::Thread{thread:thread.clone(),op:ThreadOp::Read(v.clone())})));
+                tools=tools.child(dropdown_menu_item().label(crate::ui::locale::l("Mark result read")).on_select(move|_:&()|send(store,Control::Thread{thread:thread.clone(),op:ThreadOp::Read(v.clone())})));
             }
             if let Some(v)=&state.review{
-                for (label,choice) in [("Review later",Choice::Later),("Park result",Choice::Park),("Resume review",Choice::Resume),("Finish review",Choice::Close)]{
+                for (label,choice) in [(crate::ui::locale::l("Review later"),Choice::Later),(crate::ui::locale::l("Park result"),Choice::Park),(crate::ui::locale::l("Resume review"),Choice::Resume),(crate::ui::locale::l("Finish review"),Choice::Close)]{
                     let thread=tid.clone();let result=v.clone();
                     tools=tools.child(dropdown_menu_item().label(label).on_select(move|_:&()|send(store,Control::Thread{thread:thread.clone(),op:ThreadOp::Review(result.clone(),choice)})));
                 }
             }
-            if tid==agent.main{tools=tools.child(dropdown_menu_item().label("Clear context…").on_select(move|_:&()|clear.set(Some(tid.clone()))));}
+            if tid==agent.main{tools=tools.child(dropdown_menu_item().label(crate::ui::locale::l("Clear context…")).on_select(move|_:&()|clear.set(Some(tid.clone()))));}
         }
         view().flex_row().items_center().child(models).child(tools)
      }))
      .child(when(move||memory.get().is_some(),move||{
         dialog().open(true).dialog_test_id("bot-memory-panel").on_open_change(move|v:&bool|if !*v{memory.set(None)})
-         .child(dialog_header().child(dialog_title().child("Bot memory")))
+         .child(dialog_header().child(dialog_title().child(crate::ui::locale::l("Bot memory"))))
          .child(dialog_body().child(view().gap_3()
-            .child(field("memory-query","Search notes","Words or a phrase",query))
-            .child(action_button("memory-search","Search",ButtonVariant::Outline,ButtonSize::Sm,Some("search"),false,move||if let Some(bot)=memory.get_untracked(){store.read_memory(bot,query.get_untracked().to_string())}))
+            .child(field("memory-query",crate::ui::locale::l("Search notes"),crate::ui::locale::l("Words or a phrase"),query))
+            .child(action_button("memory-search",crate::ui::locale::l("Search"),ButtonVariant::Outline,ButtonSize::Sm,Some("search"),false,move||if let Some(bot)=memory.get_untracked(){store.read_memory(bot,query.get_untracked().to_string())}))
             .child(scroll().max_h(px(310.)).child(dynamic(move||{
                 let result=store.read(|s|s.memory_view.clone()).filter(|v|Some(&v.bot)==memory.get().as_ref()).and_then(|v|v.result);
                 let mut contents=view().gap_2();
                 match result{
-                    None=>contents.child(caption_text("Reading…")),
+                    None=>contents.child(caption_text(crate::ui::locale::l("Reading…"))),
                     Some(Err(e))=>contents.child(body_text(e)),
-                    Some(Ok(v)) if v.is_empty()=>contents.child(caption_text("No matching memory.")),
+                    Some(Ok(v)) if v.is_empty()=>contents.child(caption_text(crate::ui::locale::l("No matching memory."))),
                     Some(Ok(v))=>{for (path,text) in v{contents=contents.child(caption_text(path)).child(body_text(text))}contents}
                 }
             })))))
-         .child(dialog_footer().child(action_button("memory-close","Done",ButtonVariant::Default,ButtonSize::Sm,None,false,move||memory.set(None))))
+         .child(dialog_footer().child(action_button("memory-close",crate::ui::locale::l("Done"),ButtonVariant::Default,ButtonSize::Sm,None,false,move||memory.set(None))))
      }))
      .child(when(move||rename.get().is_some()||clear.get().is_some(),move||{
         let resetting=clear.get_untracked().is_some();
         let dismiss=move||{clear.set(None);rename.set(None)};
         dialog().open(true).on_open_change(move|v:&bool|if !*v{dismiss()})
-            .child(dialog_header().child(dialog_title().child(if resetting{"Clear context?"}else{"Rename thread"})))
-            .child(dialog_body().child(if resetting{body_text("The next turn starts a fresh context. Existing messages remain in history.").into_element()}else{field("rename-title","Title","Thread title",title).into_element()}))
-            .child(dialog_footer().child(action_button("cancel-change","Cancel",ButtonVariant::Ghost,ButtonSize::Sm,None,false,dismiss))
-               .child(action_button("apply-change",if resetting{"Clear context"}else{"Rename"},ButtonVariant::Default,ButtonSize::Sm,None,move||nav.busy(),move||{
+            .child(dialog_header().child(dialog_title().child(if resetting{crate::ui::locale::l("Clear context?")}else{crate::ui::locale::l("Rename thread")})))
+            .child(dialog_body().child(if resetting{body_text(crate::ui::locale::l("The next turn starts a fresh context. Existing messages remain in history.")).into_element()}else{field("rename-title",crate::ui::locale::l("Title"),crate::ui::locale::l("Thread title"),title).into_element()}))
+            .child(dialog_footer().child(action_button("cancel-change",crate::ui::locale::l("Cancel"),ButtonVariant::Ghost,ButtonSize::Sm,None,false,dismiss))
+               .child(action_button("apply-change",if resetting{crate::ui::locale::l("Clear context")}else{crate::ui::locale::l("Rename")},ButtonVariant::Default,ButtonSize::Sm,None,move||nav.busy(),move||{
                    if let Some(thread)=rename.get_untracked(){send(store,Control::Thread{thread,op:ThreadOp::Rename(title.get_untracked().to_string())})}
                    else if let Some(thread)=clear.get_untracked(){send(store,Control::Thread{thread,op:ThreadOp::Clear})}
                    dismiss();
@@ -467,12 +503,12 @@ pub fn onboarding(store: BokiStore) -> impl IntoElement {
         },
         move || {
             view().test_id("onboarding").app_class("self-center w-full max-w-3xl px-5 py-3 gap-2")
-          .child(section_heading("Connect a model",2))
-          .child(caption_text("Start with a local endpoint or a provider you already use. You can organize bots and groups before connecting."))
+          .child(section_heading(crate::ui::locale::l("Connect a model"),2))
+          .child(caption_text(crate::ui::locale::l("Start with a local endpoint or a provider you already use. You can organize bots and groups before connecting.")))
           .child(view().flex_row().flex_wrap().items_center().gap_2()
-              .child(action_button("onboarding-model","Set up a model",ButtonVariant::Default,ButtonSize::Sm,Some("cpu"),false,move||store.set_desktop_tab(DesktopTab::Providers)))
-              .child(action_button("onboarding-accounts","Accounts",ButtonVariant::Outline,ButtonSize::Sm,None,false,move||store.set_desktop_tab(DesktopTab::Accounts)))
-              .child(action_button("onboarding-later","Later",ButtonVariant::Ghost,ButtonSize::Sm,None,false,move||dismissed.set(true))))
+              .child(action_button("onboarding-model",crate::ui::locale::l("Set up a model"),ButtonVariant::Default,ButtonSize::Sm,Some("cpu"),false,move||store.set_desktop_tab(DesktopTab::Providers)))
+              .child(action_button("onboarding-accounts",crate::ui::locale::l("Accounts"),ButtonVariant::Outline,ButtonSize::Sm,None,false,move||store.set_desktop_tab(DesktopTab::Accounts)))
+              .child(action_button("onboarding-later",crate::ui::locale::l("Later"),ButtonVariant::Ghost,ButtonSize::Sm,None,false,move||dismissed.set(true))))
         },
     )
 }
@@ -490,7 +526,7 @@ pub fn tool_menu(store: BokiStore, id: SharedString, url: SharedString) -> impl 
                 .test_id("mcp-bots")
                 .size(ButtonSize::Sm)
                 .variant(ButtonVariant::Outline)
-                .child("Use with bots")
+                .child(crate::ui::locale::l("Use with bots"))
                 .child(icon().name("chevron-down").size(14.)),
         );
         for agent in agents
@@ -505,9 +541,9 @@ pub fn tool_menu(store: BokiStore, id: SharedString, url: SharedString) -> impl 
                 .and_then(|m| m.get(key.as_ref()))
                 .is_some_and(|v| v == endpoint.as_ref());
             let label = if enabled {
-                format!("Disconnect {}", agent.name)
+                crate::ui::locale::local_format!("Disconnect {}", "断开 {}", "斷開 {}", agent.name)
             } else {
-                format!("Connect {}", agent.name)
+                crate::ui::locale::local_format!("Connect {}", "连接 {}", "連線 {}", agent.name)
             };
             menu = menu.child(dropdown_menu_item().label(label).on_select(move |_: &()| {
                 send(
@@ -522,7 +558,7 @@ pub fn tool_menu(store: BokiStore, id: SharedString, url: SharedString) -> impl 
             }));
         }
         view().gap_1().child(menu).child(caption_text(
-        "Only selected bots can request this server. Its existing tool permissions still apply.",
+        crate::ui::locale::l("Only selected bots can request this server. Its existing tool permissions still apply."),
     ))
     })
 }
@@ -541,14 +577,17 @@ pub fn disconnected_tools(store: BokiStore) -> impl IntoElement {
                             continue;
                         }
                         rows = rows
-                            .child(body_text(format!(
+                            .child(body_text(crate::ui::locale::local_format!(
                                 "{} cannot use {}. The server was changed or removed.",
-                                a.name, id
+                                "{} 无法使用 {}，服务已更改或移除。",
+                                "{} 無法使用 {}，服務已更改或移除。",
+                                a.name,
+                                id
                             )))
                             .child(manage(
                                 store,
                                 "disconnect-unavailable-tool",
-                                "Disconnect unavailable server",
+                                crate::ui::locale::l("Disconnect unavailable server"),
                                 Control::Tool {
                                     bot: a.id.clone(),
                                     id: id.clone(),
@@ -575,7 +614,7 @@ pub fn upcoming(nav: Nav) -> impl IntoElement {
             .filter(|r| r.next.is_some())
             .peekable();
         if upcoming.peek().is_some() {
-            content = content.child(section_heading("Coming up", 2));
+            content = content.child(section_heading(crate::ui::locale::l("Coming up"), 2));
             for r in upcoming.take(5) {
                 let id = r.id.to_string();
                 let name = board
@@ -598,7 +637,7 @@ pub fn upcoming(nav: Nav) -> impl IntoElement {
                 ))
             }
         }
-        content = content.child(section_heading("Recent results", 2));
+        content = content.child(section_heading(crate::ui::locale::l("Recent results"), 2));
         let mut latest = board
             .topics
             .iter()
@@ -662,7 +701,7 @@ fn bot_picker(
                         agent
                             .get()
                             .map(|a| a.name)
-                            .unwrap_or_else(|| "Choose a bot".into()),
+                            .unwrap_or_else(|| crate::ui::locale::l("Choose a bot").into()),
                     )
                     .child(icon().name("chevron-down").size(14.)),
             );
@@ -695,60 +734,71 @@ pub fn channels(store: BokiStore) -> impl IntoElement {
     let (agent, menu) = bot_picker("channel-bot", store, clear);
     let data = computed(move || store.read(|s| s.board.automation.clone()));
     view().test_id("settings-page-channels").gap_3()
-      .child(section_heading("Channels",1))
+      .child(section_heading(crate::ui::locale::l("Channels"),1))
       .child(personal_wechat(store))
-      .child(body_text("Forward final answers from one bot. Incoming commands, tool requests and approvals stay off."))
+      .child(body_text(crate::ui::locale::l("Forward final answers from one bot. Incoming commands, tool requests and approvals stay off.")))
       .child(menu)
       .child(dynamic(move||{
-          let Some(a)=agent.get() else{return caption_text("Create an active bot first.").into_element()};
+          let Some(a)=agent.get() else{return caption_text(crate::ui::locale::l("Create an active bot first.")).into_element()};
           let current=data.get();
           let mut panel=view().gap_3();
           if let Some(route)=current.routes.get(&a.id){
               panel=panel.child(body_text(format!("{} → {}",a.name,crate::board::channel::label(route))))
-               .child(manage(store,"channel-disable","Stop forwarding",Control::Feishu{bot:a.id.clone(),recipient:None}));
+               .child(manage(store,"channel-disable",crate::ui::locale::l("Stop forwarding"),Control::Feishu{bot:a.id.clone(),recipient:None}));
           } else {
               let id=a.id.clone();
               let service=selected.get();
               let mut types=dropdown_menu().trigger(button().test_id("channel-service").variant(ButtonVariant::Outline)
-                .child(service.map_or("Feishu",Service::name)).child(icon().name("chevron-down").size(14.)));
+                .child(service.map_or(crate::ui::locale::l("Feishu"),Service::name)).child(icon().name("chevron-down").size(14.)));
               for choice in [None,Some(Service::DingTalk),Some(Service::WeCom)]{
-                  types=types.child(dropdown_menu_item().label(choice.map_or("Feishu",Service::name)).on_select(move|_:&()|{clear();selected.set(choice)}));
+                  types=types.child(dropdown_menu_item().label(choice.map_or(crate::ui::locale::l("Feishu"),Service::name)).on_select(move|_:&()|{clear();selected.set(choice)}));
               }
               panel=panel.child(types);
               let (recipient,hint)=match service{
-                None=>("Open ID","Configure lark-cli as a bot on this device."),
-                Some(Service::WeCom)=>("Chat ID","Use a registered WeCom robot for a direct chat."),
-                Some(Service::DingTalk)=>("Staff ID","Use an approved DingTalk enterprise robot with direct messaging enabled."),
+                None=>(crate::ui::locale::l("Open ID"),crate::ui::locale::l("Configure lark-cli as a bot on this device.")),
+                Some(Service::WeCom)=>(crate::ui::locale::l("Chat ID"),crate::ui::locale::l("Use a registered WeCom robot for a direct chat.")),
+                Some(Service::DingTalk)=>(crate::ui::locale::l("Staff ID"),crate::ui::locale::l("Use an approved DingTalk enterprise robot with direct messaging enabled.")),
               };
               panel=panel.child(caption_text(hint));
               if let Some(platform)=service{
-                  let title=match platform{Service::DingTalk=>"App key",Service::WeCom=>"Bot ID"};
+                  let title=match platform{Service::DingTalk=>crate::ui::locale::l("App key"),Service::WeCom=>crate::ui::locale::l("Bot ID")};
                   panel=panel.child(field("channel-account",title,title,account))
-                    .child(super::workbench::secret_field_input("channel-secret","Secret","Robot secret",password));
+                    .child(super::workbench::secret_field_input("channel-secret",crate::ui::locale::l("Secret"),crate::ui::locale::l("Robot secret"),password));
+              }
+              let identity=store.read(|s|s.connections.get(&crate::connectors::Provider::Feishu).cloned());
+              let unlinked=service.is_none()&&!matches!(identity,Some(crate::connectors::State::Connected{..}));
+              if unlinked{
+                  panel=panel.child(action_button("channel-connect-account",crate::ui::locale::l("Connections"),ButtonVariant::Outline,ButtonSize::Sm,None,false,move||store.set_desktop_tab(DesktopTab::Connections)));
+              }
+              if service.is_none() && let Some(crate::connectors::State::Connected{account,..})=identity.clone(){
+                    panel=panel.child(action_button("channel-use-account",crate::ui::locale::l("Use connected account"),ButtonVariant::Outline,ButtonSize::Sm,None,false,move||target.set(account.clone().into())));
               }
               panel=panel.child(field("channel-address",recipient,recipient,target))
-                .child(action_button("channel-enable","Enable forwarding",ButtonVariant::Default,ButtonSize::Sm,None,
-                    move||target.get().trim().is_empty()||(service.is_some()&&(account.get().trim().is_empty()||password.get().is_empty()))||store.read(|s|s.board_busy||s.maintenance_lock.blocks_mutations()),
+                .child(action_button("channel-enable",crate::ui::locale::l("Enable forwarding"),ButtonVariant::Default,ButtonSize::Sm,None,
+                    move||unlinked||target.get().trim().is_empty()||(service.is_some()&&(account.get().trim().is_empty()||password.get().is_empty()))||store.read(|s|s.board_busy||s.maintenance_lock.blocks_mutations()),
                     move||{
                         let recipient=target.get_untracked().trim().to_owned();
                         let action=if let Some(service)=service{
                             let secret=zeroize::Zeroizing::new(password.get_untracked().to_string());
                             password.set(SharedString::default());
                             Control::Robot{bot:id.clone(),config:Robot{service,account:account.get_untracked().trim().to_owned(),recipient,secret}}
-                        }else{Control::Feishu{bot:id.clone(),recipient:Some(recipient)}};
+                        }else{
+                            let Some(crate::connectors::State::Connected{account,profile})=identity.clone() else{return};
+                            Control::Feishu{bot:id.clone(),recipient:Some(crate::board::channel::FeishuRoute{owner:account,app_id:profile,recipient})}
+                        };
                         send(store,action);
                     }));
           }
-          panel=panel.child(section_heading("Recent deliveries",2));
+          panel=panel.child(section_heading(crate::ui::locale::l("Recent deliveries"),2));
           if let Some(rows)=current.deliveries.get(&a.id){
               for d in rows{
-                  let mut row=view().flex_row().gap_2().child(caption_text(format!("{} · {} · {}",d.channel,d.id,d.state)));
+                  let mut row=view().flex_row().gap_2().child(caption_text(format!("{} · {} · {}",d.channel,d.id,crate::ui::locale::l(d.state))));
                   if d.resend && current.routes.contains_key(&a.id){
-                      row=row.child(manage(store,"channel-resend","Send again",Control::Resend(d.id.clone())))
+                      row=row.child(manage(store,"channel-resend",crate::ui::locale::l("Send again"),Control::Resend(d.id.clone())))
                   }
                   panel=panel.child(row)
               }
-          } else {panel=panel.child(caption_text("No deliveries yet."))}
+          } else {panel=panel.child(caption_text(crate::ui::locale::l("No deliveries yet.")))}
           panel.into_element()
       }))
 }
@@ -780,41 +830,41 @@ fn personal_wechat(store: BokiStore) -> impl IntoElement {
         )
     };
     view().gap_2().test_id("wechat-section")
-     .child(section_heading("Personal WeChat",2))
-     .child(caption_text("Scan with WeChat to send messages to yourself. Messages from WeChat cannot start tasks."))
+     .child(section_heading(crate::ui::locale::l("Personal WeChat"),2))
+     .child(caption_text(crate::ui::locale::l("Scan with WeChat to send messages to yourself. Messages from WeChat cannot start tasks.")))
      .child(dynamic(move||{
         let status=state.get();
         let mut panel=view().gap_2();
         match &status{
             State::Off|State::Expired=>{
-                panel=panel.child(control("wechat-connect",if status==State::Off{"Connect WeChat"}else{"Reconnect WeChat"},||Command::Connect));
+                panel=panel.child(control("wechat-connect",if status==State::Off{crate::ui::locale::l("Connect WeChat")}else{crate::ui::locale::l("Reconnect WeChat")},||Command::Connect));
             }
             State::Starting|State::Challenge(_)|State::Scanned=>{
                 let auth=match &status{
-                    State::Challenge(value)=>super::qr("wechat-signin-qr","Scan with WeChat",value,3),
-                    State::Scanned=>body_text("Confirm on your phone.").into_element(),
-                    _=>loading_spinner("wechat-loading","Preparing QR code").into_element(),
+                    State::Challenge(value)=>super::qr("wechat-signin-qr",crate::ui::locale::l("Scan with WeChat"),value,3),
+                    State::Scanned=>body_text(crate::ui::locale::l("Confirm on your phone.")).into_element(),
+                    _=>loading_spinner("wechat-loading",crate::ui::locale::l("Preparing QR code")).into_element(),
                 };
-                panel=panel.test_id("wechat-signin").child(auth).child(control("wechat-signin-cancel","Cancel",||Command::Cancel));
+                panel=panel.test_id("wechat-signin").child(auth).child(control("wechat-signin-cancel",crate::ui::locale::l("Cancel"),||Command::Cancel));
             }
-            State::WaitingHello=>panel=panel.child(body_text("Send a message to the bot in WeChat to complete the connection.")),
+            State::WaitingHello=>panel=panel.child(body_text(crate::ui::locale::l("Send a message to the bot in WeChat to complete the connection."))),
             State::Locked|State::Removing=>{
-                panel=panel.child(body_text(if status==State::Removing{"WeChat disconnected. Unlock the key store to finish cleanup."}else{"Unlock the key store to restore WeChat."}))
-                  .child(control("wechat-unlock-retry","Retry",||Command::Retry));
+                panel=panel.child(body_text(if status==State::Removing{crate::ui::locale::l("WeChat disconnected. Unlock the key store to finish cleanup.")}else{crate::ui::locale::l("Unlock the key store to restore WeChat.")}))
+                  .child(control("wechat-unlock-retry",crate::ui::locale::l("Retry"),||Command::Retry));
                 #[cfg(target_os="macos")]
-                {panel=panel.child(control("wechat-authorize","Request WeChat Keychain access",||Command::Authorize));}
+                {panel=panel.child(control("wechat-authorize",crate::ui::locale::l("Request WeChat Keychain access"),||Command::Authorize));}
             }
-            State::Problem(reason)=>panel=panel.child(body_text(*reason)).child(control("wechat-retry","Try again",||Command::Retry)),
+            State::Problem(reason)=>panel=panel.child(body_text(crate::ui::locale::l(reason))).child(control("wechat-retry",crate::ui::locale::l("Try again"),||Command::Retry)),
             State::Connected|State::Sent|State::Sending=>{
-                panel=panel.child(caption_text(if status==State::Sent{"Sent to your WeChat."}else{"Connected"}))
-                 .child(field("wechat-message","Message to myself","Write a message",draft))
-                 .child(action_button("wechat-send","Send to myself",ButtonVariant::Outline,ButtonSize::Sm,None,
+                panel=panel.child(caption_text(if status==State::Sent{crate::ui::locale::l("Sent to your WeChat.")}else{crate::ui::locale::l("Connected")}))
+                 .child(field("wechat-message",crate::ui::locale::l("Message to myself"),crate::ui::locale::l("Write a message"),draft))
+                 .child(action_button("wechat-send",crate::ui::locale::l("Send to myself"),ButtonVariant::Outline,ButtonSize::Sm,None,
                   move||busy.get()||state.get()==State::Sending||draft.get().trim().is_empty(),
                   move||store.wechat(Command::Send(draft.get_untracked().trim().to_owned()))));
             }
         }
         if matches!(status,State::WaitingHello|State::Problem(_)|State::Connected|State::Sent){
-            panel=panel.child(action_button("wechat-disconnect","Disconnect",ButtonVariant::Ghost,ButtonSize::Sm,None,busy,move||{
+            panel=panel.child(action_button("wechat-disconnect",crate::ui::locale::l("Disconnect"),ButtonVariant::Ghost,ButtonSize::Sm,None,busy,move||{
                 draft.set(SharedString::default());store.wechat(Command::Disconnect)
             }));
         }
@@ -838,14 +888,19 @@ pub fn abilities(store: BokiStore) -> impl IntoElement {
         .child(menu)
         .child(dynamic(move || {
             let Some(a) = agent.get() else {
-                return caption_text("No active bots.").into_element();
+                return caption_text(crate::ui::locale::l("No active bots.")).into_element();
             };
             view()
                 .gap_2()
-                .child(body_text(format!("{} · autonomous work", a.name)))
+                .child(body_text(crate::ui::locale::local_format!(
+                    "{} · autonomous work",
+                    "{} · 自主工作",
+                    "{} · 自主工作",
+                    a.name
+                )))
                 .child(setting_switch(
                     "bot-auto",
-                    "Allow autonomous work",
+                    crate::ui::locale::l("Allow autonomous work"),
                     a.mode == Mode::Auto,
                     busy,
                     move |v| {
@@ -858,12 +913,15 @@ pub fn abilities(store: BokiStore) -> impl IntoElement {
                         )
                     },
                 ))
-                .child(caption_text(
+                .child(caption_text(crate::ui::locale::l(
                     "Tool approvals and standing rules still apply.",
-                ))
+                )))
                 .into_element()
         }))
-        .child(section_heading("Tool access by bot", 2))
+        .child(section_heading(
+            crate::ui::locale::l("Tool access by bot"),
+            2,
+        ))
         .child(dynamic(move || {
             let mut panel = view().gap_2();
             let enabled = servers
@@ -872,7 +930,9 @@ pub fn abilities(store: BokiStore) -> impl IntoElement {
                 .filter(|m| m.enabled)
                 .collect::<Vec<_>>();
             if enabled.is_empty() {
-                panel = panel.child(caption_text("No enabled MCP servers."))
+                panel = panel.child(caption_text(crate::ui::locale::l(
+                    "No enabled MCP servers.",
+                )))
             }
             for m in enabled {
                 panel = panel.child(
@@ -889,18 +949,21 @@ pub fn abilities(store: BokiStore) -> impl IntoElement {
         .child(disconnected_tools(store))
         .child(action_button(
             "abilities-manage",
-            "Manage MCP servers",
+            crate::ui::locale::l("Manage MCP servers"),
             ButtonVariant::Outline,
             ButtonSize::Sm,
             Some("plug"),
             busy,
             move || store.set_desktop_tab(DesktopTab::Mcp),
         ))
-        .child(section_heading("Standing rules · all bots", 2))
+        .child(section_heading(
+            crate::ui::locale::l("Standing rules · all bots"),
+            2,
+        ))
         .child(dynamic(move || {
             let mut panel = view().gap_2();
             if rules.get().is_empty() {
-                panel = panel.child(caption_text("No standing rules."))
+                panel = panel.child(caption_text(crate::ui::locale::l("No standing rules.")))
             }
             for rule in rules.get() {
                 panel = panel.child(
@@ -917,7 +980,7 @@ pub fn abilities(store: BokiStore) -> impl IntoElement {
                         .child(manage(
                             store,
                             "abilities-revoke",
-                            "Revoke",
+                            crate::ui::locale::l("Revoke"),
                             Control::Revoke(rule),
                         )),
                 )

@@ -74,6 +74,14 @@ pub trait StoreBackend: 'static {
     fn maintenance(&self, _next: MaintenanceLockState) {}
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     fn wechat(&self, _command: crate::wechat::Command) {}
+    fn set_suggestions(&self, _enabled: bool) {}
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    fn connection(
+        &self,
+        _provider: crate::connectors::Provider,
+        _action: crate::connectors::Action,
+    ) {
+    }
     fn check_update(&self) {}
     fn read_memory(&self, _bot: String, _query: String) {}
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -91,7 +99,7 @@ pub trait StoreBackend: 'static {
         _now_ms: u64,
         _from_mobile: bool,
     ) -> Result<(RequestKey, MessageKey), SharedString> {
-        Err("Messaging backend unavailable".into())
+        Err(crate::ui::locale::l("Messaging backend unavailable").into())
     }
 
     fn decide_approval(
@@ -101,7 +109,7 @@ pub trait StoreBackend: 'static {
         _choice_id: &str,
         _from_mobile: bool,
     ) -> Result<(), SharedString> {
-        Err("Approval backend unavailable".into())
+        Err(crate::ui::locale::l("Approval backend unavailable").into())
     }
 
     fn set_remote_listener_enabled(&self, _enabled: bool) {}
@@ -119,7 +127,7 @@ pub trait StoreBackend: 'static {
     fn set_manual_tailnet_addr(&self, _addr: SharedString) {}
 
     fn mint_new_pairing_qr(&self) -> Result<(), SharedString> {
-        Err("Remote listener unavailable".into())
+        Err(crate::ui::locale::l("Remote listener unavailable").into())
     }
 
     fn revoke_phone(&self, _phone_id: &str) {}
@@ -168,7 +176,7 @@ pub trait StoreBackend: 'static {
     fn revoke_mcp_tool(&self, _server_url: &str, _tool_name: &str) {}
 
     fn pair_mobile(&self, _tunnel_url: &str, _qr_uri: &str) -> Result<(), SharedString> {
-        Err("Mobile transport unavailable".into())
+        Err(crate::ui::locale::l("Mobile transport unavailable").into())
     }
 
     fn request_mobile_sync(&self) {}
@@ -189,6 +197,9 @@ pub struct BokiState {
     pub board_busy: bool,
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     pub wechat: crate::wechat::State,
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    pub connections:
+        std::collections::BTreeMap<crate::connectors::Provider, crate::connectors::State>,
     pub drafts: HashMap<SharedString, SharedString>,
     pub memory_view: Option<MemoryView>,
     pub remote_speakers: HashMap<SharedString, SharedString>,
@@ -238,6 +249,8 @@ impl Default for BokiState {
             board_busy: false,
             #[cfg(not(any(target_os = "ios", target_os = "android")))]
             wechat: Default::default(),
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            connections: Default::default(),
             drafts: HashMap::new(),
             memory_view: None,
             remote_speakers: HashMap::new(),
@@ -297,7 +310,7 @@ impl BokiState {
             .iter()
             .find(|(tid, _)| tid.as_ref() == id)
             .map(|(_, name)| name.clone())
-            .unwrap_or_else(|| "Assistant".into())
+            .unwrap_or_else(|| crate::ui::locale::l("Assistant").into())
     }
 
     /// Empty initial state for Desktop while `PersonalHostBridge` opens and hydrates from SQLite
@@ -314,7 +327,8 @@ impl BokiState {
     // The Host retains request keys beyond the lifetime of this store.
     pub(crate) fn alloc_id(prefix: &str) -> Result<SharedString, &'static str> {
         let mut nonce = [0; 16];
-        getrandom::fill(&mut nonce).map_err(|_| "Cannot allocate a message identity")?;
+        getrandom::fill(&mut nonce)
+            .map_err(|_| crate::ui::locale::l("Cannot allocate a message identity"))?;
         Ok(format!("{prefix}-{:032x}", u128::from_be_bytes(nonce)).into())
     }
 
@@ -338,13 +352,13 @@ impl BokiState {
     ) -> Result<(RequestKey, MessageKey), &'static str> {
         let trimmed = body.trim();
         if trimmed.is_empty() {
-            return Err("empty message");
+            return Err(crate::ui::locale::l("empty message"));
         }
         if self.maintenance_lock.blocks_mutations() {
-            return Err("maintenance lock active");
+            return Err(crate::ui::locale::l("maintenance lock active"));
         }
         if from_mobile && !self.mobile_connection.actions_enabled() {
-            return Err("mobile host state not reconciled");
+            return Err(crate::ui::locale::l("mobile host state not reconciled"));
         }
 
         let request_key = RequestKey(Self::alloc_id("req")?);
@@ -359,7 +373,7 @@ impl BokiState {
             turn_id: None,
             author: MessageAuthor::Owner,
             text: text.clone(),
-            delivery_note: Some("Awaiting receipt".into()),
+            delivery_note: Some(crate::ui::locale::l("Awaiting receipt").into()),
             entry_animated: false,
             coalesced: false,
         });
@@ -396,8 +410,10 @@ impl BokiState {
                     .iter_mut()
                     .find(|m| m.key == req.message_key)
                 {
-                    msg.delivery_note = Some(SharedString::from(format!(
+                    msg.delivery_note = Some(SharedString::from(crate::ui::locale::local_format!(
                         "Retrying {} (#{})",
+                        "正在重试 {}（第 {} 次）",
+                        "正在重試 {}（第 {} 次）",
                         req.request_key.as_str(),
                         req.retry_count
                     )));
@@ -434,9 +450,19 @@ impl BokiState {
                     msg.turn_id = Some(turn_id.clone());
                     msg.coalesced = already_has_turn;
                     msg.delivery_note = Some(if already_has_turn {
-                        SharedString::from(format!("Coalesced into {}", turn_id.as_str()))
+                        SharedString::from(crate::ui::locale::local_format!(
+                            "Coalesced into {}",
+                            "已合并至 {}",
+                            "已合併至 {}",
+                            turn_id.as_str()
+                        ))
                     } else {
-                        SharedString::from(format!("Turn {}", turn_id.as_str()))
+                        SharedString::from(crate::ui::locale::local_format!(
+                            "Turn {}",
+                            "轮次 {}",
+                            "輪次 {}",
+                            turn_id.as_str()
+                        ))
                     });
                 }
                 if let Some(thread) = self.threads.iter_mut().find(|t| t.id == thread_id) {
@@ -448,7 +474,11 @@ impl BokiState {
                     reason: reason.clone(),
                 };
                 if let Some(msg) = self.messages.rows.iter_mut().find(|m| m.key == message_key) {
-                    msg.delivery_note = Some(SharedString::from(format!("Rejected: {reason}")));
+                    msg.delivery_note = Some(SharedString::from(crate::ui::locale::local_format!(
+                        "Rejected: {reason}",
+                        "已拒绝 · {reason}",
+                        "已拒絕 · {reason}"
+                    )));
                 }
             }
         }
@@ -464,22 +494,22 @@ impl BokiState {
         from_mobile: bool,
     ) -> Result<(), &'static str> {
         if self.maintenance_lock.blocks_mutations() {
-            return Err("maintenance lock active");
+            return Err(crate::ui::locale::l("maintenance lock active"));
         }
         if from_mobile && !self.mobile_connection.actions_enabled() {
-            return Err("mobile host state not reconciled");
+            return Err(crate::ui::locale::l("mobile host state not reconciled"));
         }
         let Some(approval) = self.pending_approvals.get(thread_id) else {
-            return Err("no pending approval");
+            return Err(crate::ui::locale::l("no pending approval"));
         };
         if approval.approval_id.as_ref() != approval_id {
-            return Err("stale approval id");
+            return Err(crate::ui::locale::l("stale approval id"));
         }
         let Some(choice) = approval.choices.iter().find(|c| c.id.as_ref() == choice_id) else {
-            return Err("unknown approval choice");
+            return Err(crate::ui::locale::l("unknown approval choice"));
         };
         if from_mobile && choice.desktop_only {
-            return Err("AlwaysAllow is desktop-only");
+            return Err(crate::ui::locale::l("AlwaysAllow is desktop-only"));
         }
 
         let key = MessageKey(Self::alloc_id("msg")?);
@@ -502,9 +532,9 @@ impl BokiState {
             };
             thread.needs_you_reason = None;
             thread.subtitle = if approved {
-                "Executing approved step".into()
+                crate::ui::locale::l("Executing approved step").into()
             } else {
-                "Rejected by owner".into()
+                crate::ui::locale::l("Rejected by owner").into()
             };
         }
         self.messages.push(MessageItem {
@@ -526,7 +556,8 @@ impl BokiState {
         self.pairing.listener_enabled = enabled;
         self.host_port_count = u16::from(enabled) + u16::from(self.lan_direct_enabled);
         if enabled {
-            self.last_notice = Some("Starting loopback listener on 127.0.0.1".into());
+            self.last_notice =
+                Some(crate::ui::locale::l("Starting loopback listener on 127.0.0.1").into());
         } else {
             self.pairing.bind_addr = "127.0.0.1:0".into();
             if !self.relay_enabled {
@@ -534,9 +565,9 @@ impl BokiState {
                 self.pairing.qr_expires_in_secs = 0;
             }
             self.last_notice = Some(if self.host_port_count == 0 {
-                "Mobile Remote disabled (0 remote listeners)".into()
+                crate::ui::locale::l("Mobile Remote disabled (0 remote listeners)").into()
             } else {
-                "Loopback listener disabled".into()
+                crate::ui::locale::l("Loopback listener disabled").into()
             });
         }
     }
@@ -549,9 +580,11 @@ impl BokiState {
             .find(|p| p.phone_id.as_ref() == phone_id)
         {
             phone.revoked = true;
-            phone.last_seen = "Revoked".into();
-            self.last_notice = Some(SharedString::from(format!(
-                "Revoked {phone_id} outside snapshot dir"
+            phone.last_seen = crate::ui::locale::l("Revoked").into();
+            self.last_notice = Some(SharedString::from(crate::ui::locale::local_format!(
+                "Revoked {phone_id} outside snapshot dir",
+                "已撤销设备 {phone_id}，撤销记录独立于备份",
+                "已撤銷裝置 {phone_id}，撤銷記錄獨立於備份"
             )));
         }
     }
@@ -632,7 +665,7 @@ impl BokiStore {
     pub(crate) fn request_quit(&self) -> bool {
         if self.read_untracked(|s| s.maintenance_lock.blocks_mutations()) {
             self.set_notice(Some(
-                "An update is in progress. Finish it before quitting.".into(),
+                crate::ui::locale::l("An update is in progress. Finish it before quitting.").into(),
             ));
             return false;
         }
@@ -652,7 +685,9 @@ impl BokiStore {
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     pub fn board_action(&self, action: crate::board::BoardAction) {
         if self.read(|s| s.maintenance_lock.blocks_mutations()) {
-            self.set_notice(Some("An update is in progress.".into()));
+            self.set_notice(Some(
+                crate::ui::locale::l("An update is in progress.").into(),
+            ));
             return;
         }
         if self.read_untracked(|s| s.board_busy) {
@@ -704,7 +739,7 @@ impl BokiStore {
         if let Some(backend) = self.backend.with(|b| b.clone()) {
             return backend.send_owner_message(thread_id, body, now_ms, from_mobile);
         }
-        let mut out = Err(SharedString::from("not run"));
+        let mut out = Err(SharedString::from(crate::ui::locale::l("not run")));
         self.state.update(|s| {
             out = s
                 .send_owner_message(thread_id, body, now_ms, from_mobile)
@@ -735,7 +770,7 @@ impl BokiStore {
         if let Some(backend) = self.backend.with(|b| b.clone()) {
             return backend.decide_approval(thread_id, approval_id, choice_id, from_mobile);
         }
-        let mut res = Err(SharedString::from("not run"));
+        let mut res = Err(SharedString::from(crate::ui::locale::l("not run")));
         self.state.update(|s| {
             res = s
                 .decide_approval(thread_id, approval_id, choice_id, from_mobile)
@@ -760,6 +795,20 @@ impl BokiStore {
         }
         if let Some(b) = self.backend.with(|b| b.clone()) {
             b.wechat(cmd)
+        }
+    }
+    pub fn set_suggestions(&self, enabled: bool) {
+        if let Some(backend) = self.backend.get() {
+            backend.set_suggestions(enabled)
+        }
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    pub fn connection(&self, p: crate::connectors::Provider, op: crate::connectors::Action) {
+        if self.read_untracked(|s| s.maintenance_lock.blocks_mutations()) {
+            return;
+        }
+        if let Some(b) = self.backend.get() {
+            b.connection(p, op)
         }
     }
     pub fn check_update(&self) {
@@ -899,7 +948,7 @@ impl BokiStore {
                 a.runtime.as_ref() == runtime_trimmed.as_str()
                     && a.id.as_ref() == target_id.as_str()
             }) {
-                acct.quota_summary = Some("Checking quota…".into());
+                acct.quota_summary = Some(crate::ui::locale::l("Checking quota…").into());
             }
         });
         if let Some(backend) = self.backend.with(|b| b.clone()) {
@@ -1090,7 +1139,7 @@ impl BokiStore {
         if let Some(backend) = self.backend.with(|b| b.clone()) {
             return backend.mint_new_pairing_qr();
         }
-        Err("Remote listener unavailable".into())
+        Err(crate::ui::locale::l("Remote listener unavailable").into())
     }
 
     pub fn revoke_phone(&self, phone_id: &str) {
@@ -1116,7 +1165,7 @@ impl BokiStore {
         if let Some(backend) = self.backend.with(|b| b.clone()) {
             return backend.pair_mobile(&tunnel_url, &qr_uri);
         }
-        Err("Mobile transport unavailable".into())
+        Err(crate::ui::locale::l("Mobile transport unavailable").into())
     }
 
     pub fn request_mobile_sync(&self) {

@@ -50,7 +50,7 @@ impl Page {
         url::Url::parse(&self.address)
             .ok()
             .and_then(|url| url.host_str().map(str::to_string))
-            .unwrap_or_else(|| "New tab".into())
+            .unwrap_or_else(|| crate::ui::locale::l("New tab").into())
     }
 }
 
@@ -96,25 +96,31 @@ pub(super) fn pane(nav: Nav) -> impl IntoElement {
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .child(section_heading("Browser", 2))
-                .child(icon_action("browser-add", "plus", "New tab", false, add))
+                .child(section_heading(crate::ui::locale::l("Browser"), 2))
+                .child(icon_action(
+                    "browser-add",
+                    "plus",
+                    crate::ui::locale::l("New tab"),
+                    false,
+                    add,
+                ))
                 .child(icon_action(
                     "browser-more-close",
                     "x",
-                    "Close tab",
+                    crate::ui::locale::l("Close tab"),
                     false,
                     close,
                 ))
                 .child(icon_action(
                     "browser-close-pane",
                     "panel-right",
-                    "Close browser",
+                    crate::ui::locale::l("Close browser"),
                     false,
                     move || nav.browser.set(false),
                 )),
         )
         .child(scroll().horizontal().h(px(42.)).child(dynamic(move || {
-            let mut row = tabs_list().accessibility_label("Browser tabs");
+            let mut row = tabs_list().accessibility_label(crate::ui::locale::l("Browser tabs"));
             for page in pages.get() {
                 row = row.child(
                     tabs_trigger()
@@ -144,25 +150,27 @@ fn page(tab: Page, pages: Signal<Vec<Page>>) -> impl IntoElement {
     let sender = stored(None::<tokio::sync::mpsc::Sender<Action>>);
     let send = move |action| {
         if sender.with(|s| s.as_ref().is_none_or(|s| s.try_send(action).is_err())) {
-            toast_error("Browser is not ready.");
+            toast_error(crate::ui::locale::l("Browser is not ready."));
         }
     };
     let go = move || match destination(&address.get_untracked()) {
         Some(url) => send(Action::Open(url)),
         None => {
-            toast_error("Enter a web address or search terms.");
+            toast_error(crate::ui::locale::l("Enter a web address or search terms."));
         }
     };
     let task = spawn(async move {
         if !nsh_core::element::access().is_some_and(|a| a.allows_webviews()) {
             error.set(Some(
-                "This build does not have permission to show a browser.".into(),
+                crate::ui::locale::l("This build does not have permission to show a browser.")
+                    .into(),
             ));
             return;
         }
         if !nsh_core::element::web_view_available().await {
             error.set(Some(
-                "Install the system WebView before opening the browser.".into(),
+                crate::ui::locale::l("Install the system WebView before opening the browser.")
+                    .into(),
             ));
             return;
         }
@@ -177,9 +185,9 @@ fn page(tab: Page, pages: Signal<Vec<Page>>) -> impl IntoElement {
                     }
                 }
                 sender.replace(None);
-                error.set(Some("Browser disconnected. Close the pane and reopen it to retry.".into()));
+                error.set(Some(crate::ui::locale::l("Browser disconnected. Close the pane and reopen it to retry.").into()));
             }
-            _=>error.set(Some("Could not start a private browser. Check that Chrome, Chromium or Edge is installed.".into()))
+            _=>error.set(Some(crate::ui::locale::l("Could not start a private browser. Check that Chrome, Chromium or Edge is installed.").into()))
         }
     });
     cleanup(move || task.cancel());
@@ -193,21 +201,21 @@ fn page(tab: Page, pages: Signal<Vec<Page>>) -> impl IntoElement {
                 .child(icon_action(
                     "browser-back",
                     "arrow-left",
-                    "Back",
+                    crate::ui::locale::l("Back"),
                     false,
                     move || send(Action::History(-1)),
                 ))
                 .child(icon_action(
                     "browser-forward",
                     "arrow-right",
-                    "Forward",
+                    crate::ui::locale::l("Forward"),
                     false,
                     move || send(Action::History(1)),
                 ))
                 .child(icon_action(
                     "browser-reload",
                     "refresh-cw",
-                    "Reload",
+                    crate::ui::locale::l("Reload"),
                     false,
                     move || send(Action::Reload),
                 ))
@@ -222,7 +230,7 @@ fn page(tab: Page, pages: Signal<Vec<Page>>) -> impl IntoElement {
                         .child(
                             input()
                                 .test_id("browser-address-input")
-                                .placeholder("Search or enter address")
+                                .placeholder(crate::ui::locale::l("Search or enter address"))
                                 .value(move || Some(address.get()))
                                 .on_change(move |s: &SharedString| address.set(s.clone())),
                         ),
@@ -230,7 +238,7 @@ fn page(tab: Page, pages: Signal<Vec<Page>>) -> impl IntoElement {
                 .child(icon_action(
                     "browser-go",
                     "arrow-up",
-                    "Go",
+                    crate::ui::locale::l("Go"),
                     move || viewer.get().is_none(),
                     go,
                 )),
@@ -248,14 +256,25 @@ fn page(tab: Page, pages: Signal<Vec<Page>>) -> impl IntoElement {
                     .allow_origin(origin)
                     .scrollable(false)
                     .on_error(move |_: &str| {
-                        error.set(Some("Could not load the private viewer.".into()))
+                        error.set(Some(
+                            crate::ui::locale::l("Could not load the private viewer.").into(),
+                        ))
                     })
                     .on_unavailable(move |_: &str| {
-                        error.set(Some("System WebView unavailable.".into()))
+                        error.set(Some(
+                            if cfg!(target_os = "linux") {
+                                crate::ui::locale::l(
+                                    "Install WebKitGTK 6.0 (libwebkitgtk-6.0-4) and restart Boki.",
+                                )
+                            } else {
+                                crate::ui::locale::l("System WebView unavailable.")
+                            }
+                            .into(),
+                        ))
                     })
                     .flex_1()
                     .into_element();
             }
-            caption_text("Starting a private browser…").into_element()
+            caption_text(crate::ui::locale::l("Starting a private browser…")).into_element()
         }))
 }

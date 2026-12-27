@@ -28,11 +28,11 @@ pub(super) fn rail(nav: Nav) -> impl IntoElement {
                 .justify_between()
                 .pl_4()
                 .pr_3()
-                .child(caption_text("Groups"))
+                .child(caption_text(crate::ui::locale::l("Groups")))
                 .child(icon_action(
                     "group-new",
                     "plus",
-                    "New group",
+                    crate::ui::locale::l("New group"),
                     move || nav.busy(),
                     move || nav.editor.set(Some(Editor::Group(None))),
                 )),
@@ -44,7 +44,11 @@ pub(super) fn rail(nav: Nav) -> impl IntoElement {
                     let board = nav.board.get();
                     let mut rows = view();
                     if board.groups.is_empty() {
-                        return rows.child(view().px_2().child(caption_text("No groups yet")));
+                        return rows.child(
+                            view()
+                                .px_2()
+                                .child(caption_text(crate::ui::locale::l("No groups yet"))),
+                        );
                     }
                     for g in board.groups {
                         let n = board
@@ -81,9 +85,13 @@ pub(super) fn rail(nav: Nav) -> impl IntoElement {
                                                 .app_class("line-clamp-1"),
                                         )
                                         .child(caption_text(if n == 1 {
-                                            "1 topic".to_owned()
+                                            crate::ui::locale::l("1 topic").to_owned()
                                         } else {
-                                            format!("{n} topics")
+                                            crate::ui::locale::local_format!(
+                                                "{n} topics",
+                                                "{n} 个话题",
+                                                "{n} 個話題"
+                                            )
                                         })),
                                 ),
                         );
@@ -110,7 +118,7 @@ pub(super) fn screen(nav: Nav) -> impl IntoElement {
             Some((group, None)) => topics(nav, group).into_element(),
             None => view()
                 .p_4()
-                .child(caption_text("Group unavailable"))
+                .child(caption_text(crate::ui::locale::l("Group unavailable")))
                 .into_element(),
         })
     })
@@ -152,7 +160,7 @@ fn topics(nav: Nav, g: GroupRow) -> impl IntoElement {
                 .child(icon_action(
                     "group-edit",
                     "pencil",
-                    "Edit group",
+                    crate::ui::locale::l("Edit group"),
                     false,
                     move || nav.editor.set(Some(Editor::Group(Some(edit.clone())))),
                 ))
@@ -188,11 +196,11 @@ fn topic_list(nav: Nav, id: &str) -> impl IntoElement + use<> {
     let mut list = view()
         .test_id("group-topics")
         .gap_2()
-        .child(section_heading("Topics", 2));
+        .child(section_heading(crate::ui::locale::l("Topics"), 2));
     if topics.is_empty() {
-        return list.child(caption_text(
+        return list.child(caption_text(crate::ui::locale::l(
             "Start the first topic above. Type @ to bring in a bot.",
-        ));
+        )));
     }
     let mut tags = view().flex_row().flex_wrap().gap_1();
     for tag in topics
@@ -249,14 +257,14 @@ fn topic_list(nav: Nav, id: &str) -> impl IntoElement + use<> {
             .count();
         let status = topic_effective_status(t);
         let caption = match status {
-            TopicStatus::NeedsYou => "Needs you",
-            TopicStatus::ReadyForReview => "Ready for review",
-            TopicStatus::Working => "Working",
-            TopicStatus::Archived => "Archived",
-            TopicStatus::Blocked => "Blocked",
-            TopicStatus::Failed => "Failed",
-            TopicStatus::Resolved => "Done",
-            TopicStatus::Waiting => "Waiting",
+            TopicStatus::NeedsYou => crate::ui::locale::l("Needs you"),
+            TopicStatus::ReadyForReview => crate::ui::locale::l("Ready for review"),
+            TopicStatus::Working => crate::ui::locale::l("Working"),
+            TopicStatus::Archived => crate::ui::locale::l("Archived"),
+            TopicStatus::Blocked => crate::ui::locale::l("Blocked"),
+            TopicStatus::Failed => crate::ui::locale::l("Failed"),
+            TopicStatus::Resolved => crate::ui::locale::l("Done"),
+            TopicStatus::Waiting => crate::ui::locale::l("Waiting"),
         };
         let mut parts = view().flex_1().min_w(px(0.)).gap_1().child(
             text(t.title.clone())
@@ -274,14 +282,22 @@ fn topic_list(nav: Nav, id: &str) -> impl IntoElement + use<> {
         }
         let lead = bot_name(&b, t.lead_bot_id.as_str());
         list = list.child(
-            row.child(parts.child(caption_text(format!("{lead} · {replies} replies"))))
-                .child(caption_text(caption)),
+            row.child(parts.child(caption_text(crate::ui::locale::local_format!(
+                "{lead} · {replies} replies",
+                "{lead} · {replies} 条回复",
+                "{lead} · {replies} 條回復"
+            ))))
+            .child(caption_text(caption)),
         );
     }
     if archived > 0 {
         list = list.child(action_button(
             "group-archived",
-            format!("Archived ({archived})"),
+            crate::ui::locale::local_format!(
+                "Archived ({archived})",
+                "已归档（{archived}）",
+                "已歸檔（{archived}）"
+            ),
             ButtonVariant::Ghost,
             ButtonSize::Sm,
             Some("archive"),
@@ -322,17 +338,17 @@ fn topic(nav: Nav, g: GroupRow, id: String) -> impl IntoElement {
                 for p in board.posts.iter().filter(|p|p.topic_id==t.id){
                     if p.kind==TopicPostKind::Post{
                         let recipients=p.targets.iter().map(|id|bot_name(&board,id.as_str())).collect::<Vec<_>>().join(", ");
-                        stream=stream.child(view().app_class("self-end max-w-xl rounded-xl bg-secondary px-4 py-3 gap-1").child(body_text(p.text.clone())).child(caption_text(format!("To {recipients}"))));
+                        stream=stream.child(view().app_class("self-end max-w-xl rounded-xl bg-secondary px-4 py-3 gap-1").child(body_text(p.text.clone())).child(caption_text(crate::ui::locale::local_format!("To {recipients}","发给 {recipients}","發給 {recipients}"))));
                     }else{
-                        let role=match p.kind{TopicPostKind::Verify=>"Verification",TopicPostKind::Synthesis if p.delivered=>"Lead delivery",TopicPostKind::Synthesis=>"Evidence only",_=>"Specialist"};
+                        let role=match p.kind{TopicPostKind::Verify=>crate::ui::locale::l("Verification"),TopicPostKind::Synthesis if p.delivered=>crate::ui::locale::l("Lead delivery"),TopicPostKind::Synthesis=>crate::ui::locale::l("Evidence only"),_=>crate::ui::locale::l("Specialist")};
                         let name=bot_name(&board,&p.author);
                         let mut head=view().flex_row().items_center().gap_2().child(avatar().name(name.clone()).size(AvatarSize::Xs))
                             .child(text(name).text_sm().font_weight(FontWeight::MEDIUM)).child(caption_text(format!("{role} · #{}",p.seq)));
                         if let Some(a)=board.agents.iter().find(|a|a.id==p.author && a.standing!=Standing::Archived){
                             let main=a.main.clone();
-                            head=head.child(icon_action("topic-source","arrow-up-right","Open source thread",false,move||{nav.store.select_thread(&main);nav.inspect.set(true)}));
+                            head=head.child(icon_action("topic-source","arrow-up-right",crate::ui::locale::l("Open source thread"),false,move||{nav.store.select_thread(&main);nav.inspect.set(true)}));
                         }
-                        stream=stream.child(view().gap_2().child(head).child(super::chat::markdown(if p.text.is_empty(){"No answer. Check the source thread.".to_owned()}else{p.text.clone()}.into())));
+                        stream=stream.child(view().gap_2().child(head).child(super::chat::markdown(if p.text.is_empty(){crate::ui::locale::l("No answer. Check the source thread.").to_owned()}else{p.text.clone()}.into())));
                     }
                 }
                 stream
@@ -349,7 +365,12 @@ fn topic_tools(nav: Nav, t: &TopicRow, b: &Board) -> impl IntoElement {
             .test_id("topic-lead")
             .size(ButtonSize::Sm)
             .variant(ButtonVariant::Outline)
-            .child(format!("Lead · {}", bot_name(b, t.lead_bot_id.as_str())))
+            .child(crate::ui::locale::local_format!(
+                "Lead · {}",
+                "话题负责人 · {}",
+                "話題負責人 · {}",
+                bot_name(b, t.lead_bot_id.as_str())
+            ))
             .child(icon().name("chevron-down").size(14.)),
     );
     for a in &b.agents {
@@ -375,8 +396,10 @@ fn topic_tools(nav: Nav, t: &TopicRow, b: &Board) -> impl IntoElement {
         .child(change)
         .child(action_button(
             "topic-budget-menu",
-            format!(
+            crate::ui::locale::local_format!(
                 "{}{} tokens",
+                "{}{} 个 Token",
+                "{}{} 個 Token",
                 t.budget_spent,
                 t.budget.map(|v| format!(" / {v}")).unwrap_or_default()
             ),
@@ -388,7 +411,11 @@ fn topic_tools(nav: Nav, t: &TopicRow, b: &Board) -> impl IntoElement {
         ))
         .child(action_button(
             "topic-pin",
-            if t.pinned { "Unpin" } else { "Pin & verify" },
+            if t.pinned {
+                crate::ui::locale::l("Unpin")
+            } else {
+                crate::ui::locale::l("Pin & verify")
+            },
             ButtonVariant::Ghost,
             ButtonSize::Sm,
             Some("star"),
@@ -404,7 +431,11 @@ fn topic_tools(nav: Nav, t: &TopicRow, b: &Board) -> impl IntoElement {
         ))
         .child(action_button(
             "topic-archive",
-            if t.archived { "Reopen" } else { "Archive" },
+            if t.archived {
+                crate::ui::locale::l("Reopen")
+            } else {
+                crate::ui::locale::l("Archive")
+            },
             ButtonVariant::Ghost,
             ButtonSize::Sm,
             Some("archive"),
@@ -501,7 +532,12 @@ fn composer(nav: Nav, fresh: bool) -> impl IntoElement {
                     let g = group.clone();
                     rows = rows.child(action_button(
                         "similar-topic",
-                        format!("Related · {}", similar.title),
+                        crate::ui::locale::local_format!(
+                            "Related · {}",
+                            "相关话题 · {}",
+                            "相關話題 · {}",
+                            similar.title
+                        ),
                         ButtonVariant::Ghost,
                         ButtonSize::Sm,
                         None,
@@ -521,11 +557,11 @@ fn composer(nav: Nav, fresh: bool) -> impl IntoElement {
                 .child(
                     input_group_textarea()
                         .test_id("group-composer-input")
-                        .accessibility_label("Post to group")
+                        .accessibility_label(crate::ui::locale::l("Post to group"))
                         .placeholder(if fresh {
-                            "Start a topic. Type @ to call a bot."
+                            crate::ui::locale::l("Start a topic. Type @ to call a bot.")
                         } else {
-                            "Reply to this topic…"
+                            crate::ui::locale::l("Reply to this topic…")
                         })
                         .value(move || Some(nav.draft.get()))
                         .disabled(move || nav.busy())
@@ -547,7 +583,7 @@ fn composer(nav: Nav, fresh: bool) -> impl IntoElement {
                                         .test_id("group-mention")
                                         .variant(ButtonVariant::Ghost)
                                         .size(ButtonSize::IconXs)
-                                        .accessibility_label("Mention a bot")
+                                        .accessibility_label(crate::ui::locale::l("Mention a bot"))
                                         .child("@"),
                                 );
                                 for a in nav
@@ -583,15 +619,26 @@ fn composer(nav: Nav, fresh: bool) -> impl IntoElement {
                             }))
                             .child(
                                 view().flex_1().min_w(px(0.)).child(
-                                    text(move || format!("To {}", to.get()))
-                                        .text_xs()
-                                        .text_color(move || theme().muted_foreground)
-                                        .app_class("line-clamp-1"),
+                                    text(move || {
+                                        crate::ui::locale::local_format!(
+                                            "To {}",
+                                            "发给 {}",
+                                            "發給 {}",
+                                            to.get()
+                                        )
+                                    })
+                                    .text_xs()
+                                    .text_color(move || theme().muted_foreground)
+                                    .app_class("line-clamp-1"),
                                 ),
                             )
                             .child(action_button(
                                 "group-send",
-                                if fresh { "Post" } else { "Reply" },
+                                if fresh {
+                                    crate::ui::locale::l("Post")
+                                } else {
+                                    crate::ui::locale::l("Reply")
+                                },
                                 ButtonVariant::Default,
                                 ButtonSize::Sm,
                                 Some("arrow-up"),
