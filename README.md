@@ -28,6 +28,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy --workspace --lib --target aarch64-apple-ios-sim -- -D warnings
 cargo build -p boki-worker --locked && cargo test --workspace --locked
 nsh test
+nsh run gallery   # every screen with made-up data
 ```
 
 ## macOS 打包与签名

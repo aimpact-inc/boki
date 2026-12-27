@@ -1,0 +1,13 @@
+[package]
+name = "boki-gallery"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Boki's screens with made-up data, for looking at"
+
+[dependencies]
+boki-app = { path = ".." }
+nsh-base = { version = "0.11", default-features = false }
+nsh-core = "0.11"
+
+[workspace]
