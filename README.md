@@ -6,6 +6,8 @@ Boki（波奇）是基于 [byok-rust](https://github.com/aimpact-inc/byok-rust) 
 
 从左侧 **+** 创建独立 Bot，在 **Groups** 建群，点击 **@** 选择 Lead 与专家。可在 **All bots** 指派 Chief、查看待办。详见[协作与复验](docs/research/bot-collaboration.md)。
 
+打开对话顶栏的模型菜单可以为当前 Bot 选择默认模型。线程菜单提供记忆搜索、观察模式与上下文操作。设置中的 **Routines** 管理定时任务和夜间记忆整理。按 Cmd/Ctrl + K 可搜索 Bot、群组、话题及线程。见[原版页面与 Rust 对照](docs/research/desktop-parity.md)。
+
 ## 架构与工作区
 
 - **`boki-app`（根目录）**：共享 UI、状态存储、柯基四态动效、`PersonalHostBridge`（桌面端进程内 SQLite Host，默认 `0` TCP 端口）与移动远程客户端。

@@ -34,7 +34,7 @@ pub fn remote_panel(store: BokiStore) -> impl IntoElement {
                 "desktop-remote-security-note",
                 AlertVariant::Default,
                 "Default-off remote transports",
-                "While disabled, Boki opens 0 TCP ports. Loopback (127.0.0.1), outbound Encrypted Relay (0 listening ports), and LAN / Tailnet Direct are all opt-in and enforce PhoneCommitCoordinator revocation.",
+                "Remote access is off by default. Loopback and LAN can listen for connections. Relay is outbound. Local tools may use a separate gateway.",
                 false,
             ))
             .child(card_section(

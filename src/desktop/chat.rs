@@ -75,8 +75,9 @@ pub fn chat_view(store: BokiStore) -> impl IntoElement {
         store.read(|s| {
             s.messages
                 .iter()
-                .filter(|m| m.thread_id == s.active_thread_id)
-                .cloned()
+                .enumerate()
+                .filter(|(_, m)| m.thread_id == s.active_thread_id)
+                .map(|(index, m)| (index, m.key.0.clone()))
                 .collect::<Vec<_>>()
         })
     });
@@ -256,13 +257,23 @@ pub fn chat_view(store: BokiStore) -> impl IntoElement {
             },
         ))
         .child(divider(SeparatorOrientation::Horizontal))
-        // Virtualized chat messages strictly keyed by MessageKey with zero per-cell signals.
+        // Keep the key index small on progress updates. Only mounted rows need message bodies.
         .child(
             list(
                 move || thread_messages.with(Vec::len),
                 move |at| {
                     let msg = computed(move || {
-                        thread_messages.with(|list| list.get(at.index()).cloned())
+                        thread_messages.with(|list| {
+                            let (index, key) = list.get(at.index())?;
+                            store.read(|s| {
+                                s.messages
+                                    .get(*index)
+                                    .filter(|m| {
+                                        m.key.0 == *key && m.thread_id == s.active_thread_id
+                                    })
+                                    .cloned()
+                            })
+                        })
                     });
                     dynamic(move || {
                         let Some(m) = msg.get() else {
@@ -304,7 +315,7 @@ pub fn chat_view(store: BokiStore) -> impl IntoElement {
                                             text(name).text_sm().font_weight(FontWeight::MEDIUM),
                                         ),
                                 )
-                                .child(view().pl_1().child(body_text(m.text)));
+                                .child(view().pl_1().child(markdown(m.text)));
                         }
                         line.into_element()
                     })
@@ -313,7 +324,7 @@ pub fn chat_view(store: BokiStore) -> impl IntoElement {
             .test_id("desktop-message-list")
             .keys(move || {
                 thread_messages
-                    .with(|list| list.iter().map(|m| m.key.0.clone()).collect::<Vec<_>>())
+                    .with(|list| list.iter().map(|(_, key)| key.clone()).collect::<Vec<_>>())
             })
             .estimated_item_size(px(72.0))
             .row_gap(px(8.0))
@@ -355,10 +366,14 @@ pub fn chat_view(store: BokiStore) -> impl IntoElement {
                             .justify_between()
                             .child(caption_text(move || {
                                 store.read(|s| {
-                                    if s.pending_requests
-                                        .iter()
-                                        .any(|p| p.thread_id == s.active_thread_id)
-                                    {
+                                    if s.pending_requests.iter().any(|p| {
+                                        p.thread_id == s.active_thread_id
+                                            && matches!(
+                                                p.status,
+                                                crate::store::PendingRequestStatus::InFlight
+                                                    | crate::store::PendingRequestStatus::Retrying
+                                            )
+                                    }) {
                                         SharedString::from("Sending…")
                                     } else {
                                         SharedString::default()
@@ -455,4 +470,25 @@ fn desktop_approval_bar(
                     })),
             ),
     )
+}
+
+pub(super) fn markdown(value: SharedString) -> impl IntoElement {
+    let copy = value.clone();
+    view()
+        .gap_1()
+        .child(
+            nsh_base::text_view()
+                .markdown(move || Some(value.clone()))
+                .selectable(true)
+                .gap_2()
+                .text_sm(),
+        )
+        .child(
+            view().flex_row().child(
+                nsh_design::copy_button()
+                    .compact(true)
+                    .value(copy)
+                    .label("Copy message"),
+            ),
+        )
 }

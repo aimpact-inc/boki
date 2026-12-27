@@ -23,15 +23,18 @@ pub use identities::{
 };
 pub use types::{
     AccountLoginUiState, AccountRecord, ApprovalChoice, ApprovalTier, DesktopTab, LiveStep,
-    MaintenanceLockState, McpAllowlistEntry, McpServerRecord, MessageAuthor, MessageItem,
-    MobileConnectionState, MobileScreen, NeedsYouReason, PairedPhone, PairingInfo, PendingApproval,
-    PluginRecord, ProviderKeyState, ProviderRecord, RelayUiState, SkillRecord, ThreadKind,
-    ThreadStatus, ThreadSummary, TodoItem,
+    MaintenanceLockState, McpAllowlistEntry, McpServerRecord, MemoryView, MessageAuthor,
+    MessageItem, MobileConnectionState, MobileScreen, NeedsYouReason, PairedPhone, PairingInfo,
+    PendingApproval, PluginRecord, ProviderKeyState, ProviderRecord, RelayUiState, SkillRecord,
+    ThreadKind, ThreadStatus, ThreadSummary, TodoItem,
 };
 
 /// Engine-thread backend trait decoupling [`BokiStore`] from desktop Host IPC and mobile remote
 /// WebSocket transport.
 pub trait StoreBackend: 'static {
+    fn maintenance(&self, _next: MaintenanceLockState) {}
+    fn check_update(&self) {}
+    fn read_memory(&self, _bot: String, _query: String) {}
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     fn board_action(&self, _action: crate::board::BoardAction) {}
     fn shutdown(&self) -> Option<tokio::sync::oneshot::Receiver<()>> {
@@ -144,6 +147,7 @@ pub struct BokiState {
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     pub board_busy: bool,
     pub drafts: HashMap<SharedString, SharedString>,
+    pub memory_view: Option<MemoryView>,
     pub remote_speakers: HashMap<SharedString, SharedString>,
     pub desktop_tab: DesktopTab,
     pub mobile_screen: MobileScreen,
@@ -192,6 +196,7 @@ impl Default for BokiState {
             #[cfg(not(any(target_os = "ios", target_os = "android")))]
             board_busy: false,
             drafts: HashMap::new(),
+            memory_view: None,
             remote_speakers: HashMap::new(),
             desktop_tab: DesktopTab::Chat,
             mobile_screen: MobileScreen::Pairing,
@@ -483,7 +488,7 @@ impl BokiState {
                 self.pairing.qr_expires_in_secs = 0;
             }
             self.last_notice = Some(if self.host_port_count == 0 {
-                "Mobile Remote disabled (0 TCP ports)".into()
+                "Mobile Remote disabled (0 remote listeners)".into()
             } else {
                 "Loopback listener disabled".into()
             });
@@ -605,6 +610,19 @@ impl BokiStore {
             backend.board_action(action)
         }
     }
+    pub fn read_memory(&self, bot: String, query: String) {
+        if let Some(b) = self.backend.with(|b| b.clone()) {
+            self.update(|s| {
+                s.memory_view = Some(MemoryView {
+                    bot: bot.clone(),
+                    query: query.clone(),
+                    result: None,
+                })
+            });
+            b.read_memory(bot, query)
+        }
+    }
+
     pub fn set_desktop_tab(&self, tab: DesktopTab) {
         self.state.update(|s| s.desktop_tab = tab);
     }
@@ -671,7 +689,25 @@ impl BokiStore {
     }
 
     pub fn set_maintenance_lock(&self, next: MaintenanceLockState) {
+        if self.read_untracked(|s| matches!(s.maintenance_lock, MaintenanceLockState::Installing)) {
+            return;
+        }
+        if let Some(b) = self.backend.with(|b| b.clone()) {
+            b.maintenance(next.clone())
+        }
         self.state.update(|s| s.maintenance_lock = next);
+    }
+    pub fn check_update(&self) {
+        if let Some(b) = self.backend.with(|b| b.clone()) {
+            if self.read_untracked(|s| s.maintenance_lock.blocks_mutations()) {
+                return;
+            }
+            self.update(|s| {
+                s.maintenance_lock = MaintenanceLockState::Checking;
+                s.last_notice = None;
+            });
+            b.check_update();
+        }
     }
 
     pub fn set_account_paused(&self, runtime: &str, id: &str, paused: bool) {

@@ -51,3 +51,16 @@ cargo test --locked -p boki-app --test e2e_bridge -- bbs_ killed_personal real_b
 | 可用性 | 实测明暗主题、缩放、键盘焦点、长会话列表和流式更新。记录硬件、帧耗和峰值内存 |
 
 外部隧道、真机和 Relay 属于另外的验收阶段。macOS 测试生成的临时签名 bundle 用于检验自动发现 sidecar，不能替代真实 NSH 安装包启动。
+
+## 本地隔离的整包验签
+
+默认构建不设置 BYOK_UPDATE_FEED_URL 或 BYOK_UPDATE_PUBLIC_KEY。测试密钥在进程内临时生成，签名仅覆盖人工指定的本地测试归档。验收程序先复制基准目录到临时目录，并只在副本中改写基准版本。macOS 对临时基准执行本地 ad-hoc 签名，原应用、归档、发布配置不变。
+
+```sh
+cargo test --locked -p boki-app --lib refuses_changed_manifest_and_archive
+BOKI_ACCEPT_BASE=/absolute/path/to/Boki.app \
+BOKI_ACCEPT_ARCHIVE=/absolute/path/to/Boki.zip \
+cargo test --locked -p boki-app --lib signed_whole_application -- --ignored --nocapture
+```
+
+Linux 使用解压的 Boki 目录和 Boki.tar.gz，Windows 使用 Boki 目录和 Boki.zip。检查签名、应用标识与版本、大小与摘要、安装锁、备份失败、交换中断、旧包完整性、成功安装后的整树摘要和快照内容。若更新失败后无法验证应用，保留恢复日志并停止接收新工作。正式更新服务器、分发证书、公证和签名变更后的既有 Keychain 不能由这项测试证明。

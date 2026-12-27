@@ -13,6 +13,7 @@ const LIMITS: &str = "boki.budget";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BoardAction {
+    Manage(Control),
     OpenThread {
         bot: String,
         title: String,
@@ -77,6 +78,7 @@ pub struct Agent {
     pub name: String,
     pub main: String,
     pub standing: Standing,
+    pub mode: byok_bot_collaboration::rules::Mode,
     pub instructions: String,
 }
 impl From<&byok_bot_collaboration::views::BotView> for Agent {
@@ -86,6 +88,7 @@ impl From<&byok_bot_collaboration::views::BotView> for Agent {
             name: v.profile.name.clone(),
             instructions: v.profile.instructions.clone(),
             standing: v.bot.standing(),
+            mode: v.bot.mode(),
             main: v.bot.main().to_string(),
         }
     }
@@ -93,6 +96,8 @@ impl From<&byok_bot_collaboration::views::BotView> for Agent {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Board {
     pub questions: Vec<Question>,
+    pub automation: Automation,
+    pub thread_info: BTreeMap<String, ThreadInfo>,
     pub cards: Vec<Card>,
     pub inbox: Vec<OutboxItem>,
     pub agents: Vec<Agent>,
@@ -270,6 +275,7 @@ impl Coordinator<'_> {
             .map_err(invalid)
         };
         match action {
+            BoardAction::Manage(op) => self.control(op).await,
             BoardAction::OpenThread {
                 bot,
                 title,
@@ -757,8 +763,9 @@ impl Coordinator<'_> {
                 };
                 job.failed = text.is_none();
                 let text = text.unwrap_or_default();
-                if published || (!work.closed && job.kind != TopicPostKind::Synthesis) {
-                    t.summary = truncate_utf8_chars(&text, 768).into();
+                if !work.closed && job.kind != TopicPostKind::Synthesis && !job.failed {
+                    t.last_delivery_id = None;
+                    t.summary = excerpt(&text, 768);
                 }
                 if published
                     || job.failed
@@ -852,7 +859,7 @@ impl Coordinator<'_> {
                             }),
                         ));
                     }
-                    sources.push(json!({"bot":j.bot,"turn":turn,"post":reply.seq,"role":j.kind,"text":truncate_utf8_chars(&reply.text,1800)}));
+                    sources.push(json!({"bot":j.bot,"turn":turn,"post":reply.seq,"role":j.kind,"text":excerpt(&reply.text,1800),"abridged":reply.text.len()>1800}));
                 }
                 if plan.is_none()
                     && t.pinned
@@ -1074,6 +1081,8 @@ impl GroupsStore {
             .await?;
         Ok(Board {
             thread_bots: BTreeMap::new(),
+            automation: Automation::default(),
+            thread_info: BTreeMap::new(),
             cards: vec![],
             questions: vec![],
             agents,

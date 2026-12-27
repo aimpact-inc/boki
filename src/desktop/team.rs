@@ -119,25 +119,35 @@ pub fn shell(store: BokiStore, quick: Signal<bool>) -> impl IntoElement {
         nav.sidebar.set(!nav.sidebar.get_untracked())
     });
     on_key("mod+n", move |_| nav.editor.set(Some(Editor::Bot(None))));
-    let pane = dynamic(move || {
-        let current = tab.get();
-        let group = current == DesktopTab::Team && nav.group.get().is_some();
-        untracked(move || match current {
-            DesktopTab::Chat => view()
-                .flex_1()
-                .child(toolbar(nav))
-                .child(chat::chat_view(store))
-                .into_element(),
-            DesktopTab::Remote => remote::remote_panel(store).into_element(),
-            DesktopTab::Team if group => groups::screen(nav).into_element(),
-            DesktopTab::Team => overview(nav).into_element(),
-            other => workbench::workbench_view(store, other).into_element(),
+    let pane = move || {
+        dynamic(move || {
+            let current = tab.get();
+            let group = current == DesktopTab::Team && nav.group.get().is_some();
+            untracked(move || match current {
+                DesktopTab::Chat => view()
+                    .flex_1()
+                    .child(toolbar(nav))
+                    .child(super::actions::onboarding(store))
+                    .child(chat::chat_view(store))
+                    .into_element(),
+                DesktopTab::Remote => remote::remote_panel(store).into_element(),
+                DesktopTab::Team if group => groups::screen(nav).into_element(),
+                DesktopTab::Team => overview(nav).into_element(),
+                other => workbench::workbench_view(store, other).into_element(),
+            })
         })
-    });
+    };
     view()
         .flex_1()
         .bg(move || theme().background)
-        .child(
+        .child(when(move||store.read(|s|!s.tray_ready && s.last_notice.is_some()),move||{
+            view().test_id("host-startup-error").p_4().gap_3()
+              .child(section_heading("Personal Host unavailable",1))
+              .child(body_text(move||store.read(|s|s.last_notice.clone().unwrap_or_default())))
+              .child(caption_text("Quit and reopen the original installation. If your system key store is locked, unlock it first. Keep the existing profile and pairing data."))
+              .child(action_button("host-exit","Quit Boki",ButtonVariant::Outline,ButtonSize::Sm,None,false,move||{store.request_quit();}))
+        }))
+        .child(when(move||store.read(|s|s.tray_ready||s.last_notice.is_none()),move||
             resizable_panel_group()
                 .test_id("desktop-panes")
                 .direction(ResizableDirection::Horizontal)
@@ -168,7 +178,7 @@ pub fn shell(store: BokiStore, quick: Signal<bool>) -> impl IntoElement {
                     resizable_panel()
                         .test_id("main-pane")
                         .min_size(px(400.))
-                        .child(pane),
+                        .child(pane()),
                 )
                 .child(
                     resizable_panel()
@@ -179,7 +189,8 @@ pub fn shell(store: BokiStore, quick: Signal<bool>) -> impl IntoElement {
                         .visible(move || nav.inspect.get() && !settings.get())
                         .child(inspector(nav)),
                 ),
-        )
+        ))
+        .child(super::quick_switcher_dialog(nav,quick))
         .child(dynamic(move || match nav.editor.get() {
             Some(editor) => untracked(move || editor_dialog(nav, editor).into_element()),
             None => view().into_element(),
@@ -248,7 +259,7 @@ fn footer(nav: Nav) -> impl IntoElement {
                 ))
                 .child(view().flex_1().child(caption_text(move || {
                     store.read(|s| {
-                        SharedString::from(format!("Host · {} TCP ports", s.host_port_count))
+                        SharedString::from(format!("Remote listeners · {}", s.host_port_count))
                     })
                 })))
                 .child(icon_action(
@@ -573,6 +584,7 @@ fn toolbar(nav: Nav) -> impl IntoElement {
                     nsh_design::BadgeVariant::Secondary,
                 )),
         )
+        .child(super::actions::conversation(nav))
         .child(icon_action(
             "thread-new-start",
             "square-pen",
@@ -648,53 +660,88 @@ fn overview(nav: Nav) -> impl IntoElement {
                 .child(show_inspector(nav)),
         )
         .child(
-            scroll().flex_1().child(
+            scroll().max_h(px(310.)).child(
                 view()
                     .p_4()
                     .gap_3()
                     .child(inbox::inbox(nav.store))
-                    .child(section_heading("Threads", 2))
-                    .child(thread_rows(nav, false)),
+                    .child(super::actions::upcoming(nav)),
             ),
         )
+        .child(view().px_4().pb_2().child(section_heading("Threads", 2)))
+        .child(thread_rows(nav, false))
 }
+
 fn thread_rows(nav: Nav, filter: bool) -> impl IntoElement {
-    dynamic(move || {
-        let b = nav.board.get();
-        let active = nav.active();
-        let mut rows = view().gap_1();
-        for t in nav.store.read(|s| s.threads.clone()) {
-            if filter
-                && let Some(a) = &active
-                && b.thread_bots.get(t.id.as_ref()) != Some(&a.id)
-            {
-                continue;
-            }
-            let id = t.id.clone();
-            let selected = nav.store.read(|s| s.active_thread_id == id);
-            rows = rows.child(
+    let rows = computed(move || {
+        let selected = filter.then(|| nav.active()).flatten();
+        nav.store.read(|s| {
+            s.threads
+                .iter()
+                .filter(|t| {
+                    selected
+                        .as_ref()
+                        .is_none_or(|a| s.board.thread_bots.get(t.id.as_ref()) == Some(&a.id))
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+    });
+    list(
+        move || rows.with(Vec::len),
+        move |at| {
+            let row = computed(move || rows.with(|v| v.get(at.index()).cloned()));
+            let selected = computed(move || {
+                row.with(|v| {
+                    v.as_ref()
+                        .is_some_and(|t| nav.store.read(|s| s.active_thread_id == t.id))
+                })
+            });
+            view().px_2().child(
                 nsh_base::button()
                     .selected(selected)
-                    .app_class(item_box(
-                        ItemVariant::Default,
-                        ItemSize::Sm,
-                        true,
-                        selected,
-                        false,
-                    ))
-                    .on_press(move || nav.start(&id))
+                    .app_class(move || {
+                        Some(SharedString::from(item_box(
+                            ItemVariant::Default,
+                            ItemSize::Sm,
+                            true,
+                            selected.get(),
+                            false,
+                        )))
+                    })
+                    .on_press(move || {
+                        if let Some(t) = row.get_untracked() {
+                            nav.start(&t.id)
+                        }
+                    })
                     .child(icon().name("message-square").size(16.))
                     .child(
                         view()
                             .flex_1()
+                            .gap_1()
                             .min_w(px(0.))
-                            .child(text(t.title).text_sm().app_class("line-clamp-1"))
-                            .child(caption_text(t.status.label())),
+                            .child(
+                                text(move || {
+                                    row.with(|r| {
+                                        r.as_ref().map(|t| t.title.clone()).unwrap_or_default()
+                                    })
+                                })
+                                .text_sm()
+                                .app_class("line-clamp-1"),
+                            )
+                            .child(caption_text(move || {
+                                row.with(|r| {
+                                    SharedString::from(r.as_ref().map_or("", |t| t.status.label()))
+                                })
+                            })),
                     ),
-            );
-        }
-        rows
-    })
+            )
+        },
+    )
+    .keys(move || rows.with(|v| v.iter().map(|t| t.id.clone()).collect::<Vec<_>>()))
+    .estimated_item_size(px(60.))
+    .test_id("thread-list")
+    .flex_1()
 }
 fn inspector(nav: Nav) -> impl IntoElement {
     view()
@@ -716,19 +763,16 @@ fn inspector(nav: Nav) -> impl IntoElement {
                 )),
         )
         .child(dynamic(move || {
-            if nav.inspect.get()
-                && nav.topic.get().is_some()
-                && nav.store.read(|s| s.desktop_tab == DesktopTab::Team)
-            {
+            if !nav.inspect.get() {
+                return view().into_element();
+            }
+            if nav.topic.get().is_some() && nav.store.read(|s| s.desktop_tab == DesktopTab::Team) {
                 return view()
                     .flex_1()
                     .child(chat::chat_view(nav.store))
                     .into_element();
             }
-            scroll()
-                .flex_1()
-                .child(view().p_2().child(thread_rows(nav, true)))
-                .into_element()
+            untracked(move || thread_rows(nav, true).into_element())
         }))
 }
 

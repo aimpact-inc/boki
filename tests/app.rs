@@ -352,7 +352,7 @@ fn desktop_workbench_light_dark_and_maintenance_lock() -> Result<(), String> {
         );
 
         // Default-off loopback listener has 0 TCP ports.
-        app.wait_for("Host · 0 TCP ports")?;
+        app.wait_for("Remote listeners · 0")?;
 
         // Toggle MaintenanceLock drain blocks mutating actions in chat.
         app.type_text("id:desktop-composer-input", "Draft message")?;
@@ -397,7 +397,7 @@ fn desktop_workbench_light_dark_and_maintenance_lock() -> Result<(), String> {
         )?;
         app.press("id:desktop-remote-enable-switch")?;
         app.wait_for("id:desktop-pairing-qr-card")?;
-        app.wait_for("Host · 1 TCP ports")?;
+        app.wait_for("Remote listeners · 1")?;
         app.wait_for("QR Pairing Ready")?;
         assert!(
             app.screen()
@@ -1429,7 +1429,7 @@ fn desktop_workbench_device_panels_end_to_end() -> Result<(), String> {
 
     let mut app = desktop_engine(ColorScheme::Light, false);
     app.wait_for("id:desktop-shell")?;
-    app.wait_for("Host · 0 TCP ports")?;
+    app.wait_for("Remote listeners · 0")?;
 
     // Accounts: real default Personal Host entry shown.
     app.press("id:open-settings")?;

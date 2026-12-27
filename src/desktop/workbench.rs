@@ -39,6 +39,8 @@ pub fn workbench_view(store: BokiStore, tab: DesktopTab) -> impl IntoElement {
                     },
                 ))
                 .child(match tab {
+                    DesktopTab::Device => super::actions::device(store).into_element(),
+                    DesktopTab::Automation => super::actions::automation(store).into_element(),
                     DesktopTab::Accounts => accounts_panel(store).into_element(),
                     DesktopTab::Providers => providers_panel(store).into_element(),
                     DesktopTab::Skills => skills_panel(store).into_element(),
@@ -715,7 +717,7 @@ fn providers_panel(store: BokiStore) -> impl IntoElement {
                     "Save provider",
                     ButtonVariant::Default,
                     ButtonSize::Sm,
-                    Some("save"),
+                    Some("check"),
                     false,
                     move || {
                         let name = name_val.get_untracked();
@@ -821,7 +823,7 @@ fn skills_panel(store: BokiStore) -> impl IntoElement {
                     "Pin skill",
                     ButtonVariant::Default,
                     ButtonSize::Sm,
-                    Some("pin"),
+                    Some("plus"),
                     false,
                     move || {
                         let id = id_val.get_untracked();
@@ -1049,7 +1051,8 @@ fn mcp_panel(store: BokiStore) -> impl IntoElement {
                             CardSize::Sm,
                             view()
                                 .gap_2()
-                                .child(mono_text(srv.url))
+                                .child(mono_text(srv.url.clone()))
+                                .child(super::actions::tool_menu(store, srv.id, srv.url))
                                 .child(
                                     view()
                                         .flex_row()
@@ -1079,6 +1082,7 @@ fn mcp_panel(store: BokiStore) -> impl IntoElement {
                     .into_element()
             })
         }))
+        .child(super::actions::disconnected_tools(store))
         .child(card_section(
             "desktop-mcp-allowlist-card",
             "Tool allowlist (ADR-0013)",
@@ -1166,66 +1170,24 @@ fn mcp_panel(store: BokiStore) -> impl IntoElement {
 }
 
 fn updates_panel(store: BokiStore) -> impl IntoElement {
-    view()
-        .test_id("desktop-updates-panel")
-        .gap_3()
-        .child(section_heading("Updates & MaintenanceLock", 1))
-        .child(caption_text(
-            "Native full-package updates only (nsh-updater handover). No .nshpkg OTA bundles are loaded.",
-        ))
-        .child(card_section(
-            "desktop-lock-card",
-            "Handover guard state",
-            Some("Coordinates in-flight writes before replacing the desktop binary.".into()),
-            CardVariant::Default,
-            CardSize::Sm,
-            view()
-                .gap_3()
-                .child(body_text(move || {
-                    store.read(|s| s.maintenance_lock.label())
-                }))
-                .child(
-                    view()
-                        .flex_row()
-                        .flex_wrap()
-                        .gap_2()
-                        .child(action_button(
-                            "desktop-lock-drain",
-                            "Begin drain",
-                            ButtonVariant::Secondary,
-                            ButtonSize::Sm,
-                            Some("clock"),
-                            false,
-                            move || {
-                                store.set_maintenance_lock(MaintenanceLockState::Draining {
-                                    reason: "Preparing native package handover".into(),
-                                });
-                            },
-                        ))
-                        .child(action_button(
-                            "desktop-lock-ready",
-                            "Mark ready",
-                            ButtonVariant::Default,
-                            ButtonSize::Sm,
-                            Some("shield-check"),
-                            false,
-                            move || {
-                                store.set_maintenance_lock(
-                                    MaintenanceLockState::ReadyForHandover {
-                                        version: "0.2.0".into(),
-                                    },
-                                );
-                            },
-                        ))
-                        .child(action_button(
-                            "desktop-lock-unlock",
-                            "Unlock",
-                            ButtonVariant::Outline,
-                            ButtonSize::Sm,
-                            Some("rotate-ccw"),
-                            false,
-                            move || store.set_maintenance_lock(MaintenanceLockState::Unlocked),
-                        )),
-                ),
-        ))
+    let lock = computed(move || store.read(|s| s.maintenance_lock.clone()));
+    view().test_id("desktop-updates-panel").gap_4()
+        .child(section_heading("Software update",1))
+        .child(body_text(format!("Boki {}",crate::updates::VERSION)))
+        .child(caption_text(if crate::updates::configured(){"Only signed, complete application bundles are accepted."}else{"This local build has no configured release channel. Automatic updates are off."}))
+        .child(when(crate::updates::configured,move||action_button("check-updates","Check for updates",ButtonVariant::Default,ButtonSize::Sm,Some("refresh-cw"),move||lock.get().blocks_mutations(),move||store.check_update())))
+        .child(section_heading("Maintenance",2))
+        .child(body_text(move||lock.get().label()))
+        .child(caption_text("Pause new desktop requests before maintenance. Existing work must finish before installation."))
+        .child(dynamic(move||match lock.get(){
+            MaintenanceLockState::Checking|MaintenanceLockState::Installing=>view().into_element(),
+            MaintenanceLockState::Unlocked|MaintenanceLockState::Failed{..}=>action_button("desktop-lock-drain","Pause new requests",ButtonVariant::Outline,ButtonSize::Sm,Some("clock"),false,move||store.set_maintenance_lock(MaintenanceLockState::Draining{reason:"Preparing native package handover".into()})).into_element(),
+            state=>{
+                let mut buttons=view().flex_row().gap_2();
+                if matches!(state,MaintenanceLockState::ReadyForHandover{..}){
+                    buttons=buttons.child(action_button("install-update","Install and restart",ButtonVariant::Default,ButtonSize::Sm,Some("download"),false,move||store.set_maintenance_lock(MaintenanceLockState::Installing)));
+                }
+                buttons.child(action_button("desktop-lock-unlock","Resume without installing",ButtonVariant::Outline,ButtonSize::Sm,None,false,move||store.set_maintenance_lock(MaintenanceLockState::Unlocked))).into_element()
+            }
+        }))
 }

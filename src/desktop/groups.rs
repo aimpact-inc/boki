@@ -332,7 +332,7 @@ fn topic(nav: Nav, g: GroupRow, id: String) -> impl IntoElement {
                             let main=a.main.clone();
                             head=head.child(icon_action("topic-source","arrow-up-right","Open source thread",false,move||{nav.store.select_thread(&main);nav.inspect.set(true)}));
                         }
-                        stream=stream.child(view().gap_2().child(head).child(body_text(if p.text.is_empty(){"No answer. Check the source thread.".to_owned()}else{p.text.clone()})));
+                        stream=stream.child(view().gap_2().child(head).child(super::chat::markdown(if p.text.is_empty(){"No answer. Check the source thread.".to_owned()}else{p.text.clone()}.into())));
                     }
                 }
                 stream

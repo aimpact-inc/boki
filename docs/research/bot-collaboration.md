@@ -26,10 +26,10 @@ AiphaBee 的 [UPSTREAM.json](https://github.com/aimpact-inc/aiphabee/blob/ec0546
 | --- | --- |
 | 身份、主线程、工作线程 | SDK Turns、Views、Profile 和 Standing。桌面按 owner 枚举，审批按 attempt 与 approval 两个 ID 匹配。 |
 | 群组、主题、回报 | [产品协调层](../../src/board/coordination.rs) 用 SDK 扩展行记录参与者、发帖、待处理任务与来源。发帖和待处理记录同事务，派工和 Turn 同事务。Bot 转发通过 PassOn::Reply 保留原始身份，单帖至多两次。 |
-| 交付 | 专家和核验普通回答静默，现任 Lead 在 SDK 的 Product::lead_answer 回调内条件写入发布记录。被改派的旧回复保留为证据。Outbox 交付与 BBS 的证据投影可分先后出现。 |
+| 交付 | 专家和核验普通回答静默，现任 Lead 在 SDK 的 Product::lead_answer 回调内条件写入发布记录。被改派的旧回复保留为证据。授权回调将 Lead 的原始答复摘要、交付标记和 Outbox 在同一事务写入。证据帖可随后出现。长文本保留首尾，并明确标出省略部分。 |
 | 总管 | [增量与水位](../../src/board/delta.rs) 绑定任期及范围，以 Message.quoted 送入主线程。绑定与 Turn 一起提交，最后一页成功才推进水位。使用本地估算计量 token，另有限制 8 KiB。每轮最多一页。 |
 | 工具 | [持久层](../../src/board/storage.rs) 从 SDK Caller 取得租户与 Bot。只读 bbs_search 和 bbs_inspect 经 Device Toolsets、Host ToolCalls 路由，未增加手机管理方法。 |
-| 其他能力 | 沿用账号、Provider、Skills、Plugins、远端 MCP 管理。定时任务、Dreaming、外部 Channel 和全量记忆管理尚无专门工作台。所有 Bot 共用设备已配置的模型目录。 |
+| 其他能力 | 沿用账号、Provider、Skills、Plugins、远端 MCP 管理。Bot 可选独立的默认模型，可以读取自己的驻留记忆并检索笔记。Settings → Routines 管理日程和 Dreaming，Device 可撤销既有规则。外部 Channel 和完整记忆编辑没有公版界面。 |
 
 [Alma Lead](https://github.com/yetone/alma/blob/72061c9735cc9232b31fdd0cdaac9d29c5b2d375/docs/lead.md#L14-L22) 与 [Crew Handoff](https://github.com/yetone/alma/blob/72061c9735cc9232b31fdd0cdaac9d29c5b2d375/shared/lib/agentCrew.ts#L90-L166) 提供了职责分离、来源链接和待汇报记录的参考。Boki 使用 SDK 的交付权限与 Host 事件，查询进度不会向每位专家发送新消息。群组查询、分页和存储规则源自 [AiphaBee Host](https://github.com/aimpact-inc/aiphabee/blob/ec054669c3a5aef4b48bf545014d689122728a31/desktop/host-rs/src/groups.rs)，协调队列、派工、回报及 UI 在本仓实现。
 
