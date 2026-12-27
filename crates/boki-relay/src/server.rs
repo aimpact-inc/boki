@@ -24,17 +24,18 @@ use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig
 use url::Url;
 use uuid::Uuid;
 
-use crate::auth::verify_host_hello;
 use crate::now_unix_ms;
 use crate::wake::{NoopWakeAdapter, PushWakeAdapter, PushWakeEvent, PushWakeReason};
-use crate::wire::{
+use crate::wire::{ErrorBody, HealthResponse};
+use byok_relay_wire::verify_host_hello;
+use byok_relay_wire::{
     CLOSE_CODE_HOST_OFFLINE, CLOSE_CODE_HOST_RECONNECTED, CLOSE_CODE_RECONNECTED_SAME_INSTANCE,
     CLOSE_CODE_SUPERSEDED, CLOSE_CODE_UNAUTHORIZED_HOST, CLOSE_REASON_HOST_OFFLINE,
     CLOSE_REASON_HOST_RECONNECTED, CLOSE_REASON_RECONNECTED_SAME_INSTANCE, CLOSE_REASON_SUPERSEDED,
-    CLOSE_REASON_UNAUTHORIZED_HOST, ErrorBody, FrameKind, HOST_HELLO_TIMEOUT_SECS, HealthResponse,
-    HostHello, HostToRelayMessage, MAX_PAIR_BODY_BYTES, MAX_PHONES_PER_ROOM,
-    PAIR_REQUEST_TIMEOUT_SECS, PushWakeTarget, RELAY_PROTOCOL_VERSION, RelayToHostMessage,
-    decode_base64url, encode_base64url, validate_host_key_id, validate_wake_target,
+    CLOSE_REASON_UNAUTHORIZED_HOST, FrameKind, HOST_HELLO_TIMEOUT_SECS, HostHello,
+    HostToRelayMessage, MAX_PAIR_BODY_BYTES, MAX_PHONES_PER_ROOM, PAIR_REQUEST_TIMEOUT_SECS,
+    PushWakeTarget, RELAY_PROTOCOL_VERSION, RelayToHostMessage, decode_base64url, encode_base64url,
+    validate_host_key_id, validate_wake_target,
 };
 
 const MAX_HTTP_HEAD_BYTES: usize = 16 * 1024;

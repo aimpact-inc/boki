@@ -5,15 +5,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use boki_relay::{
+    MemoryWakeRecorder, PushWakeAdapter, PushWakeEvent, PushWakeReason, RelayServer, WakeError,
+    WebhookWakeAdapter, now_unix_ms,
+};
+use byok_relay_wire::{
     CLOSE_CODE_HOST_RECONNECTED, CLOSE_CODE_RECONNECTED_SAME_INSTANCE, CLOSE_CODE_SUPERSEDED,
     CLOSE_CODE_UNAUTHORIZED_HOST, CLOSE_REASON_HOST_RECONNECTED,
     CLOSE_REASON_RECONNECTED_SAME_INSTANCE, CLOSE_REASON_SUPERSEDED,
     CLOSE_REASON_UNAUTHORIZED_HOST, FrameKind, HOST_HELLO_MAX_CLOCK_SKEW_MS, HostHello,
-    HostToRelayMessage, MAX_PAIR_BODY_BYTES, MAX_PHONES_PER_ROOM, MemoryWakeRecorder,
-    PushWakeAdapter, PushWakeEvent, PushWakeProvider, PushWakeReason, PushWakeTarget, RelayServer,
-    RelayToHostMessage, WakeError, WebhookWakeAdapter, compute_host_key_id, decode_base64url,
-    encode_base64url, host_hello_signing_bytes, host_ws_url, now_unix_ms, room_url,
-    sign_host_hello, verify_host_hello,
+    HostToRelayMessage, MAX_PAIR_BODY_BYTES, MAX_PHONES_PER_ROOM, PushWakeProvider, PushWakeTarget,
+    RelayToHostMessage, compute_host_key_id, decode_base64url, encode_base64url,
+    host_hello_signing_bytes, host_ws_url, room_url, sign_host_hello, verify_host_hello,
 };
 use futures_util::{SinkExt, StreamExt};
 use p256::SecretKey;

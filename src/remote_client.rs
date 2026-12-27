@@ -1,4 +1,4 @@
-//! Live mobile remote backend wiring `boki_remote` (`QrPayload`, `resolve_pairing_endpoint`,
+//! Live mobile remote backend wiring `byok_remote` (`QrPayload`, `resolve_pairing_endpoint`,
 //! `pair_with_host`, `connect_managed` / `PhoneConnection`, `StoredPhonePairing`) to `BokiStore`.
 //!
 //! All async transport work runs under a single root-owned task channel attached in
@@ -13,11 +13,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use boki_remote::{
-    ActiveTransportRoute, ClientError, PairedHost, PhoneConnection, PhoneInbound, PhoneKeys,
-    QrPayload, RemoteEndpoint, StoredPhonePairing, connect_managed, generate_phone_keypair,
-    now_unix_ms, pair_with_host, resolve_paired_endpoint, resolve_pairing_endpoint,
+use byok_remote::{
+    ActiveTransportRoute, ClientError, PhoneConnection, PhoneInbound, RemoteEndpoint,
+    StoredPhonePairing, connect_managed, generate_phone_keypair, now_unix_ms, pair_with_host,
+    resolve_paired_endpoint, resolve_pairing_endpoint,
 };
+use byok_wire::direct_channel::{PairedHost, PhoneKeys, QrPayload};
 use nsh_core::platform::Lifecycle;
 use nsh_core::prelude::*;
 use nsh_core::storage::Storage;

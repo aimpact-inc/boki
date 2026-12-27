@@ -250,7 +250,7 @@ impl Write {
             json_change(EDITS, call.id.into(), None, &receipt, vec![])?,
             json_change(LIMITS, origin.turn, expected, &quota, vec![])?,
         ];
-        b.commit_report(report, boki_remote::now_unix_ms(), changes)
+        b.commit_report(report, byok_remote::now_unix_ms(), changes)
             .await?;
         Ok(receipt)
     }

@@ -6,7 +6,7 @@ WORKDIR /src
 COPY crates/boki-relay/Cargo.toml ./Cargo.toml
 COPY crates/boki-relay/src ./src
 
-# boki-relay has zero runtime dependency on workspace crates or byok-wire decryption code.
+# The only byok crate is byok-relay-wire, from a public repository. It cannot decrypt anything.
 RUN printf '\n[workspace]\nresolver = "3"\n' >> Cargo.toml \
     && cargo build --release --bin boki-relay \
     && strip target/release/boki-relay

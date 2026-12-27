@@ -11,7 +11,7 @@ Boki（波奇）是基于 [byok-rust](https://github.com/aimpact-inc/byok-rust) 
 ## 架构与工作区
 
 - **`boki-app`（根目录）**：共享 UI、状态存储、柯基四态动效、`PersonalHostBridge`（桌面端进程内 SQLite Host，默认 `0` TCP 端口）与移动远程客户端。
-- **`crates/boki-remote`**：基于 `byok_wire::direct_channel` 的 13 方法 `PHONE_REMOTE_METHODS` 契约、出站净化（`phone_sanitize`）、吊销线性化栅栏、加密中继客户端与 LAN Direct 路由。
+- **`crates/boki-remote`**：13 方法 `PHONE_REMOTE_METHODS` 契约与出站净化（`phone_sanitize`），接到 SDK 的 `PhoneBridge`。配对、监听、吊销、中继连接与 LAN Direct 由 SDK 的 [`byok-remote`](https://github.com/aimpact-inc/byok-rust/blob/eb1ca74df177c1f36374f7cfbcf6d4e078a8f568/docs/adr/0026-remote-crates.md) 提供。
 - **`crates/boki-worker`**：独立 Worker 二进制，拉起经 `codeSha256` 校验的 `pi-runtime` `v0.1.3` 及其他 CLI runtime。
 - **`crates/boki-relay` & `workers/boki-relay`**：可选的不存明文加密转发中继（Rust 服务端与 Cloudflare Workers + Durable Objects 版本）。
 
