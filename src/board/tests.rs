@@ -287,7 +287,7 @@ fn roles_lead_reassignment_cycle_guard_budget_and_similarity() {
             &[
                 TopicRow {
                     id: "stale".into(),
-                    group_id: "g1".into(),
+                    channel_id: "g1".into(),
                     title: "S".into(),
                     tags: Vec::new(),
                     pinned: false,
@@ -310,7 +310,7 @@ fn roles_lead_reassignment_cycle_guard_budget_and_similarity() {
                 },
                 TopicRow {
                     id: "pinned".into(),
-                    group_id: "g1".into(),
+                    channel_id: "g1".into(),
                     title: "P".into(),
                     tags: Vec::new(),
                     pinned: true,
@@ -353,8 +353,8 @@ fn roles_lead_reassignment_cycle_guard_budget_and_similarity() {
 
 #[test]
 fn bbs_inspect_and_search_enforce_scope_cjk_pagination_and_omitted_drain() {
-    let g1 = BoardScope::Group {
-        group_id: "g1".into(),
+    let g1 = BoardScope::Channel {
+        channel_id: "g1".into(),
     };
     let auth = BbsAuth {
         tenant: tenant("t1"),
@@ -363,7 +363,7 @@ fn bbs_inspect_and_search_enforce_scope_cjk_pagination_and_omitted_drain() {
     };
     let t_ok = TopicRow {
         id: "tp-1".into(),
-        group_id: "g1".into(),
+        channel_id: "g1".into(),
         title: "季度财报核验".into(),
         tags: vec!["finance".into()],
         pinned: false,
@@ -393,11 +393,11 @@ fn bbs_inspect_and_search_enforce_scope_cjk_pagination_and_omitted_drain() {
     };
     let t_other = TopicRow {
         id: "tp-secret".into(),
-        group_id: "g2".into(),
+        channel_id: "g2".into(),
         ..t_ok.clone()
     };
 
-    // Cross-tenant and unauthorized group return NotFound.
+    // Cross-tenant and unauthorized channel return NotFound.
     assert!(matches!(
         bbs_inspect(
             &auth,
@@ -412,7 +412,7 @@ fn bbs_inspect_and_search_enforce_scope_cjk_pagination_and_omitted_drain() {
                 max_bytes: None,
             },
         ),
-        Err(GroupError::NotFound)
+        Err(ChannelError::NotFound)
     ));
     assert!(matches!(
         bbs_inspect(
@@ -428,7 +428,7 @@ fn bbs_inspect_and_search_enforce_scope_cjk_pagination_and_omitted_drain() {
                 max_bytes: None,
             },
         ),
-        Err(GroupError::NotFound)
+        Err(ChannelError::NotFound)
     ));
 
     // bbs_inspect pagination concatenation equals full read.
@@ -609,9 +609,9 @@ fn bbs_inspect_and_search_enforce_scope_cjk_pagination_and_omitted_drain() {
 async fn sqlite_store_allocates_bbs_seq_and_enforces_lead_and_cursor_cas() {
     let dir = TempDir::new().unwrap();
     let store = Arc::new(SqliteStore::open(&dir.path().join("host.sqlite")).unwrap());
-    let gs = GroupsStore::new(store, tenant("local"));
-    let scope = BoardScope::Group {
-        group_id: "g1".into(),
+    let gs = ChannelsStore::new(store, tenant("local"));
+    let scope = BoardScope::Channel {
+        channel_id: "g1".into(),
     };
 
     // Optional Chief assignment can be disabled (`bot_id: None`).
@@ -630,7 +630,7 @@ async fn sqlite_store_allocates_bbs_seq_and_enforces_lead_and_cursor_cas() {
     // bbs_seq allocates monotonically inside SQLite commit-order lock row.
     let topic = TopicRow {
         id: "tp-1".into(),
-        group_id: "g1".into(),
+        channel_id: "g1".into(),
         title: "T".into(),
         tags: Vec::new(),
         pinned: false,
@@ -783,7 +783,7 @@ async fn sqlite_store_allocates_bbs_seq_and_enforces_lead_and_cursor_cas() {
     gs.save_chief_cursor_cas(&next, None).await.unwrap();
     assert!(matches!(
         gs.save_chief_cursor_cas(&cur.value, None).await,
-        Err(GroupError::Store(StoreError::Conflict))
+        Err(ChannelError::Store(StoreError::Conflict))
     ));
     let persisted = gs.load_chief_cursor(&scope, &bot("chief")).await.unwrap();
     assert_eq!(persisted.value.observed_seq, 5);
@@ -799,8 +799,8 @@ async fn bbs_tool_and_chief_delta_binding_enforce_scope_and_i12() {
     let dir = TempDir::new().unwrap();
     let store = Arc::new(SqliteStore::open(&dir.path().join("host.sqlite")).unwrap());
     let tenant = tenant("local");
-    let gs = GroupsStore::new(store.clone(), tenant.clone());
-    let g1 = GroupRow {
+    let gs = ChannelsStore::new(store.clone(), tenant.clone());
+    let g1 = ChannelRow {
         id: "g1".into(),
         name: "Macro".into(),
         announcement: String::new(),
@@ -808,7 +808,7 @@ async fn bbs_tool_and_chief_delta_binding_enforce_scope_and_i12() {
         created_at: 1,
         updated_at: 1,
     };
-    let g2 = GroupRow {
+    let g2 = ChannelRow {
         id: "g2".into(),
         name: "Private".into(),
         announcement: String::new(),
@@ -816,13 +816,13 @@ async fn bbs_tool_and_chief_delta_binding_enforce_scope_and_i12() {
         created_at: 1,
         updated_at: 1,
     };
-    gs.save_group(&g1, None).await.unwrap();
-    gs.save_group(&g2, None).await.unwrap();
+    gs.save_channel(&g1, None).await.unwrap();
+    gs.save_channel(&g2, None).await.unwrap();
 
     let chief_assignment = ChiefAssignment {
         tenant: tenant.clone(),
-        scope: BoardScope::Group {
-            group_id: "g1".into(),
+        scope: BoardScope::Channel {
+            channel_id: "g1".into(),
         },
         bot_id: Some(bot("chief")),
         revision: 1,
@@ -833,9 +833,9 @@ async fn bbs_tool_and_chief_delta_binding_enforce_scope_and_i12() {
         .await
         .unwrap();
 
-    let make_topic = |id: &str, group_id: &str, summary: &str| TopicRow {
+    let make_topic = |id: &str, channel_id: &str, summary: &str| TopicRow {
         id: id.into(),
-        group_id: group_id.into(),
+        channel_id: channel_id.into(),
         title: format!("Title {id}"),
         tags: Vec::new(),
         pinned: false,
@@ -1014,8 +1014,8 @@ async fn bbs_tool_and_chief_delta_binding_enforce_scope_and_i12() {
         .unwrap();
     let cur = gs
         .load_chief_cursor(
-            &BoardScope::Group {
-                group_id: "g1".into(),
+            &BoardScope::Channel {
+                channel_id: "g1".into(),
             },
             &bot("chief"),
         )
@@ -1024,4 +1024,26 @@ async fn bbs_tool_and_chief_delta_binding_enforce_scope_and_i12() {
     assert_eq!(cur.value.observed_seq, 0);
     assert_eq!(cur.value.pending.as_ref().unwrap().in_flight_turn_id, None);
     assert_eq!(gs.list_pending_chief_cursors().await.unwrap().len(), 1);
+}
+
+/// Rooms were called groups when the first ones were stored. These names stay in the store.
+#[test]
+fn channels_stored_as_groups_still_open() {
+    let scope = json!({"kind": "group", "group_id": "team"});
+    let team = BoardScope::from_channel_id("team").unwrap();
+    assert_eq!(
+        serde_json::from_value::<BoardScope>(scope.clone()).unwrap(),
+        team
+    );
+    assert_eq!(serde_json::to_value(&team).unwrap(), scope);
+    assert_eq!(team.key(), "group:team");
+    assert_eq!(CHANNEL_AREA, "boki.group");
+    let topic: TopicRow = serde_json::from_value(json!({
+        "id": "t1", "groupId": "team", "title": "Prices", "pinned": false, "archived": false,
+        "leadBotId": "lead", "leadRevision": 1, "budget": null, "budgetSpent": 0,
+        "createdAt": 1, "updatedAt": 1, "changedSeq": 1, "viewedSeq": 0, "toMain": false,
+    }))
+    .unwrap();
+    assert_eq!(topic.channel_id, "team");
+    assert_eq!(serde_json::to_value(&topic).unwrap()["groupId"], "team");
 }

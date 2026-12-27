@@ -1,0 +1,16 @@
+[package]
+name = "boki-gallery"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Boki's screens with made-up data, for looking at"
+
+[dependencies]
+boki-app = { path = ".." }
+nsh-base = { version = "0.11", default-features = false }
+nsh-core = "0.11"
+byok-bot-collaboration = { git = "https://github.com/aimpact-inc/byok-rust", rev = "3cb24e3807ffa74c256b54c25d60aeefea3d9bda" }
+serde = "1"
+serde_json = "1"
+
+[workspace]

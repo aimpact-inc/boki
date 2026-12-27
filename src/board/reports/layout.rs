@@ -5,9 +5,9 @@ use gen_ui_core::visibility::{self, FilterSelection, FilterSpec};
 use regex::Regex;
 use serde_json::Map;
 use std::sync::LazyLock;
-type Result<T> = std::result::Result<T, GroupError>;
-pub(super) fn bad(rule: &str) -> GroupError {
-    GroupError::InvalidParams(format!("Report: {rule}"))
+type Result<T> = std::result::Result<T, ChannelError>;
+pub(super) fn bad(rule: &str) -> ChannelError {
+    ChannelError::InvalidParams(format!("Report: {rule}"))
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

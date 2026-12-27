@@ -1,121 +1,121 @@
-# Boki 设计系统（`DESIGN.md`）
+# Boki 设计系统
 
-本文件定义 Boki（波奇）桌面端与移动端的唯一设计系统规范，基于纯 Rust NSH **`0.11.0`** 与精确 git rev 锁定的 **`nsh-design` `0.6.0`**（commit `22dcaf0445b73869fd0e636e1b1347ce28493636`，canonical Apache-2.0），遵循 `nsh-design-guides` 规范。
+桌面端与移动端共用这一套。底座是 NSH `0.11.0` 和 [`nsh-design`](https://github.com/aimpact-inc/nsh-design)（`Cargo.toml` 锁定 rev），Boki 自己的部分在 [`src/ui/`](src/ui)。
 
-- **UI 资产来源**：[`brand/boki/`](brand/boki/README.md)（`manifest.json` v0.1）
-- **架构约束**：[ADR-0001](docs/adr/0001-pure-rust-nsh-and-shell.md)、[ADR-0002](docs/adr/0002-client-identities-and-testing.md)、[ADR-0003](docs/adr/0003-mobile-remote-security-boundary.md)
+- 品牌素材：[`brand/boki/`](brand/boki/README.md)，字体：[`brand/fonts/`](brand/fonts)
+- 色值：[`theme.json`](theme.json)，文案：[`locales/`](locales)
+- 架构约束：[ADR-0001](docs/adr/0001-pure-rust-nsh-and-shell.md)、[ADR-0002](docs/adr/0002-client-identities-and-testing.md)、[ADR-0003](docs/adr/0003-mobile-remote-security-boundary.md)
 
----
+## 1. 原则
 
-## 1. 设计原则与界面克制
+1. **界面自己说话。** 一个控件只有图标、名称和状态。需要一段说明才看得懂，就改控件，不补说明。
+2. **不说实现。** 端口、协议、摘要、锁、编号、里程碑都不上屏。用户看到的是“能不能用”和“下一步”。
+3. **一屏一件主事。** 一个区域只有一个实心按钮。其余动作收进 ⋯ 菜单。
+4. **分隔用细线，不用盒子。** 设置里的东西是一行一行的列表。只有自成一件的东西才有边框：二维码、登录、提问。
+5. **表单用时才开。** 新增和修改都在弹窗里，页面上不常驻输入框。
+6. **状态是图形加文字。** 颜色只是重复它们，而且只给需要用户看见的状态。
 
-1. **控件不言自明**：一个控件只保留图标、名称和状态；不用冗余说明行堆砌解释。需要一段文字才能理解的操作，应重新设计控件而非补说明。
-2. **不擅自叠加确认层**：只为真正高影响或外部副作用操作提供审批卡，不随意加二次弹窗。
-3. **语义色配文字与符号**：任何状态（运行中、等待你、待查看、已阻塞、错误、离线）都必须同时提供文字标签和可辨识符号，绝不单靠颜色传递语义。
-4. **产品级 UI 与业务层隔离**：页面只组合 Boki `ui` 层 / `nsh-design` 导出控件（`Button`、`IconButton`、`Input`、`Textarea`、`Field`、`Switch`、`Checkbox`、`Select`、`Tabs`、`Card`、`Dialog`、`AlertDialog`、`Sheet`、`Popover`、`DropdownMenu`、`Tooltip`、`Badge`、`Spinner`、`Skeleton`、`Toaster`、`Icon`）与基础布局原语（`View`、`Text`、`Scroll`、`List`）。页面严禁直接拼装裸 `nsh/base` 控件或手写视觉字面量。
+## 2. 颜色
 
----
+色值只写在 `theme.json`。代码里只用语义类，例如 `bg-card`、`text-muted-foreground`。
 
-## 2. 语义 Theme Token 规则（严禁在展示层写原始色值）
-
-- **唯一色值定义处**：全部原始 hex、RGB/RGBA、HSL/HSLA 值只允许出现在唯一品牌主题定义模块中（通过 `setTheme(designTheme("soft", BOKI_BRAND_TOKENS))` 一次性注入，`nsh-design/themes` 负责浅/深双色合并）。
-- **展示层强制引用 token**：组件、页面、弹层、边框、交互态一律使用语义 token（`theme()` / Tailwind 语义类如 `bg-background`、`text-foreground`、`border-border`、`text-link`、`bg-warning/15`）。禁止在页面与业务组件出现原始 hex/RGBA、`bg-zinc-*` / `bg-blue-*` 等色板类，或 `p-[13px]` / `text-[15px]` 等任意字号/间距字面量。
-- **主次配色角色（继承 `desktop-bot-app` 与 `mobile-remote-app` 单一品牌板）**：
-  - **墨色行动（`primary`）**：浅色 `#1a1a19` / 白字；深色 `#f4f4f2` / 深字 `#141413`。用于主按钮、开关开启态、复选框与选中标签。
-  - **陶土标记（`link` / `ring` / `progress` / `status-unread` / `brand-text`）**：浅色 `#b5532f`；深色 `#d97757`。用于链接、焦点环、进度、未读标记与高亮提示。
-  - **中性表面阶梯**：浅色 `background`/`card`/`popover` 为 `#ffffff`、`sidebar` 为 `#f7f7f6`、`secondary`/`muted` 为 `#f1f1ef`、`accent` 为 `#e8e8e5`、`border` 为 `#e2e2df`、`input` 为 `#d4d4d0`、`muted-foreground` 为 `#5c5c58`；深色 `background` 为 `#0e0e0e`、`card`/`popover` 为 `#1a1a19`、`secondary`/`muted` 为 `#232322`、`accent` 为 `#2e2e2c`、`border` 为 `#3a3a37`、`input` 为 `#474744`、`muted-foreground` 为 `#b4b4b0`。
-  - **状态与气泡语义 token**：`destructive`（浅 `#ce2c31` / 深 `#ec5d5e`）、`success`（浅 `#22712f` / 深 `#71d083`）、`warning`（浅 `#975700` / 深 `#ffca16`）、`status-review`（浅 `#2a7e3b` / 深 `#71d083`）、`status-attention`（浅 `#ab6400` / 深 `#ffca16`）、`status-working` / `status-idle`（`var(--muted-foreground)`）、`bubble-user`（浅 `#f8ece6` / 深 `#2c1f19`）。
-- **圆角 token**：基准 `--radius: 0.625rem`；`rounded-sm` `6`、`rounded-md` `8`（控件/菜单行/tab）、`rounded-lg` `10`（弹层/popover）、`rounded-xl` `14`（卡片/分组）、`rounded-2xl`（输入框/消息气泡）、`rounded-full`（开关/徽章/头像/发送按钮）。
-- **对比度门禁（Track A 自动校验）**：浅/深双外观下正文、`muted-foreground`、`link`、`success`、`warning`、`destructive`（含 `/15` 徽章底）均须达到 WCAG **`>= 4.5:1`**；焦点环与非文本标记达到 **`>= 3:1`**。
-- **外观模式**：默认跟随系统（`system`），通过统一的 `setColorScheme` 切换 `light` / `dark`。
-
----
-
-## 3. 排版、图标与 Windows CJK 不变量
-
-- **界面字体栈**（窗口根视图按界面语言一次性挂载并全局继承，覆盖 `Input`、`Textarea` 与正文，杜绝 Windows `"Segoe UI"` 中文豆腐块 `□□□□` 与简繁混排）：
-  - 简体（`ui-hans`）：`Geist, PingFang SC, Microsoft YaHei UI, Noto Sans CJK SC, system-ui, sans-serif`
-  - 繁体（`ui-hant`）：`Geist, PingFang TC, Microsoft JhengHei UI, Noto Sans CJK TC, system-ui, sans-serif`
-- **等宽字体**：`JetBrains Mono, SF Mono, Menlo, Consolas, monospace`，仅用于标识符、方法名、快捷键 `Kbd` 与 `tabular-nums` 对齐数值。
-- **NSH 0.11.0 输入不变量**：所有需逐字保留的输入（URL、主机名、技能 id、工具名、登录码、模型路由字段）显式设置 `autoCorrect={false}`；密码字段使用 `masked`，提交前清空 UI 受控状态，不在日志或错误提示中回显。
-- **图标**：统一使用 `nsh-design/icons` 内置 Lucide 矢量 `Icon`，按文字前景色着色，不使用模糊的文本 emoji 充当设置/导航图标。
-
----
-
-## 4. Desktop vs Mobile 目标适配矩阵
-
-共享同一套语义 token、组件名、状态机与无障碍语义，**按平台家族调整密度、导航与交互，不把桌面 UI 缩小塞给手机**：
-
-| 维度 | Desktop（macOS / Windows / Linux） | Mobile（iOS / Android） |
+| 角色 | Token | 用在哪 |
 | --- | --- | --- |
-| 最小视口 / 布局骨架 | 最小基线 **`840 × 560 pt`**：紧凑侧栏（默认 `240 pt`，可拖 `200–400 pt`）+ 会话工作台（最小 `400 pt`，吞吐富余宽度）+ 检查器（默认 `360 pt`，可拖 `320–960 pt`，窗口 `< 1100 pt` 自动折叠） | 单列全宽内容 + 安全区（刘海/Home Indicator 避让）；底部 **`TabBar`**（`Asks` 带待批角标 / `Bots` / `Host`）；每 Tab 独立 **`NavStack`** 支持原生返回与侧滑返回；列表支持下拉刷新 |
-| 控件高度与间距 | 紧凑工作台密度：`Button` `xs 24 / sm 32 / default 36 / lg 40 pt`，`Input` / `Select` `36 pt`（`sm 32 pt`），列表行 `28–36 pt`，页面内边距 `p-6`，卡片内边距 `p-4` | **触控热区硬下限：iOS `44 × 44 pt` / Android `48 × 48 dp`**（绘制尺寸较小时以 `hitSlop` 补齐）；列表行 `44–56 pt`；使用 `<Switch size="lg">` |
-| 字号与图标 | 正文/控件 `14 pt`（`text-sm`），角标/辅助 `12 pt`（`text-xs`），图标 `16 pt`（`size-4`） | 正文至少 **`16 pt`**，辅助说明 `13–14 pt`，图标 `20–24 pt` |
-| 指针 / 键盘 / 触控 | 指针悬停态、可见焦点环（`3 px ring/50`）、`Escape` 关闭弹层、快捷键、右键菜单、仅图标按钮挂 `Tooltip`；普通按钮保持默认光标，链接用指针光标 | **无 hover、无 tooltip、无纯指针操作**；菜单、选择器与次级面板一律呈现为 **`Sheet`** 或独立栈页；长按/滑动提供等价可见按钮 |
-| 能力与信息范围 | 完整工作台：多账号（M4-13）、Providers、Skills、Plugins、MCP（含桌面独占 `RemoteApprover::AlwaysAllow`）、更新、远程配对与撤销 | 仅限 `PHONE_REMOTE_METHODS` 13 方法：待办审批/提问/确认卡（`Asks`）、Bot 线程对话与只读报告摘要（`Bots`）、连接状态/重连/解绑（`Host`） |
+| 墨色 | `primary` | 主按钮、开关 |
+| 陶土 | `link` `ring` `progress` `status-unread` | 链接、焦点环、进度、未读 |
+| 面 | `background` `card` `muted` `accent` `sidebar` | 页面、卡片、助手气泡、悬停、侧栏 |
+| 线 | `border` `input` `sidebar-border` | 分隔、输入框、侧栏边 |
+| 气泡 | `bubble-user` | 用户自己的话 |
+| 状态 | `status-*` `success` `warning` `destructive` | 见第 5 节 |
 
----
+正文与次要文字在它们出现的每个面上对比度不低于 4.5:1，焦点环和状态图形不低于 3:1。浅色和深色都由 `tests/design_system.rs` 检查。
 
-## 5. Motion Tokens 与刷新率政策
+圆角：`sm` 6、`md` 8（控件、菜单行）、`lg` 10（弹层、提示条）、`xl` 14（卡片）、`2xl`（气泡）、`3xl`（输入框）。
 
-对齐 `nsh-design/src/motion.ts:5-16` 与 `nsh-design-guides` 的动效分级，**严禁在任何契约或组件里硬编码 `120Hz`**：
+## 3. 字体
 
-| Token | 典型值 | 缓动曲线 | 用途 |
-| --- | --- | --- | --- |
-| `instant` | `100–120 ms`（`duration-100`） | `ease-out` | hover 底色冲洗、边框/文字颜色变化 |
-| `fast` | `150–180 ms`（`duration-150`） | `ease-out` / `ease-in` / soft settle `cubic-bezier(0.22, 1, 0.36, 1)` | 按钮按压缩放（`0.97`，图标按钮 `0.95`）、弹层退场、复制确认 |
-| `base` | `200–240 ms`（`duration-200`） | `ease-in-out` / `ease-out` | `Switch` 滑块位移、选区滑条、图标互换、侧栏收起展开 |
-| `slow` | `300–360 ms`（`duration-300`） | `ease-out` | `Dialog` / `Sheet` 进场、`Popover` 生长入场、新消息上移淡入 |
-| `slower` | `500 ms` | `ease-out` | 首屏列表波浪进场（每项延迟 `50 ms`，最多前 10–12 项封顶） |
-| 距离 / 缩放 | `4 / 8 / 16 pt`；press `0.95–0.97`；enter `0.95–0.97` | — | 仅动画化 `opacity` 与 `transform`，避免频繁触发布局重算 |
-| **Reduced motion** | `motion-reduce:*` / `reduceMotion()` | 无过渡（瞬时） | 所有过渡/缩放/波浪关闭，`dialogAnimation()` 返回 `"none"`，柯基动效锁定 `static.png` |
+| 用途 | 组件 | 大小 |
+| --- | --- | --- |
+| 页面标题 | `page_title` | 30，衬线（Source Serif 4 / Noto Serif SC） |
+| 分组标题 | `heading` | 16，半粗 |
+| 对话正文 | `READING` | 15，行距放宽 |
+| 界面文字 | `label` `label_strong` | 14 |
+| 状态、时间、数量 | `caption` | 12 |
+| 地址、代码 | `mono` | 12，JetBrains Mono |
 
----
+界面字体是 Geist 加系统中文黑体。简体和繁体各用各的中文字体，一个窗口里不混。衬线只出现在页面标题和欢迎语。
 
-## 6. Motion Inventory（完整清单，编码前定义、完成后逐项验证）
+## 4. 组件
 
-### 6.1 控件状态（Controls）
+先用 `nsh-design`；通用而它没有的，加到上游；只跟 Boki 有关的，放在 `src/ui/`。页面只组合组件，不自己拼按钮、行和气泡。
 
-| 控件 / 状态变化 | 使用工具与 Token | 方向 / 细节 | Reduced Motion 行为 |
-| --- | --- | --- | --- |
-| `Button` hover | 过渡 `instant`（`duration-100 ease-out`） | 半透明底色冲洗，不改变控件尺寸或挤动邻居 | 瞬时切换状态底色，无过渡 |
-| `Button` press | 过渡 `fast`（`duration-150` soft settle） | `active:scale-[0.97]` 并加深底色；桌面与移动均由组件自带 | `scale-100`，仅静态颜色变化 |
-| `IconButton` press | 过渡 `fast`（`duration-150` soft settle） | `active:scale-[0.95]` | `scale-100`，无过渡 |
-| `Button` loading | `Spinner` + disabled | 保持原按钮宽度避免布局抖动，文字与禁用语义清晰 | `Spinner` 静止，保留 busy 与文字状态 |
-| `Switch` 开关切换 | `transition-transform` `base`（`duration-200 ease-in-out`） | 滑块水平位移至终点（移动端 `size="lg"`） | 瞬时跳至终点位置 |
-| `Checkbox` / `Radio` 勾选 | 过渡 `fast`（`duration-150 ease-out`） | 勾号/圆点淡入缩放 | 瞬时显示选中态 |
-| `Input` / `Textarea` focus & invalid | 过渡 `instant`（`duration-100 ease-out`） | 边框与 `ring/50` 焦点环淡入；校验错误就地以 `role="alert"` 呈现不跳动 | 瞬时显隐焦点环与错误边框 |
-| `CopyButton` / 发送 ↔ 停止图标互换 | 图标 swap，`base`（`duration-200 ease-in-out`） | 旧图标缩小淡出，新图标放大淡入 | 瞬时替换图标，保留文字/读屏标签 |
-| 列表行 / `Item` hover & selected | 过渡 `instant`（`duration-100 ease-out`） | 底色冲洗；卡片本身不抬升、不缩放 | 瞬时切换选中/悬停底色 |
-| 状态徽章 / 待批计数 `Badge` 更新 | 文本淡入微移（`4 pt`，`fast`） | 高频连续更新（如 token 统计）设为**无动效**防抖动 | 瞬时更新文本与数值 |
+| 要做什么 | 用什么 | 在哪 |
+| --- | --- | --- |
+| 侧栏、列表行、空状态的骨架 | `sidebar*` `item*` `empty*` | `nsh-design` |
+| 设置页 | `page` → `section` → `rows` → `row` | `surface.rs` |
+| 一行的图标、名称和状态 | `icon_tile` `row_text` | `surface.rs` |
+| 空列表和它的下一步 | `empty` | `surface.rs` |
+| 内容区顶栏：标题在左，动作在右 | `bar` `bar_title` | `surface.rs` |
+| 对话、话题、报告、首页的正文宽度 | `column` | `surface.rs` |
+| 标签 | `badge_text` | `surface.rs` |
+| 自成一件的东西（登录、配对码） | `panel` | `surface.rs` |
+| 只有一件事的整页（首次启动、手机配对） | `centered_panel` | `surface.rs` |
+| 需要先看到的事 | `notice`，最多带一个按钮 | `surface.rs` |
+| 主按钮 / 次按钮 / 图标按钮 | `primary_btn` / `quiet_btn` / `icon_btn` | `action.rs` |
+| 收起、打开左右两栏 | `sidebar_btn` 在顶栏最左，`panel_btn` 在最右，主页、频道、话题、对话都有 | `nav.rs` |
+| 顶栏里打开某一种内容（报告、浏览器） | `pane_btn` | `action.rs` |
+| 复制 | `copy_btn` `copy_icon` | `action.rs` |
+| 从几个里选一个 | `pick_btn`（即选即用，另一项选择用 `Pick::More` 放进子菜单）`choice_input`（在表单里） | `action.rs` `form.rs` |
+| 一行的其他动作 | `row_menu`，删除类排最后、标红 | `action.rs` |
+| 不能撤销的事 | `confirm`，系统原生对话框 | `action.rs` |
+| 即开即关 | `toggle` | `action.rs` |
+| 新增、修改 | `form_dialog` + `form_field`；要等结果的用 `held_dialog` | `form.rs` |
+| 时刻 | `time_input` | `form.rs` |
+| 密钥、口令 | `secret_input`，提交前先清空 | `form.rs` |
+| 选文件夹 | `folder_input` | `form.rs` |
+| 侧栏里的去处和对话 | `nav_row` `nav_item` `search_row` `host_status` | `nav.rs` |
+| 两行的列表：对话、话题、报告 | `line_row` `thread_line` | `nav.rs` |
+| 机器人、频道的头像 | `face`，取名字的第一个字 | `nav.rs` |
+| 手机底栏 | `tab_bar` | `nav.rs` |
+| 对话 | `owner_bubble` `remark` `composer` `turn_progress` `chat_empty` | `chat.rs` |
+| 机器人写的正文 | `prose`，滚动时复用同一行，只换文字 | `prose.rs` |
+| 后端传来的话 | `say`，`said.*` 里有译文；时刻换成当地时间 | `i18n.rs` |
+| 等用户决定 | `approval_card` | `chat.rs` |
+| 配对码 | `qr_code` | `qr.rs` |
 
-### 6.2 页面、导航与弹层转场（Screens & Overlays）
+## 5. 对话状态
 
-| 界面 / 状态变化 | 使用工具与 Token | 方向 / 细节 | Reduced Motion 行为 |
-| --- | --- | --- | --- |
-| 话题负责人模型与推理强度 | NSH DropdownMenuSub 与 DropdownMenuItem | 在现有模型菜单里选择模型，切换仅对之后匹配的汇总任务生效 | 使用现有菜单的减少动态效果设置 |
-| 聊天行复用与协作模型 | NSH List、DropdownMenu、CopyButton | 消息滚动时复用稳定结构，复制反馈跟随原消息。切换协作模型只在随后匹配的任务生效 | 不增加转场 |
-| 动态报告的布局、分块编辑、筛选与重试 | gen-ui-nsh Surface、NSH DropdownMenu 与 RichEditor | 切换布局和刷新数据时原位替换内容，读者选择保留在当前报告中 | 不对容器大小或数据变化做动画 |
-| 报告详情、编辑和数据预览 | NSH ResizablePanel、Tabs、RichEditor 与 Dialog | 报告卡片在当前对话右侧打开，切换页签保留草稿和筛选。保存状态就地更新，文件关联与冲突使用确认弹窗 | 遵循系统减少动态效果，不对重排和同步进度做动画 |
-| 保存答复、附件与覆盖确认 | 沿用 NSH Dialog 与系统文件选择器 | 选择文件后只更新当前对话框，核对版本期间禁用提交，关闭后丢弃预览 | 跟随系统和 Dialog 的减少动效设置 |
-| 桌面侧栏折叠 / 检查器显隐 | `LayoutAnimation` `base`（`duration-200`） | 仅响应用户主动切换或断点折叠，**不绑定连续拖拽 resize**（拖拽 1:1 跟随指针） | 瞬时展开/收起 |
-| 桌面 Tabs / 侧栏当前会话指示器 | 单一共享背景 `timing` `base`（`ease-in-out`） | 单一选区平滑滑动至选中项，而非每行独立闪烁 | 瞬时移动至目标项 |
-| 桌面兄弟设置页切换 | 淡入淡出 `fast`（`duration-150`） | 不做左右滑动，保持工作台稳定 | 瞬时切换 |
-| 移动端 `TabBar` 切换 | 瞬时切换，每 Tab 保留各自 `NavStack` 状态 | 不重建滚动位置与栈历史 | 相同（无过渡） |
-| 移动端 `NavStack` Push/Pop 与侧滑返回 | 原生栈转场 + 手势 1:1 跟手，松手按速度交由临界阻尼 `spring` | 前进向右入、返回向右出；未达阈值回弹 | 无位移动画，瞬时切换栈页 |
-| 移动端下拉刷新（Pull-to-refresh） | 原生弹性滚动 + `Spinner` | 释放触发 Host 权威状态拉取 | 静止进度指示与刷新中文字 |
-| `Dialog` / `AlertDialog` 打开与关闭 | `dialogAnimation()`，`slow` 进 / `fast` 出 | 遮罩 fade，主体上移约 `10 pt` + `0.97 → 1.0` 缩放 | `dialogAnimation() === "none"`，瞬时显隐 |
-| `Sheet`（桌面侧滑 / 移动底弹） | `dialogAnimation()` / 手势 `spring` | 从所属边缘滑入，移动端支持拖动手势关闭（近临界阻尼） | 瞬时出现/消失 |
-| `Popover` / `DropdownMenu` / `Select` | `popupStartingStyle` / `popupEndingStyle`，`fast`（`150 ms`） | 从触发角 `0.95 → 1.0` + `8 pt` 位移淡入淡出，退场更快 | 瞬时显隐 |
-| `Tooltip`（仅桌面） | 延迟显示 + `instant` 淡入 | 鼠标在相邻图标间移动时原地更新内容，避免反复闪退 | 瞬时显隐 |
-| `Toaster` 通知条 | 从贴附边缘滑入淡入，`base` 进 / `fast` 出 | 不遮挡核心操作与底部输入区 | 瞬时出现/移除 |
-| 新用户消息入列 | `createMotion` 上移 `8 pt` + 淡入，`slow`（`ease-out`） | 仅首次发出播放；回收复用cell与重渲染绝不重播 | 瞬时显示在列表末尾 |
-| 流式回复输出 & 完成后动作条 | 增量更新块 + 静态 `▍` 光标；完成后动作条 `fast` 淡入 | 不做打字机逐字动画、光标不闪烁，保持阅读稳定 | 相同（文本直接追加，动作条瞬时出现） |
-| `Skeleton` 加载占位 | 低频 `animate-pulse` 淡出换入内容 | 加载态让位于真实内容，不突变跳高 | `motion-reduce:animate-none` 静态占位 |
-| 首屏 `List` 进入 | 可选波浪入场，`slower`（每项 `50 ms`，前 10–12 项封顶） | 仅页面初次进入一次；数据刷新与滚动回收无动效 | 瞬时呈现列表 |
-| 15s watchdog 重试 / 移动端前后台对账 | 状态条文本原位切换 + 按钮禁用态（无晃动/闪烁） | 对账未完成前禁用旧 Ask 操作按钮，完成后切为真实权威终态 | 相同（状态文字与禁用态清晰可读） |
+`thread_look` 是唯一的对照表。
 
-### 6.3 Boki 柯基 4 态产品动效（`20 fps` 单调时钟）
+| 状态 | 图形 | 颜色 |
+| --- | --- | --- |
+| 空闲 | 没有，只显示最后一句 | |
+| 排队 | 暂停 | 灰 |
+| 进行中 | 转圈 | 灰 |
+| 等你 | 叹号 | 琥珀 |
+| 可以看了、完成 | 圆点、勾 | 绿 |
+| 没完成 | 叉 | 红 |
+| 停下 | 暂停 | 琥珀 |
+| 离线 | 叉 | 灰 |
+
+消息下面只写用户必须知道的：正在发、还在重试、没发出去。送达就什么都不写。
+
+## 6. 动效与两种尺寸
+
+- 悬停变色 100 ms，按下 150 ms 并轻微缩小。弹窗和菜单用 `nsh-design` 自带的进出场。
+- 系统要求减弱动效时全部静止，柯基显示 `static.png`。
+
+| | 桌面 | 手机 |
+| --- | --- | --- |
+| 骨架 | 侧栏 256 pt + 内容 + 右侧面板（对话、报告、浏览器），最小窗口 840 × 560。不到 976 pt 时面板打开，侧栏让位 | 单列 + 底栏，进入对话后底栏让位 |
+| 控件 | 32–36 pt | 触控区不小于 44 pt |
+| 列表行 | 侧栏 32 pt，对话两行 | 64 pt |
+| 次要动作 | ⋯ 菜单，图标按钮有名称 | ⋯ 菜单，没有悬停 |
+| 范围 | 全部设置 | 对话、允许或拒绝、连接状态。没有“始终允许”、密钥和账号 |
+
+宽度小于 768 pt 的窗口用手机布局。
+
+## 7. 柯基 4 态动效（`20 fps` 单调时钟）
 
 统一规则：仅在 Boki 产品级提示区展示（**`48–64` 逻辑像素**，`128 × 128` 透明画布，straight alpha），**不替换具体 Bot 头像与列表图标**；**金耳为 Boki 自己的右耳，严禁镜像**；装饰性动效对读屏隐藏逐帧变化（`accessibilityElementsHidden`），依赖邻近文字播报状态；单调时钟按 **`floor(elapsed_ms / 50)`** 计算帧号并跳过过期帧；离开界面或切换任务立即停播并释放计时器；**任何解码失败回退同目录 `static.png`**。
 
@@ -126,14 +126,10 @@
 | **`needs-you`** | `product/needs-you/frames/{000}.png` | `sprites/needs-you.png`（`5 × 5`） | `20 fps`（`50 ms`/帧），`22` 帧（`000–021`），`1100 ms`，**`once-hold`（停在 `021`）** | `needs_you` 且原因仅限 `question` / `card` / `tool_approval`；**歪头只表示需主人决定，绝不默认授权**；`blocked`/`quota`/`failed` 不播放 | `product/needs-you/static.png`（帧 `021`），不起计时器 |
 | **`ready-for-review`** | `product/ready-for-review/frames/{000}.png` | `sprites/ready-for-review.png`（`6 × 6`） | `20 fps`（`50 ms`/帧），`32` 帧（`000–031`），`1600 ms`，**`once-hold`（停在 `031`）** | **仅非 `main` 线程**进入 `ready_for_review` 且有新结果；按 **`(thread_id, review_seq)`** 去重防重渲重播；**播放结束严禁自动已读/验收/关闭任务**；`resolved` 不播放 | `product/ready-for-review/static.png`（帧 `031`），不起计时器 |
 
----
+## 8. 提交前
 
-## 7. 无障碍与完成前检查表
-
-每个页面在提交前须逐项核对（来自 `nsh-design-guides`）：
-
-- [ ] 仅使用语义 token，展示层无原始 hex/RGBA 与任意尺寸字面量；light 与 dark 对比度达标。
-- [ ] Desktop 全流程支持纯键盘操作（焦点环可见、`Escape` 关闭弹层）；Mobile 所有交互热区 `>= 44 pt` / `48 dp`。
-- [ ] 全部按钮、输入框、图标按钮、开关与状态具备准确的读屏名称与角色；柯基动效不对读屏逐帧播报。
-- [ ] 上述 Motion Inventory 每行已在运行态或 `--trace` 中验证；Reduced Motion 下全部过渡静止且柯基显示 `static.png`。
-- [ ] Windows CJK 输入无 `□□□□` 豆腐块；`autoCorrect={false}` 已覆盖全部逐字技术输入字段。
+- 文案三种语言都有，占位符一致；屏幕上没有写死的文字。
+- 浅色、深色、840 × 560 和 390 × 844 都看过。`nsh run gallery` 用假数据显示每个画面：F2 换画面，F3 换深浅，F4 换语言，窗口拖窄就是手机。
+- 只用键盘能走完；`Escape` 关弹窗；每个按钮、输入框和开关都有读屏名称。
+- 图标只用 `nsh-design` 图标集里有的，缺的加到上游。
+- 逐字输入（地址、代码、密钥）关闭自动纠正。

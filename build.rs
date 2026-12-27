@@ -27,6 +27,39 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// Fonts and locale tables, included by absolute path because `nsh` builds the crate from a copy.
+fn write_ui_assets(source_root: &Path, out_dir: &Path) {
+    let by_ext = |dir: &str, ext: &str| {
+        let dir = source_root.join(dir);
+        println!("cargo::rerun-if-changed={}", dir.display());
+        let mut files = Vec::new();
+        collect_files(&dir, &mut files);
+        files.retain(|f| f.extension().is_some_and(|e| e == ext));
+        files
+    };
+    let mut out = String::from("pub const FONTS: &[&[u8]] = &[\n");
+    for file in by_ext("brand/fonts", "woff2") {
+        let abs = fs::canonicalize(&file).expect("canonical font path");
+        writeln!(out, "    ::core::include_bytes!({:?}),", abs.display()).unwrap();
+    }
+    out.push_str("];\n\npub const LOCALES: &[(&str, &str)] = &[\n");
+    for file in by_ext("locales", "json") {
+        let abs = fs::canonicalize(&file).expect("canonical locale path");
+        let locale = file
+            .file_stem()
+            .expect("locale file name")
+            .to_string_lossy();
+        writeln!(
+            out,
+            "    ({locale:?}, ::core::include_str!({:?})),",
+            abs.display()
+        )
+        .unwrap();
+    }
+    out.push_str("];\n");
+    fs::write(out_dir.join("ui_assets.rs"), out).expect("failed to write ui_assets.rs");
+}
+
 fn main() {
     let manifest_dir =
         PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR must be set"));
@@ -145,5 +178,6 @@ fn main() {
     out.push_str("        _ => None,\n    }\n}\n");
 
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR must be set"));
+    write_ui_assets(&source_root, &out_dir);
     fs::write(out_dir.join("corgi_assets.rs"), out).expect("failed to write corgi_assets.rs");
 }

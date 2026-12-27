@@ -26,9 +26,9 @@ impl Data {
     pub fn refreshable(&self) -> bool {
         self.file.is_some() || self.plugin.is_some()
     }
-    pub fn read_csv(path: &std::path::Path) -> Result<Self, GroupError> {
+    pub fn read_csv(path: &std::path::Path) -> Result<Self, ChannelError> {
         use std::io::Read;
-        let error = || GroupError::SourceUnavailable;
+        let error = || ChannelError::SourceUnavailable;
         if !path.is_absolute()
             || !path
                 .extension()
@@ -66,7 +66,7 @@ impl Data {
     pub(super) fn public(&self) -> Value {
         json!({"name":self.name,"columns":self.columns,"rows":self.rows})
     }
-    fn project(&self, el: &Element) -> Result<Data, GroupError> {
+    fn project(&self, el: &Element) -> Result<Data, ChannelError> {
         if el.kind == "data_block" {
             return Ok(self.clone());
         }
@@ -131,13 +131,13 @@ impl Report {
         all
     }
 }
-impl GroupsStore {
+impl ChannelsStore {
     pub(super) async fn available_sources(
         &self,
         bot: &str,
         thread: &str,
         turn: &str,
-    ) -> Result<BTreeMap<String, Data>, GroupError> {
+    ) -> Result<BTreeMap<String, Data>, ChannelError> {
         let mut out = self.captures.widgets(bot, thread, turn)?;
         let mut last = None;
         loop {
@@ -168,7 +168,7 @@ impl Surface {
         spec: Layout,
         previous: Option<&Self>,
         available: &BTreeMap<String, Data>,
-    ) -> Result<Self, GroupError> {
+    ) -> Result<Self, ChannelError> {
         spec.validate()?;
         let mut bindings = previous.map(|v| v.bindings.clone()).unwrap_or_default();
         let mut retired = previous.map(|v| v.retired.clone()).unwrap_or_default();
@@ -231,7 +231,7 @@ impl Surface {
         result.check()?;
         Ok(result)
     }
-    pub(super) fn check(&self) -> Result<(), GroupError> {
+    pub(super) fn check(&self) -> Result<(), ChannelError> {
         if serde_json::to_vec(self).map_err(|_| invalid())?.len() > MAX_BYTES {
             return Err(bad("payload_limit"));
         }
@@ -381,7 +381,7 @@ impl Surface {
                             .and_then(Value::as_str)
                             .unwrap_or(&caption);
                         let label = if d.rows.len() > 50 {
-                            format!("{} · 50 / {} {}", title, d.rows.len(), l("rows"))
+                            format!("{} · 50 / {} {}", title, d.rows.len(), "rows")
                         } else {
                             title.to_owned()
                         };
@@ -452,7 +452,7 @@ impl Surface {
                         lines.push(format!(
                             "> {} · {}",
                             self.sources[e.get("sourceId")].data.name,
-                            l("Source unavailable")
+                            "This data can’t be loaded right now."
                         ))
                     }
                 }
@@ -476,8 +476,8 @@ impl Surface {
     pub(super) fn refreshed(
         &self,
         id: &str,
-        new: Result<Data, GroupError>,
-    ) -> Result<Self, GroupError> {
+        new: Result<Data, ChannelError>,
+    ) -> Result<Self, ChannelError> {
         let old = self
             .retryable(id)
             .ok_or_else(|| bad("retry unavailable or limit reached"))?;
@@ -531,7 +531,7 @@ impl Retries {
     pub(super) async fn lock(
         &self,
         id: &str,
-    ) -> Result<tokio::sync::OwnedMutexGuard<()>, GroupError> {
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>, ChannelError> {
         let lock = {
             let mut map = self.reports.lock().map_err(|_| invalid())?;
             map.retain(|_, entry| entry.strong_count() > 0);
@@ -545,13 +545,13 @@ impl Retries {
         Ok(lock.lock_owned().await)
     }
 }
-impl GroupsStore {
+impl ChannelsStore {
     pub(super) async fn refresh_report(
         &self,
         r: Report,
         element: String,
         now: u64,
-    ) -> Result<String, GroupError> {
+    ) -> Result<String, ChannelError> {
         let key = (r.id.clone(), r.rev, element.clone());
         let cell = {
             let mut entries = self.retries.pending.lock().map_err(|_| invalid())?;
@@ -570,9 +570,14 @@ impl GroupsStore {
         })
         .await
         .clone()
-        .map_err(GroupError::InvalidParams)
+        .map_err(ChannelError::InvalidParams)
     }
-    async fn reload(&self, mut report: Report, id: String, now: u64) -> Result<String, GroupError> {
+    async fn reload(
+        &self,
+        mut report: Report,
+        id: String,
+        now: u64,
+    ) -> Result<String, ChannelError> {
         let _guard = self.retries.lock(&report.id).await?;
         if self
             .report(&report.id)
@@ -593,20 +598,20 @@ impl GroupsStore {
             match self.fetch_table(&report.bot, &plugin.request).await {
                 Ok(data) if source.same_binding(&data) => Ok(data),
                 Ok(_) => {
-                    return Err(GroupError::InvalidParams(
-                        l("Plugin columns changed").into(),
+                    return Err(ChannelError::InvalidParams(
+                        "The columns of this table have changed. Add it again.".into(),
                     ));
                 }
-                Err(GroupError::PluginExecution) => Err(GroupError::PluginExecution),
+                Err(ChannelError::PluginExecution) => Err(ChannelError::PluginExecution),
                 Err(other) => return Err(other),
             }
         } else {
-            let path = source.file.clone().ok_or(GroupError::SourceUnavailable)?;
+            let path = source.file.clone().ok_or(ChannelError::SourceUnavailable)?;
             let result = tokio::task::spawn_blocking(move || Data::read_csv(&path))
                 .await
-                .map_err(|_| GroupError::SourceUnavailable)?;
-            if matches!(result, Err(GroupError::SourceUnavailable)) {
-                return Err(GroupError::SourceUnavailable);
+                .map_err(|_| ChannelError::SourceUnavailable)?;
+            if matches!(result, Err(ChannelError::SourceUnavailable)) {
+                return Err(ChannelError::SourceUnavailable);
             }
             result
         };
@@ -626,7 +631,7 @@ impl Report {
     pub(super) fn spec(&self, turn: &str) -> Option<Layout> {
         self.as_surface(turn).ok().map(|s| s.spec)
     }
-    pub(super) fn as_surface(&self, turn: &str) -> Result<Surface, GroupError> {
+    pub(super) fn as_surface(&self, turn: &str) -> Result<Surface, ChannelError> {
         if let Some(surface) = &self.layout {
             return Ok(surface.clone());
         }

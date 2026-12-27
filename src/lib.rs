@@ -6,6 +6,7 @@ pub mod board;
 pub mod bridge;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod connectors;
+pub mod conversation;
 pub mod corgi;
 pub mod desktop;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -34,7 +35,7 @@ use nsh_core::{
 };
 
 use crate::store::{BokiState, BokiStore, DesktopTab};
-use crate::ui::ensure_boki_theme;
+use crate::ui::{ensure_boki_theme, tr};
 
 /// Native module set referenced by `nsh.json` `"rust": "."`.
 #[native_module("boki/native")]
@@ -95,54 +96,42 @@ fn install_desktop_lifecycle(store: BokiStore) {
         }
     });
 
-    let tray_state = computed(move || {
+    let state = computed(move || {
         store.read(|s| {
             (
                 s.tray_ready,
-                s.host_port_count,
                 s.pending_approvals.len(),
-                s.maintenance_lock.label(),
+                s.maintenance_lock.blocks_mutations(),
             )
         })
     });
     effect(move || {
-        let (tray_ready, host_port_count, pending_count, lock_label) = tray_state.get();
-        let status_line = if !tray_ready {
-            crate::ui::locale::l("Host initializing…").to_owned()
-        } else if pending_count > 0 {
-            crate::ui::locale::local_format!(
-                "Remote listeners · {host_port_count} · {pending_count} pending",
-                "远程监听 · {host_port_count} · {pending_count} 项待处理",
-                "遠程監聽 · {host_port_count} · {pending_count} 項待處理"
-            )
+        let (tray_ready, waiting, updating) = state.get();
+        let status = if updating {
+            tr("about.preparing")
+        } else if !tray_ready {
+            tr("host.starting")
+        } else if waiting > 0 {
+            trf!("tray.waiting", count = waiting)
         } else {
-            crate::ui::locale::local_format!(
-                "Remote listeners · {host_port_count}",
-                "远程监听 · {host_port_count}",
-                "遠程監聽 · {host_port_count}"
-            )
-        };
-        let tooltip = if lock_label == crate::ui::locale::l("Unlocked") {
-            format!("Boki · {status_line}")
-        } else {
-            format!("Boki · {lock_label}")
+            tr("host.ready")
         };
         let primary = window.clone();
         let chat = window.clone();
-        let remote = window.clone();
+        let phones = window.clone();
         let mut tray_item = tray()
-            .tooltip(tooltip)
+            .tooltip(format!("Boki · {status}"))
             .on_click(move |_| primary.focus())
             .menu([
-                MenuItem::new(status_line).disabled(true),
+                MenuItem::new(status.to_string()).disabled(true),
                 MenuItem::separator(),
-                MenuItem::new(crate::ui::locale::l("Open Boki")).on_select(move || chat.focus()),
-                MenuItem::new(crate::ui::locale::l("Mobile Remote")).on_select(move || {
+                MenuItem::new(tr("tray.open").to_string()).on_select(move || chat.focus()),
+                MenuItem::new(tr("nav.remote").to_string()).on_select(move || {
                     store.set_desktop_tab(DesktopTab::Remote);
-                    remote.focus();
+                    phones.focus();
                 }),
                 MenuItem::separator(),
-                MenuItem::new(crate::ui::locale::l("Quit Boki")).on_select(move || {
+                MenuItem::new(tr("tray.quit").to_string()).on_select(move || {
                     store.request_quit();
                 }),
             ]);
@@ -150,6 +139,17 @@ fn install_desktop_lifecycle(store: BokiStore) {
             tray_item = tray_item.icon(icon);
         }
         set_tray(tray_item);
+    });
+}
+
+/// Takes the pairing code a phone's camera hands over when it reads the code on the computer. It
+/// only fills in the form: pairing still takes a press, so a link from anywhere else pairs nothing.
+fn receive_pairing_links(store: BokiStore) {
+    spawn(async move {
+        loop {
+            let link = nsh_core::element::next_url_scheme_open().await;
+            store.receive_pairing_link(link);
+        }
     });
 }
 
@@ -161,6 +161,8 @@ pub fn App() -> impl IntoElement {
     let mut attributes = WindowAttributes::default();
     if !ui::is_mobile_platform() {
         attributes.close_on_press = Some(false);
+    } else {
+        receive_pairing_links(store);
     }
     let content = move || {
         if !ui::is_mobile_platform() {

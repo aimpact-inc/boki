@@ -1,6 +1,6 @@
 # P0 能力基线与缺口矩阵
 
-产品验收按 [P0–P5 方案](../plan.md) 进行。下表区分继承、简化淘汰和新增。行为参考取自 [TS 桌面和手机示例](https://github.com/aimpact-inc/byok-sdk/tree/b6a75d6db91fcbbec43e65447ea2504815466bdd/examples)，SDK 公开面以 [Cargo.lock](../../Cargo.lock) 对应的 [api.tsv](https://github.com/aimpact-inc/byok-rust/blob/90f257fa7175fa3a1cd2f5c1ce8629d679dfc21f/api.tsv) 为准。Boki 初始取样提交为 `9c4c237`，应用锁定 SDK 集成提交 `c0951f2a`，合并协作主线 `e15c9442` 和定时器修复 `638a7e64`。
+产品验收按 [P0–P5 方案](../plan.md) 进行。下表区分继承、简化淘汰和新增。行为参考取自 [TS 桌面和手机示例](https://github.com/aimpact-inc/byok-sdk/tree/b6a75d6db91fcbbec43e65447ea2504815466bdd/examples)，SDK 公开面以 [Cargo.lock](../../Cargo.lock) 对应的 [api.tsv](https://github.com/aimpact-inc/byok-rust/blob/3cb24e3807ffa74c256b54c25d60aeefea3d9bda/api.tsv) 为准。Boki 初始取样提交为 `9c4c237`，应用锁定 SDK 提交 `3cb24e38`，即包含消息投递模块改名的主线。
 
 ## 1. 产品行为与归属
 
@@ -13,7 +13,7 @@
 | 消息与回执 | 继承并分离身份 | [ADR-0002](../adr/0002-client-identities-and-testing.md) 区分请求、消息和执行回合。两个气泡可对应同一 Turn。Views 不能代替发送回执。 |
 | 进度和审批 | 新增 | SDK Live 负责有界回放，Runs 持久化队首审批。客户端从快照恢复显示，不能根据进度推断审批结果。见第 3 节。 |
 | 多 Bot 工作区 | 继承 | 每个 Bot 独立拥有配置、主线程、工作线程、审批及会话。一次开出多条工作线程只能验证单 Bot 调度。 |
-| 群组 BBS | 继承 | 桌面 Host 持有群组、话题、帖子、@ 路由、来源关系和话题预算。手机方法清单单独授权，不能据此裁剪桌面能力。 |
+| 频道（BBS） | 继承 | 桌面 Host 持有频道、话题、帖子、@ 路由、来源关系和话题预算。手机方法清单单独授权，不能据此裁剪桌面能力。 |
 | Chief、Topic Lead 与专家 | 新增 | Chief 可指派、可关闭。负责人直接交付，专家默认只回黑板。改派和发布使用同一事务中的版本核对。 |
 | 用户隧道与单机吊销 | 继承 | [ADR-0003](../adr/0003-mobile-remote-security-boundary.md) 保留一次性配对、每手机身份、提交时授权和闭集输出。远程仅开放第 2 节的方法。 |
 | 官方与自托管 Relay | 新增 | [ADR-0004](../adr/0004-p5-encrypted-relay-and-lan-direct.md) 扩展 TS ADR-0079 的连接选择。Cloudflare 与 Rust 服务共用传输契约，必须能独立运行。 |
@@ -24,7 +24,7 @@
 
 TS [ADR-0080](https://github.com/aimpact-inc/byok-sdk/blob/b6a75d6db91fcbbec43e65447ea2504815466bdd/docs/adr/ADR-0080-remove-rooms.md) 和 [ADR-0083](https://github.com/aimpact-inc/byok-sdk/blob/b6a75d6db91fcbbec43e65447ea2504815466bdd/docs/adr/ADR-0083-remove-cross-bot-delegate.md) 将跨 Bot 协作放在桌面 Host 的 BBS。旧群聊引擎和跨 Bot delegate 已退役。保留 `@Bot` 发帖、显式转发、话题预算和防循环规则。
 
-[桌面工作台](../../src/desktop/team.rs) 通过 [Personal Host](../../src/bridge.rs) 按 owner 分页载入所有 Bot。归档保留证据，工作线程归属由 SDK 决定。手机只取得原有投影。见[协作与验收](bot-collaboration.md)。
+[桌面工作台](../../src/desktop/mod.rs) 通过 [Personal Host](../../src/bridge.rs) 按 owner 分页载入所有 Bot。归档保留证据，工作线程归属由 SDK 决定。手机只取得原有投影。见[协作与验收](bot-collaboration.md)。
 
 以已批准的 [ADR-0022](https://github.com/aimpact-inc/byok-rust/blob/e15c9442d2f56db875fb6f25faa61fc951a22058/docs/adr/0022-chief-topic-lead-and-bbs.md) 为准。AiphaBee 的 [groups.rs](https://github.com/aimpact-inc/aiphabee/blob/ec054669c3a5aef4b48bf545014d689122728a31/desktop/host-rs/src/groups.rs) 提供行为参照。验收需让两个不同身份进入同一话题，检查成员可见性、改派后旧 Lead 只保留证据、单次交付和强杀重启。总管按变更序号读取差量，单轮最多 2,000 tokens 且不超过 8 KiB，分页读完后才推进快照水位。用 `bbs_search` 和 `bbs_inspect` 按需查证，不为汇总进度逐个唤醒专家。
 
