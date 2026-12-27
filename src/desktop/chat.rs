@@ -155,7 +155,8 @@ fn onboarding(store: BokiStore) -> impl IntoElement {
                 && store.read(|s| {
                     s.tray_ready
                         && !s.providers.iter().any(|p| p.enabled)
-                        && !s.accounts.iter().any(|a| a.active)
+                        // The Host lists the computer itself, always active, as a default account.
+                        && !s.accounts.iter().any(|a| a.active && !a.is_default)
                         && s.messages.is_empty()
                 })
         },
