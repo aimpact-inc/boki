@@ -1,6 +1,6 @@
 # Boki 设计系统
 
-桌面端与移动端共用这一套。底座是 NSH `0.11.0` 和 [`nsh-design`](https://github.com/aimpact-inc/nsh-design)（`Cargo.toml` 锁定 rev），Boki 自己的部分在 [`src/ui/`](src/ui)。
+桌面端与移动端共用这一套。底座是 NSH `0.11.1` 和 [`nsh-design`](https://github.com/aimpact-inc/nsh-design)（`Cargo.toml` 锁定 rev），Boki 自己的部分在 [`src/ui/`](src/ui)。
 
 - 品牌素材：[`brand/boki/`](brand/boki/README.md)，字体：[`brand/fonts/`](brand/fonts)
 - 色值：[`theme.json`](theme.json)，文案：[`locales/`](locales)
