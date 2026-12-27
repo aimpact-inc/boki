@@ -45,7 +45,9 @@ pub fn workbench_view(store: BokiStore, tab: DesktopTab) -> impl IntoElement {
                     DesktopTab::Plugins => plugins_panel(store).into_element(),
                     DesktopTab::Mcp => mcp_panel(store).into_element(),
                     DesktopTab::Updates => updates_panel(store).into_element(),
-                    DesktopTab::Chat | DesktopTab::Remote => view().into_element(),
+                    DesktopTab::Team | DesktopTab::Chat | DesktopTab::Remote => {
+                        view().into_element()
+                    }
                 }),
         )
 }

@@ -97,7 +97,33 @@ use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 use zeroize::Zeroizing;
 
+use crate::board::{self, Agent, Board, BoardAction, Coordinator, GroupsStore};
 use crate::store::ProviderKeyState;
+use byok_bot_collaboration::rules::{Audience, Standing};
+use byok_device::{
+    assertions::Assertions,
+    gateway,
+    toolsets::{Toolset, Toolsets},
+};
+use byok_wire::v9::common::ToolsetId;
+use http_body_util::{Either, Full};
+
+const TOOL_AUDIENCE: &str = "boki-tools";
+const TOOL_PATH: &str = "/boki/tools";
+struct BoardAccounts;
+#[async_trait]
+impl byok_host::http::Accounts for BoardAccounts {
+    async fn connection(
+        &self,
+        _: byok_host::extensions::Caller<'_>,
+        _: &str,
+    ) -> Result<Option<String>, Failure> {
+        Ok(None)
+    }
+}
+fn toolset_id() -> ToolsetId {
+    ToolsetId::new(board::TOOLSET).expect("fixed BBS id")
+}
 
 /// Secret slot storing the 64-byte Host keypair (`sign_32 || kem_32`) in `Secrets`.
 pub const HOST_KEYS_SECRET_NAME: &str = "boki.remote.host-keys.v1";
@@ -797,6 +823,7 @@ pub struct HostMessageSnapshot {
 /// Plain pending approval snapshot projected from SQLite `Runs::pending_approval` + metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostApprovalSnapshot {
+    pub bot_id: String,
     pub thread_id: String,
     pub approval_id: String,
     pub attempt_id: String,
@@ -948,6 +975,7 @@ pub struct HostMcpAllowlistSnapshot {
 /// Complete authoritative desktop snapshot returned by [`PersonalHostBridge::snapshot`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostUiSnapshot {
+    pub board: Board,
     pub threads: Vec<HostThreadSnapshot>,
     pub messages: Vec<HostMessageSnapshot>,
     pub pending_approvals: Vec<HostApprovalSnapshot>,
@@ -966,6 +994,7 @@ pub struct HostUiSnapshot {
 }
 
 struct BokiSeat {
+    board: GroupsStore,
     installation: Mutex<Option<InstallationId>>,
     providers: Arc<Providers>,
     accounts: Arc<Accounts>,
@@ -1033,6 +1062,17 @@ impl BokiSeat {
 
 #[async_trait]
 impl TurnProduct for BokiSeat {
+    async fn lead_answer(
+        &self,
+        ended: byok_bot_collaboration::store::Ended<'_>,
+        made: &[byok_bot_collaboration::rules::Row],
+    ) -> Result<byok_bot_collaboration::store::LeadAnswer, StoreError> {
+        self.board
+            .lead_answer(&ended.turn.root, ended.bot.id(), made, ended.step.now)
+            .await
+            .map_err(|e| StoreError::Backend(e.into()))
+    }
+
     async fn place(&self, _tenant: &TenantId, thread: &BotThread) -> Result<Placed, StoreError> {
         let Some(device) = self.installation() else {
             return Ok(Placed::Nowhere {
@@ -1040,6 +1080,13 @@ impl TurnProduct for BokiSeat {
                 basis: Vec::new(),
             });
         };
+        let auth = self
+            .board
+            .load_auth_for_caller(&self.board.tenant, thread.bot())
+            .await
+            .map_err(|e| StoreError::Backend(e.into()))?;
+        let toolsets = (!auth.authorized_scopes.is_empty())
+            .then(|| UniqueList::new(vec![toolset_id()]).expect("one BBS toolset"));
         let ready = self.ready_profiles()?;
         let wanted = thread.provider();
         let matched = match wanted {
@@ -1085,7 +1132,7 @@ impl TurnProduct for BokiSeat {
                 account: bot_account,
                 can_resume: true,
                 target,
-                toolsets: None,
+                toolsets,
                 skills: self.pinned_skills(),
                 tools_version: "1".to_owned(),
                 actions: Vec::new(),
@@ -1130,7 +1177,7 @@ impl TurnProduct for BokiSeat {
                 account: bot_account,
                 can_resume: true,
                 target,
-                toolsets: None,
+                toolsets,
                 skills: self.pinned_skills(),
                 tools_version: "1".to_owned(),
                 actions: Vec::new(),
@@ -1248,6 +1295,7 @@ impl LiveCache {
 }
 
 struct ProjectedThread {
+    bot: String,
     id: String,
     title: String,
     subtitle: String,
@@ -1276,8 +1324,7 @@ struct ProjectedMessage {
 }
 
 struct ProjectedWorkspace {
-    bot_name: String,
-    main_thread_id: String,
+    agents: Vec<Agent>,
     threads: Vec<ProjectedThread>,
     messages: Vec<ProjectedMessage>,
     approvals: Vec<HostApprovalSnapshot>,
@@ -1293,7 +1340,7 @@ pub struct HostRemoteHandler {
     turns: Turns,
     views: Views,
     tenant: TenantId,
-    bot_id: BotId,
+    board: GroupsStore,
     owner_id: PersonId,
     main_thread_id: ThreadId,
     default_harness_id: String,
@@ -1322,7 +1369,7 @@ impl HostRemoteHandler {
         turns: Turns,
         views: Views,
         tenant: TenantId,
-        bot_id: BotId,
+        board: GroupsStore,
         owner_id: PersonId,
         main_thread_id: ThreadId,
         default_harness_id: String,
@@ -1335,7 +1382,7 @@ impl HostRemoteHandler {
             turns,
             views,
             tenant,
-            bot_id,
+            board,
             owner_id,
             main_thread_id,
             default_harness_id,
@@ -1433,43 +1480,49 @@ impl HostRemoteHandler {
 
     async fn load_bot_and_threads(
         &self,
-        now_ms: u64,
-    ) -> Result<Option<(String, Vec<ThreadView>)>, StoreError> {
-        let page = match self
-            .views
-            .bots(&self.tenant, &self.owner_id, now_ms, None, PAGE_MAX)
-            .await
-        {
-            Ok(p) => p,
-            Err(BotStoreError::Store(e)) => return Err(e),
-            Err(BotStoreError::NotFound) => return Ok(None),
-            Err(err) => return Err(StoreError::Backend(Box::new(err))),
-        };
-        let Some(bot_view) = page.items.into_iter().find(|b| b.bot.id() == &self.bot_id) else {
-            return Ok(None);
-        };
-        let bot_name = bot_view.profile.name;
-        let mut threads = vec![bot_view.main];
-        let mut cursor = None;
+        now: u64,
+    ) -> Result<(Vec<Agent>, Vec<ThreadView>), StoreError> {
+        let mut agents = vec![];
+        let mut threads = vec![];
+        let mut after = None;
         loop {
             let page = self
                 .views
-                .threads(
-                    &self.tenant,
-                    &self.owner_id,
-                    (&self.bot_id, Listed::All),
-                    cursor.as_ref(),
-                    PAGE_MAX,
-                )
+                .bots(&self.tenant, &self.owner_id, now, after.as_ref(), PAGE_MAX)
                 .await
                 .map_err(StoreError::from)?;
-            threads.extend(page.items);
-            match page.next {
-                Some(next) => cursor = Some(next),
-                None => break,
+            for v in page.items {
+                agents.push(Agent::from(&v));
+                if v.bot.standing() == Standing::Archived {
+                    continue;
+                }
+                threads.push(v.main);
+                let mut cursor = None;
+                loop {
+                    let next = self
+                        .views
+                        .threads(
+                            &self.tenant,
+                            &self.owner_id,
+                            (v.bot.id(), Listed::All),
+                            cursor.as_ref(),
+                            PAGE_MAX,
+                        )
+                        .await
+                        .map_err(StoreError::from)?;
+                    threads.extend(next.items);
+                    cursor = next.next;
+                    if cursor.is_none() {
+                        break;
+                    }
+                }
+            }
+            after = page.next;
+            if after.is_none() {
+                break;
             }
         }
-        Ok(Some((bot_name, threads)))
+        Ok((agents, threads))
     }
 
     async fn load_all_turns(&self, thread_id: &ThreadId) -> Result<Vec<TurnView>, StoreError> {
@@ -1495,29 +1548,20 @@ impl HostRemoteHandler {
         include_messages: bool,
     ) -> Result<ProjectedWorkspace, StoreError> {
         let now_ms = self.app.environment.now();
-        let Some((bot_name, thread_views)) = self.load_bot_and_threads(now_ms).await? else {
-            let approvals = self.standalone_approvals().await?;
-            return Ok(ProjectedWorkspace {
-                bot_name: "Boki".to_owned(),
-                main_thread_id: self.main_thread_id.as_str().to_owned(),
-                threads: Vec::new(),
-                messages: Vec::new(),
-                approvals,
-            });
-        };
-
+        let (agents, thread_views) = self.load_bot_and_threads(now_ms).await?;
         let mut threads = Vec::with_capacity(thread_views.len());
         let mut messages = Vec::new();
         let mut approvals = Vec::new();
-        let mut main_thread_id = self.main_thread_id.as_str().to_owned();
 
         for tv in thread_views {
             let thread = &tv.thread;
             let tid_str = thread.id().as_str().to_owned();
             let is_main = thread.is_main();
-            if is_main {
-                main_thread_id = tid_str.clone();
-            }
+            let bot_name = &agents
+                .iter()
+                .find(|a| a.id == thread.bot().as_str())
+                .expect("projected bot")
+                .name;
 
             let pending = match thread.running() {
                 Some(running) => {
@@ -1534,7 +1578,8 @@ impl HostRemoteHandler {
                     &tid_str,
                     pa,
                     running.turn.as_str(),
-                    &bot_name,
+                    bot_name,
+                    thread.bot().as_str(),
                 ));
             }
 
@@ -1559,8 +1604,17 @@ impl HostRemoteHandler {
                 .unwrap_or_else(|| self.default_harness_id.clone());
 
             threads.push(ProjectedThread {
+                bot: thread.bot().to_string(),
                 id: tid_str.clone(),
-                title: thread.title().as_str().to_owned(),
+                title: if agents.len() > 1 {
+                    if is_main {
+                        bot_name.to_string()
+                    } else {
+                        format!("{} · {}", bot_name, thread.title().as_str())
+                    }
+                } else {
+                    thread.title().as_str().to_owned()
+                },
                 subtitle,
                 is_main,
                 status_slug: status_slug.to_owned(),
@@ -1602,8 +1656,7 @@ impl HostRemoteHandler {
         }
 
         Ok(ProjectedWorkspace {
-            bot_name,
-            main_thread_id,
+            agents,
             threads,
             messages,
             approvals,
@@ -1622,6 +1675,7 @@ impl HostRemoteHandler {
             &pa,
             run.as_str(),
             "Boki",
+            DEFAULT_BOT_ID,
         )])
     }
 
@@ -1634,7 +1688,7 @@ impl HostRemoteHandler {
         let active_tool = item.tool_name.as_deref().unwrap_or("tool_gate").to_owned();
         json!({
             "taskId": item.attempt_id,
-            "botId": DEFAULT_BOT_ID,
+            "botId": item.bot_id,
             "turnId": item.turn_id,
             "timeline": Value::Null,
             "approvals": {
@@ -1714,7 +1768,7 @@ impl HostRemoteHandler {
             };
             let mut summary = json!({
                 "id": t.id,
-                "botId": self.bot_id.as_str(),
+                "botId": t.bot,
                 "origin": if t.is_main { "main" } else { "owner" },
                 "title": t.title,
                 "state": if t.status_slug == "resolved" { "closed" } else { "open" },
@@ -1757,24 +1811,17 @@ impl HostRemoteHandler {
         })
         .collect();
 
-        let bot_state = if busy { "working" } else { "idle" };
         let selected_id = requested_thread
             .filter(|id| thread_summaries.iter().any(|(tid, _)| tid == id))
             .map(str::to_owned)
             .or_else(|| thread_summaries.first().map(|(tid, _)| tid.clone()));
 
         let mut board = json!({
-            "bots": [{
-                "id": self.bot_id.as_str(),
-                "name": ws.bot_name,
-                "role": "assistant",
-                "persona": "Personal agent",
-                "model": "byok-profile",
-                "archived": false,
-                "state": bot_state,
-                "pendingApprovals": ws.approvals.len(),
-                "mainThreadId": ws.main_thread_id,
-            }],
+            "bots": ws.agents.iter().filter(|a|a.standing!=Standing::Archived).map(|a|json!({
+                "id":a.id,"name":a.name,"role":"assistant","persona":"Personal agent","model":"byok-profile","archived":false,
+                "state":if ws.threads.iter().any(|t|t.bot==a.id && t.active_turn_id.is_some()){"working"}else{"idle"},
+                "pendingApprovals":ws.approvals.iter().filter(|p|p.bot_id==a.id).count(),"mainThreadId":a.main
+            })).collect::<Vec<_>>(),
             "roles": [{ "id": "assistant" }],
             "models": [],
             "providerLabels": [],
@@ -1819,7 +1866,7 @@ impl HostRemoteHandler {
                 obj.insert(
                     "thread".to_owned(),
                     json!({
-                        "botId": self.bot_id.as_str(),
+                        "botId": summary["botId"],
                         "threadId": tid,
                         "thread": summary,
                         "items": items,
@@ -1856,7 +1903,7 @@ impl HostRemoteHandler {
             .filter(|s| !s.trim().is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| self.alloc_id("msg", now_ms));
-        let digest = format!("len:{}:{trimmed}", trimmed.len());
+        let digest = format!("len:{}:{text}", text.len());
         let coalesce = Coalesce::new(
             Coalesce::WINDOW_MS,
             Coalesce::MAX_MESSAGES,
@@ -1864,38 +1911,66 @@ impl HostRemoteHandler {
             TURN_CONTEXT_BYTES,
         )
         .map_err(|e| BridgeError::Bootstrap(e.to_string()))?;
-        let reply = self
-            .turns
-            .say(
-                &self.tenant,
-                &self.owner_id,
-                Said {
-                    thread,
-                    new,
-                    message: BotMessage {
-                        id: msg_id,
-                        text: trimmed.to_owned(),
-                        quoted: Vec::new(),
-                        images: Vec::new(),
-                        received_at: now_ms,
-                    },
-                    request: BotStoreRequest {
-                        key: request_key.to_owned(),
-                        digest,
-                    },
-                    coalesce,
-                },
-                now_ms,
-            )
+        let tv = self
+            .views
+            .thread(&self.tenant, &self.owner_id, &thread)
             .await?;
+        let delta = self
+            .board
+            .prepare_chief_delta(tv.thread.bot(), tv.thread.is_main(), &new, now_ms)
+            .await
+            .map_err(|e| BridgeError::Bootstrap(e.to_string()))?;
+        let message = BotMessage {
+            id: msg_id,
+            text: text.to_owned(),
+            quoted: delta.quoted,
+            images: vec![],
+            received_at: now_ms,
+        };
+        let request = BotStoreRequest {
+            key: request_key.to_owned(),
+            digest: format!("{thread}/{digest}"),
+        };
+        let reply = if delta.changes.is_empty() {
+            self.turns
+                .say(
+                    &self.tenant,
+                    &self.owner_id,
+                    Said {
+                        thread,
+                        new,
+                        message,
+                        request,
+                        coalesce,
+                    },
+                    now_ms,
+                )
+                .await?
+        } else {
+            self.turns
+                .command(
+                    &self.tenant,
+                    &self.owner_id,
+                    &BotCall {
+                        request: Some(request),
+                        basis: delta.basis,
+                        beside: delta.changes,
+                        intent: Intent::Send {
+                            thread,
+                            new,
+                            sender: self.owner_id.to_string(),
+                            audience: Audience::DirectOwner,
+                            message,
+                            coalesce: None,
+                        },
+                    },
+                    now_ms,
+                )
+                .await?
+        };
         let BotReply::Turn(settled_turn) = reply else {
             return Err(BridgeError::Bootstrap("unexpected bot reply".to_owned()));
         };
-        if let Ok(round) = self.turns.advance(now_ms).await {
-            for trouble in round.failed {
-                log::warn!("Turns::advance trouble after send: {trouble}");
-            }
-        }
         self.wake_tx.notify_one();
         self.bump_and_notify();
         Ok(settled_turn.as_str().to_owned())
@@ -1938,7 +2013,6 @@ impl HostRemoteHandler {
             .await
         {
             Ok(_) => {
-                let _ = self.turns.advance(now_ms).await;
                 self.wake_tx.notify_one();
                 self.bump_and_notify();
                 Ok((Some(turn_label), "cancelled"))
@@ -1954,12 +2028,14 @@ fn approval_snapshot(
     pa: &PendingApproval,
     turn_id: &str,
     actor: &str,
+    bot_id: &str,
 ) -> HostApprovalSnapshot {
     let target = match &pa.request {
         AwaitApproval::Plain(plain) => plain.summary.clone(),
         AwaitApproval::Sealed(_) => "Sealed ToolGate approval".to_owned(),
     };
     HostApprovalSnapshot {
+        bot_id: bot_id.into(),
         thread_id: thread_id.to_owned(),
         approval_id: pa.approval_id.to_string(),
         attempt_id: pa.attempt.as_str().to_owned(),
@@ -2150,7 +2226,7 @@ impl RemoteBridgeHandler for HostRemoteHandler {
                     let task_id = params.get("taskId").and_then(Value::as_str);
                     if let Some(found) = task_id
                         .and_then(|id| approvals.iter().find(|a| a.attempt_id == id))
-                        .or_else(|| approvals.first())
+                        .or_else(|| task_id.is_none().then(|| approvals.first()).flatten())
                     {
                         Ok(Self::build_activity_card_json(found))
                     } else {
@@ -2202,11 +2278,32 @@ impl RemoteBridgeHandler for HostRemoteHandler {
                     Ok(Value::Null)
                 }
                 PhoneRemoteMethod::ThreadOpen => {
-                    let thread_id = params
-                        .get("threadId")
-                        .and_then(Value::as_str)
-                        .unwrap_or(self.main_thread_id.as_str());
-                    Ok(json!({ "threadId": thread_id }))
+                    let value = |field: &str| {
+                        params
+                            .get(field)
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                            .ok_or(RemoteRpcError::new("invalid_params"))
+                    };
+                    if params.get("provider").is_some_and(|p| !p.is_null()) {
+                        return Err(RemoteRpcError::new("invalid_params"));
+                    }
+                    let coordinator = Coordinator {
+                        board: &self.board,
+                        turns: &self.turns,
+                        owner: &self.owner_id,
+                        now: self.app.environment.now(),
+                    };
+                    let id = coordinator
+                        .apply(BoardAction::OpenThread {
+                            bot: value("botId")?,
+                            request: value("requestId")?,
+                            title: value("title")?,
+                        })
+                        .await
+                        .map_err(|_| RemoteRpcError::new("refused"))?;
+                    self.bump_and_notify();
+                    Ok(json!({"threadId":id}))
                 }
                 PhoneRemoteMethod::ThreadSend => {
                     let thread_id = params
@@ -2340,7 +2437,7 @@ impl RemoteBridgeHandler for HostRemoteHandler {
                             BotStoreError::Refused(_) => RemoteRpcError::new("refused"),
                             _ => RemoteRpcError::new("store_unavailable"),
                         })?;
-                    let _ = self.turns.advance(now_ms).await;
+
                     self.wake_tx.notify_one();
                     self.bump_and_notify();
                     Ok(Value::Null)
@@ -2376,7 +2473,7 @@ impl RemoteBridgeHandler for HostRemoteHandler {
                             BotStoreError::Refused(_) => RemoteRpcError::new("refused"),
                             _ => RemoteRpcError::new("store_unavailable"),
                         })?;
-                    let _ = self.turns.advance(now_ms).await;
+
                     self.wake_tx.notify_one();
                     self.bump_and_notify();
                     Ok(Value::Null)
@@ -2533,7 +2630,15 @@ impl PersonalHostBridge {
         let main_thread_id = ThreadId::new(DEFAULT_MAIN_THREAD_ID)
             .map_err(|e| BridgeError::Bootstrap(e.to_string()))?;
 
+        let store = Arc::new(SqliteStore::open(&host_dir.join("byok.sqlite"))?);
+        let board = GroupsStore::new(store.clone(), config.tenant_id.clone());
+        let mut registry = ExtensionRegistry::default();
+        registry
+            .add_toolset(board::TOOLSET, None, board::tools(&board))
+            .map_err(|e| BridgeError::Bootstrap(e.to_string()))?;
+        let registry = Arc::new(registry);
         let seat = Arc::new(BokiSeat {
+            board: board.clone(),
             installation: Mutex::new(None),
             providers: Arc::clone(&providers),
             accounts: Arc::clone(&accounts),
@@ -2542,7 +2647,6 @@ impl PersonalHostBridge {
             fallback_selection: config.fallback_selection.clone(),
         });
 
-        let store = Arc::new(SqliteStore::open(&host_dir.join("byok.sqlite"))?);
         let blobs = Arc::new(FileBlobs::open(
             &host_dir.join("blobs"),
             DEFAULT_BLOB_LIMITS,
@@ -2551,7 +2655,7 @@ impl PersonalHostBridge {
             store: store.clone(),
             actions: store.clone(),
             blobs,
-            registry: Arc::new(ExtensionRegistry::default()),
+            registry: registry.clone(),
             environment: Arc::new(HostClock),
             product: seat.clone(),
             keep: Keep::DEFAULT,
@@ -2572,10 +2676,27 @@ impl PersonalHostBridge {
             settings,
         };
 
+        let calls = byok_host::http::ToolCalls {
+            runs: turns.runs().clone(),
+            registry,
+            accounts: Arc::new(BoardAccounts),
+            environment: Arc::new(HostClock),
+            issuer: IN_PROCESS_ORIGIN.into(),
+            audience: TOOL_AUDIENCE.into(),
+        };
         let app_for_client = app.clone();
         let client = Client::in_process(move |req| {
             let app = app_for_client.clone();
-            async move { app.handle(req).await }
+            let calls = calls.clone();
+            async move {
+                match req.uri().path() {
+                    "/byok/capabilities" => http::Response::new(Either::Right(Full::from(
+                        r#"{"schema":"byok-capabilities-v1","capabilities":["host-mcp-task-context"]}"#,
+                    ))),
+                    TOOL_PATH => calls.handle(req).await.map(Either::Left),
+                    _ => app.handle(req).await.map(Either::Left),
+                }
+            }
         });
         let identity = Arc::new(Identity::open_with_client(
             &device_root,
@@ -2597,7 +2718,7 @@ impl PersonalHostBridge {
             turns.clone(),
             views.clone(),
             config.tenant_id.clone(),
-            bot_id.clone(),
+            board,
             owner_id.clone(),
             main_thread_id.clone(),
             config.device_default_harness.clone(),
@@ -2710,16 +2831,28 @@ impl PersonalHostBridge {
             instructions: self.config.bot_instructions.clone(),
         };
         let title = Title::new("Main").map_err(|e| BridgeError::Bootstrap(e.to_string()))?;
-        self.turns
-            .create(
-                &self.config.tenant_id,
-                &profile,
-                self.main_thread_id.clone(),
-                title,
-                now_ms,
-            )
-            .await?;
-
+        if self
+            .turns
+            .bots()
+            .bot(&self.config.tenant_id, &self.bot_id)
+            .await?
+            .is_none()
+        {
+            self.turns
+                .create(
+                    &self.config.tenant_id,
+                    &profile,
+                    self.main_thread_id.clone(),
+                    title,
+                    now_ms,
+                )
+                .await?;
+        }
+        self.seat
+            .board
+            .archive_stale(now_ms)
+            .await
+            .map_err(|e| BridgeError::Bootstrap(e.to_string()))?;
         // 3. Embedded in-process `byok-device` runner unless disabled or auto-worker absent.
         let device = self.start_embedded_device().await?;
 
@@ -2819,8 +2952,33 @@ impl PersonalHostBridge {
             .scan(&homes, env.clone(), self.config.host_approves)
             .await
             .map_err(|e| BridgeError::Bootstrap(format!("runtime scan failed: {e}")))?;
+        let assertions = Assertions::new(self.identity.clone(), [TOOL_AUDIENCE.into()])
+            .map_err(|e| BridgeError::Bootstrap(e.to_string()))?;
+        let definitions = board::definitions()
+            .into_iter()
+            .map(|(d, reads)| gateway::Definition {
+                name: d.name,
+                description: d.description,
+                input_schema: serde_json::value::RawValue::from_string(d.input_schema)
+                    .expect("board schema"),
+                only_reads: reads,
+                is_harmless: true,
+            })
+            .collect();
+        let toolsets = Toolsets::new(
+            assertions,
+            vec![Toolset {
+                id: toolset_id(),
+                listed: gateway::Listed::new(board::TOOLSET, definitions),
+                audience: TOOL_AUDIENCE.into(),
+                path: TOOL_PATH.into(),
+            }],
+        )
+        .map_err(|e| BridgeError::Bootstrap(e.to_string()))?;
         let introduction = Introduction::of_tasks(env!("CARGO_PKG_VERSION"), scan)
             .map_err(|e| BridgeError::Bootstrap(format!("device introduction failed: {e}")))?
+            .with_toolsets(&toolsets)
+            .map_err(|e| BridgeError::Bootstrap(e.to_string()))?
             .with_skills()
             .map_err(|e| BridgeError::Bootstrap(format!("skill capability failed: {e}")))?;
         let transport = Arc::new(HttpTransport::new(
@@ -2847,6 +3005,7 @@ impl PersonalHostBridge {
             blobs,
             outbox.clone(),
         )
+        .with_toolsets(toolsets)
         .with_consent(self.consent_tx.subscribe())
         .with_skills(self.skills.clone());
         let workspaces = Arc::new(AgentWorkspaces::new(&homes, Arc::new(admission)));
@@ -2868,7 +3027,7 @@ impl PersonalHostBridge {
     fn spawn_turns_pump(&self, mut shutdown_rx: watch::Receiver<bool>) -> JoinHandle<()> {
         let turns = self.turns.clone();
         let tenant = self.config.tenant_id.clone();
-        let bot_id = self.bot_id.clone();
+        let handler = self.remote_handler.clone();
         let wake_tx = Arc::clone(&self.wake_tx);
         let retry_notify = Arc::clone(&self.retry_notify);
         let needs_retry = Arc::clone(&self.needs_retry);
@@ -2881,12 +3040,48 @@ impl PersonalHostBridge {
                 }
                 let now_ms = env.now();
                 if needs_retry.swap(false, Ordering::AcqRel)
-                    && let Err(err) = turns.retry(&tenant, &bot_id, now_ms).await
+                    && let Ok((agents, _)) = handler.load_bot_and_threads(now_ms).await
                 {
-                    log::warn!("Turns::retry failed: {err}");
+                    for a in agents {
+                        if a.standing == Standing::Active
+                            && let Ok(id) = BotId::new(a.id)
+                            && let Err(err) = turns.retry(&tenant, &id, now_ms).await
+                        {
+                            log::warn!("retry {id}: {err}")
+                        }
+                    }
+                }
+                let coordinator = Coordinator {
+                    board: &handler.board,
+                    turns: &turns,
+                    owner: &handler.owner_id,
+                    now: now_ms,
+                };
+                match coordinator.advance().await {
+                    Ok(true) => wake_tx.notify_one(),
+                    Ok(false) => {}
+                    Err(err) => log::warn!("board: {err}"),
+                }
+                if let Err(e) = coordinator.install_limits().await {
+                    log::warn!("pending topic budget: {e}");
+                    sleep(PUMP_MAX_WAIT).await;
+                    continue;
+                }
+                if let Err(e) = turns.actions().advance().await {
+                    log::warn!("action recovery: {e}")
                 }
                 match turns.advance(now_ms).await {
                     Ok(round) => {
+                        for approved in round.approved {
+                            let turns = turns.clone();
+                            let wake = wake_tx.clone();
+                            tokio::spawn(async move {
+                                if let Err(err) = turns.act(&approved).await {
+                                    log::warn!("action: {err}")
+                                }
+                                wake.notify_one();
+                            });
+                        }
                         for trouble in round.failed {
                             log::warn!("Turns::advance trouble: {trouble}");
                         }
@@ -2939,8 +3134,9 @@ impl PersonalHostBridge {
                         None
                     }
                 };
+                handler.wake_tx.notify_one();
                 let now_ms = handler.app.environment.now();
-                if let Ok(Some((_, threads))) = handler.load_bot_and_threads(now_ms).await {
+                if let Ok((_, threads)) = handler.load_bot_and_threads(now_ms).await {
                     let active: Vec<(RunId, String)> = threads
                         .iter()
                         .filter_map(|tv| {
@@ -4002,8 +4198,27 @@ impl PersonalHostBridge {
 
     /// Returns a complete snapshot combining SQLite `Views`, `Runs` approvals, live progress,
     /// and remote service status.
+    pub async fn board_action(&self, action: BoardAction) -> Result<String, board::GroupError> {
+        let id = Coordinator {
+            board: &self.seat.board,
+            turns: &self.turns,
+            owner: &self.owner_id,
+            now: self.app.environment.now(),
+        }
+        .apply(action)
+        .await?;
+        self.wake_tx.notify_one();
+        self.remote_handler.bump_and_notify();
+        Ok(id)
+    }
+
     pub async fn snapshot(&self) -> Result<HostUiSnapshot, StoreError> {
         let ws = self.remote_handler.project_workspace(true).await?;
+        let thread_bots = ws
+            .threads
+            .iter()
+            .map(|t| (t.id.clone(), t.bot.clone()))
+            .collect();
         let threads = ws
             .threads
             .into_iter()
@@ -4106,7 +4321,36 @@ impl PersonalHostBridge {
         let plugins = self.project_plugins();
         let (mcp_servers, mcp_allowlist) = self.project_mcp();
 
+        let mut board = self
+            .seat
+            .board
+            .snapshot(ws.agents, &self.owner_id)
+            .await
+            .map_err(|e| StoreError::Backend(e.into()))?;
+        board.thread_bots = thread_bots;
+        for entry in &board.inbox {
+            use byok_bot_collaboration::rules::Subject;
+            match &entry.subject {
+                Subject::Question { question } => {
+                    if let Some(q) = self
+                        .turns
+                        .bots()
+                        .question(&self.config.tenant_id, question)
+                        .await?
+                    {
+                        board.questions.push(q)
+                    }
+                }
+                Subject::Card { card } => {
+                    if let Some(c) = self.turns.bots().card(&self.config.tenant_id, card).await? {
+                        board.cards.push(c)
+                    }
+                }
+                _ => {}
+            }
+        }
         Ok(HostUiSnapshot {
+            board,
             threads,
             messages,
             pending_approvals: ws.approvals,

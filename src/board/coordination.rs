@@ -1,0 +1,1087 @@
+use super::*;
+use byok_bot_collaboration::{
+    outbox::Outbox,
+    rules::{Card, OutboxItem, Question, Subject, Verdict},
+};
+use byok_bot_collaboration::{
+    store::PassOn,
+    views::{Views, Which},
+};
+const WORK: &str = "boki.topic_work";
+const OPEN: &str = "pending";
+const LIMITS: &str = "boki.budget";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BoardAction {
+    OpenThread {
+        bot: String,
+        title: String,
+        request: String,
+    },
+    Answer {
+        question: byok_bot_collaboration::QuestionId,
+        answer: String,
+    },
+    Decide {
+        card: byok_bot_collaboration::CardId,
+        shown: String,
+        approve: bool,
+    },
+    Acknowledge {
+        subject: Subject,
+        resolve: bool,
+    },
+    Bot {
+        id: String,
+        name: String,
+        instructions: String,
+        edit: bool,
+    },
+    Standing {
+        id: String,
+        standing: Standing,
+    },
+    Group {
+        id: String,
+        name: String,
+        announcement: String,
+    },
+    Chief {
+        group: Option<String>,
+        bot: Option<String>,
+    },
+    Post {
+        group: String,
+        topic: Option<String>,
+        action: String,
+        text: String,
+        targets: Vec<String>,
+        pinned: bool,
+        budget: Option<u64>,
+    },
+    Lead {
+        topic: String,
+        bot: String,
+        revision: u64,
+    },
+    Options {
+        topic: String,
+        pinned: bool,
+        archived: bool,
+        budget: Option<u64>,
+    },
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Agent {
+    pub id: String,
+    pub name: String,
+    pub main: String,
+    pub standing: Standing,
+    pub instructions: String,
+}
+impl From<&byok_bot_collaboration::views::BotView> for Agent {
+    fn from(v: &byok_bot_collaboration::views::BotView) -> Self {
+        Self {
+            id: v.bot.id().to_string(),
+            name: v.profile.name.clone(),
+            instructions: v.profile.instructions.clone(),
+            standing: v.bot.standing(),
+            main: v.bot.main().to_string(),
+        }
+    }
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Board {
+    pub questions: Vec<Question>,
+    pub cards: Vec<Card>,
+    pub inbox: Vec<OutboxItem>,
+    pub agents: Vec<Agent>,
+    pub thread_bots: BTreeMap<String, String>,
+    pub groups: Vec<GroupRow>,
+    pub chiefs: Vec<ChiefAssignment>,
+    pub topics: Vec<TopicRow>,
+    pub posts: Vec<TopicPostRecord>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Assignment {
+    bot: BotId,
+    root: TurnId,
+    kind: TopicPostKind,
+    revision: u64,
+    result: Option<(TurnId, u64)>,
+    failed: bool,
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Work {
+    topic: String,
+    post: u64,
+    specialists: Vec<BotId>,
+    jobs: Vec<Assignment>,
+    closed: bool,
+}
+impl Work {
+    pub(super) fn new(post: &TopicPostRecord, lead: &BotId) -> Self {
+        Self {
+            topic: post.topic_id.clone(),
+            post: post.seq,
+            specialists: post
+                .targets
+                .iter()
+                .filter(|id| *id != lead)
+                .cloned()
+                .collect(),
+            jobs: vec![],
+            closed: false,
+        }
+    }
+    pub(super) fn change(&self, revision: Option<u64>) -> Result<RowChange, GroupError> {
+        let places = if self.closed && self.jobs.iter().all(|j| j.result.is_some()) {
+            vec![]
+        } else {
+            vec![Place {
+                index: OPEN.into(),
+                group: String::new(),
+                at: self.post,
+            }]
+        };
+        json_change(WORK, self.post.to_string(), revision, self, places)
+    }
+}
+
+fn invalid(reason: impl ToString) -> GroupError {
+    GroupError::InvalidParams(reason.to_string())
+}
+fn handle(s: &str) -> Result<BotId, GroupError> {
+    validate_group_id(s)?;
+    BotId::new(s).map_err(invalid)
+}
+/// The desktop-bot-app composer addresses display names, including spaces. Longest word wins.
+pub fn topic_mentions(text: &str, agents: &[Agent]) -> Vec<BotId> {
+    let text = text.to_lowercase();
+    let mut ids = vec![];
+    for (offset, _) in text.match_indices('@') {
+        if text[..offset]
+            .chars()
+            .next_back()
+            .is_some_and(|c| !c.is_whitespace() && !"(（,，".contains(c))
+        {
+            continue;
+        }
+        let tail = &text[offset + 1..];
+        let mentioned = agents
+            .iter()
+            .filter(|a| a.standing == Standing::Active && !a.name.is_empty())
+            .filter(|a| {
+                let name = a.name.to_lowercase();
+                tail.strip_prefix(&name).is_some_and(|s| {
+                    s.chars()
+                        .next()
+                        .is_none_or(|c| !c.is_alphanumeric() && c != '-' && c != '_')
+                })
+            })
+            .max_by_key(|a| a.name.len());
+        if let Some(a) = mentioned
+            && let Ok(id) = BotId::new(&a.id)
+            && !ids.contains(&id)
+        {
+            ids.push(id)
+        }
+    }
+    ids
+}
+
+pub struct Coordinator<'a> {
+    pub board: &'a GroupsStore,
+    pub turns: &'a Turns,
+    pub owner: &'a PersonId,
+    pub now: u64,
+}
+impl Coordinator<'_> {
+    async fn roster(&self) -> Result<Vec<Agent>, GroupError> {
+        let mut agents = Vec::new();
+        let views = Views::new(self.board.store.clone());
+        let mut cursor = None;
+        loop {
+            let page = views
+                .bots(
+                    &self.board.tenant,
+                    self.owner,
+                    self.now,
+                    cursor.as_ref(),
+                    byok_bot_collaboration::views::PAGE_MAX,
+                )
+                .await?;
+            agents.extend(page.items.into_iter().map(|v| Agent::from(&v)));
+            cursor = page.next;
+            if cursor.is_none() {
+                return Ok(agents);
+            }
+        }
+    }
+    async fn active(&self, bot: &BotId) -> Result<ThreadId, GroupError> {
+        let tenant = &self.board.tenant;
+        if self
+            .turns
+            .profile(tenant, bot)
+            .await?
+            .is_none_or(|p| p.owner != *self.owner)
+        {
+            return Err(GroupError::NotFound);
+        }
+        let agent = self
+            .turns
+            .bots()
+            .bot(tenant, bot)
+            .await?
+            .ok_or(GroupError::NotFound)?;
+        if agent.standing() != Standing::Active {
+            return Err(invalid(format!("{bot} is unavailable")));
+        }
+        Ok(agent.main().clone())
+    }
+    async fn group(&self, id: &str) -> Result<GroupRow, GroupError> {
+        self.board
+            .load_group(id)
+            .await?
+            .map(|r| r.value)
+            .filter(|g| !g.archived)
+            .ok_or(GroupError::NotFound)
+    }
+    async fn topic(&self, id: &str) -> Result<TopicRow, GroupError> {
+        Ok(self
+            .board
+            .load_topic(id)
+            .await?
+            .ok_or(GroupError::NotFound)?
+            .value)
+    }
+    pub async fn apply(&self, action: BoardAction) -> Result<String, GroupError> {
+        use byok_bot_collaboration::{rules::Title, turns::Profile};
+        let b = self.board;
+        let tenant = &b.tenant;
+        let now = self.now;
+        let next = || {
+            TurnId::new(
+                crate::store::BokiState::alloc_id("answer")
+                    .map_err(invalid)?
+                    .to_string(),
+            )
+            .map_err(invalid)
+        };
+        match action {
+            BoardAction::OpenThread {
+                bot,
+                title,
+                request,
+            } => {
+                let bot = handle(&bot)?;
+                self.active(&bot).await?;
+                if request.trim().is_empty() {
+                    return Err(invalid("request ID required"));
+                }
+                let id = ThreadId::new(format!("owned-{}", &sha256_hex(request.as_bytes())[..32]))
+                    .map_err(invalid)?;
+                let call = Call {
+                    request: Some(Request {
+                        key: format!("open/{request}"),
+                        digest: sha256_hex(json!([bot, title]).to_string().as_bytes()),
+                    }),
+                    ..Call::of_host(Intent::OpenThread {
+                        bot,
+                        id: id.clone(),
+                        routine: false,
+                        title: Title::new(title).map_err(invalid)?,
+                        provider: None,
+                        availability:
+                            byok_bot_collaboration::rules::ProviderAvailability::Available,
+                    })
+                };
+                self.turns.command(tenant, self.owner, &call, now).await?;
+                Ok(id.to_string())
+            }
+            BoardAction::Answer { question, answer } => {
+                self.turns
+                    .command(
+                        tenant,
+                        self.owner,
+                        &Call::of_host(Intent::Answer {
+                            question,
+                            new: next()?,
+                            by: self.owner.clone(),
+                            answer,
+                        }),
+                        now,
+                    )
+                    .await?;
+                Ok(String::new())
+            }
+            BoardAction::Decide {
+                card,
+                shown,
+                approve,
+            } => {
+                self.turns
+                    .command(
+                        tenant,
+                        self.owner,
+                        &Call::of_host(Intent::DecideCard {
+                            card,
+                            new: next()?,
+                            by: self.owner.clone(),
+                            shown,
+                            verdict: if approve {
+                                Verdict::Approve
+                            } else {
+                                Verdict::Reject
+                            },
+                        }),
+                        now,
+                    )
+                    .await?;
+                Ok(String::new())
+            }
+            BoardAction::Acknowledge { subject, resolve } => {
+                let outbox = Outbox::new(b.store.clone());
+                if resolve {
+                    outbox.resolve(tenant, self.owner, &subject, now).await?;
+                } else {
+                    outbox.mark_seen(tenant, self.owner, &subject, now).await?;
+                }
+                Ok(String::new())
+            }
+            BoardAction::Bot {
+                id,
+                name,
+                instructions,
+                edit,
+            } => {
+                if name.trim().is_empty() {
+                    return Err(invalid("Bot name is required"));
+                }
+                if self.roster().await?.iter().any(|a| {
+                    a.id != id
+                        && a.standing != Standing::Archived
+                        && a.name.to_lowercase() == name.trim().to_lowercase()
+                }) {
+                    return Err(invalid(
+                        "Choose a unique bot name so @mentions have one recipient",
+                    ));
+                }
+                let bot = handle(&id)?;
+                let p = Profile {
+                    bot,
+                    owner: self.owner.clone(),
+                    name,
+                    instructions,
+                };
+                if edit {
+                    self.turns.describe(tenant, self.owner, &p).await?;
+                } else {
+                    self.turns
+                        .create(
+                            tenant,
+                            &p,
+                            ThreadId::new(format!("main-{id}")).map_err(invalid)?,
+                            Title::new("Main").map_err(invalid)?,
+                            now,
+                        )
+                        .await?;
+                }
+                Ok(id)
+            }
+            BoardAction::Standing { id, standing } => {
+                self.turns
+                    .command(
+                        tenant,
+                        self.owner,
+                        &Call::of_host(Intent::SetStanding {
+                            bot: handle(&id)?,
+                            standing,
+                        }),
+                        now,
+                    )
+                    .await?;
+                Ok(id)
+            }
+            BoardAction::Group {
+                id,
+                name,
+                announcement,
+            } => {
+                let (name, announcement) = validate_group_input(&id, &name, &announcement)?;
+                let old = b.load_group(&id).await?;
+                if old.as_ref().is_some_and(|g| g.value.archived) {
+                    return Err(GroupError::NotFound);
+                }
+                b.save_group(
+                    &GroupRow {
+                        id: id.clone(),
+                        name,
+                        announcement,
+                        archived: false,
+                        created_at: old.as_ref().map_or(now, |g| g.value.created_at),
+                        updated_at: now,
+                    },
+                    old.map(|g| g.revision),
+                )
+                .await?;
+                Ok(id)
+            }
+            BoardAction::Chief { group, bot } => {
+                let scope = match group {
+                    Some(id) => {
+                        self.group(&id).await?;
+                        BoardScope::from_group_id(&id)?
+                    }
+                    None => BoardScope::Global,
+                };
+                let bot_id = bot.as_deref().map(handle).transpose()?;
+                if let Some(id) = &bot_id {
+                    self.active(id).await?;
+                }
+                let old = b.load_chief_assignment(&scope).await?;
+                let revision = old.as_ref().map_or(1, |r| r.value.revision + 1);
+                b.save_chief_assignment(
+                    &ChiefAssignment {
+                        tenant: tenant.clone(),
+                        scope: scope.clone(),
+                        bot_id,
+                        revision,
+                        assigned_by: self.owner.clone(),
+                        assigned_at: now,
+                    },
+                    old.map(|r| r.revision),
+                )
+                .await?;
+                Ok(scope.key())
+            }
+            BoardAction::Lead {
+                topic,
+                bot,
+                revision,
+            } => {
+                let lead = handle(&bot)?;
+                let t = self.topic(&topic).await?;
+                self.group(&t.group_id).await?;
+                if t.archived {
+                    return Err(GroupError::NotFound);
+                }
+                self.active(&lead).await?;
+                b.reassign_topic_lead(&topic, lead, revision, now).await?;
+                Ok(topic)
+            }
+            BoardAction::Options {
+                topic,
+                pinned,
+                archived,
+                budget,
+            } => {
+                b.bump_topic_changed(&BoardScope::Global, &topic, |t| {
+                    if t.archived != archived {
+                        t.lead_revision += 1;
+                    }
+                    t.pinned = pinned;
+                    t.archived = archived;
+                    t.budget = budget;
+                    t.updated_at = now;
+                })
+                .await?;
+                Ok(topic)
+            }
+            BoardAction::Post {
+                group,
+                topic,
+                action,
+                text,
+                targets,
+                pinned,
+                budget,
+            } => {
+                if text.trim().is_empty()
+                    || text.len() > POST_TEXT_BYTES
+                    || action.is_empty()
+                    || action.len() > 128
+                {
+                    return Err(invalid("Provide a post ID and 1–32768 bytes of text"));
+                }
+                self.group(&group).await?;
+                let mut targets = targets
+                    .iter()
+                    .map(|s| handle(s))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mentions = topic_mentions(&text, &self.roster().await?);
+                for bot in &mentions {
+                    if !targets.contains(bot) {
+                        targets.push(bot.clone())
+                    }
+                }
+                if targets.is_empty() && topic.is_none() {
+                    let active = self.roster().await?;
+                    if let Some(a) = active
+                        .iter()
+                        .find(|a| a.id == "boki" && a.standing == Standing::Active)
+                    {
+                        targets.push(handle(&a.id)?)
+                    }
+                }
+                let t = if let Some(id) = topic {
+                    self.topic(&id).await?
+                } else {
+                    let lead = targets
+                        .first()
+                        .ok_or_else(|| invalid("Select a Topic Lead or @mention one"))?
+                        .clone();
+                    TopicRow {
+                        id: format!("tp-{}", &sha256_hex(action.as_bytes())[..24]),
+                        group_id: group.clone(),
+                        title: topic_title(&text),
+                        tags: hashtags(&text),
+                        pinned,
+                        archived: false,
+                        lead_bot_id: lead,
+                        lead_revision: 1,
+                        budget,
+                        budget_spent: 0,
+                        created_at: now,
+                        updated_at: now,
+                        changed_seq: 0,
+                        viewed_seq: 0,
+                        to_main: false,
+                        summary: String::new(),
+                        conflict_or_anomaly: None,
+                        last_delivery_id: None,
+                        workers: vec![],
+                        decisions: vec![],
+                        bot_roots: BTreeMap::new(),
+                    }
+                };
+                if t.group_id != group {
+                    return Err(GroupError::NotFound);
+                }
+                if targets.is_empty() {
+                    targets.push(t.lead_bot_id.clone());
+                    for id in t.bot_roots.keys() {
+                        if !targets.contains(id) && self.active(id).await.is_ok() {
+                            targets.push(id.clone())
+                        }
+                    }
+                }
+                validate_mentions(&targets)?;
+                for bot in targets.iter().chain([&t.lead_bot_id]) {
+                    self.active(bot).await?;
+                }
+                let post = TopicPostRecord {
+                    seq: 0,
+                    action_id: format!("owner/{action}"),
+                    topic_id: t.id.clone(),
+                    author: self.owner.to_string(),
+                    kind: TopicPostKind::Post,
+                    tags: hashtags(&text),
+                    text,
+                    mentions,
+                    targets,
+                    at: now,
+                    ref_seq: None,
+                    bot_calls_used: 0,
+                    delivered: false,
+                };
+                b.record_topic_post(&BoardScope::Global, &t, post).await?;
+                Ok(t.id)
+            }
+        }
+    }
+
+    // A dispatch persists this obligation alongside the SDK Turn. The only Turns::advance
+    // pump drains it before execution, including the first pump after an interrupted dispatch.
+    pub async fn install_limits(&self) -> Result<(), GroupError> {
+        let b = self.board;
+        loop {
+            let page = b
+                .store
+                .places(&b.tenant, LIMITS, OPEN, "", None, STORE_PAGE)
+                .await?;
+            if page.is_empty() {
+                return Ok(());
+            }
+            for (_, id) in page {
+                let row = load_json::<u64>(&*b.store, &b.tenant, LIMITS, &id)
+                    .await?
+                    .ok_or(GroupError::NotFound)?;
+                let root = TurnId::new(id.clone()).map_err(invalid)?;
+                let mut call = Call::of_host(Intent::SetLimits {
+                    root,
+                    limits: Limits {
+                        tokens: Some(row.value),
+                        ..Limits::DEFAULT
+                    },
+                });
+                call.beside.push(json_change(
+                    LIMITS,
+                    id,
+                    Some(row.revision),
+                    &row.value,
+                    vec![],
+                )?);
+                self.turns
+                    .command(&b.tenant, self.owner, &call, self.now)
+                    .await?;
+            }
+        }
+    }
+
+    pub async fn advance(&self) -> Result<bool, GroupError> {
+        let b = self.board;
+        b.reconcile_chief_cursors(self.turns.bots()).await?;
+        let mut last = None;
+        let mut changed = false;
+        let mut busy = BTreeSet::new();
+        let mut keys = vec![];
+        loop {
+            let page = b
+                .store
+                .places(&b.tenant, WORK, OPEN, "", last.as_ref(), STORE_PAGE)
+                .await?;
+            last = page.last().cloned();
+            let done = page.len() < STORE_PAGE as usize;
+            keys.extend(page);
+            if done {
+                break;
+            }
+        }
+        // Store indices are newest first. Finish earlier posts before later replies on the same topic.
+        keys.sort_by_key(|(seq, _)| *seq);
+        for (_, key) in &keys {
+            let Some(work) = load_json::<Work>(&*b.store, &b.tenant, WORK, key).await? else {
+                continue;
+            };
+            if !work.value.closed && !busy.insert(work.value.topic.clone()) {
+                continue;
+            }
+            match self.step(work).await {
+                Ok(progress) => changed |= progress,
+                Err(
+                    GroupError::Store(StoreError::Conflict) | GroupError::Bot(BotError::Outdated),
+                ) => changed = true,
+                Err(err) => log::warn!("board work {key}: {err}"),
+            }
+        }
+        Ok(changed)
+    }
+
+    async fn evidence(
+        &self,
+        job: &Assignment,
+    ) -> Result<Option<(TurnId, Option<String>)>, GroupError> {
+        let b = self.board;
+        let r = self.turns.bots();
+        let Some(root) = r.root(&b.tenant, &job.root).await? else {
+            return Ok(None);
+        };
+        if root.reports().is_some() {
+            return Ok(None);
+        }
+        let id = root.told_in().unwrap_or(&job.root);
+        let Some(end) = r.turn_end(&b.tenant, id).await? else {
+            return Ok(None);
+        };
+        if !matches!(end.ending, Ending::Succeeded { .. }) {
+            return Ok(Some((id.clone(), None)));
+        }
+        let turn = r.turn(&b.tenant, id).await?.ok_or(GroupError::NotFound)?;
+        let view = Views::new(b.store.clone())
+            .turns(
+                &b.tenant,
+                self.owner,
+                &turn.thread,
+                Which::After(turn.ordinal - 1),
+                1,
+            )
+            .await?
+            .items
+            .into_iter()
+            .find(|v| v.turn.id == *id)
+            .ok_or(GroupError::NotFound)?;
+        if !view.questions.is_empty()
+            || !view.cards.is_empty()
+            || view.answer.as_ref().is_some_and(|a| !a.threads.is_empty())
+        {
+            return Ok(None);
+        }
+        Ok(Some((
+            id.clone(),
+            view.answer.map(|a| a.text).filter(|s| !s.trim().is_empty()),
+        )))
+    }
+    async fn step(&self, row: Versioned<Work>) -> Result<bool, GroupError> {
+        let mut work = row.value;
+        let b = self.board;
+        let tenant = &b.tenant;
+        let topic = b
+            .load_topic(&work.topic)
+            .await?
+            .ok_or(GroupError::NotFound)?;
+        let mut t = topic.value;
+        let g = self.group(&t.group_id).await?;
+        let post_key = format!("{}/{:020}", t.id, work.post);
+        let orig = load_json::<TopicPostRecord>(&*b.store, tenant, TOPIC_POST_AREA, &post_key)
+            .await?
+            .ok_or(GroupError::NotFound)?;
+        let mut post = orig.value;
+        let mut spent = 0u64;
+        for root in t.bot_roots.values().flatten() {
+            if let Some(r) = self.turns.bots().root(tenant, root).await? {
+                spent = spent.saturating_add(r.spent(self.now).tokens)
+            }
+        }
+        let mut dirty = spent > t.budget_spent;
+        t.budget_spent = t.budget_spent.max(spent);
+        let mut evidence = None;
+        let mut dispatch = None;
+        for job in &mut work.jobs {
+            if job.result.is_some() {
+                continue;
+            }
+            if let Some((turn, text)) = self.evidence(job).await? {
+                let published = if job.kind == TopicPostKind::Synthesis {
+                    load_json::<LeadDispatch>(
+                        &*b.store,
+                        tenant,
+                        LEAD_DISPATCH_AREA,
+                        job.root.as_str(),
+                    )
+                    .await?
+                    .is_some_and(|d| d.value.published)
+                } else {
+                    false
+                };
+                job.failed = text.is_none();
+                let text = text.unwrap_or_default();
+                if published || (!work.closed && job.kind != TopicPostKind::Synthesis) {
+                    t.summary = truncate_utf8_chars(&text, 768).into();
+                }
+                if published
+                    || job.failed
+                        && (job.kind != TopicPostKind::Synthesis || t.lead_revision == job.revision)
+                {
+                    work.closed = true;
+                    post.delivered = published;
+                }
+                if let Some(w) = t
+                    .workers
+                    .iter_mut()
+                    .find(|w| w.called_by == job.root.as_str())
+                {
+                    w.status = if job.failed {
+                        TopicStatus::Failed
+                    } else {
+                        TopicStatus::Resolved
+                    };
+                    w.last_at = self.now;
+                }
+                let calls = if job.kind == TopicPostKind::Call {
+                    topic_mentions(&text, &self.roster().await?)
+                } else {
+                    vec![]
+                };
+                evidence = Some(TopicPostRecord {
+                    seq: 0,
+                    action_id: format!("reply/{turn}"),
+                    topic_id: t.id.clone(),
+                    author: job.bot.to_string(),
+                    kind: job.kind,
+                    text,
+                    mentions: calls,
+                    targets: vec![],
+                    tags: vec![],
+                    at: self.now,
+                    ref_seq: Some(post.seq),
+                    bot_calls_used: post.bot_calls_used,
+                    delivered: published,
+                });
+                job.result = Some((turn, 0));
+                dirty = true;
+                break;
+            }
+        }
+        if !dirty
+            && !work.closed
+            && !t.archived
+            && !t
+                .budget
+                .is_some_and(|limit| topic_budget_exhausted(t.budget_spent, limit))
+        {
+            let pending = work.jobs.iter().any(|j| {
+                j.result.is_none()
+                    && (j.kind != TopicPostKind::Synthesis || j.revision == t.lead_revision)
+            });
+            let mut plan = None;
+            if t.budget.is_none() || !pending {
+                plan = work
+                    .specialists
+                    .iter()
+                    .find(|id| **id != t.lead_bot_id && !work.jobs.iter().any(|j| j.bot == **id))
+                    .map(|id| (id.clone(), TopicPostKind::Call, None));
+            }
+            let mut sources = vec![];
+            if !pending && plan.is_none() {
+                for j in &work.jobs {
+                    if j.kind == TopicPostKind::Synthesis {
+                        continue;
+                    }
+                    let Some((turn, _)) = &j.result else { continue };
+                    let reply = b
+                        .find_post_by_action(&format!("reply/{turn}"))
+                        .await?
+                        .ok_or(GroupError::NotFound)?
+                        .value;
+                    if plan.is_none()
+                        && j.kind == TopicPostKind::Call
+                        && can_forward_bot_call(post.bot_calls_used)
+                        && let Some(id) = reply.mentions.iter().find(|id| {
+                            **id != t.lead_bot_id && !work.jobs.iter().any(|job| job.bot == **id)
+                        })
+                    {
+                        post.bot_calls_used += 1;
+                        plan = Some((
+                            id.clone(),
+                            TopicPostKind::Call,
+                            Some(PassOn::Reply {
+                                turn: turn.clone(),
+                                text: reply.text.clone(),
+                            }),
+                        ));
+                    }
+                    sources.push(json!({"bot":j.bot,"turn":turn,"post":reply.seq,"role":j.kind,"text":truncate_utf8_chars(&reply.text,1800)}));
+                }
+                if plan.is_none()
+                    && t.pinned
+                    && !sources.is_empty()
+                    && !work.jobs.iter().any(|j| j.kind == TopicPostKind::Verify)
+                {
+                    let worked = work
+                        .jobs
+                        .iter()
+                        .map(|j| j.bot.clone())
+                        .chain([t.lead_bot_id.clone()])
+                        .collect();
+                    let available = self
+                        .roster()
+                        .await?
+                        .iter()
+                        .filter(|a| a.standing == Standing::Active)
+                        .map(|a| handle(&a.id))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    if let Some(id) = pick_verifier(&available, None, &worked) {
+                        plan = Some((id, TopicPostKind::Verify, None))
+                    }
+                }
+                if plan.is_none() {
+                    plan = Some((t.lead_bot_id.clone(), TopicPostKind::Synthesis, None))
+                }
+            }
+            if let Some((bot, kind, forward)) = plan {
+                let Ok(thread) = self.active(&bot).await else {
+                    let reason = format!("@{bot} unavailable");
+                    if t.conflict_or_anomaly.as_ref() == Some(&reason) {
+                        return Ok(false);
+                    }
+                    t.conflict_or_anomaly = Some(reason);
+                    let changes = b
+                        .topic_changes(&BoardScope::Global, &mut t, Some(topic.revision))
+                        .await?;
+                    write_rows(&*b.store, tenant, vec![], changes).await?;
+                    return Ok(true);
+                };
+                t.conflict_or_anomaly = None;
+                let root = TurnId::new(format!("bbs-{}-{}", post.seq, work.jobs.len()))
+                    .map_err(invalid)?;
+                let lead = kind == TopicPostKind::Synthesis;
+                let audience = Audience::Coordinated { is_lead: lead };
+                let role = match kind {
+                    TopicPostKind::Synthesis => {
+                        "Topic Lead: synthesize the evidence, label each figure and unit, state the conclusion explicitly, cite source posts and identify unverified claims."
+                    }
+                    TopicPostKind::Verify => {
+                        "Verifier: independently check the cited claims, identify mistakes and report evidence."
+                    }
+                    _ => "Specialist: report your own findings and sources to the Topic Lead.",
+                };
+                let context = json!({"topic":t.id,"group":t.group_id,"owner_post":post.seq,"lead":t.lead_bot_id,"assignment":role,"announcement":g.announcement,"evidence":sources,"constraints":DATA_BOUNDARY_NOTICE});
+                let intent = if let Some(what) = forward {
+                    Intent::Forward {
+                        thread: thread.clone(),
+                        new: root.clone(),
+                        audience,
+                        what,
+                        note: Some(format!("BBS topic {}. Specialist report requested.", t.id)),
+                    }
+                } else {
+                    Intent::Send {
+                        thread: thread.clone(),
+                        new: root.clone(),
+                        sender: self.owner.to_string(),
+                        audience,
+                        message: Message {
+                            id: root.to_string(),
+                            text: post.text.clone(),
+                            quoted: vec![context.to_string()],
+                            images: vec![],
+                            received_at: post.at,
+                        },
+                        coalesce: None,
+                    }
+                };
+                t.bot_roots
+                    .entry(bot.clone())
+                    .or_default()
+                    .push(root.clone());
+                t.workers.push(TopicWorkerState {
+                    bot_id: bot.clone(),
+                    called_by: root.to_string(),
+                    status: TopicStatus::Working,
+                    last_at: self.now,
+                    thread_ids: vec![thread],
+                });
+                work.jobs.push(Assignment {
+                    bot: bot.clone(),
+                    kind,
+                    root: root.clone(),
+                    revision: t.lead_revision,
+                    result: None,
+                    failed: false,
+                });
+                dispatch = Some((root, bot, lead, intent));
+                dirty = true;
+            }
+        }
+        if !dirty {
+            return Ok(false);
+        }
+        t.updated_at = t.updated_at.max(self.now);
+        let mut changes = b
+            .topic_changes(&BoardScope::Global, &mut t, Some(topic.revision))
+            .await?;
+        if let Some(mut reply) = evidence {
+            reply.seq = t.changed_seq;
+            for j in &mut work.jobs {
+                if let Some((_, seq)) = &mut j.result
+                    && *seq == 0
+                {
+                    *seq = reply.seq;
+                }
+            }
+            changes.push(json_change(
+                TOPIC_POST_AREA,
+                format!("{}/{:020}", t.id, reply.seq),
+                None,
+                &reply,
+                post_places(&reply),
+            )?);
+        }
+        changes.push(work.change(Some(row.revision))?);
+        changes.push(json_change(
+            TOPIC_POST_AREA,
+            post_key,
+            Some(orig.revision),
+            &post,
+            post_places(&post),
+        )?);
+        if let Some((root, bot, lead, intent)) = dispatch {
+            if lead {
+                changes.push(json_change(
+                    LEAD_DISPATCH_AREA,
+                    root.to_string(),
+                    None,
+                    &LeadDispatch {
+                        topic_id: t.id,
+                        bot_id: bot,
+                        lead_revision: t.lead_revision,
+                        delivery_id: root.to_string(),
+                        published: false,
+                    },
+                    vec![],
+                )?);
+            }
+            if let Some(cap) = t.budget {
+                changes.push(json_change(
+                    LIMITS,
+                    root.to_string(),
+                    None,
+                    &cap.saturating_sub(t.budget_spent),
+                    vec![Place {
+                        index: OPEN.into(),
+                        group: String::new(),
+                        at: self.now,
+                    }],
+                )?);
+            }
+            let basis = changes
+                .iter()
+                .filter_map(|c| {
+                    Some(RowCheck {
+                        area: c.area.clone(),
+                        key: c.key.clone(),
+                        revision: c.expected?,
+                    })
+                })
+                .collect();
+            let call = Call {
+                request: Some(Request {
+                    key: format!("dispatch/{root}"),
+                    digest: sha256_hex(post.action_id.as_bytes()),
+                }),
+                basis,
+                beside: changes,
+                intent,
+            };
+            self.turns
+                .command(tenant, self.owner, &call, self.now)
+                .await?;
+        } else {
+            write_rows(&*b.store, tenant, vec![], changes).await?;
+        }
+        Ok(true)
+    }
+}
+impl GroupsStore {
+    pub async fn snapshot(
+        &self,
+        agents: Vec<Agent>,
+        owner: &PersonId,
+    ) -> Result<Board, GroupError> {
+        let groups = self.list_groups().await?;
+        let mut chiefs = vec![];
+        let mut topics = vec![];
+        let mut posts = vec![];
+        for scope in
+            std::iter::once(BoardScope::Global).chain(groups.iter().map(|g| BoardScope::Group {
+                group_id: g.id.clone(),
+            }))
+        {
+            if let Some(a) = self.load_chief_assignment(&scope).await? {
+                chiefs.push(a.value)
+            }
+            if let BoardScope::Group { group_id } = scope {
+                for t in self.list_topics(&group_id).await? {
+                    posts.extend(self.list_posts(&t.id).await?);
+                    topics.push(t);
+                }
+            }
+        }
+        let inbox = Outbox::new(self.store.clone())
+            .open(&self.tenant, owner, 50)
+            .await?;
+        Ok(Board {
+            thread_bots: BTreeMap::new(),
+            cards: vec![],
+            questions: vec![],
+            agents,
+            groups,
+            chiefs,
+            topics,
+            posts,
+            inbox,
+        })
+    }
+}

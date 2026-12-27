@@ -16,6 +16,7 @@ test("desktop workbench boots clean SQLite Main thread, saves provider, and pair
     "Creates one calendar event for tomorrow at 09:00.",
   );
 
+  await app.press("id:open-settings");
   await app.press("id:nav-tab-providers");
   await app.waitFor("id:desktop-providers-panel");
   await app.type("id:desktop-provider-name-input", "openai-ui");
@@ -66,6 +67,7 @@ test("desktop and mobile live pair, message persists to SQLite Turns, and revoke
   });
   await desktop.waitFor("id:desktop-shell");
   await desktop.waitFor("Main");
+  await desktop.press("id:open-settings");
   await desktop.press("id:nav-tab-remote");
   await desktop.waitFor("id:desktop-remote-panel");
   await desktop.type(
@@ -118,6 +120,7 @@ test("desktop relay and LAN direct controls default off and blank URL pairing fa
     platform: "macos",
   });
   await desktop.waitFor("id:desktop-shell");
+  await desktop.press("id:open-settings");
   await desktop.press("id:nav-tab-remote");
   await desktop.waitFor("id:desktop-relay-card");
   await desktop.waitFor("id:desktop-lan-direct-card");
@@ -145,4 +148,34 @@ test("desktop relay and LAN direct controls default off and blank URL pairing fa
   expect(mobile.texts()).not.toContain("Relay");
   expect(mobile.texts()).not.toContain("LAN Direct");
   expect(mobile.texts()).not.toContain("Tailnet");
+});
+
+test("desktop creates an independent bot and posts to a group from the board", async () => {
+  const app = await open(".", { width: 1280, height: 900, colorScheme: "dark", platform: "macos" });
+  await app.waitFor("Main");
+  await app.press("id:bot-new");
+  await app.type("id:bot-name", "Research");
+  await app.type("id:bot-instructions", "Collect evidence");
+  await app.press("id:bot-save");
+  await app.waitFor("Research");
+  await app.type("id:desktop-composer-input", "Research draft");
+  await app.press("id:inspector-toggle");
+  await app.waitFor("id:inspector-close");
+  await app.press("id:inspector-close");
+  await app.press("id:group-new");
+  await app.type("id:group-dialog-name", "Research desk");
+  await app.type("id:group-dialog-announcement", "Review quarterly results");
+  await app.press("id:group-dialog-save");
+  await app.waitFor("id:group-screen");
+  await app.waitFor("Review quarterly results");
+  await app.type("id:group-composer-input", "Check quarterly results @Research");
+  await app.waitFor("To Research");
+  await app.press("id:group-send");
+  await app.waitFor("id:topic-screen");
+  expect(app.texts().join("\n")).toContain("Lead · Research");
+  expect(app.texts().join("\n")).toContain("Check quarterly results");
+  await app.press("id:topic-back");
+  await app.waitFor("id:topic-row");
+  await app.press("id:shell-all");
+  await app.waitFor("id:chief-menu");
 });

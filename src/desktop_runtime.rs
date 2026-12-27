@@ -34,6 +34,7 @@ impl Drop for TempRootGuard {
 }
 
 enum DesktopCmd {
+    Board(crate::board::BoardAction),
     Shutdown(tokio::sync::oneshot::Sender<()>),
     SetRemoteEnabled(bool),
     SetTunnelUrl(String),
@@ -119,6 +120,7 @@ enum DesktopCmd {
 }
 
 enum DesktopUpdate {
+    Board(Result<String, String>),
     Snapshot(Box<HostUiSnapshot>),
     Receipt(HostReceipt),
     Notice(Option<String>),
@@ -141,6 +143,7 @@ fn allocate_storage_root() -> (PathBuf, Option<TempRootGuard>, bool) {
 }
 
 fn apply_host_snapshot_to_state(state: &mut BokiState, snap: HostUiSnapshot) {
+    state.board = snap.board;
     let threads: Vec<ThreadSummary> = snap
         .threads
         .into_iter()
@@ -485,6 +488,9 @@ struct DesktopHostBackend {
 }
 
 impl StoreBackend for DesktopHostBackend {
+    fn board_action(&self, a: crate::board::BoardAction) {
+        let _ = self.tx.send(DesktopCmd::Board(a));
+    }
     fn shutdown(&self) -> Option<tokio::sync::oneshot::Receiver<()>> {
         let (done, stopped) = tokio::sync::oneshot::channel();
         self.tx.send(DesktopCmd::Shutdown(done)).ok()?;
@@ -1209,6 +1215,11 @@ pub fn attach_desktop_backend(store: BokiStore) {
                                     let _ = worker_upd.send(DesktopUpdate::Notice(Some(err.to_string())));
                                 }
                             },
+                            DesktopCmd::Board(action)=>{
+                                let result=bridge.board_action(action).await;
+                                if result.is_ok() && let Ok(snap)=bridge.snapshot().await{let _=worker_upd.send(DesktopUpdate::Snapshot(Box::new(snap)));}
+                                let _=worker_upd.send(DesktopUpdate::Board(result.map_err(|e|e.to_string())));
+                            }
                             DesktopCmd::SendMessage {
                                 thread_id,
                                 request_key,
@@ -1342,6 +1353,10 @@ pub fn attach_desktop_backend(store: BokiStore) {
                 DesktopUpdate::Snapshot(snap) => {
                     store.update(|s| apply_host_snapshot_to_state(s, *snap));
                 }
+                DesktopUpdate::Board(result) => store.update(|s| {
+                    s.board_busy = false;
+                    s.board_reply = Some(result)
+                }),
                 DesktopUpdate::Receipt(receipt) => {
                     store.apply_receipt(receipt);
                 }

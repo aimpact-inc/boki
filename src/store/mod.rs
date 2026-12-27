@@ -32,6 +32,8 @@ pub use types::{
 /// Engine-thread backend trait decoupling [`BokiStore`] from desktop Host IPC and mobile remote
 /// WebSocket transport.
 pub trait StoreBackend: 'static {
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    fn board_action(&self, _action: crate::board::BoardAction) {}
     fn shutdown(&self) -> Option<tokio::sync::oneshot::Receiver<()>> {
         None
     }
@@ -135,6 +137,14 @@ pub trait StoreBackend: 'static {
 /// Plain Rust state snapshot driving both the reactive UI store and headless unit tests.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BokiState {
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    pub board: crate::board::Board,
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    pub board_reply: Option<Result<String, String>>,
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    pub board_busy: bool,
+    pub drafts: HashMap<SharedString, SharedString>,
+    pub remote_speakers: HashMap<SharedString, SharedString>,
     pub desktop_tab: DesktopTab,
     pub mobile_screen: MobileScreen,
     pub active_thread_id: SharedString,
@@ -175,6 +185,14 @@ pub struct BokiState {
 impl Default for BokiState {
     fn default() -> Self {
         Self {
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            board: Default::default(),
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            board_reply: None,
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            board_busy: false,
+            drafts: HashMap::new(),
+            remote_speakers: HashMap::new(),
             desktop_tab: DesktopTab::Chat,
             mobile_screen: MobileScreen::Pairing,
             active_thread_id: SharedString::default(),
@@ -222,6 +240,20 @@ impl Default for BokiState {
 }
 
 impl BokiState {
+    pub fn speaker(&self, id: &str) -> SharedString {
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        if let Some(bot) = self.board.thread_bots.get(id)
+            && let Some(a) = self.board.agents.iter().find(|a| a.id == *bot)
+        {
+            return a.name.clone().into();
+        }
+        self.remote_speakers
+            .iter()
+            .find(|(tid, _)| tid.as_ref() == id)
+            .map(|(_, name)| name.clone())
+            .unwrap_or_else(|| "Assistant".into())
+    }
+
     /// Empty initial state for Desktop while `PersonalHostBridge` opens and hydrates from SQLite
     /// and `DeviceRoot`.
     pub fn new_desktop_initializing() -> Self {
@@ -234,7 +266,7 @@ impl BokiState {
     }
 
     // The Host retains request keys beyond the lifetime of this store.
-    fn alloc_id(prefix: &str) -> Result<SharedString, &'static str> {
+    pub(crate) fn alloc_id(prefix: &str) -> Result<SharedString, &'static str> {
         let mut nonce = [0; 16];
         getrandom::fill(&mut nonce).map_err(|_| "Cannot allocate a message identity")?;
         Ok(format!("{prefix}-{:032x}", u128::from_be_bytes(nonce)).into())
@@ -556,6 +588,23 @@ impl BokiStore {
         true
     }
 
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    pub fn board_action(&self, action: crate::board::BoardAction) {
+        if self.read(|s| s.maintenance_lock.blocks_mutations()) {
+            self.set_notice(Some("An update is in progress.".into()));
+            return;
+        }
+        if self.read_untracked(|s| s.board_busy) {
+            return;
+        }
+        if let Some(backend) = self.backend.with(|b| b.clone()) {
+            self.update(|s| {
+                s.board_reply = None;
+                s.board_busy = true;
+            });
+            backend.board_action(action)
+        }
+    }
     pub fn set_desktop_tab(&self, tab: DesktopTab) {
         self.state.update(|s| s.desktop_tab = tab);
     }

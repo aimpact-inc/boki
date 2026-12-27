@@ -364,6 +364,7 @@ fn desktop_workbench_light_dark_and_maintenance_lock() -> Result<(), String> {
         assert!(app.window_state("main")?.unwrap().visible);
         assert_eq!(app.window_ids()?, ["main"]);
         assert!(app.screen().enabled("id:desktop-send-btn")?);
+        app.press("id:open-settings")?;
         app.press("id:nav-tab-updates")?;
         app.wait_for("id:desktop-updates-panel")?;
         app.press("id:desktop-lock-drain")?;
@@ -375,6 +376,7 @@ fn desktop_workbench_light_dark_and_maintenance_lock() -> Result<(), String> {
         assert!(!app.screen().enabled("id:desktop-send-btn")?);
 
         // Unlocking re-enables composer send actions once a draft is present.
+        app.press("id:open-settings")?;
         app.press("id:nav-tab-updates")?;
         app.press("id:desktop-lock-unlock")?;
         app.press("id:nav-tab-chat")?;
@@ -382,6 +384,7 @@ fn desktop_workbench_light_dark_and_maintenance_lock() -> Result<(), String> {
         assert!(app.screen().enabled("id:desktop-send-btn")?);
 
         // Desktop-only RemoteApprover AlwaysAllow lives in MCP panel.
+        app.press("id:open-settings")?;
         app.press("id:nav-tab-mcp")?;
         app.wait_for("Desktop-only AlwaysAllow")?;
 
@@ -1429,6 +1432,7 @@ fn desktop_workbench_device_panels_end_to_end() -> Result<(), String> {
     app.wait_for("Host · 0 TCP ports")?;
 
     // Accounts: real default Personal Host entry shown.
+    app.press("id:open-settings")?;
     app.press("id:nav-tab-accounts")?;
     app.wait_for("id:desktop-accounts-panel")?;
     app.wait_for("Personal Host")?;

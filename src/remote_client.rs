@@ -63,7 +63,7 @@ pub fn apply_remote_snapshot_to_state(
     board: &Value,
     cards: &Value,
 ) {
-    let mut approval_cards: HashMap<String, (String, String, String)> = HashMap::new();
+    let mut approval_cards = HashMap::new();
     if let Some(arr) = cards.as_array() {
         for card in arr {
             let Some(task_id) = card.get("taskId").and_then(Value::as_str) else {
@@ -94,10 +94,7 @@ pub fn apply_remote_snapshot_to_state(
                             .and_then(Value::as_str)
                             .unwrap_or(&active_tool)
                             .to_owned();
-                        approval_cards.insert(
-                            aid.to_owned(),
-                            (task_id.to_owned(), turn_id.clone(), summary),
-                        );
+                        approval_cards.insert((task_id, aid), (turn_id.clone(), summary));
                     }
                 }
             }
@@ -114,6 +111,13 @@ pub fn apply_remote_snapshot_to_state(
         Some((tid.to_owned(), TurnId::new(turn_id.to_owned())))
     });
 
+    let names = board["bots"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|b| Some((b["id"].as_str()?, b["name"].as_str()?)))
+        .collect::<HashMap<_, _>>();
+    state.remote_speakers.clear();
     let mut threads = Vec::new();
     let mut pending_approvals = HashMap::new();
 
@@ -130,6 +134,11 @@ pub fn apply_remote_snapshot_to_state(
                 let Some(id) = t.get("id").and_then(Value::as_str) else {
                     continue;
                 };
+                if let Some(name) = t["botId"].as_str().and_then(|id| names.get(id)) {
+                    state
+                        .remote_speakers
+                        .insert(id.to_owned().into(), (*name).to_owned().into());
+                }
                 let origin = t.get("origin").and_then(Value::as_str).unwrap_or("owner");
                 let title = t.get("title").and_then(Value::as_str).unwrap_or(id);
                 let subtitle = t.get("note").and_then(Value::as_str).unwrap_or("");
@@ -154,9 +163,10 @@ pub fn apply_remote_snapshot_to_state(
                 };
 
                 let active_turn_id = first_approval
-                    .and_then(|a| a.get("approvalId").and_then(Value::as_str))
-                    .and_then(|aid| approval_cards.get(aid))
-                    .map(|(_, turn_id, _)| TurnId::new(turn_id.clone()))
+                    .and_then(|a| {
+                        approval_cards.get(&(a["taskId"].as_str()?, a["approvalId"].as_str()?))
+                    })
+                    .map(|(turn_id, _)| TurnId::new(turn_id.clone()))
                     .or_else(|| {
                         viewed_cancellable
                             .as_ref()
@@ -167,27 +177,18 @@ pub fn apply_remote_snapshot_to_state(
                 if let Some(a) = first_approval
                     && let Some(aid) = a.get("approvalId").and_then(Value::as_str)
                     && let Some(task_id) = a.get("taskId").and_then(Value::as_str)
+                    && let Some((turn_id, summary)) = approval_cards.get(&(task_id, aid)).cloned()
+                    && let Some(actor) = t.get("botId").and_then(Value::as_str)
                 {
-                    let (attempt_id, turn_id, summary) =
-                        approval_cards.get(aid).cloned().unwrap_or_else(|| {
-                            (
-                                task_id.to_owned(),
-                                "turn-active".to_owned(),
-                                a.get("summary")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("ToolGate approval")
-                                    .to_owned(),
-                            )
-                        });
                     pending_approvals.insert(
                         SharedString::from(id.to_owned()),
                         PendingApproval {
                             approval_id: SharedString::from(aid.to_owned()),
-                            attempt_id: SharedString::from(attempt_id),
+                            attempt_id: SharedString::from(task_id.to_owned()),
                             turn_id: TurnId::new(turn_id),
                             tier: ApprovalTier::ToolGate,
                             reason: NeedsYouReason::ToolApproval,
-                            actor: "Boki Main".into(),
+                            actor: SharedString::from(format!("@{actor}")),
                             target: SharedString::from(summary),
                             impact: "Single-shot ToolGate approval from paired desktop Host."
                                 .into(),
@@ -1869,6 +1870,7 @@ mod tests {
     fn apply_snapshot_projects_cancellable_and_prefers_approval_card_turn() {
         let mut state = BokiState::new_mobile_unpaired();
         let board = json!({
+            "bots":[{"id":"analyst","name":"Desk analyst"}],
             "groups": [{
                 "status": "working",
                 "threads": [
@@ -1880,7 +1882,7 @@ mod tests {
                         "approvals": []
                     },
                     {
-                        "id": "thread-gated",
+                        "id": "thread-gated","botId":"analyst",
                         "origin": "owner",
                         "title": "Gated",
                         "status": "needs_you",
@@ -1908,9 +1910,13 @@ mod tests {
                     "summary": "tool"
                 }]
             }
-        }]);
+        },{"taskId":"attempt-2","turnId":"turn-other","approvals":{"items":[{"approvalId":"appr-1","status":"pending","summary":"different tool"}]}}]);
 
         apply_remote_snapshot_to_state(&mut state, &json!({}), &board, &cards);
+        let approval = state.pending_approvals.values().next().unwrap();
+        assert_eq!(state.speaker("thread-gated").as_ref(), "Desk analyst");
+        assert_eq!(approval.actor.as_ref(), "@analyst");
+        assert_eq!(approval.attempt_id.as_ref(), "attempt-1");
         let main_t = state
             .threads
             .iter()
@@ -1934,7 +1940,7 @@ mod tests {
             "groups": [{
                 "status": "needs_you",
                 "threads": [{
-                    "id": "thread-gated",
+                    "id": "thread-gated","botId":"analyst",
                     "origin": "owner",
                     "title": "Gated",
                     "status": "needs_you",
