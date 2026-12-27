@@ -1675,11 +1675,12 @@ fn desktop_workbench_device_panels_end_to_end() -> Result<(), String> {
     app.type_text("id:desktop-provider-name-input", "openai-ui")?;
     app.type_text("id:desktop-provider-url-input", "https://api.openai.com/v1")?;
     app.type_text("id:desktop-provider-model-input", "gpt-4.1")?;
+    app.type_text("id:desktop-provider-limit-input", "1024")?;
     app.type_text("id:desktop-provider-key-input", "sk-ui-secret-42")?;
     app.press("id:desktop-provider-save-btn")?;
     app.wait_for_within("openai-ui", Duration::from_secs(5))?;
     app.wait_for_within("Key saved", Duration::from_secs(5))?;
-    app.wait_for("gpt-4.1 · api.openai.com")?;
+    app.wait_for("gpt-4.1 · api.openai.com · up to 1024 tokens")?;
     assert!(
         !app.screen()
             .texts()
@@ -2181,7 +2182,7 @@ fn bot_with_a_plugin() -> BokiState {
         model: "small".into(),
         key_state: boki_app::store::ProviderKeyState::Stored,
         enabled: true,
-        model_hint: SharedString::default(),
+        answer_limit: None,
     }];
     let url = "https://tables.example/mcp".to_owned();
     let mut board = Board {

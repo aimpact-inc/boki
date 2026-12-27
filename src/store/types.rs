@@ -206,7 +206,8 @@ pub struct ProviderRecord {
     pub model: SharedString,
     pub key_state: ProviderKeyState,
     pub enabled: bool,
-    pub model_hint: SharedString,
+    /// The most tokens of one answer, when the owner chose a limit other than the default.
+    pub answer_limit: Option<u64>,
 }
 
 /// Desktop skill entry.

@@ -54,7 +54,25 @@ cargo test --locked -p boki-app --test e2e_bridge -- bbs_ killed_personal real_b
 
 ### 话题汇总与插件表格
 
-模型菜单里的“话题汇总用”只作用于该 Bot 仍持有的汇总任务，已显式指定模型的线程继续使用其选择。“简短”要求所选后端支持对应参数。专家任务与黑板汇报单独选择。复验时让三个独立 Host 同时运行 `local_model_team`，共享同一个只有两个推理槽的本地模型服务。分别检查专家原始证据、Lead 发布与 Chief 答复，端到端时限为 210 秒。保留超时和审批阻塞的原始记录。
+模型菜单里的“话题汇总用”只作用于该 Bot 仍持有的汇总任务，已显式指定模型的线程继续使用其选择。专家任务与黑板汇报单独选择。“简短”会启用简短汇总的提示，要求把推导出的数字写成完整算式。它不限制推理长度，后端也可能忽略该参数。
+
+**单次回答上限**　在“添加模型”里设置，范围 256 到 32,768，默认 8,192，推理过程计算在内。达到上限的回答报告失败，不交付半截内容，也不自动重试。共享推理槽时给专家、汇总和汇报使用的模型设 1,024，一次失控的生成才不会长时间占住一个槽。
+
+**采样**　Ollama 的 Chat 接口在请求没有写采样参数时使用 temperature 1.0 和 top_p 1.0，忽略模型自带的设置。Messages 接口保留模型设置。事实提取和汇总应使用低温，做法是建立同一权重的标签，再以 Anthropic 协议连接，服务地址不带 `/v1`。
+
+```sh
+printf 'FROM qwen3:4b-instruct-2507-q4_K_M\nPARAMETER temperature 0\n' > Facts.Modelfile
+ollama create boki-facts:4b -f Facts.Modelfile
+```
+
+复验时让三个独立 Host 同时运行 `local_model_team`，共享同一个只有两个推理槽的本地模型服务，端到端时限为 210 秒。至少连续五轮，每组每轮换一组数字，任何一次失败都重新计数。分别检查专家原始证据、Lead 发布与 Chief 答复，并在服务日志里核对实际的采样温度。答案包含正确数字但同时把收入写成利润，也算失败。保留超时和审批阻塞的原始记录。
+
+```sh
+BOKI_LOCAL_PORT=11434 BOKI_LOCAL_MODEL=qwen3:4b BOKI_DELTA_MODEL=boki-facts:4b \
+BOKI_BRIEF_MESSAGES=1 BOKI_ANSWER_LIMIT=1024 BOKI_SPECIALIST_FAST=1 \
+BOKI_LEAD_PROFILE=brief BOKI_LEAD_LOW=1 BOKI_FIGURES=871,358 \
+cargo test --locked -p boki-app --test e2e_bridge local_model_team -- --ignored --nocapture
+```
 
 插件建档与重放均使用 SDK 的结构化调用结果。若存在 `structuredContent`，只在该对象中求 JSON Pointer，即使文本也能解析为有效表格。只有缺少结构化结果时才解析工具文本。按执行尝试查找成功调用，索引不完整或已结束时不可绑定。使用 `report_plugin_replays_the_pinned_mcp_request_after_restart` 验证混合返回、结构化路径错误、错误标记、重启和撤销授权。
 

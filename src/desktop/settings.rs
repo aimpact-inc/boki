@@ -531,6 +531,7 @@ fn providers_page(store: BokiStore) -> impl IntoElement {
     let protocol = signal(SharedString::from("openai-chat"));
     let url = signal(SharedString::default());
     let model = signal(SharedString::default());
+    let limit = signal(SharedString::default());
     let key = signal(SharedString::default());
     let add_button = move || {
         primary_btn(
@@ -538,7 +539,7 @@ fn providers_page(store: BokiStore) -> impl IntoElement {
             move || tr("providers.add"),
             false,
             move || {
-                clear(&[name, url, model, key]);
+                clear(&[name, url, model, limit, key]);
                 adding.set(true);
             },
         )
@@ -571,6 +572,7 @@ fn providers_page(store: BokiStore) -> impl IntoElement {
                         &url.get_untracked(),
                         &model.get_untracked(),
                         &secret,
+                        &limit.get_untracked(),
                     );
                 },
                 view()
@@ -622,6 +624,16 @@ fn providers_page(store: BokiStore) -> impl IntoElement {
                         ),
                     ))
                     .child(form_field(
+                        "providers.limit",
+                        text_input(
+                            "desktop-provider-limit-input",
+                            "providers.limit",
+                            "256–32768",
+                            true,
+                            limit,
+                        ),
+                    ))
+                    .child(form_field(
                         "providers.key",
                         secret_input("desktop-provider-key-input", "providers.key", key),
                     )),
@@ -632,13 +644,20 @@ fn providers_page(store: BokiStore) -> impl IntoElement {
 fn provider_row(store: BokiStore, provider: ProviderRecord) -> impl IntoElement {
     let name = provider.name.clone();
     let state = provider.key_state;
+    let service = SharedString::from(format!(
+        "{} · {}",
+        provider.model,
+        host_of(&provider.base_url)
+    ));
     row()
         .test_id("desktop-provider-card")
         .child(icon_tile("cpu"))
-        .child(row_text(
-            provider.name.clone(),
-            format!("{} · {}", provider.model, host_of(&provider.base_url)),
-        ))
+        .child(row_text(provider.name.clone(), move || {
+            match provider.answer_limit {
+                Some(limit) => trf!("providers.limited", service = service, limit = limit),
+                None => service.clone(),
+            }
+        }))
         .child(match state {
             ProviderKeyState::Missing => badge_text(
                 "desktop-provider-key-state",

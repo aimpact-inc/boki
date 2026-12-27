@@ -2174,6 +2174,8 @@ fn serve_mock_openai_chat(
             } else {
                 "Reviewed."
             }
+        } else if prompt.contains("Overrun the limit") {
+            "Half of an ans"
         } else if prompt.contains("Cost desk") {
             "Cost is 17."
         } else if prompt.contains("Sales desk") {
@@ -2190,9 +2192,11 @@ fn serve_mock_openai_chat(
         } else {
             "Incomplete inputs"
         };
-        if saw_submit_result {
+        let cut = answer == "Half of an ans";
+        if saw_submit_result || cut {
             write_chat_sse_chunk(&mut stream, chunk(json!({"content":answer}), None))?;
-            write_chat_sse_chunk(&mut stream, chunk(json!({}), Some("stop")))?;
+            let finish = if cut { "length" } else { "stop" };
+            write_chat_sse_chunk(&mut stream, chunk(json!({}), Some(finish)))?;
         } else {
             if answer == "Superseded report" {
                 std::thread::sleep(Duration::from_secs(2));
@@ -3925,12 +3929,13 @@ async fn bbs_independent_bot_delivery_and_chief() {
     })
     .await
     .unwrap();
-    host.save_provider(
+    host.save_provider_limited(
         "fact-local",
         "openai-chat",
         &format!("http://127.0.0.1:{}/v1", mock.port),
         "gpt-4o-mini",
         "bbs-local",
+        "1024",
     )
     .unwrap();
     for id in ["sales", "cost", "new"] {
@@ -4150,6 +4155,7 @@ async fn bbs_independent_bot_delivery_and_chief() {
             assert_eq!(last["model"], "gpt-4.1");
             assert_eq!(lead["model"], "gpt-4.1-mini");
             assert_eq!(lead["reasoning_effort"], "low");
+            assert_eq!(lead["max_tokens"], 8192);
             assert!(policy.contains("[Boki brief synthesis]"));
             assert!(last.get("reasoning_effort").is_none());
             for name in ["Sales desk", "Cost desk"] {
@@ -4162,6 +4168,7 @@ async fn bbs_independent_bot_delivery_and_chief() {
                     })
                     .unwrap();
                 assert_eq!(request["model"], "gpt-4o-mini");
+                assert_eq!(request["max_tokens"], 1024);
                 assert!(request.get("reasoning_effort").is_none());
             }
             assert!(system.contains("[Boki Chief]") && !system.contains("Margin is 28."));
@@ -4251,6 +4258,11 @@ async fn local_model_team() {
         .unwrap()
         .parse::<u16>()
         .unwrap();
+    // "revenue,cost". Rounds with other figures show that no answer is tied to one sum.
+    let figures = std::env::var("BOKI_FIGURES").unwrap_or_else(|_| "63,19".into());
+    let (revenue, cost) = figures.split_once(',').unwrap();
+    let profit = revenue.parse::<u32>().unwrap() - cost.parse::<u32>().unwrap();
+    let profit = profit.to_string();
     let tmp = TempDir::new().unwrap();
     let cfg=real_host_config(&tmp.path().canonicalize().unwrap()).await.with_bot_instructions("You are Chief. Report only the board's latest delivered profit in one sentence from the attached delta. No other work is needed. /no_think");
     let host = open_real_host(cfg);
@@ -4271,11 +4283,15 @@ async fn local_model_team() {
         ),
         (
             "sales",
-            "You are the revenue specialist. The recorded revenue is 63. Report ONLY that revenue.",
+            &*format!(
+                "You are the revenue specialist. The recorded revenue is {revenue}. Report ONLY that revenue."
+            ),
         ),
         (
             "cost",
-            "You are the cost specialist. Recorded cost is 19. Report ONLY that cost.",
+            &*format!(
+                "You are the cost specialist. Recorded cost is {cost}. Report ONLY that cost."
+            ),
         ),
     ] {
         host.board_action(Bot{id:id.into(),name:id.into(),instructions:format!("{instructions} This is a direct fact question. Answer from what you know in a single sentence. /no_think"),edit:false}).await.unwrap();
@@ -4324,12 +4340,20 @@ async fn local_model_team() {
     .unwrap();
     if let Ok(brief) = std::env::var("BOKI_DELTA_MODEL") {
         use boki_app::board::Control;
-        host.save_provider(
+        // Ollama overrides the sampling settings of a model on its Chat endpoint when the
+        // request names none. Its Messages endpoint keeps them.
+        let (protocol, base) = if std::env::var_os("BOKI_BRIEF_MESSAGES").is_some() {
+            ("anthropic-messages", format!("http://127.0.0.1:{port}"))
+        } else {
+            ("openai-chat", format!("http://127.0.0.1:{port}/v1"))
+        };
+        host.save_provider_limited(
             "brief-local",
-            "openai-chat",
-            &format!("http://127.0.0.1:{port}/v1"),
+            protocol,
+            &base,
             &brief,
             "local-only",
+            &std::env::var("BOKI_ANSWER_LIMIT").unwrap_or_default(),
         )
         .unwrap();
         for bot in members.iter().map(String::as_str).chain(["boki"]) {
@@ -4419,15 +4443,16 @@ async fn local_model_team() {
                 board
                     .posts
                     .iter()
-                    .any(|p| p.author == "sales" && p.text.contains("63"))
+                    .any(|p| p.author == "sales" && p.text.contains(revenue))
             );
             assert!(
                 board
                     .posts
                     .iter()
-                    .any(|p| p.author == "cost" && p.text.contains("19"))
+                    .any(|p| p.author == "cost" && p.text.contains(cost))
             );
-            assert!(p.text.contains("44"), "{}", p.text);
+            eprintln!("Lead: {}", p.text);
+            assert!(p.text.contains(&profit), "{}", p.text);
             asked = true;
             host.submit_owner_message("thread-main","review",None,"Chief, what was the reported profit? Answer with the number from the BBS update. /no_think",byok_remote::now_unix_ms()).await.unwrap();
         }
@@ -4438,7 +4463,8 @@ async fn local_model_team() {
                 .find(|m| m.thread_id == "thread-main" && m.author_kind == "assistant")
         {
             eprintln!("Chief answered in {:.2}s", start.elapsed().as_secs_f32());
-            assert!(answer.text.contains("44"));
+            eprintln!("Chief: {}", answer.text);
+            assert!(answer.text.contains(&profit));
             break;
         }
     }
@@ -4737,6 +4763,67 @@ async fn next_prompt_preference_only_changes_trusted_instructions() {
         );
     }
     host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn an_answer_cut_at_its_limit_fails_the_turn() {
+    let _guard = lock_tcp_port_test().await;
+    let tmp = TempDir::new().unwrap();
+    let cfg = real_host_config(&tmp.path().canonicalize().unwrap()).await;
+    let host = open_real_host(cfg);
+    host.bootstrap_host().await.unwrap();
+    let mock = MockOpenAiServer::start("bbs-local");
+    let save = |limit: &str| {
+        host.save_provider_limited(
+            "local-openai",
+            "openai-chat",
+            &format!("http://127.0.0.1:{}/v1", mock.port),
+            "gpt-4.1-mini",
+            "bbs-local",
+            limit,
+        )
+    };
+    for refused in ["0", "255", "32769", "many"] {
+        assert!(save(refused).is_err(), "{refused}");
+    }
+    save("512").unwrap();
+    // Saving the profile again without a limit keeps the one it has.
+    save("").unwrap();
+    host.submit_owner_message(
+        "thread-main",
+        "overrun",
+        None,
+        "Overrun the limit",
+        byok_remote::now_unix_ms(),
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(50), async {
+        loop {
+            let snap = host.snapshot().await.unwrap();
+            assert!(
+                !snap
+                    .messages
+                    .iter()
+                    .any(|m| m.delivery_note.is_none() && m.text.contains("Half of an ans"))
+            );
+            if let Some(m) = snap
+                .messages
+                .iter()
+                .find(|m| m.delivery_note.as_deref() == Some("Failed"))
+            {
+                assert!(m.text.contains("length"), "{}", m.text);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    host.shutdown().await;
+    let requests = mock.requests.lock().unwrap();
+    assert!(requests.iter().all(|r| r["max_tokens"] == 512));
+    assert_eq!(requests.len(), 1, "an exhausted budget is not spent again");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
