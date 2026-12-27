@@ -391,7 +391,7 @@ dependencies = [
  "nsh-updater",
  "oauth2",
  "p256",
- "qrcode",
+ "qrcodegen",
  "regex",
  "reqwest",
  "security-framework",
@@ -499,7 +499,7 @@ checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 [[package]]
 name = "byok-bot-collaboration"
 version = "0.0.0"
-source = "git+https://github.com/aimpact-inc/byok-rust?rev=c0951f2affeab7369928d4fde8d01fc9e606a150#c0951f2affeab7369928d4fde8d01fc9e606a150"
+source = "git+https://github.com/aimpact-inc/byok-rust?rev=3cb24e3807ffa74c256b54c25d60aeefea3d9bda#3cb24e3807ffa74c256b54c25d60aeefea3d9bda"
 dependencies = [
  "async-trait",
  "byok-host",
@@ -516,7 +516,7 @@ dependencies = [
 [[package]]
 name = "byok-device"
 version = "0.0.0"
-source = "git+https://github.com/aimpact-inc/byok-rust?rev=c0951f2affeab7369928d4fde8d01fc9e606a150#c0951f2affeab7369928d4fde8d01fc9e606a150"
+source = "git+https://github.com/aimpact-inc/byok-rust?rev=3cb24e3807ffa74c256b54c25d60aeefea3d9bda#3cb24e3807ffa74c256b54c25d60aeefea3d9bda"
 dependencies = [
  "async-trait",
  "base16ct",
@@ -550,7 +550,7 @@ dependencies = [
 [[package]]
 name = "byok-host"
 version = "0.0.0"
-source = "git+https://github.com/aimpact-inc/byok-rust?rev=c0951f2affeab7369928d4fde8d01fc9e606a150#c0951f2affeab7369928d4fde8d01fc9e606a150"
+source = "git+https://github.com/aimpact-inc/byok-rust?rev=3cb24e3807ffa74c256b54c25d60aeefea3d9bda#3cb24e3807ffa74c256b54c25d60aeefea3d9bda"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -574,7 +574,7 @@ dependencies = [
 [[package]]
 name = "byok-kernel"
 version = "0.0.0"
-source = "git+https://github.com/aimpact-inc/byok-rust?rev=c0951f2affeab7369928d4fde8d01fc9e606a150#c0951f2affeab7369928d4fde8d01fc9e606a150"
+source = "git+https://github.com/aimpact-inc/byok-rust?rev=3cb24e3807ffa74c256b54c25d60aeefea3d9bda#3cb24e3807ffa74c256b54c25d60aeefea3d9bda"
 dependencies = [
  "serde",
  "thiserror 2.0.24",
@@ -583,7 +583,7 @@ dependencies = [
 [[package]]
 name = "byok-platform"
 version = "0.0.0"
-source = "git+https://github.com/aimpact-inc/byok-rust?rev=c0951f2affeab7369928d4fde8d01fc9e606a150#c0951f2affeab7369928d4fde8d01fc9e606a150"
+source = "git+https://github.com/aimpact-inc/byok-rust?rev=3cb24e3807ffa74c256b54c25d60aeefea3d9bda#3cb24e3807ffa74c256b54c25d60aeefea3d9bda"
 dependencies = [
  "libc",
  "parking_lot",
@@ -595,7 +595,7 @@ dependencies = [
 [[package]]
 name = "byok-runtime"
 version = "0.0.0"
-source = "git+https://github.com/aimpact-inc/byok-rust?rev=c0951f2affeab7369928d4fde8d01fc9e606a150#c0951f2affeab7369928d4fde8d01fc9e606a150"
+source = "git+https://github.com/aimpact-inc/byok-rust?rev=3cb24e3807ffa74c256b54c25d60aeefea3d9bda#3cb24e3807ffa74c256b54c25d60aeefea3d9bda"
 dependencies = [
  "async-trait",
  "byok-kernel",
@@ -609,7 +609,7 @@ dependencies = [
 [[package]]
 name = "byok-store"
 version = "0.0.0"
-source = "git+https://github.com/aimpact-inc/byok-rust?rev=c0951f2affeab7369928d4fde8d01fc9e606a150#c0951f2affeab7369928d4fde8d01fc9e606a150"
+source = "git+https://github.com/aimpact-inc/byok-rust?rev=3cb24e3807ffa74c256b54c25d60aeefea3d9bda#3cb24e3807ffa74c256b54c25d60aeefea3d9bda"
 dependencies = [
  "async-trait",
  "base16ct",
@@ -625,7 +625,7 @@ dependencies = [
 [[package]]
 name = "byok-wire"
 version = "0.0.0"
-source = "git+https://github.com/aimpact-inc/byok-rust?rev=c0951f2affeab7369928d4fde8d01fc9e606a150#c0951f2affeab7369928d4fde8d01fc9e606a150"
+source = "git+https://github.com/aimpact-inc/byok-rust?rev=3cb24e3807ffa74c256b54c25d60aeefea3d9bda#3cb24e3807ffa74c256b54c25d60aeefea3d9bda"
 dependencies = [
  "aes-gcm 0.11.1",
  "base16ct",
@@ -651,7 +651,7 @@ dependencies = [
 [[package]]
 name = "byok-worker"
 version = "0.0.0"
-source = "git+https://github.com/aimpact-inc/byok-rust?rev=c0951f2affeab7369928d4fde8d01fc9e606a150#c0951f2affeab7369928d4fde8d01fc9e606a150"
+source = "git+https://github.com/aimpact-inc/byok-rust?rev=3cb24e3807ffa74c256b54c25d60aeefea3d9bda#3cb24e3807ffa74c256b54c25d60aeefea3d9bda"
 dependencies = [
  "async-trait",
  "base16ct",
@@ -2709,8 +2709,8 @@ dependencies = [
 
 [[package]]
 name = "nsh-design"
-version = "0.6.0"
-source = "git+https://github.com/aimpact-inc/nsh-design?rev=22dcaf0445b73869fd0e636e1b1347ce28493636#22dcaf0445b73869fd0e636e1b1347ce28493636"
+version = "0.7.0"
+source = "git+https://github.com/aimpact-inc/nsh-design?rev=f1202846658dbc4b7aa295c284f61f8c1b9baf1f#f1202846658dbc4b7aa295c284f61f8c1b9baf1f"
 dependencies = [
  "nsh-base",
  "nsh-core",
@@ -3424,10 +3424,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "26c301690eb006f320690710c034b16ae9951e083276b5c0adc6dce26be3d1ae"
 
 [[package]]
-name = "qrcode"
-version = "0.14.1"
+name = "qrcodegen"
+version = "1.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d68782463e408eb1e668cf6152704bd856c78c5b6417adaee3203d8f4c1fc9ec"
+checksum = "4339fc7a1021c9c1621d87f5e3505f2805c8c105420ba2f2a4df86814590c142"
 
 [[package]]
 name = "quick-error"

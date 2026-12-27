@@ -74,8 +74,8 @@ fn text(v: &str, max: usize) -> bool {
 fn optional(v: &Option<String>, max: usize) -> bool {
     v.as_deref().is_none_or(|s| text(s, max))
 }
-fn malformed() -> GroupError {
-    GroupError::InvalidParams(l("Invalid plugin table").into())
+fn malformed() -> ChannelError {
+    ChannelError::InvalidParams("This plugin didn’t send a table Boki can read.".into())
 }
 impl Column {
     fn valid(&self) -> bool {
@@ -89,7 +89,7 @@ impl Column {
             && optional(&self.currency, 16)
             && matches!(self.align.as_deref(), None | Some("start" | "end"))
     }
-    fn cell(&self, value: &Value) -> Result<String, GroupError> {
+    fn cell(&self, value: &Value) -> Result<String, ChannelError> {
         match (self.kind.as_str(), value) {
             (_, Value::Null) => Ok(String::new()),
             ("percent" | "number" | "currency", Value::Number(n))
@@ -106,7 +106,7 @@ impl Column {
     }
 }
 impl Request {
-    pub fn validate(&self) -> Result<(), GroupError> {
+    pub fn validate(&self) -> Result<(), ChannelError> {
         if serde_json::to_vec(self).map_err(|_| malformed())?.len() > 16 * 1024 {
             return Err(malformed());
         }
@@ -114,11 +114,13 @@ impl Request {
             && !p.is_empty()
             && (!p.starts_with('/') || p.split('~').skip(1).any(|v| !v.starts_with(['0', '1'])))
         {
-            return Err(GroupError::InvalidParams(l("Invalid JSON pointer").into()));
+            return Err(ChannelError::InvalidParams(
+                "There’s no table at that place in the answer.".into(),
+            ));
         }
         Ok(())
     }
-    fn table(&self, root: &Value) -> Result<Data, GroupError> {
+    fn table(&self, root: &Value) -> Result<Data, ChannelError> {
         let selected = root
             .pointer(self.pointer.as_deref().unwrap_or(""))
             .ok_or_else(malformed)?;
@@ -205,7 +207,7 @@ impl Data {
         }
     }
 }
-pub(super) fn targets(plugins: &Plugins) -> Result<Vec<Target>, GroupError> {
+pub(super) fn targets(plugins: &Plugins) -> Result<Vec<Target>, ChannelError> {
     let mut list = vec![];
     let installed = plugins.list();
     if installed.is_empty() {
@@ -214,7 +216,7 @@ pub(super) fn targets(plugins: &Plugins) -> Result<Vec<Target>, GroupError> {
     let allowed = plugins
         .remote_mcp()
         .list_allowlist()
-        .map_err(|_| GroupError::SourceUnavailable)?;
+        .map_err(|_| ChannelError::SourceUnavailable)?;
     for p in installed {
         for server in p.mcp_servers {
             for entry in allowed.iter().filter(|e| e.server_url == server.url) {
@@ -230,13 +232,13 @@ pub(super) fn targets(plugins: &Plugins) -> Result<Vec<Target>, GroupError> {
     }
     Ok(list)
 }
-impl GroupsStore {
+impl ChannelsStore {
     pub(super) async fn authorized(
         &self,
         bot: &str,
         target: &Target,
-    ) -> Result<Plugins, GroupError> {
-        let unavailable = || GroupError::SourceUnavailable;
+    ) -> Result<Plugins, ChannelError> {
+        let unavailable = || ChannelError::SourceUnavailable;
         let plugins = self.report_plugins.as_ref().ok_or_else(unavailable)?;
         let id = BotId::new(bot).map_err(|_| unavailable())?;
         if !self
@@ -261,7 +263,7 @@ impl GroupsStore {
         &self,
         bot: &str,
         request: &Request,
-    ) -> Result<Data, GroupError> {
+    ) -> Result<Data, ChannelError> {
         request.validate()?;
         let t = &request.target;
         let plugins = self.authorized(bot, t).await?;
@@ -272,16 +274,16 @@ impl GroupsStore {
         };
         let server = tokio::time::timeout(limits.time, store.connect(&t.server, limits))
             .await
-            .map_err(|_| GroupError::SourceUnavailable)?
-            .map_err(|_| GroupError::SourceUnavailable)?;
+            .map_err(|_| ChannelError::SourceUnavailable)?
+            .map_err(|_| ChannelError::SourceUnavailable)?;
         let result = async {
             if server.url() != t.url || server.name() != t.server {
-                return Err(GroupError::SourceUnavailable);
+                return Err(ChannelError::SourceUnavailable);
             }
             let list: Vec<Value> =
                 serde_json::from_str(&server.listed().tools).map_err(|_| malformed())?;
             if list.iter().filter(|def| def["name"] == t.tool).count() != 1 {
-                return Err(GroupError::SourceUnavailable);
+                return Err(ChannelError::SourceUnavailable);
             }
             let args = serde_json::to_string(&request.input).map_err(|_| malformed())?;
             let call = ToolCall {
@@ -294,7 +296,7 @@ impl GroupsStore {
             let _grant = permission
                 .ask(&call)
                 .await
-                .map_err(|_| GroupError::SourceUnavailable)?;
+                .map_err(|_| ChannelError::SourceUnavailable)?;
             self.authorized(bot, t).await?;
             let reply =
                 tokio::time::timeout(limits.time, server.call(&t.tool, &call.arguments)).await;
@@ -302,7 +304,7 @@ impl GroupsStore {
             let raw = reply
                 .ok()
                 .and_then(Result::ok)
-                .ok_or(GroupError::PluginExecution)?;
+                .ok_or(ChannelError::PluginExecution)?;
             let root = serde_json::from_str(&raw).map_err(|_| malformed())?;
             request.table(&root)
         }
@@ -360,7 +362,7 @@ impl Drop for Watcher {
     }
 }
 
-impl GroupsStore {
+impl ChannelsStore {
     pub(crate) async fn observe_tables(&self, run: String, bot: &BotId) -> Option<Watcher> {
         let plugins = self.report_plugins.as_ref()?;
         if plugins.list().is_empty() {
@@ -553,7 +555,7 @@ impl Captures {
         bot: &str,
         thread: &str,
         turn: &str,
-    ) -> Result<BTreeMap<String, Data>, GroupError> {
+    ) -> Result<BTreeMap<String, Data>, ChannelError> {
         let widgets = self.widgets.lock().map_err(|_| invalid())?;
         Ok(widgets
             .iter()
@@ -562,7 +564,7 @@ impl Captures {
             .collect())
     }
 }
-impl GroupsStore {
+impl ChannelsStore {
     pub(super) async fn bind_observed(
         &self,
         caller: &Caller<'_>,

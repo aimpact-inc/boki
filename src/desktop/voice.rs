@@ -1,9 +1,12 @@
 //! One native NSH recognition per composer. A whole hypothesis replaces the previous one.
-use crate::{store::BokiStore, ui::action_button};
-use nsh_core::prelude::*;
-use nsh_design::{ButtonSize, ButtonVariant, toast_error};
-use nsh_extra::speech::{self, SpeechError, SpeechEvent, SpeechRecognition};
 use std::time::Duration;
+
+use nsh_core::prelude::*;
+use nsh_design::toast_error;
+use nsh_extra::speech::{self, SpeechError, SpeechEvent, SpeechRecognition};
+
+use crate::store::BokiStore;
+use crate::ui::{caption, icon_btn, tr};
 
 struct Session {
     thread: SharedString,
@@ -52,7 +55,11 @@ impl Voice {
                 voice.release(false);
             }
         });
-        on_key("escape", move |_| voice.release(true));
+        effect(move || {
+            if voice.listening.get() {
+                on_key("escape", move |_| voice.release(true));
+            }
+        });
         cleanup(move || {
             voice.current.try_with(Option::take);
         });
@@ -129,12 +136,12 @@ impl Voice {
                             },
                             Some(SpeechEvent::End{error})=>{
                                 if let Some(e)=error{toast_error(match e{
-                                    SpeechError::NotAllowed=>crate::ui::locale::l("Check microphone and speech recognition permissions."),
-                                    SpeechError::NoSpeech=>crate::ui::locale::l("No speech detected."),
-                                    SpeechError::AudioCapture=>crate::ui::locale::l("Microphone unavailable."),
-                                    SpeechError::LanguageNotSupported=>crate::ui::locale::l("Dictation language unavailable."),
-                                    SpeechError::Network=>crate::ui::locale::l("Speech recognition could not reach the network."),
-                                    _=>crate::ui::locale::l("Speech recognition unavailable."),
+                                    SpeechError::NotAllowed=>tr("voice.notAllowed"),
+                                    SpeechError::NoSpeech=>tr("voice.nothing"),
+                                    SpeechError::AudioCapture=>tr("voice.noMic"),
+                                    SpeechError::LanguageNotSupported=>tr("voice.noLanguage"),
+                                    SpeechError::Network=>tr("voice.offline"),
+                                    _=>tr("voice.unavailable"),
                                 });}
                                 self.release(false);break
                             }
@@ -153,60 +160,50 @@ impl Voice {
     pub(super) fn listening(self) -> bool {
         self.listening.get()
     }
+    /// The microphone; while it listens, how long, and the ways to stop.
     pub fn controls(self, locked: Memo<bool>) -> impl IntoElement {
         when(
             move || self.available.get(),
             move || {
                 dynamic(move || {
-                    if self.listening.get() {
-                        view()
-                            .flex_row()
-                            .gap_2()
-                            .child(action_button(
-                                "conv-voice-cancel",
-                                crate::ui::locale::l("Cancel"),
-                                ButtonVariant::Ghost,
-                                ButtonSize::Sm,
-                                None,
-                                false,
-                                move || self.release(true),
-                            ))
-                            .child(action_button(
-                                "conv-voice-done",
-                                move || {
-                                    SharedString::from(crate::ui::locale::local_format!(
-                                        "Done · {}s",
-                                        "完成 · {} 秒",
-                                        "完成 · {} 秒",
-                                        self.seconds.get()
-                                    ))
-                                },
-                                ButtonVariant::Outline,
-                                ButtonSize::Sm,
-                                None,
-                                self.finishing,
-                                move || {
-                                    self.finishing.set(true);
-                                    self.current.with(|s| {
-                                        if let Some(s) = s {
-                                            s.recognition.stop()
-                                        }
-                                    });
-                                },
-                            ))
-                            .into_element()
-                    } else {
-                        action_button(
+                    if !self.listening.get() {
+                        return icon_btn(
                             "conv-voice-start",
-                            crate::ui::locale::l("Dictate"),
-                            ButtonVariant::Ghost,
-                            ButtonSize::Sm,
-                            None,
+                            "mic",
+                            "voice.start",
                             locked,
                             move || self.start(),
                         )
-                        .into_element()
+                        .into_element();
                     }
+                    view()
+                        .app_class("flex-row items-center gap-1")
+                        .child(caption(move || {
+                            let seconds = self.seconds.get();
+                            SharedString::from(format!("{}:{:02}", seconds / 60, seconds % 60))
+                        }))
+                        .child(icon_btn(
+                            "conv-voice-cancel",
+                            "x",
+                            "action.cancel",
+                            false,
+                            move || self.release(true),
+                        ))
+                        .child(icon_btn(
+                            "conv-voice-done",
+                            "check",
+                            "action.done",
+                            self.finishing,
+                            move || {
+                                self.finishing.set(true);
+                                self.current.with(|s| {
+                                    if let Some(s) = s {
+                                        s.recognition.stop();
+                                    }
+                                });
+                            },
+                        ))
+                        .into_element()
                 })
             },
         )

@@ -1,7 +1,6 @@
 //! Durable, revisioned report sources. Rendering, reader filters and export
 //! never change the saved document or the Host-owned table snapshot.
 use super::*;
-use crate::ui::locale::l;
 use byok_bot_collaboration::views::Views;
 
 const REPORTS: &str = "boki.report";
@@ -48,7 +47,7 @@ impl Data {
         }
         result
     }
-    pub fn parse(name: String, raw: &[u8]) -> Result<Self, GroupError> {
+    pub fn parse(name: String, raw: &[u8]) -> Result<Self, ChannelError> {
         if raw.len() > MAX_BYTES {
             return Err(invalid());
         }
@@ -69,7 +68,7 @@ impl Data {
         result.validate()?;
         Ok(result)
     }
-    fn validate(&self) -> Result<(), GroupError> {
+    fn validate(&self) -> Result<(), ChannelError> {
         if self.columns.is_empty()
             || self.file.is_some() && self.plugin.is_some()
             || self.columns.len() > if self.plugin.is_some() { 32 } else { 16 }
@@ -91,7 +90,7 @@ impl Data {
         }
         out
     }
-    pub fn csv(&self) -> Result<Vec<u8>, GroupError> {
+    pub fn csv(&self) -> Result<Vec<u8>, ChannelError> {
         let mut w = csv::Writer::from_writer(Vec::new());
         for row in std::iter::once(&self.columns).chain(&self.rows) {
             w.write_record(row.iter().map(|cell| {
@@ -118,7 +117,7 @@ pub struct Draft {
     pub data: Option<Data>,
 }
 impl Draft {
-    fn validate(&self) -> Result<(), GroupError> {
+    fn validate(&self) -> Result<(), ChannelError> {
         if self.title.trim().is_empty()
             || self.title.chars().count() > 80
             || self.title.contains(['\n', '\r'])
@@ -217,14 +216,16 @@ pub enum Change {
         enabled: bool,
     },
 }
-fn invalid() -> GroupError {
-    GroupError::InvalidParams(l("Check the report title, text and data (64 KiB maximum).").into())
+fn invalid() -> ChannelError {
+    ChannelError::InvalidParams(
+        "Give the report a title and some text. Long reports need trimming.".into(),
+    )
 }
-fn conflict() -> GroupError {
-    GroupError::Conflict(l("This report changed. Reload it before saving.").into())
+fn conflict() -> ChannelError {
+    ChannelError::Conflict("This report changed meanwhile. Open it again before saving.".into())
 }
-impl GroupsStore {
-    pub async fn report(&self, id: &str) -> Result<Option<Versioned<Report>>, GroupError> {
+impl ChannelsStore {
+    pub async fn report(&self, id: &str) -> Result<Option<Versioned<Report>>, ChannelError> {
         let row = load_json::<Report>(&*self.store, &self.tenant, REPORTS, id).await?;
         if let Some(s) = row.as_ref().and_then(|r| r.value.layout.as_ref()) {
             s.spec.validate()?;
@@ -242,10 +243,10 @@ impl GroupsStore {
         }
         Ok(row)
     }
-    async fn pins(&self, bot: &str) -> Result<Option<Versioned<Vec<String>>>, GroupError> {
+    async fn pins(&self, bot: &str) -> Result<Option<Versioned<Vec<String>>>, ChannelError> {
         load_json(&*self.store, &self.tenant, PINS, bot).await
     }
-    pub(super) async fn library(&self, agents: &[Agent]) -> Result<Library, GroupError> {
+    pub(super) async fn library(&self, agents: &[Agent]) -> Result<Library, ChannelError> {
         let mut lib = Library::default();
         if let Some(plugins) = &self.report_plugins {
             lib.plugin_tools = plugin::targets(plugins)?;
@@ -276,9 +277,13 @@ impl GroupsStore {
                 last = page.last().cloned();
                 let done = page.len() < STORE_PAGE as usize;
                 for (_, key) in page {
-                    let r = self.report(&key).await?.ok_or(GroupError::NotFound)?.value;
+                    let r = self
+                        .report(&key)
+                        .await?
+                        .ok_or(ChannelError::NotFound)?
+                        .value;
                     if r.bot != a.id {
-                        return Err(GroupError::NotFound);
+                        return Err(ChannelError::NotFound);
                     }
                     lib.items.push(Arc::new(r))
                 }
@@ -294,7 +299,7 @@ impl GroupsStore {
         r: Report,
         now: u64,
         mut changes: Vec<RowChange>,
-    ) -> Result<String, GroupError> {
+    ) -> Result<String, ChannelError> {
         if let Some(surface) = &r.layout {
             surface.spec.validate()?;
             if surface.project(&surface.defaults(), "") != r.draft {
@@ -343,7 +348,7 @@ impl GroupsStore {
     }
 }
 impl Coordinator<'_> {
-    pub(super) async fn edit_report(&self, edit: Change) -> Result<String, GroupError> {
+    pub(super) async fn edit_report(&self, edit: Change) -> Result<String, ChannelError> {
         let b = self.board;
         match edit {
             Change::Save {
@@ -383,7 +388,7 @@ impl Coordinator<'_> {
             }
             Change::AttachPlugin { id, base, request } => {
                 let _guard = b.retries.lock(&id).await?;
-                let mut r = b.report(&id).await?.ok_or(GroupError::NotFound)?.value;
+                let mut r = b.report(&id).await?.ok_or(ChannelError::NotFound)?.value;
                 self.active(&BotId::new(&r.bot).map_err(|_| invalid())?)
                     .await?;
                 if r.rev != base
@@ -402,7 +407,7 @@ impl Coordinator<'_> {
                 b.commit_report(r, self.now, vec![]).await
             }
             Change::Dashboard { id, base } => {
-                let mut r = b.report(&id).await?.ok_or(GroupError::NotFound)?.value;
+                let mut r = b.report(&id).await?.ok_or(ChannelError::NotFound)?.value;
                 self.active(&BotId::new(&r.bot).map_err(|_| invalid())?)
                     .await?;
                 if r.rev != base || r.layout.is_some() {
@@ -417,8 +422,8 @@ impl Coordinator<'_> {
                 root.children = Some(vec!["views".into()]);
                 let tabs=serde_json::from_value::<Vec<layout::Element>>(json!([
                     {"id":"views","type":"tabs","props":{"defaultTabId":"overview"},"children":["overview","figures"]},
-                    {"id":"overview","type":"tab_panel","props":{"label":l("Summary")},"children":["body"]},
-                    {"id":"figures","type":"tab_panel","props":{"label":l("Data")},"children":["table"]}
+                    {"id":"overview","type":"tab_panel","props":{"label":"Summary"},"children":["body"]},
+                    {"id":"figures","type":"tab_panel","props":{"label":"Data"},"children":["table"]}
                 ])).map_err(|_|invalid())?;
                 layout.spec.elements.extend(tabs);
                 layout.spec.validate()?;
@@ -428,7 +433,7 @@ impl Coordinator<'_> {
                 b.commit_report(r, self.now, vec![]).await
             }
             Change::Refresh { id, element, base } => {
-                let old = b.report(&id).await?.ok_or(GroupError::NotFound)?.value;
+                let old = b.report(&id).await?.ok_or(ChannelError::NotFound)?.value;
                 self.active(&BotId::new(&old.bot).map_err(|_| invalid())?)
                     .await?;
                 if old.rev != base {
@@ -443,7 +448,7 @@ impl Coordinator<'_> {
                 heading,
                 body,
             } => {
-                let mut r = b.report(&id).await?.ok_or(GroupError::NotFound)?.value;
+                let mut r = b.report(&id).await?.ok_or(ChannelError::NotFound)?.value;
                 self.active(&BotId::new(&r.bot).map_err(|_| invalid())?)
                     .await?;
                 if r.rev != base {
@@ -501,7 +506,12 @@ impl Coordinator<'_> {
                 Ok(bot)
             }
             Change::Pin { id, pinned } => {
-                let bot = b.report(&id).await?.ok_or(GroupError::NotFound)?.value.bot;
+                let bot = b
+                    .report(&id)
+                    .await?
+                    .ok_or(ChannelError::NotFound)?
+                    .value
+                    .bot;
                 self.active(&BotId::new(&bot).map_err(|_| invalid())?)
                     .await?;
                 let row = b.pins(&bot).await?;
@@ -510,8 +520,8 @@ impl Coordinator<'_> {
                 ids.retain(|n| n != &id);
                 if pinned {
                     if ids.len() >= 3 {
-                        return Err(GroupError::InvalidParams(
-                            l("Pin up to three reports per bot.").into(),
+                        return Err(ChannelError::InvalidParams(
+                            "You can pin three reports per bot.".into(),
                         ));
                     }
                     ids.push(id.clone())
