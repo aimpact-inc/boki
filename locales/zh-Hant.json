@@ -298,6 +298,8 @@
   "bots.archiveDo": "封存",
   "bots.defaultModel": "預設模型",
   "bots.sameModel": "同一個模型",
+  "bots.modelBrief": "%{model} · 簡短",
+  "bots.modelSummaries": "話題彙總用",
   "bots.modelTasks": "話題任務用",
   "bots.modelUpdates": "頻道彙報用",
   "bots.models": "模型設定…",

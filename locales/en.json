@@ -298,6 +298,8 @@
   "bots.archiveDo": "Archive",
   "bots.defaultModel": "Default model",
   "bots.sameModel": "Same model",
+  "bots.modelBrief": "%{model} · brief",
+  "bots.modelSummaries": "Topic summaries",
   "bots.modelTasks": "Topic tasks",
   "bots.modelUpdates": "Channel updates",
   "bots.models": "Models…",

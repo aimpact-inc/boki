@@ -9,7 +9,7 @@ use nsh_design::{
 
 use super::nav::{Editor, Nav, new_id};
 use super::{chat, thread_row};
-use crate::board::{Agent, BoardAction, Control, ThreadOp};
+use crate::board::{Agent, BoardAction, Control, LeadModel, ThreadOp};
 use crate::store::{BokiStore, DesktopTab, ProviderKeyState};
 use crate::trf;
 use crate::ui::{
@@ -88,7 +88,7 @@ pub fn model_pick(nav: Nav) -> impl IntoElement {
             return view().into_element();
         };
         let providers = store.read(|s| s.providers.clone());
-        let (model, tasks, chief) = nav.board.with(|b| {
+        let (model, tasks, summaries, chief) = nav.board.with(|b| {
             let leads = b
                 .chiefs
                 .iter()
@@ -96,6 +96,7 @@ pub fn model_pick(nav: Nav) -> impl IntoElement {
             (
                 b.automation.models.get(&bot.id).cloned(),
                 b.automation.specialist_models.get(&bot.id).cloned(),
+                b.automation.lead_models.get(&bot.id).cloned(),
                 leads.then(|| b.automation.chief_models.get(&bot.id).cloned()),
             )
         });
@@ -135,6 +136,50 @@ pub fn model_pick(nav: Nav) -> impl IntoElement {
             picks: choices(tasks, tr("bots.sameModel"), |bot, provider| {
                 Control::SpecialistModel { bot, provider }
             }),
+        });
+        // The same models, each with a brief way of summing up.
+        let id = bot.id.clone();
+        let mut leads = vec![Pick::choice(
+            tr("bots.sameModel"),
+            summaries.is_none(),
+            move || {
+                nav.manage(Control::LeadModel {
+                    bot: id.clone(),
+                    choice: None,
+                });
+            },
+        )];
+        for p in &providers {
+            for low_effort in [false, true] {
+                let choice = LeadModel {
+                    provider: p.name.to_string(),
+                    low_effort,
+                };
+                let model = format!("{} · {}", p.name, p.model);
+                let id = bot.id.clone();
+                leads.push(
+                    Pick::choice(
+                        if low_effort {
+                            trf!("bots.modelBrief", model = model)
+                        } else {
+                            model.into()
+                        },
+                        summaries.as_ref() == Some(&choice),
+                        move || {
+                            nav.manage(Control::LeadModel {
+                                bot: id.clone(),
+                                choice: Some(choice.clone()),
+                            });
+                        },
+                    )
+                    .disabled(p.key_state == ProviderKeyState::Missing),
+                );
+            }
+        }
+        picks.push(Pick::More {
+            id: "bot-model-summaries",
+            label: tr("bots.modelSummaries"),
+            picks: leads,
         });
         if let Some(now) = chief {
             picks.push(Pick::More {

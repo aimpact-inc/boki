@@ -2046,9 +2046,26 @@ fn serve_mock_openai_chat(
                 let n = calls.len();
                 let data = json!({"asOf":"2026-12-27","title":"Totals","source":{"label":"Desk"},"columns":[{"key":"amount","label":"Amount","type":"number"}],"rows":[{"amount":n * 73}]});
                 match n {
-                    2 => json!({"isError":true,"content":[{"type":"text","text":"fixture busy"}]}),
-                    3 => json!({"content":[],"structuredContent":{"wrong":"path"}}),
-                    _ => json!({"content":[],"structuredContent":{"pages":[{"net/value~":data}]}}),
+                    2 => {
+                        json!({"isError":true,"content":[{"type":"text","text":"fixture busy"}],"structuredContent":{"pages":[{"net/value~":data}]}})
+                    }
+                    1 => {
+                        json!({"content":[{"type":"text","text":json!({"pages":[{"net/value~":data}]}).to_string()}]})
+                    }
+                    3 => {
+                        json!({"content":[{"type":"text","text":json!({"pages":[{"net/value~":data}]}).to_string()}],"structuredContent":{"wrong":"path"}})
+                    }
+                    4 => {
+                        json!({"content":[{"type":"text","text":"Human summary"},{"type":"text","text":"See the table."}],"structuredContent":{"pages":[{"net/value~":data}]}})
+                    }
+                    5 => {
+                        json!({"content":[{"type":"text","text":"Current plugin data"}],"structuredContent":{"pages":[{"net/value~":data}]}})
+                    }
+                    _ => {
+                        let mut conflict = data.clone();
+                        conflict["rows"][0]["amount"] = json!(999);
+                        json!({"content":[{"type":"text","text":json!({"pages":[{"net/value~":conflict}]}).to_string()}],"structuredContent":{"pages":[{"net/value~":data}]}})
+                    }
                 }
             }
             other => panic!("unexpected method {other}"),
@@ -3931,6 +3948,29 @@ async fn bbs_independent_bot_delivery_and_chief() {
         .await
         .unwrap();
     }
+    host.save_provider(
+        "chat-local",
+        "openai-chat",
+        &format!("http://127.0.0.1:{}/v1", mock.port),
+        "gpt-4.1",
+        "bbs-local",
+    )
+    .unwrap();
+    host.board_action(Manage(boki_app::board::Control::Model {
+        bot: "new".into(),
+        provider: Some("chat-local".into()),
+    }))
+    .await
+    .unwrap();
+    host.board_action(Manage(boki_app::board::Control::LeadModel {
+        bot: "new".into(),
+        choice: Some(boki_app::board::LeadModel {
+            provider: "local-openai".into(),
+            low_effort: true,
+        }),
+    }))
+    .await
+    .unwrap();
     let action = Post {
         channel: "team".into(),
         topic: None,
@@ -4110,6 +4150,9 @@ async fn bbs_independent_bot_delivery_and_chief() {
             let system = last["messages"][0]["content"].as_str().unwrap();
             assert_eq!(last["model"], "gpt-4.1");
             assert_eq!(lead["model"], "gpt-4.1-mini");
+            assert_eq!(lead["reasoning_effort"], "low");
+            assert!(policy.contains("[Boki brief synthesis]"));
+            assert!(last.get("reasoning_effort").is_none());
             for name in ["Sales desk", "Cost desk"] {
                 let request = requests
                     .iter()
@@ -4120,6 +4163,7 @@ async fn bbs_independent_bot_delivery_and_chief() {
                     })
                     .unwrap();
                 assert_eq!(request["model"], "gpt-4o-mini");
+                assert!(request.get("reasoning_effort").is_none());
             }
             assert!(system.contains("[Boki Chief]") && !system.contains("Margin is 28."));
             assert!(
@@ -4152,6 +4196,14 @@ async fn bbs_independent_bot_delivery_and_chief() {
     again.bootstrap_host().await.unwrap();
     let board = again.snapshot().await.unwrap().board;
     assert_eq!(board.agents.len(), 5);
+    assert_eq!(board.automation.models["new"], "chat-local");
+    assert_eq!(
+        board.automation.lead_models["new"],
+        boki_app::board::LeadModel {
+            provider: "local-openai".into(),
+            low_effort: true
+        }
+    );
     let threads = again.snapshot().await.unwrap().threads;
     for (name, id) in [("Sales", sales_work), ("Cost", other_work)] {
         assert!(
@@ -4304,6 +4356,22 @@ async fn local_model_team() {
                 .await
                 .unwrap();
             }
+        }
+        if let Ok(name) = std::env::var("BOKI_LEAD_PROFILE") {
+            let provider = match name.as_str() {
+                "thinking" => "local-openai",
+                "brief" => "brief-local",
+                _ => panic!("unknown lead profile"),
+            };
+            host.board_action(Manage(Control::LeadModel {
+                bot: "editor".into(),
+                choice: Some(boki_app::board::LeadModel {
+                    provider: provider.into(),
+                    low_effort: std::env::var_os("BOKI_LEAD_LOW").is_some(),
+                }),
+            }))
+            .await
+            .unwrap();
         }
         let config = host.snapshot().await.unwrap().board.automation;
         assert_eq!(config.models["boki"], "local-openai");
@@ -5223,6 +5291,7 @@ async fn report_plugin_replays_the_pinned_mcp_request_after_restart() {
                 .unwrap();
             assert_eq!(fresh.rev, 2);
             assert!(fresh.draft.render().contains("438"));
+            assert!(!fresh.draft.render().contains("999"));
             break;
         }
         let t = s.threads.iter().find(|t| t.id == thread).unwrap();

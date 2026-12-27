@@ -52,6 +52,12 @@ cargo test --locked -p boki-app --test e2e_bridge -- bbs_ killed_personal real_b
 
 外部隧道、真机和 Relay 属于另外的验收阶段。macOS 测试生成的临时签名 bundle 用于检验自动发现 sidecar，不能替代真实 NSH 安装包启动。
 
+### 话题汇总与插件表格
+
+模型菜单里的“话题汇总用”只作用于该 Bot 仍持有的汇总任务，已显式指定模型的线程继续使用其选择。“简短”要求所选后端支持对应参数。专家任务与黑板汇报单独选择。复验时让三个独立 Host 同时运行 `local_model_team`，共享同一个只有两个推理槽的本地模型服务。分别检查专家原始证据、Lead 发布与 Chief 答复，端到端时限为 210 秒。保留超时和审批阻塞的原始记录。
+
+插件建档与重放均使用 SDK 的结构化调用结果。若存在 `structuredContent`，只在该对象中求 JSON Pointer，即使文本也能解析为有效表格。只有缺少结构化结果时才解析工具文本。按执行尝试查找成功调用，索引不完整或已结束时不可绑定。使用 `report_plugin_replays_the_pinned_mcp_request_after_restart` 验证混合返回、结构化路径错误、错误标记、重启和撤销授权。
+
 ## 本地隔离的整包验签
 
 默认构建不设置 BYOK_UPDATE_FEED_URL 或 BYOK_UPDATE_PUBLIC_KEY。测试密钥在进程内临时生成，签名仅覆盖人工指定的本地测试归档。验收程序先复制基准目录到临时目录，并只在副本中改写基准版本。macOS 对临时基准执行本地 ad-hoc 签名，原应用、归档、发布配置不变。

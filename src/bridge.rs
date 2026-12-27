@@ -1181,18 +1181,30 @@ impl TurnProduct for BokiSeat {
             ids.push(toolset_id());
         }
         let ready = self.ready_profiles()?;
-        let (preferred, mut basis) = self
-            .board
-            .model_and_basis(
-                thread.bot(),
-                if thread.is_main() {
-                    thread.next().map(|q| (&q.turn, &q.root))
-                } else {
-                    None
-                },
-            )
-            .await
-            .map_err(|e| StoreError::Backend(e.into()))?;
+        let next = thread.next().filter(|_| thread.is_main());
+        let lead = if let Some(q) = next
+            && thread.provider().is_none()
+        {
+            self.board
+                .lead_model(thread.bot(), &q.root)
+                .await
+                .map_err(|e| StoreError::Backend(e.into()))?
+        } else {
+            None
+        };
+        let (preferred, mut basis, effort) = if let Some((profile, checks)) = lead {
+            let effort = profile
+                .low_effort
+                .then(|| byok_wire::v9::common::ReasoningEffort::new("low").expect("known effort"));
+            (Some(profile.provider), checks, effort)
+        } else {
+            let (preferred, checks) = self
+                .board
+                .model_and_basis(thread.bot(), next.map(|q| (&q.turn, &q.root)))
+                .await
+                .map_err(|e| StoreError::Backend(e.into()))?;
+            (preferred, checks, None)
+        };
         if let Some(selected) = self
             .board
             .tool_choices(thread.bot())
@@ -1257,7 +1269,7 @@ impl TurnProduct for BokiSeat {
                         provider_profile: profile.binding.clone(),
                         model_id: None,
                     },
-                    effort: None,
+                    effort,
                     service_tier: None,
                     service_tier_fallback: None,
                     account: wire_account,
@@ -2695,7 +2707,7 @@ struct DeviceHandles {
     introduction: Introduction,
     transport: Arc<HttpTransport>,
     exchange: JoinHandle<byok_device::mailbox::Halt>,
-    executions: Executions,
+    executions: Arc<Executions>,
     mailbox: SqliteMailbox,
 }
 
@@ -3339,7 +3351,9 @@ impl PersonalHostBridge {
         let workspaces = Arc::new(AgentWorkspaces::new(&homes, Arc::new(admission)));
         let executions =
             Executions::open(homes, Arc::new(journal), workspaces, outbox.clone()).await?;
-        let tasks = Arc::new(Tasks::new(executions.clone(), outbox));
+        let executions = Arc::new(executions);
+        self.seat.board.captures.attach(&executions);
+        let tasks = Arc::new(Tasks::new((*executions).clone(), outbox));
         let channel = transport.clone();
         let exchange = tokio::spawn(async move {
             let halt = connection.run(&*channel, tasks).await;
@@ -3527,8 +3541,8 @@ impl PersonalHostBridge {
                             let h = Arc::clone(&handler);
                             let run = run_id.as_str().to_owned();
                             let task = tokio::spawn(async move {
-                                let observer = h.board.observe_tables(run, &bot).await;
-                                run_live_watch(h, watch, turn_id, observer).await;
+                                let _scope = h.board.observe_tables(run, &bot).await;
+                                run_live_watch(h, watch, turn_id).await;
                             });
                             if let Ok(mut map) = watched_runs.lock() {
                                 map.insert(run_id, task);
@@ -4817,7 +4831,14 @@ impl PersonalHostBridge {
             return Err(board::ChannelError::NotFound);
         }
         if let BoardAction::Manage(
-            board::Control::SpecialistModel {
+            board::Control::LeadModel {
+                choice:
+                    Some(board::LeadModel {
+                        provider: value, ..
+                    }),
+                ..
+            }
+            | board::Control::SpecialistModel {
                 provider: Some(value),
                 ..
             }
@@ -4843,7 +4864,8 @@ impl PersonalHostBridge {
         let retry = matches!(
             action,
             BoardAction::Manage(
-                board::Control::SpecialistModel { .. }
+                board::Control::LeadModel { .. }
+                    | board::Control::SpecialistModel { .. }
                     | board::Control::ChiefModel { .. }
                     | board::Control::Model { .. }
                     | board::Control::Tool { .. }
@@ -5494,12 +5516,7 @@ fn resolve_runtime_bin(
     )
 }
 
-async fn run_live_watch(
-    handler: Arc<HostRemoteHandler>,
-    mut watch: Watch,
-    turn_id: String,
-    mut observer: Option<board::reports::plugin::Watcher>,
-) {
+async fn run_live_watch(handler: Arc<HostRemoteHandler>, mut watch: Watch, turn_id: String) {
     let mut pending_todos: HashMap<String, AgentEvent> = HashMap::new();
     let mut last_unnamed_todo: HashMap<String, AgentEvent> = HashMap::new();
     loop {
@@ -5510,9 +5527,6 @@ async fn run_live_watch(
                         let ReceivedEvent::Known(event) = ev else {
                             continue;
                         };
-                        if let Some(o) = &observer {
-                            o.observe(step.attempt.as_str(), event);
-                        }
                         match event.as_ref() {
                             AgentEvent::Progress { text, .. } => {
                                 handler.record_live_step(&turn_id, text.clone(), None);
@@ -5567,9 +5581,7 @@ async fn run_live_watch(
             Ok(Some(Seen::Run(_))) => {
                 handler.bump_and_notify();
             }
-            Ok(Some(Seen::Missed(_))) => {
-                observer = None;
-            }
+            Ok(Some(Seen::Missed(_))) => {}
             Ok(None) | Err(_) => break,
         }
     }

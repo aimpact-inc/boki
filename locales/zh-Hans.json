@@ -298,6 +298,8 @@
   "bots.archiveDo": "收起",
   "bots.defaultModel": "默认模型",
   "bots.sameModel": "同一个模型",
+  "bots.modelBrief": "%{model} · 简短",
+  "bots.modelSummaries": "话题汇总用",
   "bots.modelTasks": "话题任务用",
   "bots.modelUpdates": "频道汇报用",
   "bots.models": "模型设置…",

@@ -120,6 +120,15 @@ impl Request {
         }
         Ok(())
     }
+    fn decode_answer(&self, answer: &gateway::ToolAnswer) -> Result<Data, ChannelError> {
+        // The MCP structured result is authoritative even if the human-readable
+        // parts also contain valid but conflicting JSON.
+        let root = match &answer.structured_content {
+            Some(fields) => Value::Object(fields.clone()),
+            None => serde_json::from_str(&answer.text).map_err(|_| malformed())?,
+        };
+        self.table(&root)
+    }
     fn table(&self, root: &Value) -> Result<Data, ChannelError> {
         let selected = root
             .pointer(self.pointer.as_deref().unwrap_or(""))
@@ -232,6 +241,7 @@ pub(super) fn targets(plugins: &Plugins) -> Result<Vec<Target>, ChannelError> {
     }
     Ok(list)
 }
+
 impl ChannelsStore {
     pub(super) async fn authorized(
         &self,
@@ -299,14 +309,14 @@ impl ChannelsStore {
                 .map_err(|_| ChannelError::SourceUnavailable)?;
             self.authorized(bot, t).await?;
             let reply =
-                tokio::time::timeout(limits.time, server.call(&t.tool, &call.arguments)).await;
+                tokio::time::timeout(limits.time, server.call_result(&t.tool, &call.arguments))
+                    .await;
             self.authorized(bot, t).await?;
             let raw = reply
                 .ok()
                 .and_then(Result::ok)
                 .ok_or(ChannelError::PluginExecution)?;
-            let root = serde_json::from_str(&raw).map_err(|_| malformed())?;
-            request.table(&root)
+            request.decode_answer(&raw)
         }
         .await;
         server.close().await;
@@ -324,19 +334,6 @@ pub(super) struct Reference {
     snapshot_id: Option<String>,
 }
 
-struct Observation {
-    target: Target,
-    call: String,
-    input: Option<Map<String, Value>>,
-    output: Option<Value>,
-    finished: bool,
-    ambiguous: bool,
-}
-#[derive(Default)]
-struct Journal {
-    calls: Vec<Observation>,
-    unavailable: bool,
-}
 struct Widget {
     bot: String,
     thread: String,
@@ -344,20 +341,21 @@ struct Widget {
     id: String,
     data: Data,
 }
+type Targets = BTreeMap<(String, String), Target>;
 #[derive(Default)]
 pub(crate) struct Captures {
-    runs: std::sync::Mutex<BTreeMap<(String, String), Journal>>,
+    executions: std::sync::Mutex<std::sync::Weak<byok_device::executions::Executions>>,
+    allowed: std::sync::Mutex<BTreeMap<String, Targets>>,
     widgets: std::sync::Mutex<std::collections::VecDeque<Widget>>,
 }
 pub(crate) struct Watcher {
     cache: Arc<Captures>,
     run: String,
-    allowed: BTreeMap<String, Target>,
 }
 impl Drop for Watcher {
     fn drop(&mut self) {
-        if let Ok(mut runs) = self.cache.runs.lock() {
-            runs.retain(|(r, _), _| r != &self.run);
+        if let Ok(mut active) = self.cache.allowed.lock() {
+            active.remove(&self.run);
         }
     }
 }
@@ -369,124 +367,37 @@ impl ChannelsStore {
             return None;
         }
         let choices = self.tool_choices(bot).await.ok()??.value;
-        let mut allowed = BTreeMap::new();
+        let mut allowed = Targets::new();
         for t in targets(plugins).ok()? {
-            if choices.get(&t.server) == Some(&t.url) {
-                let name = format!("mcp__{}__{}", t.server, t.tool);
-                if allowed.insert(name, t).is_some() {
-                    return None;
-                }
+            if choices.get(&t.server) == Some(&t.url)
+                && allowed
+                    .insert((t.server.clone(), t.tool.clone()), t)
+                    .is_some()
+            {
+                return None;
             }
         }
-        (!allowed.is_empty()).then(|| Watcher {
+        if allowed.is_empty() {
+            return None;
+        }
+        self.captures
+            .allowed
+            .lock()
+            .ok()?
+            .insert(run.clone(), allowed);
+        Some(Watcher {
             cache: self.captures.clone(),
             run,
-            allowed,
         })
     }
 }
-impl Watcher {
-    pub(crate) fn observe(&self, attempt: &str, event: &byok_wire::v9::event::AgentEvent) {
-        use byok_wire::v9::event::AgentEvent;
-        let (tool, id) = match event {
-            AgentEvent::ToolUse {
-                tool,
-                tool_call_id,
-                agent_path: None,
-                ..
-            }
-            | AgentEvent::ToolResult {
-                tool,
-                tool_call_id,
-                agent_path: None,
-                ..
-            } => (tool, tool_call_id),
-            _ => return,
-        };
-        let Some(target) = self.allowed.get(tool) else {
-            return;
-        };
-        let Ok(mut runs) = self.cache.runs.lock() else {
-            return;
-        };
-        let journal = runs.entry((self.run.clone(), attempt.into())).or_default();
-        let Some(call) = id.as_ref().map(|v| v.as_str()) else {
-            journal.unavailable = true;
-            return;
-        };
-        let observed = journal.calls.iter_mut().find(|c| c.call == call);
-        match event {
-            AgentEvent::ToolUse { input, spill, .. } => {
-                if let Some(o) = observed {
-                    o.ambiguous = true;
-                    return;
-                }
-                if journal.calls.len() >= 16 {
-                    journal.unavailable = true;
-                    return;
-                }
-                let input = if spill.is_none() {
-                    input
-                        .as_ref()
-                        .and_then(|v| serde_json::from_str(&v.json().to_text()).ok())
-                } else {
-                    None
-                };
-                journal.calls.push(Observation {
-                    target: target.clone(),
-                    call: call.into(),
-                    input,
-                    output: None,
-                    finished: false,
-                    ambiguous: false,
-                })
-            }
-            AgentEvent::ToolResult {
-                output,
-                is_error,
-                spill,
-                ..
-            } => {
-                let Some(o) = observed else {
-                    journal.unavailable = true;
-                    return;
-                };
-                if o.finished || o.target != *target {
-                    o.ambiguous = true;
-                    return;
-                }
-                o.finished = true;
-                if *is_error == Some(false) && spill.is_none() {
-                    o.output = output.as_ref().and_then(|v| {
-                        let json = v.json().to_text();
-                        if json.len() > MAX_BYTES {
-                            return None;
-                        }
-                        let value: Value = serde_json::from_str(&json).ok()?;
-                        match value {
-                            Value::String(raw) => serde_json::from_str(&raw).ok(),
-                            Value::Object(ref m) if m.contains_key("structuredContent") => {
-                                m.get("structuredContent").cloned()
-                            }
-                            Value::Object(ref m) if m.contains_key("content") => {
-                                let [part] = m["content"].as_array()?.as_slice() else {
-                                    return None;
-                                };
-                                if part["type"] != "text" {
-                                    return None;
-                                }
-                                serde_json::from_str(part["text"].as_str()?).ok()
-                            }
-                            _ => Some(value),
-                        }
-                    })
-                }
-            }
-            _ => {}
-        }
-    }
-}
 impl Captures {
+    pub(crate) fn attach(&self, executions: &Arc<byok_device::executions::Executions>) {
+        *self
+            .executions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::downgrade(executions);
+    }
     fn resolve(
         &self,
         caller: &Caller<'_>,
@@ -494,41 +405,58 @@ impl Captures {
     ) -> Result<(String, Data), ToolError> {
         let denied = || ToolError::Refused("SNAPSHOT_REF_UNAVAILABLE".into());
         let run = caller.run.as_str();
-        let attempt = caller.attempt.as_str();
-        let runs = self.runs.lock().map_err(|_| denied())?;
-        let journal = runs.get(&(run.into(), attempt.into())).ok_or_else(denied)?;
-        if journal.unavailable {
+        let target = self
+            .allowed
+            .lock()
+            .map_err(|_| denied())?
+            .get(run)
+            .and_then(|list| list.get(&(reference.server, reference.tool)))
+            .cloned()
+            .ok_or_else(denied)?;
+        let executions = self
+            .executions
+            .lock()
+            .map_err(|_| denied())?
+            .upgrade()
+            .ok_or_else(denied)?;
+        let Some(gateway::McpObservations::Active(calls)) =
+            executions.mcp_observations(caller.attempt)
+        else {
             return Err(denied());
-        }
+        };
         let mut matches = vec![];
-        for c in &journal.calls {
-            if c.target.server != reference.server || c.target.tool != reference.tool {
+        for (index, c) in calls.iter().enumerate() {
+            if c.toolset_id.as_str() != target.server
+                || c.server != target.server
+                || c.tool != target.tool
+            {
                 continue;
             }
-            if c.ambiguous || c.input.is_none() {
-                return Err(denied());
-            }
-            if c.input.as_ref() != Some(&reference.input) {
+            let input: Map<String, Value> =
+                serde_json::from_str(&c.arguments).map_err(|_| denied())?;
+            if input != reference.input {
                 continue;
             }
+            // The SDK index is append-only, ordered by successful completion.
             let digest = sha256_hex(
-                json!([run, attempt, c.target.server, c.target.tool, c.call])
-                    .to_string()
-                    .as_bytes(),
+                json!([
+                    run,
+                    caller.attempt.as_str(),
+                    target.server,
+                    target.tool,
+                    index
+                ])
+                .to_string()
+                .as_bytes(),
             );
             let id = format!("s_{}", &digest[..24]);
-            if reference
-                .snapshot_id
-                .as_ref()
-                .is_none_or(|selected| selected == &id)
-            {
+            if reference.snapshot_id.as_ref().is_none_or(|v| v == &id) {
                 matches.push((id, c))
             }
         }
         if matches.len() > 1 {
             let ids = matches
                 .iter()
-                .filter(|(_, c)| c.output.is_some())
                 .map(|(id, _)| id.as_str())
                 .collect::<Vec<_>>();
             return Err(ToolError::Refused(format!(
@@ -538,12 +466,12 @@ impl Captures {
         }
         let (id, call) = matches.pop().ok_or_else(denied)?;
         let request = Request {
-            target: call.target.clone(),
+            target,
             input: reference.input,
             pointer: reference.pointer,
         };
         request.validate()?;
-        let data = request.table(call.output.as_ref().ok_or_else(denied)?)?;
+        let data = request.decode_answer(&call.answer)?;
         let key = sha256_hex(json!([id, request.pointer]).to_string().as_bytes());
         Ok((
             format!("w{}", u128::from_str_radix(&key[..32], 16).expect("digest")),
@@ -564,6 +492,7 @@ impl Captures {
             .collect())
     }
 }
+
 impl ChannelsStore {
     pub(super) async fn bind_observed(
         &self,

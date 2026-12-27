@@ -2220,7 +2220,7 @@ fn bot_with_a_plugin() -> BokiState {
 }
 
 #[test]
-fn a_bot_has_a_model_for_topic_tasks_and_reports_take_plugin_data() -> Result<(), String> {
+fn a_bot_has_models_for_its_other_work_and_reports_take_plugin_data() -> Result<(), String> {
     use boki_app::board::reports::Change;
     use boki_app::board::{BoardAction, Control};
     #[component]
@@ -2253,6 +2253,20 @@ fn a_bot_has_a_model_for_topic_tasks_and_reports_take_plugin_data() -> Result<()
         Some(BoardAction::Manage(Control::SpecialistModel {
             bot: "boki".into(),
             provider: Some("Fast".into()),
+        }))
+    );
+    app.press("id:answered")?;
+    app.press("id:bot-model")?;
+    app.press("id:bot-model-summaries")?;
+    app.press("text:Fast · small · brief")?;
+    assert_eq!(
+        ASKED.lock().unwrap().pop(),
+        Some(BoardAction::Manage(Control::LeadModel {
+            bot: "boki".into(),
+            choice: Some(boki_app::board::LeadModel {
+                provider: "Fast".into(),
+                low_effort: true,
+            }),
         }))
     );
     app.press("id:answered")?;

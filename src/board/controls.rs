@@ -11,6 +11,12 @@ use byok_bot_collaboration::{
 use byok_host::schedule::{Fields, Schedule};
 pub(crate) const TOOLS: &str = "boki.tools";
 const SPECIALIST: &str = "boki.specialist_provider";
+const LEAD_MODEL: &str = "boki.lead_model";
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeadModel {
+    pub provider: String,
+    pub low_effort: bool,
+}
 const BRIEFING: &str = "boki.chief_provider";
 const MODEL: &str = "boki.preferred_provider";
 
@@ -30,6 +36,10 @@ pub enum Control {
         id: String,
         url: String,
         attach: bool,
+    },
+    LeadModel {
+        bot: String,
+        choice: Option<LeadModel>,
     },
     SpecialistModel {
         bot: String,
@@ -86,6 +96,7 @@ pub struct Automation {
     pub routines: Vec<Routine>,
     pub dreams: BTreeMap<BotId, Dream>,
     pub rules: Vec<Rule>,
+    pub lead_models: BTreeMap<String, LeadModel>,
     pub specialist_models: BTreeMap<String, String>,
     pub chief_models: BTreeMap<String, String>,
     pub models: BTreeMap<String, String>,
@@ -133,6 +144,68 @@ impl ChannelsStore {
         id: &BotId,
     ) -> Result<Option<Versioned<Option<String>>>, ChannelError> {
         load_json(&*self.store, &self.tenant, BRIEFING, id.as_str()).await
+    }
+    pub(super) async fn lead_config(
+        &self,
+        id: &BotId,
+    ) -> Result<Option<Versioned<Option<LeadModel>>>, ChannelError> {
+        load_json(&*self.store, &self.tenant, LEAD_MODEL, id.as_str()).await
+    }
+    pub async fn lead_model(
+        &self,
+        bot: &BotId,
+        root: &TurnId,
+    ) -> Result<Option<(LeadModel, Vec<RowCheck>)>, ChannelError> {
+        let Some(config) = self.lead_config(bot).await? else {
+            return Ok(None);
+        };
+        let Some(choice) = config.value else {
+            return Ok(None);
+        };
+        let Some(dispatch) = load_json::<LeadDispatch>(
+            &*self.store,
+            &self.tenant,
+            LEAD_DISPATCH_AREA,
+            root.as_str(),
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        if &dispatch.value.bot_id != bot || dispatch.value.delivery_id != root.as_str() {
+            return Ok(None);
+        }
+        let Some(topic) = self.load_topic(&dispatch.value.topic_id).await? else {
+            return Ok(None);
+        };
+        if topic.value.archived
+            || !matches!(
+                decide_lead_delivery(&topic.value, &dispatch.value),
+                LeadDeliveryOutcome::Delivered { .. }
+            )
+        {
+            return Ok(None);
+        }
+        Ok(Some((
+            choice,
+            vec![
+                RowCheck {
+                    area: LEAD_MODEL.into(),
+                    key: bot.to_string(),
+                    revision: config.revision,
+                },
+                RowCheck {
+                    area: LEAD_DISPATCH_AREA.into(),
+                    key: root.to_string(),
+                    revision: dispatch.revision,
+                },
+                RowCheck {
+                    area: TOPIC_AREA.into(),
+                    key: dispatch.value.topic_id,
+                    revision: topic.revision,
+                },
+            ],
+        )))
     }
     pub async fn model_and_basis(
         &self,
@@ -302,6 +375,9 @@ impl Coordinator<'_> {
             if let Some(v) = self.board.preferred(&id).await?.and_then(|row| row.value) {
                 out.models.insert(a.id.clone(), v);
             }
+            if let Some(v) = self.board.lead_config(&id).await?.and_then(|r| r.value) {
+                out.lead_models.insert(a.id.clone(), v);
+            }
             if let Some(v) = self.board.specialist(&id).await?.and_then(|r| r.value) {
                 out.specialist_models.insert(a.id.clone(), v);
             }
@@ -393,6 +469,21 @@ impl Coordinator<'_> {
                 let change = json_change(TOOLS, bot.to_string(), revision, &chosen, vec![])?;
                 write_rows(&*self.board.store, t, vec![], vec![change]).await?;
                 return Ok(bot.to_string());
+            }
+            Control::LeadModel { bot, choice } => {
+                let id = BotId::new(bot).map_err(problem)?;
+                if self
+                    .turns
+                    .profile(t, &id)
+                    .await?
+                    .is_none_or(|p| p.owner != *owner)
+                {
+                    return Err(ChannelError::NotFound);
+                }
+                let rev = self.board.lead_config(&id).await?.map(|r| r.revision);
+                let change = json_change(LEAD_MODEL, id.to_string(), rev, &choice, vec![])?;
+                write_rows(&*self.board.store, t, vec![], vec![change]).await?;
+                return Ok(id.to_string());
             }
             op @ (Control::Model { .. }
             | Control::ChiefModel { .. }
