@@ -18,7 +18,7 @@ use zeroize::Zeroizing;
 
 use crate::bridge::{
     BridgeError, FileSecrets, HostAccountLoginSnapshot, HostUiSnapshot, PersonalHostBridge,
-    PersonalHostConfig, SharedSecrets, desktop_identity,
+    PersonalHostConfig, RuntimeSource, SharedSecrets, desktop_identity,
 };
 use crate::desktop::browser::host::Browsers;
 use crate::startup_keys::{Ask, StartupKeys, request_access};
@@ -824,6 +824,7 @@ struct Place {
     root: PathBuf,
     keys: Box<dyn Fn() -> Result<Box<dyn Secrets>, KeyStoreError> + Send + Sync>,
     ask: Ask,
+    runtimes: RuntimeSource,
     /// The installed application's own data, and not a run that leaves nothing behind.
     installed: bool,
     _temp: Option<TempRootGuard>,
@@ -854,6 +855,7 @@ impl Place {
                 })
             },
             ask: Arc::new(request_access),
+            runtimes: RuntimeSource::AutoWorker,
             installed,
             _temp: temp,
         }
@@ -936,7 +938,8 @@ async fn start_host(place: &Place, ask: bool) -> Result<Running, HostStopped> {
         })?;
         let tenant = TenantId::new("tenant-boki").map_err(|err| couldnt(&err))?;
         let _ = std::fs::create_dir_all(&root);
-        let mut config = PersonalHostConfig::new(root.clone(), "boki-desktop", tenant);
+        let mut config = PersonalHostConfig::new(root.clone(), "boki-desktop", tenant)
+            .with_runtime_source(place.runtimes.clone());
         match crate::bridge::discover_worker_descriptors(&config.runtime_source, &root).await {
             Ok(descriptors) if !descriptors.is_empty() => {
                 config = config.with_account_descriptors(descriptors);
@@ -1837,6 +1840,7 @@ mod tests {
                     asked.closed.store(false, Ordering::SeqCst);
                     Ok(())
                 }),
+                runtimes: RuntimeSource::Disabled,
                 installed: false,
                 _temp: None,
             }
