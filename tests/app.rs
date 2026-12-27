@@ -22,11 +22,21 @@ use nsh_core::time::{Clock, now};
 use nsh_engine::{ColorScheme, EngineConfig, Environment, Points, Root, Size};
 use nsh_testing::Headless;
 
+fn desktop_os() -> Os {
+    if cfg!(target_os = "windows") {
+        Os::Windows
+    } else if cfg!(target_os = "linux") {
+        Os::Linux
+    } else {
+        Os::MacOs
+    }
+}
+
 fn desktop_engine(color_scheme: ColorScheme, reduce_motion: bool) -> Headless {
     Headless::start(EngineConfig {
         viewport: Size::new(Points(1280.0), Points(820.0)),
         environment: Environment {
-            os: Os::MacOs,
+            os: desktop_os(),
             color_scheme,
             reduce_motion,
             ..Environment::default()
@@ -746,7 +756,7 @@ fn desktop_relay_superseded_banner_and_mobile_route_badge_render() -> Result<(),
     let mut desktop = Headless::start(EngineConfig {
         viewport: Size::new(Points(1280.0), Points(820.0)),
         environment: Environment {
-            os: Os::MacOs,
+            os: desktop_os(),
             ..Environment::default()
         },
         clock: Clock::manual(SystemTime::UNIX_EPOCH),
@@ -829,7 +839,7 @@ fn desktop_initializing_state_has_no_demo_placeholders_and_mobile_toast_is_top_a
 fn file_secrets_permissions_symlink_and_host_key_persistence() -> Result<(), String> {
     use boki_app::bridge::{FileSecrets, load_or_generate_host_keys};
     use byok_device::identity::Secrets;
-    use byok_platform::key_store::KeyStoreError;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     let tmp = tempfile::TempDir::new().map_err(|e| e.to_string())?;
@@ -838,16 +848,20 @@ fn file_secrets_permissions_symlink_and_host_key_persistence() -> Result<(), Str
 
     let secrets = FileSecrets::open(&secrets_dir).map_err(|e| e.to_string())?;
     assert_eq!(secrets.file(), Some(secrets_dir.as_path()));
-    let dir_mode = std::fs::metadata(&secrets_dir)
-        .map_err(|e| e.to_string())?
-        .permissions()
-        .mode()
-        & 0o777;
-    assert_eq!(dir_mode, 0o700);
+    #[cfg(unix)]
+    {
+        let dir_mode = std::fs::metadata(&secrets_dir)
+            .map_err(|e| e.to_string())?
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+    }
 
     secrets
         .write("api.key.test", b"secret-one")
         .map_err(|e| e.to_string())?;
+    #[cfg(unix)]
     for entry in std::fs::read_dir(&secrets_dir).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         let mode = entry
@@ -884,19 +898,25 @@ fn file_secrets_permissions_symlink_and_host_key_persistence() -> Result<(), Str
         None
     );
 
-    // Planted symlink must fail closed.
-    let target = root.join("outside.txt");
-    std::fs::write(&target, b"do-not-read").map_err(|e| e.to_string())?;
-    let mut hex = String::from("s-");
-    for byte in "symlink.key".as_bytes() {
-        use std::fmt::Write as _;
-        let _ = write!(hex, "{byte:02x}");
+    #[cfg(unix)]
+    {
+        // Planted symlink must fail closed.
+        let target = root.join("outside.txt");
+        std::fs::write(&target, b"do-not-read").map_err(|e| e.to_string())?;
+        let mut hex = String::from("s-");
+        for byte in "symlink.key".as_bytes() {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{byte:02x}");
+        }
+        std::os::unix::fs::symlink(&target, secrets_dir.join(hex)).map_err(|e| e.to_string())?;
+        let err = reopened
+            .read("symlink.key")
+            .expect_err("symlink secret must fail closed");
+        assert!(matches!(
+            err,
+            byok_platform::key_store::KeyStoreError::Refused(_)
+        ));
     }
-    std::os::unix::fs::symlink(&target, secrets_dir.join(hex)).map_err(|e| e.to_string())?;
-    let err = reopened
-        .read("symlink.key")
-        .expect_err("symlink secret must fail closed");
-    assert!(matches!(err, KeyStoreError::Refused(_)));
 
     // Corrupt Host key material fails closed instead of silently regenerating.
     let bad_dir = root.join("bad-secrets");
@@ -1520,7 +1540,7 @@ fn desktop_accounts_interactive_login_and_quota_ui_flow() -> Result<(), String> 
     let mut app = Headless::start(EngineConfig {
         viewport: Size::new(Points(1280.0), Points(820.0)),
         environment: Environment {
-            os: Os::MacOs,
+            os: desktop_os(),
             color_scheme: ColorScheme::Light,
             ..Environment::default()
         },

@@ -23,6 +23,8 @@ Boki（波奇）是基于 [byok-rust](https://github.com/aimpact-inc/byok-rust) 
 
 ## 开发与验收命令
 
+[Windows、Linux 和 macOS 的 P1 / P2 验收步骤](docs/research/desktop-acceptance.md)
+
 ```bash
 cargo fmt --all --check
 nsh check

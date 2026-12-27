@@ -1,6 +1,6 @@
 # P0 能力基线与缺口矩阵
 
-产品验收按 [P0–P5 方案](../plan.md) 进行。下表区分继承、简化淘汰和新增。行为参考取自 [TS 桌面和手机示例](https://github.com/aimpact-inc/byok-sdk/tree/b6a75d6db91fcbbec43e65447ea2504815466bdd/examples)，SDK 公开面以 [Cargo.lock](../../Cargo.lock) 对应的 [api.tsv](https://github.com/aimpact-inc/byok-rust/blob/a82c541a74ef5a54d6ad77e6903511813a461a1a/api.tsv) 为准。Boki 取样提交为 `9c4c237`，对照的 Rust 主线提交为 `b99e08a3`，两者单独验收。
+产品验收按 [P0–P5 方案](../plan.md) 进行。下表区分继承、简化淘汰和新增。行为参考取自 [TS 桌面和手机示例](https://github.com/aimpact-inc/byok-sdk/tree/b6a75d6db91fcbbec43e65447ea2504815466bdd/examples)，SDK 公开面以 [Cargo.lock](../../Cargo.lock) 对应的 [api.tsv](https://github.com/aimpact-inc/byok-rust/blob/638a7e6486d218386a223a78a29477757f900da3/api.tsv) 为准。Boki 取样提交为 `9c4c237`，对照的 Rust 主线提交为 `b99e08a3`，两者单独验收。
 
 ## 1. 产品行为与归属
 

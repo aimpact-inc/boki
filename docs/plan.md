@@ -51,7 +51,7 @@ Host 与 Device 仍说 wire v9。手机与 Host 用 direct-channel v1 建立加�
 
 同一目录已由服务或其他实例占用时报告占用，不抢锁。正常退出停止接单并关闭执行循环。强杀后先恢复进程树和账本，再恢复投递。等待审批时被中断的 Attempt 应留下 Interrupted，不能自动再次执行，也不能保留可操作的旧审批。
 
-**通过条件**　SDK 证明限流、超时、丢弃请求、续期、Blob、取消、无监听及强杀恢复。产品另用真实 Worker 和 Pi、临时 SQLite 与本地模拟模型服务，验证正常重开和执行中强杀两条路径。分别检查同一个 Attempt 的结局、审批、重试次数和模型请求。Unix 强杀测试不能替代 Windows Job 或安装包进程验收。
+**通过条件**　SDK 证明限流、超时、丢弃请求、续期、Blob、取消、无监听及强杀恢复。产品另用真实 Worker 和 Pi、临时 SQLite 与本地模拟模型服务，验证正常重开和执行中强杀两条路径。分别检查同一个 Attempt 的结局、审批、重试次数和模型请求。Unix 使用 SIGKILL，Windows 使用 TerminateProcess。两者均须通过操作系统观察 TCP 监听。测试宿主和实际安装包分别验收，见[三端复验步骤](research/desktop-acceptance.md)。
 
 ### P2　桌面工作台
 
