@@ -63,3 +63,24 @@ python scripts/package-desktop.py --offline --pi C:\tools\pi-runtime.exe --out d
 ```
 
 `byok-worker` 通过 `pi-runtime` 发布清单中的签名无关摘要 `codeSha256` 校验可执行映像（见 `scripts/pi-runtime-manifest.json`），重签 sidecar 不会破坏 `Pin::Release`。
+
+## 应用内更新
+
+打包时同时设置更新地址和公钥，“设置 › 更新”才会出现检查按钮。两者缺一会中止打包，都不设则不带更新。
+
+```sh
+nsh keygen keys/boki                                   # 私钥 keys/boki.secret 不进仓库
+export BYOK_UPDATE_FEED_URL=https://updates.example.com/boki/latest.json
+export BYOK_UPDATE_PUBLIC_KEY="$(cat keys/boki.pub)"
+```
+
+发布新版本时先改 `nsh.json` 的 `version`，在各平台打包，再把归档合成一个带签名的目录，整个上传到更新地址所在的位置。
+
+```sh
+python3 scripts/update-manifest.py --key keys/boki.secret --out dist/feed \
+  macos-aarch64=dist/macos/Boki.zip \
+  windows-x86_64=dist/windows/Boki.zip \
+  linux-x86_64=dist/linux/Boki.tar.gz
+```
+
+更新地址要能直接返回文件，不能是跳转，因此不能用 GitHub Releases 的下载链接。

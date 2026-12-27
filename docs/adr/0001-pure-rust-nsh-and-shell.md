@@ -56,13 +56,15 @@ TS 版 `desktop-bot-app` 为复用 JS 包 `@byok-sdk/keys/model-route` 与 `zod`
    - 不可原地替换的形态（`.deb`、`AppImage`、只读系统目录）只展示版本说明与**经白名单校验的固定 HTTPS 发布页 URL**，绝不向 UI 暴露或打开 manifest 里的原始归档下载 URL，也不使用 `osascript`/`pkexec` 提权覆写。
 3. **准备与暂存串行化**：
    - 进程内单状态机互斥（并发请求直接返回 `update_in_progress`）。
-   - 跨进程安装根锁 `<data_dir>/updates/install-<root_hash>.lock`（OS 文件锁）与下载分片锁 `<part>.lock`；在持有安装锁且确认无未解决 `pending-swap.json` 时才清理经证实陈旧的残留目录，绝不盲删其他存活 PID 的 `.nsh-updater-staged-*` 或 `.nsh-updater-old-*`。
+   - 跨进程安装根锁 `<data_dir>/updates/install-<root_hash>.lock`（OS 文件锁）与下载分片锁 `<part>.lock`；在持有安装锁且确认无未解决的交换日志时才清理经证实陈旧的残留目录，绝不盲删其他存活 PID 的 `.nsh-updater-staged-*` 或 `.nsh-updater-old-*`。
    - 交换前校验下载归档的唯一顶层目录名与当前安装根一致、主可执行相对路径与 `program_path()` 匹配，并在 macOS 对解包暂存执行 `/usr/bin/codesign --verify --deep --strict`。
 4. **交棒顺序与三态结果（NSH 目录交换非崩溃原子）**：
-   - 顺序：`MaintenanceLock::try_begin()` → `begin_pending()` → 宿主优雅停机（`10s` 超时） → S1 数据快照 `<current_version>` → 退出竞态复核（若 `is_quitting()` 则释放锁并正常退出） → `remember_program()` + 捕获 `expected_program = program_path()?` + 持久化 `<data_dir>/updates/pending-swap.json` → 经可注入 `UpdateInstaller` 执行 `Staged::finish()`。
+   - 检查、下载和暂存不占用维护锁，期间照常工作。维护锁从用户点“重启并更新”开始。还有任务在跑时不交棒，已暂存的更新保留。
+   - 顺序：`MaintenanceLock::try_begin()` → `begin_pending()` → 宿主优雅停机（`10s` 超时） → S1 数据快照 `<current_version>` → 退出竞态复核（若 `is_quitting()` 则释放锁并正常退出） → `remember_program()` + 捕获 `expected_program = program_path()?` + 持久化 `<data_dir>/updates/pending-swap-<root_hash>.json`（每个安装目录一份，互不阻塞） → 经可注入 `UpdateInstaller` 执行 `Staged::finish()`。
    - **`Swapped { executable }`**：`Ok(new_exe)` 且规范化路径与 `expected_program` 一致、磁盘确认新主程序存在 → 清除 `pending-swap.json` → `guard.confirm()` → **`drop(guard)`** → `desktop::restart()`（避免 `drain_for_quit` 死锁）。
-   - **`RolledBackVerified`**：交换返回 `Err` 且在**持续持有 `MaintenanceGuard` 的维护窗内**校验旧包完整可执行（版本 `id` 一致、macOS 通过 `codesign --verify --deep --strict`、关键文件无混杂残留）→ 清除 `pending-swap.json`、`guard.cancel_pending()`、在持锁状态下确认未收到退出请求后重启旧宿主并等待就绪（成功才报 `hostRecovered: true`，失败并列上报 `update_host_recovery_failed`）→ 最后 `drop(guard)`。
+   - **`RolledBackVerified`**：交换返回 `Err` 且在**持续持有 `MaintenanceGuard` 的维护窗内**校验旧包完整可执行（版本 `id` 一致、macOS 通过 `codesign --verify --deep --strict`、关键文件无混杂残留）→ 清除 `pending-swap.json`、`guard.cancel_pending()`、在持锁状态下确认未收到退出请求后重启旧宿主并等待就绪（重启后告诉用户仍是原版本；成功才报 `hostRecovered: true`，失败并列上报 `update_host_recovery_failed`）→ 最后 `drop(guard)`。
    - **`InstallCorrupted`**：交换失败且旧包完整性校验未通过（如两次 rename 间进程中止、Windows `swap_entries` 静默忽略回退 rename 错误导致目录残缺）→ 保留 `pending-swap.json`、`guard.cancel_pending()`、`drop(guard)`、上报 **`update_install_corrupted`** 并引导用户从白名单发布页重装，**严禁调用重启或宣称旧宿主已恢复**。
+   - **启动时的未决日志**：安装与日志中的旧版或新版完全一致时清除日志。文件混杂时拒绝启动并请用户重装。重装成其他版本（或 macOS 整包签名验证通过）即视为恢复。
 5. **升级后数据回滚**：新版不提供直接恢复旧版本快照的按钮；需先重装 `<old_version>`，再由旧版执行 `shell.restore` 恢复 `<old_version>` 快照。
 
 ### D4. Boki 柯基 4 态动效运行规则

@@ -278,8 +278,10 @@ fn latest_result(nav: Nav) -> impl IntoElement {
 }
 
 fn updating(store: BokiStore, locked: Memo<bool>) -> impl IntoElement {
+    let failed =
+        move || store.read(|s| matches!(s.maintenance_lock, MaintenanceLockState::Failed { .. }));
     when(
-        move || store.read(|s| !matches!(s.maintenance_lock, MaintenanceLockState::Unlocked)),
+        move || locked.get() || failed(),
         move || {
             notice(
                 "desktop-maintenance-banner",
@@ -294,7 +296,14 @@ fn updating(store: BokiStore, locked: Memo<bool>) -> impl IntoElement {
                         _ => tr("chat.locked"),
                     })
                 },
-                view(),
+                when(failed, move || {
+                    quiet_btn(
+                        "desktop-update-dismiss",
+                        move || tr("action.dismiss"),
+                        false,
+                        move || store.set_maintenance_lock(MaintenanceLockState::Unlocked),
+                    )
+                }),
             )
         },
     )

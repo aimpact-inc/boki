@@ -249,6 +249,11 @@ impl Drop for Service {
     }
 }
 impl Service {
+    /// Ends the work and lets go of all it holds.
+    pub async fn stop(mut self) {
+        self.task.abort();
+        let _ = (&mut self.task).await;
+    }
     pub fn start(keys: SharedSecrets, root: PathBuf) -> Self {
         Self::run(keys, root, Ilink::new())
     }
@@ -283,7 +288,7 @@ impl Service {
                         None=>break,
                         #[cfg(target_os="macos")]
                         Some(Command::Authorize) if matches!(*view.borrow(),State::Locked|State::Removing)=>{
-                            if crate::keychain::request_access(SLOT).is_ok(){
+                            if crate::startup_keys::request_access(SLOT).is_ok(){
                                 match reopen(&keys,&root){
                                     Ok(Some(s))=>{view.send_replace(s.state());session=Some(s);delay=Duration::ZERO;}
                                     Ok(None)=>{view.send_replace(State::Off);}

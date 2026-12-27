@@ -355,7 +355,7 @@ fn wechat(store: BokiStore) -> impl IntoElement {
             Wechat::Locked | Wechat::Removing => {
                 let actions = view().app_class("flex-row items-center gap-1");
                 #[cfg(target_os = "macos")]
-                let actions = actions.child(ask("wechat-authorize", "stopped.unlock", || {
+                let actions = actions.child(ask("wechat-authorize", "stopped.allow", || {
                     Command::Authorize
                 }));
                 line(

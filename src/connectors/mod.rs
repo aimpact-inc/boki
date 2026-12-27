@@ -340,6 +340,11 @@ impl Drop for Service {
     }
 }
 impl Service {
+    /// Ends the work and lets go of all it holds.
+    pub async fn stop(mut self) {
+        self.task.abort();
+        let _ = (&mut self.task).await;
+    }
     pub fn observe(&self, board: &crate::board::Board) {
         let latest = documents::Batch {
             leads: documents::reports(board),

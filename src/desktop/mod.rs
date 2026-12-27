@@ -23,12 +23,14 @@ use nsh_core::prelude::*;
 use nsh_design::{
     ButtonVariant, CommandItem, ResizableDirection, command_dialog, resizable_panel,
     resizable_panel_group, sidebar, sidebar_content, sidebar_footer, sidebar_group,
-    sidebar_group_label, sidebar_header, sidebar_menu, toast_error,
+    sidebar_group_label, sidebar_header, sidebar_menu, spinner, toast_error,
 };
 
 use crate::board::Agent;
 use crate::conversation::thread_name;
-use crate::store::{BokiStore, DesktopTab, RelayUiState, ThreadKind, ThreadSummary, boki_store};
+use crate::store::{
+    BokiStore, DesktopTab, RelayUiState, StartHelp, ThreadKind, ThreadSummary, boki_store,
+};
 use crate::ui::{
     btn, face, heading, host_status, icon_btn, label, line_row, nav_item, nav_row, say, search_row,
     thread_line, tr, ui_font_class, unread_dot,
@@ -63,8 +65,11 @@ pub fn desktop_shell() -> impl IntoElement {
     };
     follow_receipts(nav);
 
+    let stopped = computed(move || store.read(|s| s.host_stopped.is_some()));
     on_key("mod+k", move |_| {
-        nav.searching.set(!nav.searching.get_untracked());
+        if !stopped.get_untracked() {
+            nav.searching.set(!nav.searching.get_untracked());
+        }
     });
     // A bound Escape never reaches a dialog, so it is bound only while search is open.
     effect(move || {
@@ -73,14 +78,17 @@ pub fn desktop_shell() -> impl IntoElement {
         }
     });
     on_key("mod+,", move |_| store.set_desktop_tab(DesktopTab::General));
-    on_key("mod+n", move |_| nav.editor.set(Some(Editor::Bot(None))));
+    on_key("mod+n", move |_| {
+        if !stopped.get_untracked() {
+            nav.editor.set(Some(Editor::Bot(None)));
+        }
+    });
     on_key("mod+b", move |_| {
         if !nav.reports.editing() {
             nav.toggle_sidebar();
         }
     });
 
-    let stopped = computed(move || store.read(|s| !s.tray_ready && s.last_notice.is_some()));
     view()
         .test_id("desktop-shell")
         .app_class(ui_font_class)
@@ -224,47 +232,56 @@ fn side_pane(nav: Nav, tab: Memo<DesktopTab>) -> impl IntoElement {
         }))
 }
 
-/// Boki could not start: why, and the ways on.
+/// Boki does not run: why, and the ways on.
 fn stopped_page(store: BokiStore) -> impl IntoElement {
+    let stopped = computed(move || store.read(|s| s.host_stopped.clone()));
+    let help = move || stopped.with(|s| s.as_ref().map(|s| s.help));
+    let trying = move || stopped.with(|s| s.as_ref().is_some_and(|s| s.trying));
+    let allow = move || help() == Some(StartHelp::AllowKeys);
     view()
         .test_id("host-startup-error")
         .app_class("w-full max-w-md flex-1 items-start justify-center gap-4 self-center px-6")
-        .child(heading(move || tr("stopped.title")))
-        .child(label(move || {
-            store.read(|s| s.last_notice.as_deref().map(say).unwrap_or_default())
+        .child(heading(move || {
+            tr(if allow() {
+                "stopped.needsYou"
+            } else {
+                "stopped.title"
+            })
         }))
-        .child(keychain_access(store))
-        .child(btn(
-            "host-exit",
-            move || tr("tray.quit"),
-            ButtonVariant::Outline,
-            false,
-            move || {
-                store.request_quit();
-            },
-        ))
-}
-
-fn keychain_access(_store: BokiStore) -> AnyElement {
-    #[cfg(target_os = "macos")]
-    if let Some(recovery) = use_context::<crate::keychain::Recovery>() {
-        return when(
-            move || recovery.available.get(),
-            move || {
-                view()
-                    .app_class("items-start gap-4")
-                    .child(label(move || tr("stopped.keychain")))
-                    .child(crate::ui::primary_btn(
-                        "keychain-recover",
-                        move || tr("stopped.unlock"),
-                        false,
-                        move || recovery.retry(_store),
-                    ))
-            },
+        .child(label(move || {
+            stopped.with(|s| s.as_ref().map(|s| say(&s.why)).unwrap_or_default())
+        }))
+        .child(
+            view()
+                .app_class("flex-row items-center gap-2")
+                .child(when(
+                    move || help().is_some_and(|help| help != StartHelp::Quit),
+                    move || {
+                        crate::ui::primary_btn(
+                            "host-start-again",
+                            move || {
+                                tr(if allow() {
+                                    "stopped.allow"
+                                } else {
+                                    "action.retry"
+                                })
+                            },
+                            trying,
+                            move || store.start_again(),
+                        )
+                    },
+                ))
+                .child(btn(
+                    "host-exit",
+                    move || tr("tray.quit"),
+                    ButtonVariant::Outline,
+                    false,
+                    move || {
+                        store.request_quit();
+                    },
+                ))
+                .child(when(trying, spinner)),
         )
-        .into_element();
-    }
-    view().into_element()
 }
 
 /// Bots and channels, home over them, and what the computer is doing at the foot.

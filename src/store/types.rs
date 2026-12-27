@@ -129,6 +129,7 @@ pub struct ThreadSummary {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MaintenanceLockState {
     Checking,
+    Downloading { version: SharedString },
     Installing,
     Unlocked,
     Draining { reason: SharedString },
@@ -138,14 +139,26 @@ pub enum MaintenanceLockState {
 
 impl MaintenanceLockState {
     pub const fn blocks_mutations(&self) -> bool {
-        matches!(
-            self,
-            Self::Draining { .. }
-                | Self::ReadyForHandover { .. }
-                | Self::Installing
-                | Self::Checking
-        )
+        matches!(self, Self::Draining { .. } | Self::Installing)
     }
+}
+
+/// Why this computer's part of Boki does not run, and what helps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostStopped {
+    pub why: SharedString,
+    pub help: StartHelp,
+    /// The person chose the way on, and Boki is starting again.
+    pub trying: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartHelp {
+    /// The system has to ask the person whether Boki may use its key.
+    AllowKeys,
+    TryAgain,
+    /// Starting again cannot help.
+    Quit,
 }
 
 /// Key custody status projected to Desktop UI without exposing secret key bytes.

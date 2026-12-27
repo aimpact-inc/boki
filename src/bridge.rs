@@ -667,9 +667,10 @@ pub(crate) fn desktop_identity(
     root: &Path,
 ) -> Result<(P256PrivateKey, Arc<HostKeys>), BridgeError> {
     let dir = Directory::open(root)?;
-    let _lock = dir
-        .try_lock()
-        .map_err(|e| BridgeError::HostKeys(format!("Profile in use: {e}")))?;
+    let _lock = dir.try_lock().map_err(|e| {
+        log::warn!("Profile lock: {e}");
+        BridgeError::HostKeys("Boki is already open.".into())
+    })?;
     open_identity(secrets, Some((root, &dir)))
 }
 
@@ -701,7 +702,7 @@ fn open_identity(
                 || root.join("host/byok.sqlite").try_exists()?
                 || byok_remote::phones_path(root).try_exists()?)
         {
-            return Err(BridgeError::HostKeys("This profile already has a host. Restore access to the original system key store and reopen Boki. No new identity was created.".into()));
+            return Err(BridgeError::HostKeys("Boki can’t find its key in this computer’s keychain. Bring back the keychain you used with Boki, then try again.".into()));
         }
         let (material, sign_key, host_keys) =
             HostKeyMaterial::generate().map_err(|e| BridgeError::HostKeys(e.to_string()))?;
@@ -711,7 +712,7 @@ fn open_identity(
     if let Some((_, dir)) = profile {
         let id = pair.1.identity().id().to_string();
         match pinned {
-            Some(previous) if previous!=id=> return Err(BridgeError::HostKeys("System key store identity differs from this profile. Reopen the original installation with its key store.".into())),
+            Some(previous) if previous!=id=> return Err(BridgeError::HostKeys("The key in this computer’s keychain belongs to another Boki. Bring back the keychain you used with this one, then try again.".into())),
             Some(_)=>{},
             None=>dir.replace_file(Path::new(ID),id.as_bytes(),None).map_err(|e|BridgeError::HostKeys(format!("Cannot save the host identity: {e}")))?,
         }
