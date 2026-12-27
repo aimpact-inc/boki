@@ -1,15 +1,15 @@
-# ADR-0004：P5 零知识加密中继（`boki-relay`）与可选 `LAN / Tailnet Direct`
+# ADR-0004：P5 官方和自托管加密中继（`boki-relay`）与可选 `LAN / Tailnet Direct`
 
 - **状态**：已采纳（P5 批准实施，2026-12-25）
 - **关联文档**：[ADR-0003](0003-mobile-remote-security-boundary.md)（D1–D9 安全边界基线）、[ADR-0001](0001-pure-rust-nsh-and-shell.md)、[ADR-0002](0002-client-identities-and-testing.md)。
-- **实现位置**：`crates/boki-relay/`（纯 Rust 自托管中继与共享线协议，同仓库管理）。
+- **实现位置**：官方服务使用 [Workers + Durable Objects](../../workers/boki-relay/README.md)，自托管使用 [Rust 服务](../../crates/boki-relay/)。两者在同一 workspace 仓库维护，同一 Relay Wire Contract v1，分别验收和发布。
 - **加密权威**：`byok-rust/crates/byok-wire/src/direct_channel.rs`（**零修改复用**；`boki-relay` 本身不链接任何 `direct_channel` 加解密、AES-GCM 或 HPKE 代码）。
 
 ---
 
 ## 1. 背景
 
-P4 已交付基于用户自有隧道（Cloudflare Tunnel + Access WARP、`tailscale serve`、自建 HTTPS 反代）的移动端远程控制闭环。但在移动弱网、运营商 NAT 或无法常驻自建隧道的场景下，用户仍面临两个真实需求：
+P4 定义了基于用户自有隧道（Cloudflare Tunnel + Access WARP、`tailscale serve`、自建 HTTPS 反代）的移动端远程控制闭环。但在移动弱网、运营商 NAT 或无法常驻自建隧道的场景下，用户仍面临两个真实需求：
 
 1. **免隧道可达**：无需配置 Cloudflare Tunnel 或公网域名，桌面宿主主动出站维持一条加密中继通道即可接收手机配对与控制连接。
 2. **局域网 / Tailnet 低延迟直连**：当手机与桌面处于同一局域网或 Tailscale（`100.64.0.0/10`）内时，在空闲窗口无感切换为直连 E2EE 通道，掉线时无缝回落到中继或隧道。
@@ -71,9 +71,9 @@ P4 已交付基于用户自有隧道（Cloudflare Tunnel + Access WARP、`tailsc
 
 ### D5. Cloudflare Durable Object WebSocket Hibernation 兼容性设计
 
-本线协议天然适配无状态 / 可休眠边缘运行时（例如可选的 Cloudflare Durable Object 部署）：
+官方 Relay 与自托管 Relay 均为交付目标，用户可选择其中一项或沿用自有隧道。默认关闭远程。使用自托管时，官方服务离线也不能影响配对、执行、收发或吊销，连接失败也不得自动改走官方服务。
 
-- 每个房间对应一个以 `<host_key_id>` 寻址的 Durable Object，房间内只需在 WebSocket attachment 中持久化 `role`（`host` | `phone`）、`instanceId`、`connId` 与可选的 `wakeTarget`，无需内存常驻会话或消息历史。
+- [Room](../../workers/boki-relay/src/room.ts) 按 `host_key_id` 寻址。WebSocket attachment 保存恢复路由所需的连接信息。可选的 `wake_target` 在 DO SQLite 中单独保存 provider、endpoint、opaque_token 和更新时间，收到清空登记时删除。该元数据不属于会话正文，但仍需纳入隐私告知和清理验收。
 - DO 从休眠唤醒后，可直接从 attachment 恢复旧 `instanceId` 以判定 `4000` vs `4002`，并继续把 `pair_request` / `frame` / `phone_close` 路由到对应连接；`ping`/`pong` 可走 DO 自动响应而不打断休眠。
 - 自托管用户直接运行 `crates/boki-relay`（配合反向代理终结公网 TLS），与边缘部署共享完全相同的 Wire Contract v1。
 

@@ -1,5 +1,5 @@
 //! End-to-end integration test proving all five real-backend requirements against
-//! `byok-rust` (`feat/boki-sdk-p1-p3`) and `boki-remote`:
+//! the pinned `byok-rust` and `boki-remote`:
 //!
 //! 1. Desktop in-process Personal Host (`0` TCP listener ports when Mobile Remote is off).
 //! 2. 2-message coalesced `Reply::Turn` keeping both owner bubbles stable.
@@ -1765,6 +1765,12 @@ fn extract_tool_names(body: &Value) -> Vec<String> {
         .collect()
 }
 
+fn shell_tool(tools: &[String]) -> Option<&'static str> {
+    ["bash", "Bash"]
+        .into_iter()
+        .find(|n| tools.iter().any(|t| t == n))
+}
+
 fn write_chat_sse_chunk(stream: &mut std::net::TcpStream, payload: Value) -> std::io::Result<()> {
     use std::io::Write as _;
     write!(stream, "data: {payload}\n\n")?;
@@ -1883,9 +1889,7 @@ fn serve_mock_openai_chat(
     }
 
     let tools = extract_tool_names(&body);
-    let shell_name = ["bash", "Bash"]
-        .into_iter()
-        .find(|n| tools.iter().any(|t| t == n));
+    let shell_name = shell_tool(&tools);
     let has_bash_tool = shell_name.is_some();
     let submit_name = tools
         .iter()
@@ -2084,16 +2088,182 @@ impl Drop for MockOpenAiServer {
     }
 }
 
+async fn real_host_config(root: &std::path::Path) -> PersonalHostConfig {
+    let worker_bin = find_boki_worker_binary();
+    let discovered = boki_app::bridge::discover_worker_descriptors(
+        &RuntimeSource::WorkerBinary(worker_bin.clone()),
+        root,
+    )
+    .await
+    .expect("discover real boki-worker descriptors");
+    let tenant = TenantId::new("tenant-boki-p7-real").expect("tenant");
+    PersonalHostConfig::new(root, "boki-desktop", tenant)
+        .with_account_descriptors(discovered)
+        .with_runtime_source(RuntimeSource::WorkerBinary(worker_bin))
+        .with_runtime_executable("pi", find_pi_runtime_binary())
+}
+
+fn open_real_host(cfg: PersonalHostConfig) -> PersonalHostBridge {
+    use boki_app::bridge::{FileSecrets, SharedSecrets, load_or_generate_host_keys};
+    let secrets_dir = cfg.storage_root.join("secrets");
+    let file_secrets = Arc::new(FileSecrets::open(&secrets_dir).expect("open FileSecrets"));
+    let shared = SharedSecrets::new(file_secrets);
+    let (sign_key, host_keys) = load_or_generate_host_keys(&shared).expect("load host keys");
+    PersonalHostBridge::open(cfg, host_keys, sign_key, Box::new(shared)).expect("open bridge")
+}
+
+async fn wait_for_tool_gate(bridge: &PersonalHostBridge) -> boki_app::bridge::HostApprovalSnapshot {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let snap = bridge.snapshot().await.expect("snapshot");
+            if let Some(pa) = snap.pending_approvals.first() {
+                return pa.clone();
+            }
+            let failed = snap.messages.iter().find(|m| {
+                m.author_kind == "system" && m.delivery_note.as_deref() == Some("Failed")
+            });
+            if let Some(f) = failed {
+                panic!("turn failed before ToolGate approval: {f:?}");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("real pi-runtime ToolGate approval should arrive")
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn killed_personal_host_recovers_the_interrupted_attempt_without_reexecution() {
+    use byok_kernel::attempt::{Phase, Report, Settlement};
+    use std::os::unix::process::ExitStatusExt as _;
+
+    const MOCK_PORT: &str = "BOKI_TEST_CRASH_PROVIDER_PORT";
+    const KEY: &str = "mock-crash-recovery";
+    let _guard = lock_tcp_port_test().await;
+    if let Ok(port) = std::env::var(MOCK_PORT) {
+        let port: u16 = port.parse().unwrap();
+        let root = std::env::current_dir().unwrap();
+        let host = Arc::new(open_real_host(real_host_config(&root).await));
+        host.bootstrap_host().await.unwrap();
+        host.save_provider(
+            "local-openai",
+            "openai-chat",
+            &format!("http://127.0.0.1:{port}/v1"),
+            "gpt-4.1-mini",
+            KEY,
+        )
+        .unwrap();
+        host.submit_owner_message(
+            "thread-main",
+            "crash-request",
+            None,
+            "Run p7 diagnostic",
+            boki_remote::now_unix_ms(),
+        )
+        .await
+        .unwrap();
+        // This approval proves that the real worker has started and cannot finish before the kill.
+        let head = wait_for_tool_gate(&host).await;
+        let mut ready = tempfile::NamedTempFile::new_in(&root).unwrap();
+        std::io::Write::write_all(&mut ready, head.attempt_id.as_bytes()).unwrap();
+        ready.persist_noclobber(root.join("ready")).unwrap();
+        // The parent owns the write end. EOF also releases the Host if the test runner exits.
+        std::io::stdin().read_line(&mut String::new()).unwrap();
+        host.shutdown().await;
+        panic!("test runner disconnected before SIGKILL");
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let mock = MockOpenAiServer::start(KEY);
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "killed_personal_host_recovers_the_interrupted_attempt_without_reexecution",
+            "--nocapture",
+        ])
+        .current_dir(&root)
+        .stdin(std::process::Stdio::piped())
+        .env(MOCK_PORT, mock.port.to_string())
+        .spawn()
+        .unwrap();
+    let marker = root.join("ready");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    while !marker.exists() {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "Host exited before approval"
+        );
+        if tokio::time::Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("no approval before timeout");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    child.kill().unwrap();
+    assert_eq!(child.wait().unwrap().signal(), Some(9));
+    let attempt = AttemptId::new(std::fs::read_to_string(marker).unwrap()).unwrap();
+    // A parent Bot can legitimately receive a follow-up after the delegated task fails.
+    let worker_requests = || {
+        mock.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| shell_tool(&extract_tool_names(request)).is_some())
+            .count()
+    };
+    let before = worker_requests();
+    assert!(before > 0);
+
+    let host = Arc::new(open_real_host(real_host_config(&root).await));
+    host.bootstrap_host().await.unwrap();
+    let runs = &host.app().runs;
+    let state = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let row = runs
+                .store()
+                .load(host.tenant_id(), &attempt)
+                .await
+                .unwrap()
+                .unwrap();
+            if row.value.outcome().is_some() {
+                break row.value;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("interrupted attempt was never settled");
+    assert!(
+        matches!(
+            state.phase(),
+            Phase::Settled {
+                settlement: Settlement::Installation {
+                    report: Report::Interrupted,
+                    ..
+                }
+            }
+        ),
+        "{state:?}"
+    );
+    let run = state.run().unwrap();
+    assert!(host.pending_approval(run).await.unwrap().is_none());
+    let recovered = runs.get(host.tenant_id(), run).await.unwrap().unwrap();
+    assert!(recovered.conclusion().is_some());
+    assert!(recovered.attempts().eq([attempt]));
+    host.shutdown().await;
+    assert_eq!(worker_requests(), before, "delegated work ran again");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn real_boki_worker_pi_provider_live_toolgate_and_sqlite_restart_persistence() {
     let _guard = lock_tcp_port_test().await;
-    use boki_app::bridge::{FileSecrets, SharedSecrets, load_or_generate_host_keys};
     use boki_app::store::ProviderKeyState;
     use boki_remote::{connect_managed, generate_phone_keypair, now_unix_ms};
 
     const SECRET_KEY: &str = "sk-p7-real-worker-key";
-    let worker_bin = find_boki_worker_binary();
-    let pi_bin = find_pi_runtime_binary();
 
     let mock = MockOpenAiServer::start(SECRET_KEY);
     let mock_base_url = format!("http://127.0.0.1:{}/v1", mock.port);
@@ -2102,15 +2272,9 @@ async fn real_boki_worker_pi_provider_live_toolgate_and_sqlite_restart_persisten
 
     let tmp = TempDir::new().expect("tempdir");
     let root = tmp.path().canonicalize().expect("canonicalize tempdir");
-    let secrets_dir = root.join("secrets");
-
-    let discovered = boki_app::bridge::discover_worker_descriptors(
-        &RuntimeSource::WorkerBinary(worker_bin.clone()),
-        &root,
-    )
-    .await
-    .expect("discover real boki-worker descriptors");
-    let expected_multi_account: Vec<String> = discovered
+    let config = real_host_config(&root).await;
+    let expected_multi_account: Vec<String> = config
+        .account_descriptors
         .iter()
         .filter(|d| d.accounts.is_some())
         .map(|d| d.id.as_str().to_owned())
@@ -2120,17 +2284,7 @@ async fn real_boki_worker_pi_provider_live_toolgate_and_sqlite_restart_persisten
         "expected boki-worker to expose at least one multi-account descriptor"
     );
 
-    let open_bridge = || {
-        let file_secrets = Arc::new(FileSecrets::open(&secrets_dir).expect("open FileSecrets"));
-        let shared = SharedSecrets::new(file_secrets);
-        let (sign_key, host_keys) = load_or_generate_host_keys(&shared).expect("load host keys");
-        let tenant = TenantId::new("tenant-boki-p7-real").expect("tenant");
-        let cfg = PersonalHostConfig::new(root.clone(), "boki-desktop", tenant)
-            .with_account_descriptors(discovered.clone())
-            .with_runtime_source(RuntimeSource::WorkerBinary(worker_bin.clone()))
-            .with_runtime_executable("pi", pi_bin.clone());
-        PersonalHostBridge::open(cfg, host_keys, sign_key, Box::new(shared)).expect("open bridge")
-    };
+    let open_bridge = || open_real_host(config.clone());
 
     // Bridge #1: blocked without provider -> save provider -> spawns real boki-worker + pi-runtime
     // -> main thread delegates P7 Diagnostic Task -> task hits ToolGate -> approve -> persists answer.
@@ -2185,23 +2339,8 @@ async fn real_boki_worker_pi_provider_live_toolgate_and_sqlite_restart_persisten
         )
         .expect("save local-openai provider");
 
-    let (task_thread_id, approval_id) = tokio::time::timeout(Duration::from_secs(60), async {
-        loop {
-            let snap = bridge1.snapshot().await.expect("snapshot");
-            if let Some(pa) = snap.pending_approvals.first() {
-                return (pa.thread_id.clone(), pa.approval_id.clone());
-            }
-            let failed = snap.messages.iter().find(|m| {
-                m.author_kind == "system" && m.delivery_note.as_deref() == Some("Failed")
-            });
-            if let Some(f) = failed {
-                panic!("turn failed before ToolGate approval: {f:?}");
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .expect("real pi-runtime ToolGate approval should arrive");
+    let approval = wait_for_tool_gate(&bridge1).await;
+    let (task_thread_id, approval_id) = (approval.thread_id, approval.approval_id);
     assert_ne!(
         task_thread_id, "thread-main",
         "expected ToolGate approval on delegated worker thread, not read-only thread-main"
@@ -2313,6 +2452,8 @@ async fn real_boki_worker_pi_provider_live_toolgate_and_sqlite_restart_persisten
     bridge1.shutdown().await;
     drop(bridge1);
 
+    let worker_bin = find_boki_worker_binary();
+    let pi_bin = find_pi_runtime_binary();
     let leak_deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
         let leaked_workers = live_matching_pids(&worker_bin);
