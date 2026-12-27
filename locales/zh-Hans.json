@@ -94,6 +94,8 @@
   "providers.kind": "接口类型",
   "providers.url": "地址",
   "providers.model": "模型",
+  "providers.limit": "单次回答上限（token）",
+  "providers.limited": "%{service} · 最多 %{limit} token",
   "providers.key": "API 密钥",
   "providers.keySaved": "密钥已保存",
   "providers.keyMissing": "缺少密钥",

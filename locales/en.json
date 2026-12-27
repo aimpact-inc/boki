@@ -94,6 +94,8 @@
   "providers.kind": "Works like",
   "providers.url": "Address",
   "providers.model": "Model",
+  "providers.limit": "Answer limit (tokens)",
+  "providers.limited": "%{service} · up to %{limit} tokens",
   "providers.key": "API key",
   "providers.keySaved": "Key saved",
   "providers.keyMissing": "Needs a key",

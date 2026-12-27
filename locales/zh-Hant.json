@@ -94,6 +94,8 @@
   "providers.kind": "介面類型",
   "providers.url": "位址",
   "providers.model": "模型",
+  "providers.limit": "單次回答上限（token）",
+  "providers.limited": "%{service} · 最多 %{limit} token",
   "providers.key": "API 金鑰",
   "providers.keySaved": "金鑰已儲存",
   "providers.keyMissing": "缺少金鑰",

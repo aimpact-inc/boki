@@ -146,6 +146,11 @@ pub const HOST_KEYS_SECRET_NAME: &str = "boki.remote.host-keys.v1";
 
 const MAX_SECRET_NAME_BYTES: usize = 120;
 
+/// The most tokens of one model answer when the owner sets no limit.
+pub const DEFAULT_OUTPUT_TOKENS: u64 = 8_192;
+/// Below this a tool call may not fit. The top leaves most of the context window to the input.
+const OUTPUT_TOKENS: std::ops::RangeInclusive<u64> = 256..=32_768;
+
 /// Default blob storage limits for the Personal Host SQLite/file store.
 pub const DEFAULT_BLOB_LIMITS: BlobLimits = BlobLimits {
     blob: 16 * 1024 * 1024,
@@ -996,6 +1001,7 @@ pub struct HostProviderSnapshot {
     pub protocol: String,
     pub base_url: String,
     pub model: String,
+    pub output_tokens: u64,
     pub key_state: ProviderKeyState,
 }
 
@@ -4181,8 +4187,7 @@ impl PersonalHostBridge {
         Ok(quota)
     }
 
-    /// Creates or updates a provider profile in `DeviceRoot` + shared `Secrets`.
-    /// Raw API keys are wrapped in `ProviderKey` and never returned or logged.
+    /// [`Self::save_provider_limited`] without a new answer limit.
     pub fn save_provider(
         &self,
         name: &str,
@@ -4190,6 +4195,23 @@ impl PersonalHostBridge {
         base_url: &str,
         model: &str,
         api_key: &str,
+    ) -> Result<(), BridgeError> {
+        self.save_provider_limited(name, protocol, base_url, model, api_key, "")
+    }
+
+    /// Creates or updates a provider profile in `DeviceRoot` + shared `Secrets`.
+    /// Raw API keys are wrapped in `ProviderKey` and never returned or logged.
+    /// `answer_limit` is what the owner typed: the most tokens that one model answer may have,
+    /// reasoning included. An answer that reaches it fails the turn. Empty keeps the limit of
+    /// the profile, or [`DEFAULT_OUTPUT_TOKENS`] for a new one.
+    pub fn save_provider_limited(
+        &self,
+        name: &str,
+        protocol: &str,
+        base_url: &str,
+        model: &str,
+        api_key: &str,
+        answer_limit: &str,
     ) -> Result<(), BridgeError> {
         let name = name.trim();
         let base_url = base_url.trim();
@@ -4209,15 +4231,33 @@ impl PersonalHostBridge {
             ));
         }
         let protocol = parse_provider_protocol(protocol)?;
+        let saved = self
+            .providers
+            .list()?
+            .into_iter()
+            .flatten()
+            .find(|p| p.binding.profile_ref == profile_ref);
+        let output_tokens = match answer_limit.trim() {
+            "" => saved
+                .as_ref()
+                .map_or(DEFAULT_OUTPUT_TOKENS, |p| p.provider.output_tokens),
+            typed => typed
+                .parse()
+                .ok()
+                .filter(|limit| OUTPUT_TOKENS.contains(limit))
+                .ok_or_else(|| {
+                    BridgeError::InvalidInput(format!(
+                        "answer limit must be a number from {} to {}",
+                        OUTPUT_TOKENS.start(),
+                        OUTPUT_TOKENS.end()
+                    ))
+                })?,
+        };
         let key_change = if !api_key.is_empty() {
             KeyChange::Set(ProviderKey::new(api_key.to_owned()))
         } else {
-            let can_keep = self.providers.list().ok().is_some_and(|rows| {
-                rows.into_iter().flatten().any(|p| {
-                    p.binding.profile_ref == profile_ref
-                        && p.provider.base_url == base_url
-                        && p.provider.protocol == protocol
-                })
+            let can_keep = saved.is_some_and(|p| {
+                p.provider.base_url == base_url && p.provider.protocol == protocol
             });
             if can_keep {
                 KeyChange::Keep
@@ -4232,7 +4272,7 @@ impl PersonalHostBridge {
             base_url: base_url.to_owned(),
             model: model.to_owned(),
             context_tokens: 128_000,
-            output_tokens: 8_192,
+            output_tokens,
             cache_retention: None,
             allow_lan_http: false,
             ca_cert_path: None,
@@ -5148,6 +5188,7 @@ impl PersonalHostBridge {
                         protocol: protocol.to_owned(),
                         base_url: profile.provider.base_url,
                         model: profile.provider.model,
+                        output_tokens: profile.provider.output_tokens,
                         key_state,
                     });
                 }

@@ -154,6 +154,7 @@ pub trait StoreBackend: 'static {
         _base_url: &str,
         _model: &str,
         _api_key: &str,
+        _answer_limit: &str,
     ) {
     }
 
@@ -944,9 +945,10 @@ impl BokiStore {
         base_url: &str,
         model: &str,
         api_key: &str,
+        answer_limit: &str,
     ) {
         if let Some(backend) = self.backend.with(|b| b.clone()) {
-            backend.save_provider(name, protocol, base_url, model, api_key);
+            backend.save_provider(name, protocol, base_url, model, api_key, answer_limit);
         }
     }
 

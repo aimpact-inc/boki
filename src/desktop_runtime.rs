@@ -82,6 +82,7 @@ enum DesktopCmd {
         base_url: String,
         model: String,
         api_key: Zeroizing<String>,
+        answer_limit: String,
     },
     RemoveProvider(String),
     PinSkill {
@@ -427,7 +428,6 @@ fn apply_host_snapshot_to_state(store: BokiStore, state: &mut BokiState, snap: H
         .providers
         .into_iter()
         .map(|p| {
-            let hint = format!("{} · {} · {}", p.protocol, p.base_url, p.model);
             let enabled = !matches!(p.key_state, crate::store::ProviderKeyState::Missing);
             ProviderRecord {
                 id: SharedString::from(p.name.clone()),
@@ -437,7 +437,8 @@ fn apply_host_snapshot_to_state(store: BokiStore, state: &mut BokiState, snap: H
                 model: SharedString::from(p.model),
                 key_state: p.key_state,
                 enabled,
-                model_hint: SharedString::from(hint),
+                answer_limit: (p.output_tokens != crate::bridge::DEFAULT_OUTPUT_TOKENS)
+                    .then_some(p.output_tokens),
             }
         })
         .collect();
@@ -736,6 +737,7 @@ impl StoreBackend for DesktopHostBackend {
         base_url: &str,
         model: &str,
         api_key: &str,
+        answer_limit: &str,
     ) {
         let _ = self.tx.send(DesktopCmd::SaveProvider {
             name: name.to_owned(),
@@ -743,6 +745,7 @@ impl StoreBackend for DesktopHostBackend {
             base_url: base_url.to_owned(),
             model: model.to_owned(),
             api_key: Zeroizing::new(api_key.to_owned()),
+            answer_limit: answer_limit.to_owned(),
         });
     }
 
@@ -1303,12 +1306,14 @@ pub(crate) fn attach_backend(
                                 base_url,
                                 model,
                                 api_key,
-                            } => match bridge.save_provider(
+                                answer_limit,
+                            } => match bridge.save_provider_limited(
                                 &name,
                                 &protocol,
                                 &base_url,
                                 &model,
                                 &api_key,
+                                &answer_limit,
                             ) {
                                 Ok(()) => {
                                     let _ = worker_upd.send(DesktopUpdate::Notice(None));

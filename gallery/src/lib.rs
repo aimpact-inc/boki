@@ -315,7 +315,7 @@ fn full() -> BokiState {
             model: model.into(),
             key_state,
             enabled: true,
-            model_hint: SharedString::default(),
+            answer_limit: None,
         })
         .to_vec(),
         skills: vec![
