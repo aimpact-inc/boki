@@ -20,6 +20,7 @@ use nsh_base::rich_editor::{
     state::{EditorState, EditorStateConfig},
     view::{EditorSession, NodeViews, rich_editor},
 };
+use nsh_core::element::{LinkedSignal, linked_signal};
 use nsh_core::prelude::*;
 use nsh_design::{
     ButtonSize, ButtonVariant, TabsValue, button, dropdown_menu, dropdown_menu_item, icon, tabs,
@@ -34,10 +35,12 @@ enum Screen {
     Reader(String),
     Editor,
 }
+type Chips = std::collections::HashMap<String, Vec<Arc<Report>>>;
 #[derive(Clone, Copy)]
 pub(super) struct Desk {
     store: BokiStore,
-    screen: Signal<Option<Screen>>,
+    screen: LinkedSignal<Option<Screen>>,
+    chips: Memo<Chips>,
     tab: Signal<bool>,
     query: Signal<SharedString>,
     work: Stored<Option<Report>>,
@@ -51,9 +54,28 @@ pub(super) struct Desk {
 }
 impl Desk {
     pub fn install(store: BokiStore) -> Self {
+        let tid = computed(move || store.read(|s| s.active_thread_id.clone()));
+        let documents = computed(move || store.read(|s| s.board.reports.items.clone()));
         let desk = Self {
             store,
-            screen: signal(None),
+            screen: linked_signal(move || {
+                let _ = tid.get();
+                None
+            }),
+            chips: computed(move || {
+                let thread = tid.get();
+                let mut chips = Chips::new();
+                documents.with(|rows| {
+                    for row in rows {
+                        if row.thread == thread.as_ref()
+                            && let Some(key) = &row.origin
+                        {
+                            chips.entry(key.clone()).or_default().push(row.clone());
+                        }
+                    }
+                });
+                chips
+            }),
             tab: signal(false),
             query: signal(SharedString::default()),
             work: stored(None),
@@ -66,11 +88,6 @@ impl Desk {
             owner: Owner::current(),
         };
         provide_context(desk);
-        let tid = computed(move || store.read(|s| s.active_thread_id.clone()));
-        effect(move || {
-            let _ = tid.get();
-            desk.screen.set(None)
-        });
         desk
     }
     pub fn editing(self) -> bool {
@@ -258,34 +275,32 @@ impl Desk {
 }
 
 pub(super) fn entry(nav: Nav) -> impl IntoElement {
-    icon_action("report-library", "files", l("Reports"), false, move || {
-        nav.browser.set(false);
-        nav.inspect.set(false);
-        if nav.reports.visible() {
-            nav.reports.hide()
-        } else {
-            nav.reports.library()
-        }
-    })
+    // A new document must carry a real thread id. The window can mount
+    // before the first Personal Host snapshot has supplied one.
+    when(
+        move || {
+            nav.store
+                .read(|s| s.tray_ready && !s.active_thread_id.is_empty())
+        },
+        move || {
+            icon_action("report-library", "files", l("Reports"), false, move || {
+                nav.browser.set(false);
+                nav.inspect.set(false);
+                if nav.reports.visible() {
+                    nav.reports.hide()
+                } else {
+                    nav.reports.library()
+                }
+            })
+        },
+    )
 }
-pub(super) fn chip(store: BokiStore, key: String) -> impl IntoElement {
+pub(super) fn chip(key: &str) -> Option<AnyElement> {
     let desk = use_context::<Desk>().expect("desktop report scope");
-    let reports = computed(move || {
-        store.read(|s| {
-            s.board
-                .reports
-                .items
-                .iter()
-                .filter(|v| {
-                    v.origin.as_deref() == Some(&key) && v.thread == s.active_thread_id.as_ref()
-                })
-                .cloned()
-                .collect::<Vec<_>>()
-        })
-    });
-    dynamic(move || {
+    desk.chips.with(|chips| {
+        let rows = chips.get(key)?;
         let mut items = view().gap_1();
-        for r in reports.get() {
+        for r in rows {
             let id = r.id.clone();
             items = items.child(
                 button()
@@ -293,11 +308,11 @@ pub(super) fn chip(store: BokiStore, key: String) -> impl IntoElement {
                     .variant(ButtonVariant::Outline)
                     .child(icon().name("file-text").size(15.))
                     .child(text(r.draft.title.clone()).app_class("line-clamp-1"))
-                    .child(caption_text(facts(&r)))
+                    .child(caption_text(facts(r)))
                     .on_press(move |_: &()| desk.show(id.clone())),
             );
         }
-        items
+        Some(items.into_element())
     })
 }
 fn facts(r: &Report) -> String {

@@ -352,11 +352,13 @@ pub fn chat_view(store: BokiStore) -> impl IntoElement {
                             };
                             let is_answer = m.author == MessageAuthor::Assistant;
                             let key = m.key.as_str().to_owned();
-                            let text_for_report = if is_answer {
-                                Some(SharedString::from(split_reply(&m.text).0.to_owned()))
-                            } else {
-                                None
-                            };
+                            let displayed =
+                                if is_answer && let (clean, Some(_)) = split_reply(&m.text) {
+                                    SharedString::from(clean.to_owned())
+                                } else {
+                                    m.text
+                                };
+                            let text_for_report = is_answer.then(|| displayed.clone());
                             line = line
                                 .child(
                                     view()
@@ -385,22 +387,11 @@ pub fn chat_view(store: BokiStore) -> impl IntoElement {
                                         ])
                                         .to_string(),
                                         None,
-                                        if m.author == MessageAuthor::Assistant {
-                                            {
-                                                let (clean, hint) = split_reply(&m.text);
-                                                if hint.is_some() {
-                                                    SharedString::from(clean.to_owned())
-                                                } else {
-                                                    m.text
-                                                }
-                                            }
-                                        } else {
-                                            m.text
-                                        },
+                                        displayed,
                                     )),
                                 );
-                            if is_answer {
-                                line = line.child(super::reports::chip(store, key));
+                            if is_answer && let Some(cards) = super::reports::chip(&key) {
+                                line = line.child(cards);
                             }
                         }
                         line.into_element()
