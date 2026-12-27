@@ -2709,8 +2709,8 @@ dependencies = [
 
 [[package]]
 name = "nsh-design"
-version = "0.6.0"
-source = "git+https://github.com/aimpact-inc/nsh-design?rev=40121a4f8b8eadb14d87fac232195052ab28c82d#40121a4f8b8eadb14d87fac232195052ab28c82d"
+version = "0.7.0"
+source = "git+https://github.com/aimpact-inc/nsh-design?rev=f1202846658dbc4b7aa295c284f61f8c1b9baf1f#f1202846658dbc4b7aa295c284f61f8c1b9baf1f"
 dependencies = [
  "nsh-base",
  "nsh-core",

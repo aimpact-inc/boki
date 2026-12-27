@@ -1,6 +1,6 @@
 # Boki
 
-Boki（波奇）是基于 [byok-rust](https://github.com/aimpact-inc/byok-rust) 的公版个人 AI Agent 客户端，采用纯 Rust **NSH `0.11.0`** 与 **`nsh-design` `0.6.0`**，在同一仓库交付 Desktop（macOS / Windows / Linux）与 Mobile Remote（iOS / Android）。
+Boki（波奇）是基于 [byok-rust](https://github.com/aimpact-inc/byok-rust) 的公版个人 AI Agent 客户端，采用纯 Rust **NSH `0.11.0`** 与 **`nsh-design` `0.7.0`**，在同一仓库交付 Desktop（macOS / Windows / Linux）与 Mobile Remote（iOS / Android）。
 
 ![Boki 正坐、站立、侧走和趴卧](brand/boki/artwork/Turnaround.png)
 
