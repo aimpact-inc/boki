@@ -74,6 +74,7 @@ pub fn chat_view(store: BokiStore) -> impl IntoElement {
             None => SharedString::from(crate::ui::locale::l("No thread selected")),
         })
     });
+    let speaker = computed(move || store.read(|s| s.speaker(&s.active_thread_id)));
     let thread_messages = computed(move || store.read(|s| s.messages.index(&s.active_thread_id)));
     let active_approval =
         computed(move || store.read(|s| s.pending_approvals.get(&s.active_thread_id).cloned()));
@@ -345,9 +346,16 @@ pub fn chat_view(store: BokiStore) -> impl IntoElement {
                             }
                         } else {
                             let name = if m.author == MessageAuthor::Assistant {
-                                store.read(|s| s.speaker(&m.thread_id))
+                                speaker.get()
                             } else {
                                 crate::ui::locale::l("System").into()
+                            };
+                            let is_answer = m.author == MessageAuthor::Assistant;
+                            let key = m.key.as_str().to_owned();
+                            let text_for_report = if is_answer {
+                                Some(SharedString::from(split_reply(&m.text).0.to_owned()))
+                            } else {
+                                None
                             };
                             line = line
                                 .child(
@@ -360,9 +368,13 @@ pub fn chat_view(store: BokiStore) -> impl IntoElement {
                                                 .size(nsh_design::AvatarSize::Xs)
                                                 .name(name.clone()),
                                         )
-                                        .child(
-                                            text(name).text_sm().font_weight(FontWeight::MEDIUM),
-                                        ),
+                                        .child(text(name).text_sm().font_weight(FontWeight::MEDIUM))
+                                        .child(if let Some(text) = text_for_report {
+                                            super::reports::create_button(key.clone(), text)
+                                                .into_element()
+                                        } else {
+                                            view().into_element()
+                                        }),
                                 )
                                 .child(
                                     view().pl_1().child(markdown(
@@ -374,22 +386,29 @@ pub fn chat_view(store: BokiStore) -> impl IntoElement {
                                         .to_string(),
                                         None,
                                         if m.author == MessageAuthor::Assistant {
-                                            SharedString::from(split_reply(&m.text).0.to_owned())
+                                            {
+                                                let (clean, hint) = split_reply(&m.text);
+                                                if hint.is_some() {
+                                                    SharedString::from(clean.to_owned())
+                                                } else {
+                                                    m.text
+                                                }
+                                            }
                                         } else {
                                             m.text
                                         },
                                     )),
                                 );
+                            if is_answer {
+                                line = line.child(super::reports::chip(store, key));
+                            }
                         }
                         line.into_element()
                     })
                 },
             )
             .test_id("desktop-message-list")
-            .keys(move || {
-                thread_messages
-                    .with(|list| list.iter().map(|(_, key)| key.clone()).collect::<Vec<_>>())
-            })
+            .key_at(move |i| thread_messages.with(|rows| rows[i].1.clone()))
             .estimated_item_size(px(72.0))
             .row_gap(px(8.0))
             .empty(caption_text(crate::ui::locale::l(
@@ -589,26 +608,36 @@ pub(super) fn markdown(
     value: SharedString,
 ) -> impl IntoElement {
     let copy = value.clone();
-    let save =
-        super::connections::export(crate::store::boki_store(), source, revision, copy.clone());
-    view()
-        .gap_1()
-        .child(
-            nsh_base::text_view()
-                .markdown(move || Some(value.clone()))
-                .selectable(true)
-                .gap_2()
-                .text_sm(),
-        )
-        .child(
-            view()
-                .flex_row()
-                .child(
-                    nsh_design::copy_button()
-                        .compact(true)
-                        .value(copy)
-                        .label(crate::ui::locale::l("Copy message")),
-                )
-                .child(save),
-        )
+    let save = super::connections::export(source, revision, copy.clone());
+    // Keep the native Markdown parser authoritative. A plain paragraph
+    // doesn't need a second block layout, a Markdown selection tree or links.
+    use nsh_base::text_view::{Block, Inline, Parser};
+    let doc = Parser::new().markdown(&value);
+    let content = match doc.blocks.as_slice() {
+        [Block::Paragraph { content, .. }]
+            if matches!(content.as_slice(), [Inline::Text { .. }]) && doc.footnotes.is_empty() =>
+        {
+            let Inline::Text { text: raw } = &content[0] else {
+                unreachable!()
+            };
+            text(raw.clone()).text_sm().selectable(true).into_element()
+        }
+        _ => nsh_base::text_view()
+            .document(Some(doc))
+            .selectable(true)
+            .gap_2()
+            .text_sm()
+            .into_element(),
+    };
+    view().gap_1().child(content).child(
+        view()
+            .flex_row()
+            .child(
+                nsh_design::copy_button()
+                    .compact(true)
+                    .value(copy)
+                    .label(crate::ui::locale::l("Copy message")),
+            )
+            .child(save),
+    )
 }

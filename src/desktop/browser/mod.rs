@@ -1,4 +1,4 @@
-mod host;
+pub(crate) mod host;
 use super::team::Nav;
 use crate::ui::{caption_text, icon_action, section_heading};
 use host::Action;

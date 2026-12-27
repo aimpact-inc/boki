@@ -261,3 +261,27 @@ test("desktop private tabs and searchable settings retain the active workspace",
   await app.press("id:nav-tab-channels");
   await app.waitFor("id:wechat-connect");
 });
+
+test("desktop report editor saves, pins and revises a report with the native editor", async () => {
+  const app = await open(".", {width: 1380, height: 900, colorScheme: "light", platform: "macos"});
+  await app.waitFor("id:report-library");
+  await app.press("id:report-library");
+  await app.waitFor("id:report-new");
+  await app.press("id:report-new");
+  await app.waitFor("id:report-editor");
+  await app.type("id:report-title", "Quarterly review");
+  await app.type("id:report-date", "2026-12-27");
+  await app.type("id:report-body", "Operations update");
+  await app.press("id:report-save");
+  await app.waitFor("id:report-edit");
+  await app.waitFor("Operations update");
+  await app.press("id:report-pin");
+  await app.waitFor("Unpin report");
+  await app.press("id:report-edit");
+  await app.type("id:report-title", " revised");
+  await app.press("id:report-save");
+  await app.waitFor("id:report-edit");
+  await app.waitUntil(() => app.texts().some(t => t.includes("v2")));
+  await app.press("id:reports-back");
+  await app.waitFor("id:report-item");
+});

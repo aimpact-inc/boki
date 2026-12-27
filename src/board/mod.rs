@@ -669,6 +669,7 @@ fn excerpt(text: &str, limit: usize) -> String {
 }
 pub mod channel;
 mod controls;
+pub mod reports;
 pub use controls::*;
 mod coordination;
 pub use coordination::*;

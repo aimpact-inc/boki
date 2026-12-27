@@ -26,6 +26,15 @@ struct Receipt {
     title: String,
     revision: Option<u64>,
     follow: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file: Option<Link>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Link {
+    scope: String,
+    identity: String,
+    path: PathBuf,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -37,6 +46,8 @@ pub struct Preview {
     pub(crate) filename: Option<String>,
     digest: String,
     prior: Option<Receipt>,
+    file: Option<Link>,
+    pub(crate) report: bool,
     pub(crate) revision: Option<u64>,
     pub(crate) follow: bool,
 }
@@ -59,7 +70,7 @@ impl Preview {
         }
     }
 }
-fn scope(provider: Provider, state: &State) -> Result<String> {
+pub(crate) fn scope(provider: Provider, state: &State) -> Result<String> {
     let State::Connected { account, profile } = state else {
         return Err(Problem::Changed);
     };
@@ -129,6 +140,11 @@ pub(super) fn inspect(root: &Path, p: Provider, state: &State, source: Source) -
         return Err(Problem::Invalid);
     }
     let scope = scope(p, state)?;
+    let file = source.attachment.clone().map(|path| Link {
+        scope: scope.clone(),
+        identity: source.identity.clone(),
+        path,
+    });
     let (ext, filename, bytes) = if let Some(path) = source.attachment {
         let name = path
             .file_name()
@@ -144,17 +160,25 @@ pub(super) fn inspect(root: &Path, p: Provider, state: &State, source: Source) -
         }
         let dir = Directory::open(path.parent().ok_or(Problem::Attachment)?)
             .map_err(|_| Problem::Attachment)?;
-        let file = dir
+        let mut file = dir
             .open_file(Path::new(name))
             .map_err(|_| Problem::Attachment)?;
         let meta = file.metadata().map_err(|_| Problem::Attachment)?;
         if !meta.is_file() || meta.len() > MAX as u64 {
             return Err(Problem::Attachment);
         }
+        let before = FileVersion::of(&file).map_err(|_| Problem::Attachment)?;
+        if byok_platform::directory::links(&file).map_err(|_| Problem::Attachment)? != 1 {
+            return Err(Problem::Attachment);
+        }
         let mut data = vec![];
-        file.take(MAX as u64 + 1)
+        (&mut file)
+            .take(MAX as u64 + 1)
             .read_to_end(&mut data)
             .map_err(|_| Problem::Attachment)?;
+        if FileVersion::of(&file).map_err(|_| Problem::Attachment)? != before {
+            return Err(Problem::Changed);
+        }
         let invalid = if ext == "pdf" {
             !data.starts_with(b"%PDF-")
         } else {
@@ -184,9 +208,16 @@ pub(super) fn inspect(root: &Path, p: Provider, state: &State, source: Source) -
     if prior.as_ref().is_some_and(|r| r.revision > revision) {
         return Err(Problem::Older);
     }
+    if let Some(link) = prior.as_ref().and_then(|r| r.file.as_ref())
+        && Some(link) != file.as_ref()
+    {
+        return Err(Problem::Changed);
+    }
     let follow = prior.as_ref().is_some_and(|r| r.follow);
     let digest = sha256_hex(&bytes);
     Ok(Preview {
+        file,
+        report: false,
         key,
         scope,
         ext,
@@ -219,6 +250,7 @@ pub(super) async fn save(
             && (r.follow != preview.follow || r.revision != preview.revision)
         {
             r.follow = preview.follow;
+            r.file = preview.file.clone().filter(|_| preview.follow);
             r.revision = preview.revision;
             entry.write(Some(&r))?;
         }
@@ -250,6 +282,7 @@ pub(super) async fn save(
         digest: preview.digest.clone(),
         revision: preview.revision,
         follow: preview.follow,
+        file: preview.file.clone().filter(|_| preview.follow),
     }))
 }
 
@@ -305,4 +338,302 @@ pub(super) fn next_update(
         title: prior.title.clone(),
         preview: Box::new(doc),
     }))
+}
+
+use crate::board::reports::Report;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    Report,
+    Csv,
+}
+pub(super) async fn prepare_report(
+    root: &Path,
+    p: Provider,
+    state: &State,
+    r: &Report,
+    format: Format,
+    automatic: bool,
+) -> Result<Option<Preview>> {
+    let scope = scope(p, state)?;
+    let (ext, source) = match format {
+        Format::Csv if p.cloud() => (
+            "csv",
+            r.draft
+                .data
+                .as_ref()
+                .ok_or(Problem::Invalid)?
+                .csv()
+                .map_err(|_| Problem::Invalid)?,
+        ),
+        Format::Report if p.cloud() => ("pdf", r.draft.html().into_bytes()),
+        Format::Report => ("md", r.draft.render().into_bytes()),
+        _ => return Err(Problem::Invalid),
+    };
+    let key = sha256_hex(json!([scope, r.identity(), ext]).to_string().as_bytes());
+    let prior = Entry::open(root, &key)?.receipt;
+    if prior.as_ref().is_some_and(|v| v.revision > Some(r.rev)) {
+        return Err(Problem::Older);
+    }
+    if automatic && prior.as_ref().is_some_and(|v| v.revision == Some(r.rev)) {
+        return Ok(None);
+    }
+    // Hash the deterministic source. PDF metadata changes between renders.
+    let digest = sha256_hex(&source);
+    let bytes = if ext == "pdf" && prior.as_ref().is_none_or(|v| v.digest != digest) {
+        crate::desktop::browser::host::print_report(
+            std::str::from_utf8(&source).map_err(|_| Problem::Invalid)?,
+        )
+        .await
+        .map_err(|_| Problem::Print)?
+    } else {
+        source
+    };
+    Ok(Some(Preview {
+        scope,
+        key,
+        bytes: bytes.into(),
+        ext: ext.into(),
+        filename: None,
+        digest,
+        prior,
+        revision: Some(r.rev),
+        follow: false,
+        file: None,
+        report: true,
+    }))
+}
+
+#[derive(Default, Clone, PartialEq, Eq)]
+pub(super) struct Batch {
+    pub leads: Vec<Source>,
+    pub library: crate::board::reports::Library,
+}
+#[derive(Clone)]
+pub(super) enum Work {
+    Lead(Source),
+    Report(Arc<Report>),
+}
+impl Batch {
+    pub fn jobs(&self, p: Provider, state: &State) -> Vec<(Provider, Work)> {
+        let Ok(key) = scope(p, state) else {
+            return Vec::new();
+        };
+        let mut jobs = self
+            .leads
+            .iter()
+            .cloned()
+            .map(|v| (p, Work::Lead(v)))
+            .collect::<Vec<_>>();
+        for r in &self.library.items {
+            if self
+                .library
+                .subscriptions
+                .get(&r.bot)
+                .is_some_and(|v| v.contains(&key))
+            {
+                jobs.push((p, Work::Report(r.clone())))
+            }
+        }
+        jobs
+    }
+}
+impl Work {
+    pub fn identity(&self) -> (String, Option<u64>) {
+        match self {
+            Self::Lead(source) => (source.identity.clone(), source.revision),
+            Self::Report(r) => (r.identity(), Some(r.rev)),
+        }
+    }
+    pub async fn prepare(
+        self,
+        root: &Path,
+        p: Provider,
+        state: &State,
+    ) -> Result<Option<super::Action>> {
+        match self {
+            Self::Lead(source) => next_update(root, p, state, source),
+            Self::Report(r) => {
+                let Some(doc) = prepare_report(root, p, state, &r, Format::Report, true).await?
+                else {
+                    return Ok(None);
+                };
+                let title = doc.title().map(str::to_owned).unwrap_or_else(|| {
+                    let s = r
+                        .draft
+                        .title
+                        .trim()
+                        .replace(|c: char| c.is_control() || r#"/\:*?"<>|"#.contains(c), "_");
+                    let s = s.trim_start_matches('-').trim_end_matches([' ', '.']);
+                    let clean = s.chars().take(44).collect::<String>();
+                    if valid_title(&clean) {
+                        clean
+                    } else {
+                        r.id.clone()
+                    }
+                });
+                Ok(Some(super::Action::Save {
+                    title,
+                    preview: Box::new(doc),
+                }))
+            }
+        }
+    }
+}
+#[derive(Clone, PartialEq, Eq)]
+pub struct Watched {
+    pub key: String,
+    pub name: String,
+}
+fn linked(root: &Path, p: Provider, state: &State) -> Result<Vec<(String, Receipt, Link)>> {
+    let scope = scope(p, state)?;
+    let dir = Directory::create(&root.join("host/document-links")).map_err(|_| Problem::Storage)?;
+    let mut keys = vec![];
+    let _ = dir
+        .each_name(|name| {
+            if let Some(key) = name.to_str().and_then(|v| v.strip_suffix(".json"))
+                && key.len() == 64
+                && key.bytes().all(|v| v.is_ascii_hexdigit())
+            {
+                keys.push(key.to_string());
+            }
+            std::ops::ControlFlow::<()>::Continue(())
+        })
+        .map_err(|_| Problem::Storage)?;
+    let mut links = vec![];
+    for key in keys {
+        let row = match Entry::open(root, &key) {
+            Err(Problem::Unconfirmed) => continue,
+            r => r?,
+        };
+        if let Some(r) = row.receipt
+            && r.follow
+            && let Some(link) = r.file.clone()
+            && link.scope == scope
+        {
+            links.push((key, r, link));
+        }
+    }
+    Ok(links)
+}
+pub(super) fn manage(
+    root: &Path,
+    p: Provider,
+    state: &State,
+    remove: Option<&str>,
+) -> Result<Vec<Watched>> {
+    let mut items = vec![];
+    for (key, r, link) in linked(root, p, state)? {
+        if Some(key.as_str()) == remove {
+            let entry = Entry::open(root, &key)?;
+            if entry.receipt.as_ref() != Some(&r) {
+                return Err(Problem::Changed);
+            }
+            entry.write(Some(&Receipt {
+                file: None,
+                follow: false,
+                ..r
+            }))?;
+        } else {
+            items.push(Watched {
+                key,
+                name: link
+                    .path
+                    .file_name()
+                    .map(|v| v.to_string_lossy().into_owned())
+                    .ok_or(Problem::Attachment)?,
+            });
+        }
+    }
+    Ok(items)
+}
+#[derive(Default)]
+pub(super) struct Files {
+    links: BTreeMap<Provider, Vec<(String, Receipt, Link)>>,
+    versions: BTreeMap<String, (FileVersion, bool)>,
+}
+impl Files {
+    pub fn refresh(&mut self, root: &Path, p: Provider, state: &State) -> Result<()> {
+        if let Some(rows) = self.links.remove(&p) {
+            for (key, _, _) in rows {
+                self.versions.remove(&key);
+            }
+        }
+        if !matches!(state, State::Connected { .. }) {
+            return Ok(());
+        }
+        let rows = linked(root, p, state)?;
+        if !rows.is_empty() {
+            self.links.insert(p, rows);
+        }
+        Ok(())
+    }
+    pub fn active(&self) -> bool {
+        !self.links.is_empty()
+    }
+    pub fn next(
+        &mut self,
+        root: &Path,
+        states: &BTreeMap<Provider, State>,
+    ) -> Option<(Provider, Result<super::Action>)> {
+        for (&p, rows) in &self.links {
+            let Some(state @ State::Connected { .. }) = states.get(&p) else {
+                continue;
+            };
+            for (key, r, l) in rows {
+                if scope(p, state).ok().as_ref() != Some(&l.scope) {
+                    continue;
+                }
+                let path = &l.path;
+                let opened = path
+                    .parent()
+                    .zip(path.file_name())
+                    .and_then(|(parent, name)| {
+                        Directory::open(parent)
+                            .ok()?
+                            .open_file(Path::new(name))
+                            .ok()
+                    });
+                let Some(version) = opened.as_ref().and_then(|f| FileVersion::of(f).ok()) else {
+                    self.versions.remove(key);
+                    continue;
+                };
+                // Wait for two consistent observations after a write or atomic replacement.
+                match self.versions.get_mut(key) {
+                    Some((old, done)) if *old == version => {
+                        if *done {
+                            continue;
+                        }
+                        *done = true;
+                    }
+                    _ => {
+                        self.versions.insert(key.clone(), (version, false));
+                        continue;
+                    }
+                }
+                let source = Source {
+                    identity: l.identity.clone(),
+                    revision: None,
+                    text: String::new(),
+                    attachment: Some(l.path.clone()),
+                };
+                match inspect(root, p, state, source) {
+                    Ok(doc) if doc.key == *key && doc.follow && !doc.unchanged() => {
+                        return Some((
+                            p,
+                            Ok(super::Action::Save {
+                                title: r.title.clone(),
+                                preview: Box::new(doc),
+                            }),
+                        ));
+                    }
+                    Err(e) => return Some((p, Err(e))),
+                    _ => {}
+                }
+            }
+        }
+        None
+    }
 }

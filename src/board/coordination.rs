@@ -13,6 +13,7 @@ const LIMITS: &str = "boki.budget";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BoardAction {
+    Report(Box<reports::Change>),
     Manage(Control),
     OpenThread {
         bot: String,
@@ -191,6 +192,7 @@ impl From<&byok_bot_collaboration::views::BotView> for Agent {
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Board {
+    pub reports: reports::Library,
     pub questions: Vec<Question>,
     pub automation: Automation,
     pub thread_info: BTreeMap<String, ThreadInfo>,
@@ -322,7 +324,7 @@ impl Coordinator<'_> {
             }
         }
     }
-    async fn active(&self, bot: &BotId) -> Result<ThreadId, GroupError> {
+    pub(super) async fn active(&self, bot: &BotId) -> Result<ThreadId, GroupError> {
         let tenant = &self.board.tenant;
         if self
             .turns
@@ -373,6 +375,7 @@ impl Coordinator<'_> {
             .map_err(invalid)
         };
         match action {
+            BoardAction::Report(change) => self.edit_report(*change).await,
             BoardAction::Manage(op) => self.control(op).await,
             BoardAction::OpenThread {
                 bot,
@@ -1198,6 +1201,7 @@ impl GroupsStore {
             .open(&self.tenant, owner, 50)
             .await?;
         Ok(Board {
+            reports: self.library(&agents).await?,
             thread_bots: BTreeMap::new(),
             automation: Automation::default(),
             thread_info: BTreeMap::new(),

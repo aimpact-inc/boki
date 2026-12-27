@@ -88,6 +88,15 @@ pub enum Action {
     Login,
     Logout,
     Cancel,
+    Links {
+        remove: Option<String>,
+        result: tokio::sync::oneshot::Sender<Result<Vec<documents::Watched>>>,
+    },
+    ReviewReport {
+        report: Arc<crate::board::reports::Report>,
+        format: documents::Format,
+        result: tokio::sync::oneshot::Sender<Result<documents::Preview>>,
+    },
     Review {
         source: documents::Source,
         result: tokio::sync::oneshot::Sender<Result<documents::Preview>>,
@@ -112,6 +121,7 @@ pub enum Problem {
     Conflict,
     Older,
     Attachment,
+    Print,
     Unconfirmed,
     Save,
 }
@@ -310,14 +320,16 @@ impl Desktop {
                 .await?;
                 Ok(actual)
             }
-            Action::Review { .. } => Err(Problem::Invalid),
+            Action::Review { .. } | Action::ReviewReport { .. } | Action::Links { .. } => {
+                Err(Problem::Invalid)
+            }
             Action::Cancel => Err(Problem::Invalid),
         }
     }
 }
 
 pub(crate) struct Service {
-    reports: watch::Sender<Vec<documents::Source>>,
+    reports: watch::Sender<documents::Batch>,
     pub tx: mpsc::Sender<(Provider, Action)>,
     pub rx: mpsc::UnboundedReceiver<(Provider, State, bool)>,
     task: tokio::task::JoinHandle<()>,
@@ -329,7 +341,10 @@ impl Drop for Service {
 }
 impl Service {
     pub fn observe(&self, board: &crate::board::Board) {
-        let latest = documents::reports(board);
+        let latest = documents::Batch {
+            leads: documents::reports(board),
+            library: board.reports.clone(),
+        };
         self.reports.send_if_modified(|old| {
             if *old == latest {
                 return false;
@@ -348,12 +363,15 @@ impl Service {
             }
         }
         let (out, rx) = mpsc::unbounded_channel();
-        let (reports, mut changes) = watch::channel(Vec::<documents::Source>::new());
+        let (reports, mut changes) = watch::channel(documents::Batch::default());
         let task = tokio::spawn(async move {
             let desktop = Desktop { host, keys, root };
             let mut states = std::collections::BTreeMap::<Provider, State>::new();
             let mut pending = std::collections::VecDeque::new();
             let mut tried = std::collections::BTreeMap::new();
+            let mut files = documents::Files::default();
+            let mut poll = tokio::time::interval(Duration::from_secs(2));
+            poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 let mut automatic = false;
                 let (provider, action) = tokio::select! {
@@ -364,7 +382,7 @@ impl Service {
                         pending.clear();
                         for (p,state) in &states{
                             if p.documents() && matches!(state,State::Connected{..}){
-                                pending.extend(changes.borrow_and_update().iter().cloned().map(|s|(*p,s)));
+                                pending.extend(changes.borrow_and_update().jobs(*p,state));
                             }
                         }
                         continue;
@@ -372,13 +390,29 @@ impl Service {
                     _=std::future::ready(()),if !pending.is_empty()=>{
                         let (p,source)=pending.pop_front().unwrap();
                         let Some(state@State::Connected{..})=states.get(&p) else{continue};
-                        let key=(p,source.identity.clone());
-                        if tried.get(&key)==Some(&source.revision){continue}
-                        tried.insert(key,source.revision);
-                        match documents::next_update(&desktop.root,p,state,source){
+                        let (identity,revision)=source.identity();
+                        let key=(p,identity);
+                        if tried.get(&key)==Some(&revision){continue}
+                        let result=source.prepare(&desktop.root,p,state).await;
+                        // Rendering a PDF can span an edit or a revocation. Drain the new
+                        // snapshot before permitting a write with the previous selection.
+                        if changes.has_changed().unwrap_or(true){continue}
+                        tried.insert(key,revision);
+                        match result {
                             Ok(Some(op))=>{automatic=true;(p,op)},
                             Ok(None)|Err(Problem::Older)=>continue,
                             Err(e)=>{let _=out.send((p,State::Failed(e),false));continue;}
+                        }
+                    }
+                    _=poll.tick(),if files.active()=>{
+                        let root=desktop.root.clone();
+                        let current=states.clone();
+                        let Ok((f,job))=tokio::task::spawn_blocking(move||{let job=files.next(&root,&current);(files,job)}).await else{break};
+                        files=f;
+                        match job{
+                            Some((p,Ok(op)))=>{automatic=true;(p,op)}
+                            Some((p,Err(e)))=>{let _=out.send((p,State::Failed(e),false));continue}
+                            None=>continue,
                         }
                     }
                 };
@@ -386,6 +420,35 @@ impl Service {
                     continue;
                 }
                 let before = states.get(&provider).cloned().unwrap_or_default();
+                if let Action::Links { remove, result } = action {
+                    let links =
+                        documents::manage(&desktop.root, provider, &before, remove.as_deref())
+                            .and_then(|links| {
+                                files.refresh(&desktop.root, provider, &before)?;
+                                Ok(links)
+                            });
+                    let _ = result.send(links);
+                    continue;
+                }
+                if let Action::ReviewReport {
+                    report,
+                    format,
+                    result,
+                } = action
+                {
+                    let prepared = documents::prepare_report(
+                        &desktop.root,
+                        provider,
+                        &before,
+                        &report,
+                        format,
+                        false,
+                    )
+                    .await
+                    .and_then(|opt| opt.ok_or(Problem::Changed));
+                    let _ = result.send(prepared);
+                    continue;
+                }
                 if let Action::Review { source, result } = action {
                     let root = desktop.root.clone();
                     let preview = tokio::task::spawn_blocking(move || {
@@ -396,6 +459,8 @@ impl Service {
                     let _ = result.send(preview);
                     continue;
                 }
+                let refresh = matches!(&action, Action::Check | Action::Login | Action::Logout)
+                    || matches!(&action,Action::Save{preview,..} if preview.filename.is_some());
                 let can_cancel = matches!(action, Action::Login);
                 let save = matches!(action, Action::Save { .. });
                 let (events, mut updates) = watch::channel(State::Busy);
@@ -434,11 +499,24 @@ impl Service {
                         }
                     }
                 };
+                if refresh
+                    && (!automatic || saved)
+                    && provider.documents()
+                    && let Err(e) = files.refresh(&desktop.root, provider, &after)
+                {
+                    states.insert(provider, State::Failed(e));
+                    let _ = out.send((provider, State::Failed(e), false));
+                    continue;
+                }
                 if provider.documents()
                     && matches!(after, State::Connected { .. })
                     && after != before
                 {
-                    pending.extend(changes.borrow().iter().cloned().map(|s| (provider, s)));
+                    pending.retain(|(p, _)| *p != provider);
+                    pending.extend(changes.borrow().jobs(provider, &after));
+                }
+                if !matches!(after, State::Connected { .. }) && !automatic {
+                    pending.retain(|(p, _)| *p != provider);
                 }
                 if after != before && !matches!(after, State::Failed(_)) {
                     tried.retain(|(p, _), _| *p != provider);

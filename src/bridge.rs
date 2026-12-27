@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::board::reports::tools as report_tools;
 use crate::connectors::outlook;
 use async_trait::async_trait;
 use boki_remote::{
@@ -131,7 +132,10 @@ fn remote_tool(name: &str) -> Result<byok_device::toolsets::RemoteToolset, Bridg
 }
 fn reserved_toolset(id: &str) -> bool {
     let normalized = id.replace('_', "-");
-    matches!(normalized.as_str(), board::TOOLSET | outlook::ID)
+    matches!(
+        normalized.as_str(),
+        board::TOOLSET | outlook::ID | report_tools::ID
+    )
 }
 fn toolset_id() -> ToolsetId {
     ToolsetId::new(board::TOOLSET).expect("fixed BBS id")
@@ -1166,6 +1170,13 @@ impl TurnProduct for BokiSeat {
             .map_err(|e| StoreError::Backend(e.into()))?;
         let mut ids = Vec::new();
         let mut actions = Vec::new();
+        if !thread.is_main() {
+            ids.push(ToolsetId::new(report_tools::ID).expect("report toolset id"));
+            actions.extend([
+                report_tools::CREATE.to_owned(),
+                report_tools::PATCH.to_owned(),
+            ]);
+        }
         if !auth.authorized_scopes.is_empty() {
             ids.push(toolset_id());
         }
@@ -2856,6 +2867,24 @@ impl PersonalHostBridge {
         registry
             .add_toolset(board::TOOLSET, None, board::tools(&board))
             .map_err(|e| BridgeError::Bootstrap(e.to_string()))?;
+        registry
+            .add_toolset(
+                report_tools::ID,
+                None,
+                vec![Box::new(report_tools::ReaderTool {
+                    store: board.clone(),
+                    owner: owner_id.clone(),
+                })],
+            )
+            .map_err(|e| BridgeError::Bootstrap(e.to_string()))?;
+        for action in [report_tools::CREATE, report_tools::PATCH] {
+            registry
+                .add_action(Box::new(report_tools::Write {
+                    store: board.clone(),
+                    action,
+                }))
+                .map_err(|e| BridgeError::Bootstrap(e.to_string()))?;
+        }
         let outlook = outlook::Outlook {
             board: board.clone(),
             keys: shared_secrets.clone(),
@@ -3214,9 +3243,28 @@ impl PersonalHostBridge {
             })
             .collect();
         let calendar = outlook::definition();
+        let read = report_tools::read_definition();
         let toolsets = Toolsets::new(
             assertions,
             vec![
+                Toolset {
+                    id: ToolsetId::new(report_tools::ID).expect("report toolset id"),
+                    listed: gateway::Listed::new(
+                        report_tools::ID,
+                        vec![gateway::Definition {
+                            name: read.name,
+                            description: read.description,
+                            input_schema: serde_json::value::RawValue::from_string(
+                                read.input_schema,
+                            )
+                            .expect("report schema"),
+                            only_reads: true,
+                            is_harmless: true,
+                        }],
+                    ),
+                    audience: TOOL_AUDIENCE.into(),
+                    path: TOOL_PATH.into(),
+                },
                 Toolset {
                     id: toolset_id(),
                     listed: gateway::Listed::new(board::TOOLSET, definitions),
@@ -3396,7 +3444,7 @@ impl PersonalHostBridge {
                             let acting = admission.clone();
                             tokio::spawn(async move {
                                 let _permit = acting;
-                                if let Err(err) = turns.act(&approved).await {
+                                if let Err(err) = report_tools::act(&turns, &approved).await {
                                     log::warn!("action: {err}")
                                 }
                                 wake.notify_one();

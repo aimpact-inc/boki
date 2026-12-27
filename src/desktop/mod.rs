@@ -1,12 +1,13 @@
 //! Boki desktop. The rail, reading pane and inspector follow the desktop-bot-app shell.
 #![cfg(not(any(target_os = "ios", target_os = "android")))]
 mod actions;
-mod browser;
+pub(crate) mod browser;
 mod chat;
 mod connections;
 mod groups;
 mod inbox;
 mod remote;
+mod reports;
 pub(crate) mod settings;
 mod team;
 pub(crate) mod voice;

@@ -2143,6 +2143,43 @@ fn serve_mock_openai_chat(
             let inspect = tools.iter().find(|s| s.ends_with("bbs_inspect"));
             let calls = turn_messages.iter().filter(|m| m["role"] == "tool").count();
             let (name, args) = match (answer, calls, search, inspect) {
+                _ if turn_messages[0]["content"]
+                    .to_string()
+                    .contains("Prepare a local report") =>
+                {
+                    (
+                        submit_name,
+                        json!({"confirmable_action":[{"action":"compose_report","summary":"Quarterly review","draft":{"schemaVersion":"dynamic_report.v2","root":"root","elements":[{"type":"report_root","id":"root","props":{"layout":"report","title":"Quarterly review"},"children":["body"]},{"type":"narrative","id":"body","props":{"markdown":"Initial findings","citations":[]}}],"sources":[]}}]}),
+                    )
+                }
+                _ if turn_messages[0]["content"]
+                    .to_string()
+                    .contains("Revise local report") =>
+                {
+                    let raw = turn_messages[0]["content"].as_str().unwrap();
+                    let id = raw
+                        .split("Revise local report ")
+                        .nth(1)
+                        .unwrap()
+                        .split_whitespace()
+                        .next()
+                        .unwrap();
+                    if calls == 0 {
+                        (
+                            tools
+                                .iter()
+                                .find(|name| name.ends_with("read_report"))
+                                .unwrap()
+                                .clone(),
+                            json!({"reportId":id}),
+                        )
+                    } else {
+                        (
+                            submit_name,
+                            json!({"confirmable_action":[{"action":"patch_report","summary":"Revise findings","draft":{"reportId":id,"baseRev":1,"ops":[{"op":"update_element","elementId":"body","props":{"markdown":"Revised findings"}}]}}]}),
+                        )
+                    }
+                }
                 _ if prompt.contains("Prepare a local Outlook draft") => {
                     let account = body["messages"]
                         .as_array()
@@ -4555,5 +4592,142 @@ async fn outlook_approved_account_and_read_only_calendar() {
     })
     .await
     .unwrap();
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn reports_use_scoped_sdk_actions_and_stale_edits_cannot_overwrite() {
+    use boki_app::board::{
+        BoardAction as Act,
+        reports::{Change, Data},
+    };
+    let _guard = lock_tcp_port_test().await;
+    let tmp = TempDir::new().unwrap();
+    let cfg = real_host_config(&tmp.path().canonicalize().unwrap()).await;
+    let host = open_real_host(cfg.clone());
+    host.bootstrap_host().await.unwrap();
+    let mock = MockOpenAiServer::start("bbs-local");
+    host.save_provider(
+        "local-openai",
+        "openai-chat",
+        &format!("http://127.0.0.1:{}/v1", mock.port),
+        "gpt-4.1-mini",
+        "bbs-local",
+    )
+    .unwrap();
+    let thread = host
+        .board_action(Act::OpenThread {
+            bot: "boki".into(),
+            title: "Report desk".into(),
+            request: "report-work".into(),
+        })
+        .await
+        .unwrap();
+    let mut id = String::new();
+    for rev in [1, 2] {
+        let text = if rev == 1 {
+            "Prepare a local report".to_owned()
+        } else {
+            format!("Revise local report {id}")
+        };
+        host.submit_owner_message(
+            &thread,
+            &format!("report-{rev}"),
+            None,
+            &text,
+            boki_remote::now_unix_ms(),
+        )
+        .await
+        .unwrap();
+        let mut confirmed = false;
+        tokio::time::timeout(Duration::from_secs(55), async {
+            loop {
+                let s = host.snapshot().await.unwrap();
+                let t = s.threads.iter().find(|t| t.id == thread).unwrap();
+                assert_ne!(t.status_slug, "blocked", "{}", t.subtitle);
+                if let Some(approval) = s.pending_approvals.iter().find(|a| a.thread_id == thread) {
+                    assert_eq!(rev, 2);
+                    host.decide_thread_approval(
+                        &thread,
+                        &approval.approval_id,
+                        true,
+                        "Approve once",
+                    )
+                    .await
+                    .unwrap();
+                    tokio::time::sleep(Duration::from_millis(125)).await;
+                    continue;
+                }
+                if !confirmed
+                    && let Some(card) = s
+                        .board
+                        .cards
+                        .iter()
+                        .find(|c| c.about.thread.as_str() == thread)
+                {
+                    assert!(s.board.reports.items.iter().all(|r| r.rev < rev));
+                    host.board_action(Act::Decide {
+                        card: card.id.clone(),
+                        shown: card.digest.clone(),
+                        approve: true,
+                    })
+                    .await
+                    .unwrap();
+                    confirmed = true;
+                }
+                if confirmed
+                    && let Some(r) = s.board.reports.items.iter().find(|r| r.rev == rev)
+                    && t.active_turn_id.is_none()
+                {
+                    if rev == 1 {
+                        id = r.id.clone()
+                    } else {
+                        assert_eq!(id, r.id);
+                        assert_eq!(r.draft.markdown, "Revised findings");
+                    }
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(125)).await;
+            }
+        })
+        .await
+        .expect("expected the approved report revision");
+    }
+    assert!(mock.requests.lock().unwrap().iter().any(|v| {
+        v["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["role"] == "tool" && m.to_string().contains("Initial findings"))
+    }));
+    let r = host.snapshot().await.unwrap().board.reports.items[0].clone();
+    let mut draft = r.draft.clone();
+    let data = Data::parse("sales.csv".into(), b"Name,Value\nDemo,42\nOther,1\n").unwrap();
+    assert_eq!(data.filtered("demo").rows.len(), 1);
+    draft.data = Some(data);
+    let save = Act::Report(Box::new(Change::Save {
+        thread,
+        id: id.clone(),
+        origin: r.origin.clone(),
+        base: 2,
+        draft,
+    }));
+    host.board_action(save.clone()).await.unwrap();
+    assert!(host.board_action(save).await.is_err());
+    host.board_action(Act::Report(Box::new(Change::Pin {
+        id: id.clone(),
+        pinned: true,
+    })))
+    .await
+    .unwrap();
+    host.shutdown().await;
+    drop(host);
+    let host = open_real_host(cfg);
+    host.bootstrap_host().await.unwrap();
+    let lib = host.snapshot().await.unwrap().board.reports;
+    assert_eq!(lib.items.len(), 1);
+    assert_eq!(lib.items[0].rev, 3);
+    assert_eq!(lib.pins["boki"], vec![id]);
+    assert_eq!(lib.items[0].draft.data.as_ref().unwrap().rows.len(), 2);
     host.shutdown().await;
 }

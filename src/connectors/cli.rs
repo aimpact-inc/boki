@@ -549,13 +549,46 @@ fi
             assert!(preview("Updated", None).unchanged());
             let pdf = dir.join("Report.pdf");
             std::fs::write(&pdf, b"%PDF-test").unwrap();
-            let first = preview("", Some(pdf.clone()));
+            let mut first = preview("", Some(pdf.clone()));
+            first.follow = true;
             assert!(first.remote().is_none());
             std::fs::write(&pdf, b"%PDF-next").unwrap();
             send(&first).await.unwrap();
-            let second = preview("", Some(pdf));
+            use super::super::{
+                Action,
+                documents::{Files, manage},
+            };
+            let mut watcher = Files::default();
+            watcher.refresh(&dir, kind, &account).unwrap();
+            let states = std::collections::BTreeMap::from([(kind, account.clone())]);
+            assert!(watcher.next(&dir, &states).is_none());
+            let Some((
+                _,
+                Ok(Action::Save {
+                    preview: second, ..
+                }),
+            )) = watcher.next(&dir, &states)
+            else {
+                panic!("expected automatic revision")
+            };
             assert_eq!(second.remote(), Some("pdfA"));
             send(&second).await.unwrap();
+            assert!(watcher.next(&dir, &states).is_none());
+            let links = manage(&dir, kind, &account, None).unwrap();
+            assert_eq!(links.len(), 1);
+            let other = State::Connected {
+                profile: "different".into(),
+                account: "other".into(),
+            };
+            assert!(manage(&dir, kind, &other, None).unwrap().is_empty());
+            assert!(
+                manage(&dir, kind, &account, Some(&links[0].key))
+                    .unwrap()
+                    .is_empty()
+            );
+            watcher.refresh(&dir, kind, &account).unwrap();
+            std::fs::write(pdf, b"%PDF-not-authorized").unwrap();
+            assert!(!watcher.active());
             assert_eq!(
                 save(
                     &dir,

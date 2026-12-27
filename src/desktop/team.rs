@@ -26,6 +26,7 @@ pub(super) enum Editor {
 }
 #[derive(Copy, Clone)]
 pub(super) struct Nav {
+    pub reports: super::reports::Desk,
     pub store: BokiStore,
     pub board: Memo<Board>,
     pub group: Signal<Option<String>>,
@@ -73,6 +74,7 @@ pub(super) fn new_id(prefix: &str) -> Result<String, &'static str> {
 pub fn shell(store: BokiStore, quick: Signal<bool>) -> impl IntoElement {
     let tab = computed(move || store.read(|s| s.desktop_tab));
     let nav = Nav {
+        reports: super::reports::Desk::install(store),
         store,
         board: computed(move || store.read(|s| s.board.clone())),
         group: signal(None),
@@ -94,6 +96,8 @@ pub fn shell(store: BokiStore, quick: Signal<bool>) -> impl IntoElement {
     effect(move || {
         let Some(result) = receipt.get() else { return };
         untracked(move || {
+            nav.reports
+                .receipt(result.as_ref().ok().map(|v| v.as_str()));
             store.update(|s| s.board_reply = None);
             let id = match result {
                 Err(e) => {
@@ -122,7 +126,9 @@ pub fn shell(store: BokiStore, quick: Signal<bool>) -> impl IntoElement {
         })
     });
     on_key("mod+b", move |_| {
-        nav.sidebar.set(!nav.sidebar.get_untracked())
+        if !nav.reports.editing() {
+            nav.sidebar.set(!nav.sidebar.get_untracked())
+        }
     });
     on_key("mod+n", move |_| nav.editor.set(Some(Editor::Bot(None))));
     let pane = move || {
@@ -195,8 +201,8 @@ pub fn shell(store: BokiStore, quick: Signal<bool>) -> impl IntoElement {
                         .size(px(360.))
                         .min_size(px(320.))
                         .max_size(px(960.))
-                        .visible(move || (nav.inspect.get() || nav.browser.get()) && !settings.get())
-                        .child(dynamic(move|| if nav.browser.get() && tab.get()==DesktopTab::Chat {super::browser::pane(nav).into_element()}else{inspector(nav).into_element()})),
+                        .visible(move || (nav.inspect.get() || nav.browser.get() || nav.reports.visible()) && !settings.get())
+                        .child(dynamic(move|| if nav.reports.visible(){super::reports::panel(nav).into_element()}else if nav.browser.get() && tab.get()==DesktopTab::Chat {super::browser::pane(nav).into_element()}else{inspector(nav).into_element()})),
                 ),
         ))
         .child(super::quick_switcher_dialog(nav,quick))
@@ -522,7 +528,7 @@ fn bots(nav: Nav, quick: Signal<bool>) -> impl IntoElement {
                     )
                 },
             )
-            .keys(move || rows.with(|v| v.iter().map(|a| a.id.clone()).collect::<Vec<_>>()))
+            .key_at(move |i| rows.with(|v| v[i].id.clone()))
             .test_id("bot-list")
             .estimated_item_size(px(56.))
             .flex_1()
@@ -726,12 +732,16 @@ fn toolbar(nav: Nav) -> impl IntoElement {
                 )),
         )
         .child(super::actions::conversation(nav))
+        .child(super::reports::entry(nav))
         .child(icon_action(
             "browser-open",
             "globe",
             crate::ui::locale::l("Browser"),
             false,
-            move || nav.browser.set(!nav.browser.get_untracked()),
+            move || {
+                nav.reports.hide();
+                nav.browser.set(!nav.browser.get_untracked())
+            },
         ))
         .child(icon_action(
             "thread-new-start",
@@ -899,7 +909,7 @@ fn thread_rows(nav: Nav, filter: bool) -> impl IntoElement {
             )
         },
     )
-    .keys(move || rows.with(|v| v.iter().map(|t| t.id.clone()).collect::<Vec<_>>()))
+    .key_at(move |i| rows.with(|v| v[i].id.clone()))
     .estimated_item_size(px(60.))
     .test_id("thread-list")
     .flex_1()

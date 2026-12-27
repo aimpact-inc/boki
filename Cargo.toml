@@ -8,13 +8,15 @@ description = "Boki personal AI agent desktop and mobile client built with pure 
 [dependencies]
 getrandom = "0.4"
 nsh-core = "0.11"
-nsh-base = { version = "0.11", default-features = false }
+nsh-base = { version = "0.11", default-features = false, features = ["rich-editor"] }
 nsh-design = { git = "https://github.com/aimpact-inc/nsh-design", rev = "22dcaf0445b73869fd0e636e1b1347ce28493636" }
 boki-remote = { path = "crates/boki-remote" }
 serde_json = { version = "1", features = ["raw_value"] }
 tokio = { version = "1", features = ["macros", "sync", "time"] }
 
 [target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
+gen-ui-nsh = "=0.8.0"
+csv = "1.4"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
 chrono = { version = "0.4", default-features = false, features = ["std"] }

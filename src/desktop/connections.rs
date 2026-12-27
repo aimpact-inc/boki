@@ -24,6 +24,7 @@ fn problem(p: Problem) -> &'static str {
         Problem::Timeout => "The request expired. Try again.",
         Problem::Conflict => "Another MCP server already uses the name notion.",
         Problem::Auth => "Authorization failed. Check the account and try again.",
+        Problem::Print => "Install Chrome, Edge or Chromium to export PDF.",
         Problem::Attachment => "Choose a valid supported file up to 64 MiB.",
         Problem::Older => "A newer report has already been synced.",
         Problem::Unconfirmed => {
@@ -128,6 +129,15 @@ pub fn services(store: BokiStore) -> impl IntoElement {
                                 }));
                         }
                         State::Connected { account, profile } => {
+                            if p.documents() {
+                                let state = State::Connected {
+                                    account: account.clone(),
+                                    profile: profile.clone(),
+                                };
+                                if let Ok(scope) = crate::connectors::documents::scope(p, &state) {
+                                    content = content.child(sync_controls(store, p, scope));
+                                }
+                            }
                             if p == Provider::Outlook {
                                 row = row.child(super::actions::tool_menu(
                                     store,
@@ -220,6 +230,7 @@ pub fn services(store: BokiStore) -> impl IntoElement {
 #[derive(Clone, Copy)]
 struct SaveDialog {
     source: Signal<Option<Source>>,
+    choices: Memo<Vec<Provider>>,
     follow: Signal<bool>,
     owner: Owner,
     store: BokiStore,
@@ -237,16 +248,24 @@ impl SaveDialog {
         self.name.set(SharedString::default());
     }
     fn open(self, p: Provider, source: Source) {
+        self.source.set(Some(source.clone()));
+        self.prepare(p, None, move |result| Action::Review { source, result });
+    }
+    fn prepare(
+        self,
+        p: Provider,
+        title: Option<String>,
+        op: impl FnOnce(tokio::sync::oneshot::Sender<Result<Preview, Problem>>) -> Action,
+    ) {
         self.generation.update(|v| *v += 1);
         let generation = self.generation.get_untracked();
         self.review.set(None);
         self.name.set(SharedString::default());
-        self.source.set(Some(source.clone()));
         if self.destination.get_untracked() != Some(p) {
             self.destination.set(Some(p));
         }
         let (result, rx) = tokio::sync::oneshot::channel();
-        self.store.connection(p, Action::Review { source, result });
+        self.store.connection(p, op(result));
         self.owner.run(|| {
             spawn(async move {
                 let result = rx.await.unwrap_or(Err(Problem::Storage));
@@ -261,30 +280,22 @@ impl SaveDialog {
                         .and_then(|n| n.rsplit_once('.'))
                         .map(|v| v.0)
                         .unwrap_or_default();
-                    self.name
-                        .set(file.title().unwrap_or(default).to_owned().into());
+                    self.name.set(
+                        file.title()
+                            .or(title.as_deref())
+                            .unwrap_or(default)
+                            .to_owned()
+                            .into(),
+                    );
                 }
                 self.review.set(Some(result));
             })
         });
     }
 }
-pub fn export(
-    store: BokiStore,
-    identity: String,
-    revision: Option<u64>,
-    body: SharedString,
-) -> impl IntoElement {
+pub fn export(identity: String, revision: Option<u64>, body: SharedString) -> impl IntoElement {
     let form = use_context::<SaveDialog>().expect("desktop save dialog");
-    let choices = computed(move || {
-        store.read(|s| {
-            s.connections
-                .iter()
-                .filter(|(p, s)| p.documents() && matches!(s, State::Connected { .. }))
-                .map(|(p, _)| *p)
-                .collect::<Vec<_>>()
-        })
-    });
+    let choices = form.choices;
     let source = identity.clone();
     let reply = body.clone();
     view().child(dynamic(move || {
@@ -323,7 +334,17 @@ pub fn export(
 // A virtualized message may leave the tree while the provider or native file
 // picker responds. Keep a single modal and its immutable source at shell scope.
 pub(super) fn save_dialog(store: BokiStore) -> impl IntoElement {
+    let choices = computed(move || {
+        store.read(|s| {
+            s.connections
+                .iter()
+                .filter(|(p, s)| p.documents() && matches!(s, State::Connected { .. }))
+                .map(|(p, _)| *p)
+                .collect::<Vec<_>>()
+        })
+    });
     let form = SaveDialog {
+        choices,
         source: signal(None),
         follow: signal(false),
         owner: Owner::current(),
@@ -340,40 +361,42 @@ pub(super) fn save_dialog(store: BokiStore) -> impl IntoElement {
         let Some(p) = destination.get() else {
             return view().into_element();
         };
-        let picking = action_button(
-            "export-file",
-            l("Choose attachment"),
-            ButtonVariant::Outline,
-            ButtonSize::Sm,
-            Some("paperclip"),
-            move || form.review.with(Option::is_none),
-            move || {
-                let extensions = p.extensions().iter().copied();
-                let dialog = file_dialog()
-                    .filter(FileFilter::new(l("Report attachments"), extensions))
-                    .open_file();
+        let picking = move || {
+            action_button(
+                "export-file",
+                l("Choose attachment"),
+                ButtonVariant::Outline,
+                ButtonSize::Sm,
+                Some("paperclip"),
+                move || form.review.with(Option::is_none),
+                move || {
+                    let extensions = p.extensions().iter().copied();
+                    let dialog = file_dialog()
+                        .filter(FileFilter::new(l("Report attachments"), extensions))
+                        .open_file();
 
-                let generation = form.generation.get_untracked();
-                form.owner.run(|| {
-                    spawn(async move {
-                        let answer = dialog.await;
-                        if form.generation.get_untracked() != generation {
-                            return;
-                        }
-                        match answer {
-                            Ok(Some(path)) => {
-                                if let Some(mut source) = form.source.get_untracked() {
-                                    source.attachment = Some(path);
-                                    form.open(p, source)
-                                }
+                    let generation = form.generation.get_untracked();
+                    form.owner.run(|| {
+                        spawn(async move {
+                            let answer = dialog.await;
+                            if form.generation.get_untracked() != generation {
+                                return;
                             }
-                            Ok(None) => (),
-                            Err(_) => form.review.set(Some(Err(Problem::Attachment))),
-                        }
-                    })
-                });
-            },
-        );
+                            match answer {
+                                Ok(Some(path)) => {
+                                    if let Some(mut source) = form.source.get_untracked() {
+                                        source.attachment = Some(path);
+                                        form.open(p, source)
+                                    }
+                                }
+                                Ok(None) => (),
+                                Err(_) => form.review.set(Some(Err(Problem::Attachment))),
+                            }
+                        })
+                    });
+                },
+            )
+        };
         dialog()
             .open(true)
             .dialog_test_id("save-document-dialog")
@@ -424,8 +447,14 @@ pub(super) fn save_dialog(store: BokiStore) -> impl IntoElement {
                                             move |v: &SharedString| name.set(v.clone()),
                                         ));
                                     }
-                                    if doc.revision.is_some() {
-                                        let label = l("Sync future reports from this Lead");
+                                    if !doc.report
+                                        && (doc.revision.is_some() || doc.filename.is_some())
+                                    {
+                                        let label = if doc.filename.is_some() {
+                                            l("Sync changes to this file while Boki is running")
+                                        } else {
+                                            l("Sync future reports from this Lead")
+                                        };
                                         fields = fields.child(
                                             view()
                                                 .flex_row()
@@ -445,7 +474,10 @@ pub(super) fn save_dialog(store: BokiStore) -> impl IntoElement {
                             }
                             fields
                         }))
-                        .child(view().flex_row().child(picking)),
+                        .child(when(
+                            move || form.source.with(Option::is_some),
+                            move || view().flex_row().child(picking()),
+                        )),
                 ),
             )
             .child(dialog_footer().child(dynamic(move || {
@@ -488,7 +520,9 @@ pub(super) fn save_dialog(store: BokiStore) -> impl IntoElement {
                         move || {
                             if let Some(doc) = &ready {
                                 let mut doc = doc.clone();
-                                doc.follow = doc.revision.is_some() && form.follow.get_untracked();
+                                doc.follow = !doc.report
+                                    && (doc.revision.is_some() || doc.filename.is_some())
+                                    && form.follow.get_untracked();
                                 store.connection(
                                     p,
                                     Action::Save {
@@ -503,4 +537,148 @@ pub(super) fn save_dialog(store: BokiStore) -> impl IntoElement {
             })))
             .into_element()
     })
+}
+
+pub(super) fn save_report(
+    p: Provider,
+    report: std::sync::Arc<crate::board::reports::Report>,
+    format: crate::connectors::documents::Format,
+) {
+    let form = use_context::<SaveDialog>().expect("desktop save dialog");
+    form.source.set(None);
+    form.prepare(p, Some(report.draft.title.clone()), move |result| {
+        Action::ReviewReport {
+            report,
+            format,
+            result,
+        }
+    })
+}
+
+fn sync_controls(store: BokiStore, p: Provider, scope: String) -> impl IntoElement {
+    let links = signal(Vec::<crate::connectors::documents::Watched>::new());
+    let shown = signal(false);
+    let owner = Owner::current();
+    let refresh = move |remove: Option<String>| {
+        let (result, rx) = tokio::sync::oneshot::channel();
+        store.connection(p, Action::Links { remove, result });
+        owner.run(|| {
+            spawn(async move {
+                match rx.await {
+                    Ok(Ok(v)) => {
+                        links.set(v);
+                        shown.set(true)
+                    }
+                    _ => {
+                        nsh_design::toast_error(l("Could not load file links."));
+                    }
+                }
+            })
+        });
+    };
+    let subscriptions = computed(move || {
+        store.read(|s| {
+            (
+                s.board.agents.clone(),
+                s.board.reports.subscriptions.clone(),
+            )
+        })
+    });
+    view()
+        .gap_2()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .flex_wrap()
+                .gap_2()
+                .child(dynamic(move || {
+                    let (bots, rules) = subscriptions.get();
+                    let mut menu = dropdown_menu().trigger(
+                        button()
+                            .test_id("report-sync-bots")
+                            .size(ButtonSize::Sm)
+                            .variant(ButtonVariant::Outline)
+                            .child(l("Auto-sync reports"))
+                            .child(nsh_design::icon().name("chevron-down").size(14.)),
+                    );
+                    for bot in bots
+                        .into_iter()
+                        .filter(|v| v.standing != byok_bot_collaboration::rules::Standing::Archived)
+                    {
+                        let key = scope.clone();
+                        let on = rules.get(&bot.id).is_some_and(|v| v.contains(&key));
+                        let label = if on {
+                            crate::ui::locale::local_format!(
+                                "Stop syncing {}",
+                                "停止同步 {}",
+                                "停止同步 {}",
+                                bot.name
+                            )
+                        } else {
+                            crate::ui::locale::local_format!(
+                                "Sync all reports from {}",
+                                "同步 {} 的全部报告",
+                                "同步 {} 的所有報告",
+                                bot.name
+                            )
+                        };
+                        menu = menu.child(dropdown_menu_item().label(label).on_select(
+                            move |_: &()| {
+                                store.board_action(crate::board::BoardAction::Report(Box::new(
+                                    crate::board::reports::Change::Subscribe {
+                                        bot: bot.id.clone(),
+                                        scope: key.clone(),
+                                        enabled: !on,
+                                    },
+                                )))
+                            },
+                        ));
+                    }
+                    menu
+                }))
+                .child(action_button(
+                    "sync-files",
+                    l("Linked files"),
+                    ButtonVariant::Outline,
+                    ButtonSize::Sm,
+                    Some("paperclip"),
+                    false,
+                    move || {
+                        if shown.get_untracked() {
+                            shown.set(false)
+                        } else {
+                            refresh(None)
+                        }
+                    },
+                )),
+        )
+        .child(dynamic(move || {
+            let mut rows = view().gap_1();
+            if shown.get() {
+                let list = links.get();
+                if list.is_empty() {
+                    rows = rows.child(caption_text(l("No linked files.")));
+                }
+                for v in list {
+                    rows = rows.child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(view().flex_1().child(body_text(v.name)))
+                            .child(action_button(
+                                "stop-file-sync",
+                                l("Stop syncing"),
+                                ButtonVariant::Outline,
+                                ButtonSize::Sm,
+                                None,
+                                false,
+                                move || refresh(Some(v.key.clone())),
+                            )),
+                    );
+                }
+            }
+            rows
+        }))
 }

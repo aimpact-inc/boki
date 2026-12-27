@@ -1,0 +1,818 @@
+//! Report selection and editing live above the virtualized conversation.
+use super::team::Nav;
+use crate::{
+    board::{
+        BoardAction,
+        reports::{Change, Data, Draft, MAX_BYTES, Report},
+    },
+    connectors::{
+        Provider, State,
+        documents::{self, Format},
+    },
+    store::BokiStore,
+    ui::{locale::l, *},
+};
+use gen_ui_nsh::{SurfaceProjection, gen_ui_surface};
+use nsh_base::rich_editor::{
+    commands::{command, toggle_mark},
+    extensions::{history, markdown::markdown, starter},
+    formats::{DocFormat, MarkdownFormat},
+    state::{EditorState, EditorStateConfig},
+    view::{EditorSession, NodeViews, rich_editor},
+};
+use nsh_core::prelude::*;
+use nsh_design::{
+    ButtonSize, ButtonVariant, TabsValue, button, dropdown_menu, dropdown_menu_item, icon, tabs,
+    tabs_list, tabs_trigger, toast_error, toast_info,
+};
+use serde_json::json;
+use std::sync::Arc;
+
+#[derive(Clone, PartialEq)]
+enum Screen {
+    Library,
+    Reader(String),
+    Editor,
+}
+#[derive(Clone, Copy)]
+pub(super) struct Desk {
+    store: BokiStore,
+    screen: Signal<Option<Screen>>,
+    tab: Signal<bool>,
+    query: Signal<SharedString>,
+    work: Stored<Option<Report>>,
+    session: Stored<Option<EditorSession>>,
+    title: Signal<SharedString>,
+    date: Signal<SharedString>,
+    data: Signal<Option<Arc<Data>>>,
+    waiting: Signal<Option<String>>,
+    reopen: Signal<bool>,
+    owner: Owner,
+}
+impl Desk {
+    pub fn install(store: BokiStore) -> Self {
+        let desk = Self {
+            store,
+            screen: signal(None),
+            tab: signal(false),
+            query: signal(SharedString::default()),
+            work: stored(None),
+            session: stored(None),
+            title: signal(SharedString::default()),
+            date: signal(SharedString::default()),
+            data: signal(None),
+            waiting: signal(None),
+            reopen: signal(false),
+            owner: Owner::current(),
+        };
+        provide_context(desk);
+        let tid = computed(move || store.read(|s| s.active_thread_id.clone()));
+        effect(move || {
+            let _ = tid.get();
+            desk.screen.set(None)
+        });
+        desk
+    }
+    pub fn editing(self) -> bool {
+        matches!(self.screen.get_untracked(), Some(Screen::Editor))
+    }
+    pub fn visible(self) -> bool {
+        self.screen.with(Option::is_some)
+    }
+    pub fn hide(self) {
+        self.screen.set(None)
+    }
+    fn library(self) {
+        self.screen.set(Some(Screen::Library))
+    }
+    fn show(self, id: String) {
+        self.tab.set(false);
+        self.query.set(SharedString::default());
+        self.screen.set(Some(Screen::Reader(id)))
+    }
+    pub fn receipt(self, id: Option<&str>) {
+        if let Some(waiting) = self.waiting.get_untracked() {
+            self.waiting.set(None);
+            if id == Some(&waiting) {
+                let active = self.work.with(|doc| {
+                    doc.as_ref().is_some_and(|r| {
+                        self.store
+                            .read_untracked(|state| state.active_thread_id.as_ref() == r.thread)
+                    })
+                });
+                self.work.replace(None);
+                self.session.replace(None);
+                self.reopen.set(false);
+                if active && self.editing() {
+                    self.show(waiting);
+                }
+            }
+        }
+    }
+    fn edit(self, report: Report) {
+        if self.reopen.get_untracked() {
+            if self
+                .work
+                .with(|w| w.as_ref().is_some_and(|r| r.thread == report.thread))
+            {
+                self.screen.set(Some(Screen::Editor))
+            }
+            toast_info(l("Finish the open report draft first."));
+            return;
+        }
+        let schema = starter::schema();
+        let mut plugins = markdown(Default::default());
+        plugins.extend(starter::plugins(&schema));
+        let Ok(doc) = MarkdownFormat::default().parse(&schema, &report.draft.markdown) else {
+            toast_error(l("Cannot open this report."));
+            return;
+        };
+        let Ok(state) =
+            EditorState::create(EditorStateConfig::new(schema).doc(doc).plugins(plugins))
+        else {
+            toast_error(l("Cannot open this report."));
+            return;
+        };
+        let session = EditorSession::new(state, NodeViews::new());
+        self.title.set(report.draft.title.clone().into());
+        self.date.set(report.draft.as_of.clone().into());
+        self.data.set(report.draft.data.clone().map(Arc::new));
+        self.session.replace(Some(session));
+        self.work.replace(Some(report));
+        self.reopen.set(true);
+        self.screen.set(Some(Screen::Editor));
+    }
+    fn create(self, origin: Option<String>, markdown: String) {
+        let Ok(id) = super::team::new_id("report") else {
+            toast_error(l("Cannot open this report."));
+            return;
+        };
+        let thread = self
+            .store
+            .read_untracked(|s| s.active_thread_id.to_string());
+        self.edit(Report {
+            id,
+            bot: String::new(),
+            thread,
+            origin,
+            rev: 0,
+            draft: Draft {
+                markdown,
+                ..Default::default()
+            },
+        });
+    }
+    fn send(self, c: Change) {
+        self.store.board_action(BoardAction::Report(Box::new(c)))
+    }
+    fn commit(self) {
+        let Some(r) = self.work.with(|v| v.clone()) else {
+            return;
+        };
+        let Some(session) = self.session.with(|v| v.clone()) else {
+            return;
+        };
+        let edit = session.state();
+        let writer = MarkdownFormat::default();
+        if !writer.losses(edit.doc()).is_empty() {
+            toast_error(l(
+                "Unsupported formatting. Simplify the content before saving.",
+            ));
+            return;
+        }
+        let Ok(markdown) = writer.serialize(edit.doc()) else {
+            toast_error(l("Cannot save this report."));
+            return;
+        };
+        let draft = Draft {
+            title: self.title.get_untracked().trim().to_owned(),
+            as_of: self.date.get_untracked().trim().to_owned(),
+            markdown,
+            data: self.data.get_untracked().as_deref().cloned(),
+        };
+        self.waiting.set(Some(r.id.clone()));
+        self.send(Change::Save {
+            thread: r.thread,
+            id: r.id,
+            origin: r.origin,
+            base: r.rev,
+            draft,
+        })
+    }
+    fn resume(self) {
+        let Some(doc) = self.work.with(|v| v.clone()) else {
+            return;
+        };
+        if self
+            .store
+            .read_untracked(|s| s.active_thread_id.as_ref() == doc.thread)
+        {
+            self.screen.set(Some(Screen::Editor))
+        } else {
+            self.store.select_thread(&doc.thread);
+            self.owner.run(|| {
+                spawn(async move {
+                    next_frame().await;
+                    self.screen.set(Some(Screen::Editor))
+                })
+            });
+        }
+    }
+    fn import(self) {
+        let prompt = file_dialog()
+            .filter(FileFilter::new("CSV", ["csv"]))
+            .open_file();
+        let Some(id) = self.work.with(|v| v.as_ref().map(|r| r.id.clone())) else {
+            return;
+        };
+        self.owner.run(|| {
+            spawn(async move {
+                let Ok(Some(path)) = prompt.await else { return };
+                let parsed = blocking(move || {
+                    use std::io::Read;
+                    let mut bytes = vec![];
+                    let name = path.file_name()?.to_str()?.to_owned();
+                    let dir = byok_platform::directory::Directory::open(path.parent()?).ok()?;
+                    dir.open_file(std::path::Path::new(&name))
+                        .ok()?
+                        .take((MAX_BYTES + 1) as u64)
+                        .read_to_end(&mut bytes)
+                        .ok()?;
+                    Data::parse(name, &bytes).ok()
+                })
+                .await;
+                if !self.work.with(|r| r.as_ref().is_some_and(|v| v.id == id)) {
+                    return;
+                }
+                match parsed {
+                    Ok(Some(d)) => self.data.set(Some(Arc::new(d))),
+                    _ => {
+                        toast_error(l(
+                            "Choose a UTF-8 CSV with unique headers and up to 16 columns.",
+                        ));
+                    }
+                }
+            })
+        });
+    }
+}
+
+pub(super) fn entry(nav: Nav) -> impl IntoElement {
+    icon_action("report-library", "files", l("Reports"), false, move || {
+        nav.browser.set(false);
+        nav.inspect.set(false);
+        if nav.reports.visible() {
+            nav.reports.hide()
+        } else {
+            nav.reports.library()
+        }
+    })
+}
+pub(super) fn chip(store: BokiStore, key: String) -> impl IntoElement {
+    let desk = use_context::<Desk>().expect("desktop report scope");
+    let reports = computed(move || {
+        store.read(|s| {
+            s.board
+                .reports
+                .items
+                .iter()
+                .filter(|v| {
+                    v.origin.as_deref() == Some(&key) && v.thread == s.active_thread_id.as_ref()
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+    });
+    dynamic(move || {
+        let mut items = view().gap_1();
+        for r in reports.get() {
+            let id = r.id.clone();
+            items = items.child(
+                button()
+                    .test_id("report-chip")
+                    .variant(ButtonVariant::Outline)
+                    .child(icon().name("file-text").size(15.))
+                    .child(text(r.draft.title.clone()).app_class("line-clamp-1"))
+                    .child(caption_text(facts(&r)))
+                    .on_press(move |_: &()| desk.show(id.clone())),
+            );
+        }
+        items
+    })
+}
+fn facts(r: &Report) -> String {
+    let n = r.draft.data.as_ref().map_or(0, |t| t.rows.len());
+    let mut facts = format!("v{}", r.rev);
+    if n > 0 {
+        facts.push_str(&format!(" · {n} {}", l("rows")))
+    }
+    if !r.draft.as_of.is_empty() {
+        facts.push_str(&format!(" · {}", r.draft.as_of))
+    }
+    facts
+}
+pub(super) fn create_button(key: String, text: SharedString) -> impl IntoElement {
+    let desk = use_context::<Desk>().expect("desktop report scope");
+    icon_action(
+        "report-from-reply",
+        "file-plus-2",
+        l("Create report from reply"),
+        false,
+        move || desk.create(Some(key.clone()), text.to_string()),
+    )
+}
+pub(super) fn panel(nav: Nav) -> impl IntoElement {
+    let desk = nav.reports;
+    view()
+        .test_id("report-panel")
+        .flex_1()
+        .min_w(px(0.))
+        .gap_2()
+        .p_3()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(icon_action(
+                    "reports-back",
+                    "files",
+                    l("Reports"),
+                    false,
+                    move || desk.library(),
+                ))
+                .child(view().flex_1().child(section_heading(l("Reports"), 2)))
+                .child(icon_action(
+                    "report-new",
+                    "plus",
+                    l("New report"),
+                    move || nav.busy(),
+                    move || desk.create(None, String::new()),
+                ))
+                .child(icon_action(
+                    "report-close",
+                    "x",
+                    l("Close reports"),
+                    false,
+                    move || desk.hide(),
+                )),
+        )
+        .child(dynamic(move || match desk.screen.get() {
+            Some(Screen::Editor) => untracked(move || editor(nav)),
+            Some(Screen::Reader(id)) => reader(nav, &id),
+            _ => library(nav),
+        }))
+}
+fn library(nav: Nav) -> AnyElement {
+    let desk = nav.reports;
+    let mut rows = view().gap_2();
+    if desk.reopen.get() {
+        rows = rows.child(action_button(
+            "resume-draft",
+            l("Resume draft"),
+            ButtonVariant::Outline,
+            ButtonSize::Sm,
+            Some("pencil"),
+            false,
+            move || desk.resume(),
+        ));
+    }
+    let Some(bot) = nav.active() else {
+        return rows.into_element();
+    };
+    let library = nav.board.get().reports;
+    let pinned = library.pins.get(&bot.id).cloned().unwrap_or_default();
+    let mut items = library
+        .items
+        .into_iter()
+        .rev()
+        .filter(|r| r.bot == bot.id)
+        .collect::<Vec<_>>();
+    items.sort_by_key(|r| !pinned.contains(&r.id));
+    if items.is_empty() {
+        rows = rows.child(caption_text(l(
+            "No reports yet. Create one here or from a reply.",
+        )))
+    }
+    for r in items {
+        let id = r.id.clone();
+        rows = rows.child(
+            button()
+                .test_id("report-item")
+                .variant(ButtonVariant::Outline)
+                .h(px(64.))
+                .py_2()
+                .child(
+                    icon()
+                        .name(if pinned.contains(&r.id) {
+                            "star"
+                        } else {
+                            "file-text"
+                        })
+                        .size(15.),
+                )
+                .child(
+                    view()
+                        .flex_1()
+                        .gap_1()
+                        .child(body_text(r.draft.title.clone()))
+                        .child(caption_text(facts(&r))),
+                )
+                .on_press(move |_: &()| desk.show(id.clone())),
+        );
+    }
+    scroll().flex_1().child(rows).into_element()
+}
+fn field(id: &'static str, label: &'static str, value: Signal<SharedString>) -> impl IntoElement {
+    field_group_input(
+        id,
+        label,
+        label,
+        None,
+        true,
+        move || Some(value.get()),
+        false,
+        move |v: &SharedString| value.set(v.clone()),
+    )
+}
+fn editor(nav: Nav) -> AnyElement {
+    let desk = nav.reports;
+    let Some(session) = desk.session.with(|v| v.clone()) else {
+        return view().into_element();
+    };
+    let schema = session.state().schema().clone();
+    let mut controls = view().flex_row().items_center().gap_1();
+    for (id, art, label, cmd) in [
+        (
+            "report-bold",
+            "bold",
+            "Bold",
+            toggle_mark(schema.mark_type("bold").unwrap(), None, true),
+        ),
+        (
+            "report-italic",
+            "italic",
+            "Italic",
+            toggle_mark(schema.mark_type("italic").unwrap(), None, true),
+        ),
+        ("report-undo", "undo-2", "Undo", command(history::undo)),
+        ("report-redo", "redo-2", "Redo", command(history::redo)),
+    ] {
+        let editor = session.clone();
+        controls = controls.child(icon_action(id, art, l(label), false, move || {
+            editor.run(&cmd);
+        }));
+    }
+    let saving = move || nav.busy() || desk.waiting.with(Option::is_some);
+    view()
+        .test_id("report-editor")
+        .flex_1()
+        .gap_2()
+        .child(field("report-title", l("Report title"), desk.title))
+        .child(field("report-date", l("Data as of"), desk.date))
+        .child(controls.child(view().flex_1()).child(action_button(
+            "report-import",
+            l("Import CSV"),
+            ButtonVariant::Outline,
+            ButtonSize::Sm,
+            Some("grid-2x2"),
+            false,
+            move || desk.import(),
+        )))
+        .child(dynamic(move || {
+            let Some(data) = desk.data.get() else {
+                return view().into_element();
+            };
+            view()
+                .flex_row()
+                .items_center()
+                .child(view().flex_1().child(caption_text(format!(
+                    "{} · {} {}",
+                    data.name,
+                    data.rows.len(),
+                    l("rows")
+                ))))
+                .child(icon_action(
+                    "remove-csv",
+                    "x",
+                    l("Remove data"),
+                    false,
+                    move || desk.data.set(None),
+                ))
+                .into_element()
+        }))
+        .child(
+            view()
+                .flex_1()
+                .border_1()
+                .border_color(move || nsh_base::theme().border)
+                .rounded_md()
+                .p_2()
+                .child(
+                    rich_editor()
+                        .test_id("report-body")
+                        .editor(session)
+                        .size_full(),
+                ),
+        )
+        .child(
+            view()
+                .flex_row()
+                .justify_end()
+                .gap_2()
+                .child(action_button(
+                    "report-discard",
+                    l("Discard draft"),
+                    ButtonVariant::Outline,
+                    ButtonSize::Sm,
+                    None,
+                    saving,
+                    move || {
+                        desk.session.replace(None);
+                        desk.work.replace(None);
+                        desk.reopen.set(false);
+                        desk.library()
+                    },
+                ))
+                .child(action_button(
+                    "report-save",
+                    l("Save report"),
+                    ButtonVariant::Default,
+                    ButtonSize::Sm,
+                    None,
+                    move || saving() || desk.title.get().trim().is_empty(),
+                    move || desk.commit(),
+                )),
+        )
+        .into_element()
+}
+fn content(r: &Report, only_data: bool) -> impl IntoElement + use<> {
+    let mut ids = vec![];
+    let mut items = vec![];
+    if !only_data {
+        ids.push("body");
+        items.push(json!({"id":"body","component":"Narrative","text":r.draft.markdown}));
+    }
+    if let Some(data) = &r.draft.data {
+        ids.push("table");
+        items.push(json!({"id":"table","component":"Table","title":data.name,
+          "columns":data.columns.iter().map(|s|json!({"label":s})).collect::<Vec<_>>(),
+          "rows":data.rows.iter().map(|row|row.iter().map(|s|json!({"valueText":s})).collect::<Vec<_>>()).collect::<Vec<_>>() }));
+    }
+    items.insert(0, json!({"id":"root","component":"Column","children":ids}));
+    let model = json!({"version":"1.0","createSurface":{"surfaceId":r.id,"catalogId":"aimpact-inc/gen-ui/standard/v1","components":items,"dataModel":{}}});
+    gen_ui_surface()
+        .bot_id(SharedString::from(r.bot.clone()))
+        .item_key(SharedString::from(r.id.clone()))
+        .surface(Some(model))
+        .projection(Some(SurfaceProjection {
+            rev: r.rev,
+            accepted_actions: vec![],
+        }))
+        .strings(Some(gen_ui_nsh::StandardStrings {
+            ai_interpretation: l("Summary").into(),
+            no_value: l("No data").into(),
+            ..Default::default()
+        }))
+        .actions_enabled(false)
+}
+fn reader(nav: Nav, id: &str) -> AnyElement {
+    let desk = nav.reports;
+    let library = nav.board.get().reports;
+    let Some(report) = library.items.iter().find(|r| r.id == id).cloned() else {
+        return caption_text(l("Cannot open this report.")).into_element();
+    };
+    let pinned = library
+        .pins
+        .get(&report.bot)
+        .is_some_and(|ids| ids.contains(&report.id));
+    let target = report.id.clone();
+    let edit = report.clone();
+    let mut panel = view()
+        .gap_2()
+        .flex_1()
+        .child(section_heading(report.draft.title.clone(), 2))
+        .child(caption_text(facts(&report)))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .flex_wrap()
+                .gap_1()
+                .child(action_button(
+                    "report-pin",
+                    l(if pinned { "Unpin report" } else { "Pin report" }),
+                    if pinned {
+                        ButtonVariant::Secondary
+                    } else {
+                        ButtonVariant::Outline
+                    },
+                    ButtonSize::Sm,
+                    Some("star"),
+                    move || nav.busy(),
+                    move || {
+                        desk.send(Change::Pin {
+                            id: target.clone(),
+                            pinned: !pinned,
+                        })
+                    },
+                ))
+                .child(action_button(
+                    "report-edit",
+                    l("Edit"),
+                    ButtonVariant::Outline,
+                    ButtonSize::Sm,
+                    Some("pencil"),
+                    move || nav.busy(),
+                    move || desk.edit((*edit).clone()),
+                ))
+                .child(export(desk, report.clone())),
+        );
+    if report.draft.data.is_some() {
+        panel = panel
+            .child(
+                tabs()
+                    .value(move || {
+                        TabsValue::Controlled(Some(
+                            if desk.tab.get() { "data" } else { "report" }.into(),
+                        ))
+                    })
+                    .on_value_change(move |v: &SharedString| desk.tab.set(v.as_ref() == "data"))
+                    .child(
+                        tabs_list()
+                            .child(
+                                tabs_trigger()
+                                    .test_id("reader-report")
+                                    .value("report")
+                                    .child(text(l("Report"))),
+                            )
+                            .child(
+                                tabs_trigger()
+                                    .test_id("reader-data")
+                                    .value("data")
+                                    .child(text(l("Data"))),
+                            ),
+                    ),
+            )
+            .child(
+                nsh_design::input()
+                    .test_id("report-filter")
+                    .placeholder(l("Filter data"))
+                    .value(move || Some(desk.query.get()))
+                    .on_change(move |s: &SharedString| desk.query.set(s.clone())),
+            );
+    }
+    let page = signal(0usize);
+    panel
+        .child(scroll().flex_1().child(dynamic(move || {
+            let filtered = filtered(&report, desk.query.get().as_ref());
+            let count = filtered.draft.data.as_ref().map_or(0, |d| d.rows.len());
+            const PAGE: usize = 50;
+            let pages = count.div_ceil(PAGE);
+            let at = page.get().min(pages.saturating_sub(1));
+            let mut slice = filtered;
+            if pages > 1
+                && let Some(d) = Arc::make_mut(&mut slice).draft.data.as_mut()
+            {
+                d.rows = d
+                    .rows
+                    .drain(at * PAGE..((at + 1) * PAGE).min(count))
+                    .collect();
+            }
+            let mut rows = view().gap_2().child(content(&slice, desk.tab.get()));
+            if pages > 1 {
+                rows = rows.child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(icon_action(
+                            "report-prev",
+                            "chevron-left",
+                            l("Previous page"),
+                            at == 0,
+                            move || page.set(at.saturating_sub(1)),
+                        ))
+                        .child(caption_text(format!("{} / {pages}", at + 1)))
+                        .child(icon_action(
+                            "report-next",
+                            "chevron-right",
+                            l("Next page"),
+                            at + 1 >= pages,
+                            move || page.set(at + 1),
+                        )),
+                );
+            } else if count == 0 && slice.draft.data.is_some() {
+                rows = rows.child(caption_text(l("No data")));
+            }
+            rows
+        })))
+        .into_element()
+}
+fn filtered(report: &Arc<Report>, query: &str) -> Arc<Report> {
+    if query.is_empty() {
+        return report.clone();
+    }
+    let mut r = report.clone();
+    if let Some(d) = report.draft.data.as_ref() {
+        Arc::make_mut(&mut r).draft.data = Some(d.filtered(query));
+    }
+    r
+}
+fn export(desk: Desk, r: Arc<Report>) -> impl IntoElement {
+    dynamic(move || {
+        let data = desk.tab.get();
+        let mut menu = dropdown_menu().trigger(
+            button()
+                .test_id("report-export")
+                .variant(ButtonVariant::Outline)
+                .size(ButtonSize::Sm)
+                .child(l("Export"))
+                .child(icon().name("chevron-down").size(14.)),
+        );
+        let report = r.clone();
+        menu = menu.child(
+            dropdown_menu_item()
+                .label(if data { "CSV" } else { "Markdown" })
+                .on_select(move |_: &()| {
+                    local(
+                        filtered(&report, &desk.query.get_untracked()),
+                        if data { "csv" } else { "md" },
+                    )
+                }),
+        );
+        if !data {
+            for (label, ext) in [("PDF", "pdf"), ("HTML", "html")] {
+                let report = r.clone();
+                menu = menu.child(dropdown_menu_item().label(label).on_select(move |_: &()| {
+                    local(filtered(&report, &desk.query.get_untracked()), ext)
+                }));
+            }
+        }
+        let choices = desk.store.read(|s| s.connections.clone());
+        for (p, state) in choices {
+            if !matches!(state, State::Connected { .. })
+                || !p.documents()
+                || data && !matches!(p, Provider::Google | Provider::OneDrive)
+            {
+                continue;
+            }
+            let report = r.clone();
+            menu = menu.child(
+                dropdown_menu_item()
+                    .label(l(p.title()))
+                    .on_select(move |_: &()| {
+                        super::connections::save_report(
+                            p,
+                            filtered(&report, &desk.query.get_untracked()),
+                            if data { Format::Csv } else { Format::Report },
+                        )
+                    }),
+            );
+        }
+        menu
+    })
+}
+fn local(r: Arc<Report>, ext: &'static str) {
+    let name = if documents::valid_title(&r.draft.title) {
+        &r.draft.title
+    } else {
+        "Report"
+    };
+    let answer = file_dialog()
+        .file_name(format!("{name}.{ext}"))
+        .filter(FileFilter::new(ext, [ext]))
+        .save_file();
+    let owner = use_context::<Desk>().unwrap().owner;
+    owner.run(|| {
+        spawn(async move {
+            let Ok(Some(path)) = answer.await else { return };
+            let written = background(async move {
+                let dir = byok_platform::directory::Directory::open(path.parent()?).ok()?;
+                let leaf = std::path::Path::new(path.file_name()?);
+                let seen = match dir.open_file(leaf) {
+                    Ok(file) => Some(byok_platform::directory::FileVersion::of(&file).ok()?),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    _ => return None,
+                };
+                let data = match ext {
+                    "csv" => r.draft.data.as_ref()?.csv().ok()?,
+                    "html" => r.draft.html().into_bytes(),
+                    "pdf" => super::browser::host::print_report(&r.draft.html())
+                        .await
+                        .ok()?,
+                    _ => r.draft.render().into_bytes(),
+                };
+                dir.replace_file(leaf, &data, seen).ok()?;
+                dir.sync().ok()?;
+                Some(())
+            })
+            .await;
+            if matches!(written, Ok(Some(()))) {
+                toast_info(l("Report exported"));
+            } else {
+                toast_error(l("Export failed. Check the file and browser."));
+            }
+        })
+    });
+}

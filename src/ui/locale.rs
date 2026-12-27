@@ -30,6 +30,81 @@ pub(crate) fn l(key: &'static str) -> &'static str {
         return key;
     }
     let pair = match key {
+        "Next page" => ["下一页", "下一頁"],
+        "Previous page" => ["上一页", "上一頁"],
+        "No data" => ["暂无数据", "暫無資料"],
+        "Summary" => ["摘要", "摘要"],
+        "Reports" => ["报告", "報告"],
+        "Report" => ["报告", "報告"],
+        "rows" => ["行", "列"],
+        "Data" => ["数据", "資料"],
+        "New report" => ["新建报告", "新增報告"],
+        "Create report from reply" => ["根据答复创建报告", "從答覆建立報告"],
+        "Close reports" => ["关闭报告面板", "關閉報告面板"],
+        "Report title" => ["报告标题", "報告標題"],
+        "Data as of" => ["数据截至", "資料截至"],
+        "Edit" => ["编辑", "編輯"],
+        "Save report" => ["保存报告", "儲存報告"],
+        "Discard draft" => ["放弃草稿", "捨棄草稿"],
+        "Resume draft" => ["继续编辑", "繼續編輯"],
+        "Pin report" => ["固定报告", "釘選報告"],
+        "Unpin report" => ["取消固定", "取消釘選"],
+        "Import CSV" => ["导入 CSV", "匯入 CSV"],
+        "Remove data" => ["移除数据", "移除資料"],
+        "Filter data" => ["筛选数据", "篩選資料"],
+        "Export" => ["导出", "匯出"],
+        "Bold" => ["粗体", "粗體"],
+        "Italic" => ["斜体", "斜體"],
+        "Undo" => ["撤销", "復原"],
+        "Redo" => ["重做", "重做"],
+        "Auto-sync reports" => ["自动同步报告", "自動同步報告"],
+        "Linked files" => ["已关联文件", "已連結檔案"],
+        "Stop syncing" => ["停止同步", "停止同步"],
+        "No linked files." => ["尚未关联文件。", "尚未連結檔案。"],
+        "Sync changes to this file while Boki is running" => [
+            "Boki 运行时同步此文件的更改",
+            "在 Boki 執行期間同步此檔案的變更",
+        ],
+        "Could not load file links." => ["无法读取文件关联。", "無法讀取檔案連結。"],
+        "Check the report title, text and data (64 KiB maximum)." => [
+            "请检查标题、正文和数据，报告上限为 64 KiB。",
+            "請檢查標題、內文與資料，報告上限為 64 KiB。",
+        ],
+        "This report changed. Reload it before saving." => [
+            "报告已更新，请重新打开后再保存。",
+            "報告已更新，請重新開啟後再儲存。",
+        ],
+        "Pin up to three reports per bot." => [
+            "每个机器人最多固定三份报告。",
+            "每個機器人最多釘選三份報告。",
+        ],
+        "Finish the open report draft first." => {
+            ["请先完成当前报告草稿。", "請先完成目前的報告草稿。"]
+        }
+        "Cannot open this report." => ["无法打开这份报告。", "無法開啟這份報告。"],
+        "Cannot save this report." => ["无法保存这份报告。", "無法儲存這份報告。"],
+        "Choose a UTF-8 CSV with unique headers and up to 16 columns." => [
+            "请选择 UTF-8 CSV 文件，列名不能重复，最多 16 列。",
+            "請選擇 UTF-8 CSV 檔案，欄名不可重複，最多 16 欄。",
+        ],
+        "Unsupported formatting. Simplify the content before saving." => [
+            "包含不支持的格式，请简化内容后保存。",
+            "包含不支援的格式，請簡化內容後儲存。",
+        ],
+        "No reports yet. Create one here or from a reply." => [
+            "还没有报告。可在这里新建，或从答复创建。",
+            "尚無報告。可在這裡新增，或從答覆建立。",
+        ],
+        "Report exported" => ["已导出报告", "已匯出報告"],
+        "Export failed. Check the file and browser." => [
+            "导出失败，请检查文件和浏览器。",
+            "匯出失敗，請檢查檔案與瀏覽器。",
+        ],
+        "Install Chrome, Edge or Chromium to export PDF." => [
+            "导出 PDF 需安装 Chrome、Edge 或 Chromium。",
+            "匯出 PDF 需安裝 Chrome、Edge 或 Chromium。",
+        ],
+
         "Save sync setting" => ["保存同步设置", "儲存同步設定"],
         "Sync future reports from this Lead" => [
             "同步此负责人在本话题的后续汇报",
