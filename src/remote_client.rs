@@ -1,4 +1,4 @@
-//! Live mobile remote backend wiring `boki_remote` (`QrPayload`, `resolve_pairing_endpoint`,
+//! Live mobile remote backend wiring `byok_remote` (`QrPayload`, `resolve_pairing_endpoint`,
 //! `pair_with_host`, `connect_managed` / `PhoneConnection`, `StoredPhonePairing`) to `BokiStore`.
 //!
 //! All async transport work runs under a single root-owned task channel attached in

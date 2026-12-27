@@ -11,7 +11,6 @@ getrandom = "0.4"
 nsh-core = "0.11.1"
 nsh-base = { version = "0.11.1", default-features = false, features = ["rich-editor"] }
 nsh-design = { git = "https://github.com/aimpact-inc/nsh-design", rev = "f1202846658dbc4b7aa295c284f61f8c1b9baf1f" }
-boki-remote = { path = "crates/boki-remote" }
 byok-remote = { git = "https://github.com/aimpact-inc/byok-rust", rev = "eb1ca74df177c1f36374f7cfbcf6d4e078a8f568" }
 byok-wire = { git = "https://github.com/aimpact-inc/byok-rust", rev = "eb1ca74df177c1f36374f7cfbcf6d4e078a8f568" }
 qrcodegen = "1.8"
@@ -19,6 +18,7 @@ serde_json = { version = "1", features = ["raw_value"] }
 tokio = { version = "1", features = ["macros", "sync", "time"] }
 
 [target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
+boki-remote = { path = "crates/boki-remote" }
 gen-ui-nsh = "=0.8.0"
 gen-ui-host = "=0.8.0"
 gen-ui-core = "=0.8.0"

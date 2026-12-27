@@ -21,7 +21,7 @@ Boki 让用户在自己的电脑上运行 Agent，离开电脑后，仍能用手
 ```mermaid
 flowchart LR
   UI[Desktop] --> Bridge[PersonalHostBridge]
-  Phone[Mobile] -->|用户隧道或可选直连| Remote[boki-remote]
+  Phone[Mobile] -->|用户隧道或可选直连| Remote[byok-remote + boki-remote]
   Phone -->|选择一条路径| Relay[官方或自托管 Relay]
   Remote -->|桌面主动建立 WSS| Relay
   Remote -->|手机方法子集| Bridge
@@ -33,7 +33,7 @@ flowchart LR
   Worker --> Agent[用户的 Agent]
 ```
 
-Host 与 Device 仍说 wire v9。手机与 Host 用 direct-channel v1 建立加密会话，业务请求受手机 RPC 合约约束。Relay 只处理路由、连接与转发。分片、心跳、地址选择归应用，避免把 Relay 部署细节带进 SDK 或另造一个 wire major。
+Host 与 Device 仍说 wire v9。手机与 Host 用 direct-channel v1 建立加密会话，业务请求受手机 RPC 合约约束。Relay 只处理路由、连接与转发。分片、心跳、直连地址的选择和连接中继由 SDK 的 `byok-remote` 负责，不改 wire major。用哪个中继、怎样部署由应用决定。
 
 ## 六阶段验收
 

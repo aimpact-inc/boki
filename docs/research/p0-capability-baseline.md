@@ -70,7 +70,7 @@ TS [ADR-0080](https://github.com/aimpact-inc/byok-sdk/blob/b6a75d6db91fcbbec43e6
 
 ## 4. 固定版本的 SDK 接口与验收缺口
 
-SDK `a82c541a` 已导出下列接口。升级依赖时直接核对新提交的 `api.tsv`，不在产品仓再维护一份完整导出清单。
+SDK `eb1ca74d` 已导出下列接口。升级依赖时直接核对新提交的 `api.tsv`，不在产品仓再维护一份完整导出清单。
 
 | 范围 | SDK 入口 | 产品验收证据与限制 |
 | --- | --- | --- |

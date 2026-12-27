@@ -7,15 +7,11 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod server;
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod wake;
 pub mod wire;
 
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub use server::{RelayServer, RelayShutdownHandle};
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub use wake::{
     MemoryWakeRecorder, NoopWakeAdapter, PushWakeAdapter, PushWakeEvent, PushWakeReason, WakeError,
     WebhookWakeAdapter,
