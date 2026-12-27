@@ -4,12 +4,12 @@ use nsh_core::element::IntoProp;
 use nsh_core::file_dialog::FileDialog;
 use nsh_core::prelude::*;
 use nsh_design::{
-    ButtonVariant, InputType, SelectItem, SelectValue, dialog, dialog_body, dialog_footer,
-    dialog_header, dialog_title, input, select,
+    ButtonVariant, InputType, SelectItem, SelectValue, TimeOfDay, dialog, dialog_body,
+    dialog_footer, dialog_header, dialog_title, input, select, textarea, time_field,
 };
 
 use super::action::{btn, primary_btn, quiet_btn};
-use super::i18n::tr;
+use super::i18n::{self, tr};
 use super::theme::{MOBILE_TOUCH_MIN_PT, is_compact_layout};
 
 /// A labelled control.
@@ -59,7 +59,7 @@ pub fn text_input(
     base_input(
         test_id,
         label,
-        move || (!example.is_empty()).then(|| SharedString::from(example)),
+        move || i18n::example(example),
         verbatim,
         false,
         move || Some(value.get()),
@@ -78,7 +78,7 @@ pub fn text_input_bound(
     base_input(
         test_id,
         label,
-        move || (!example.is_empty()).then(|| SharedString::from(example)),
+        move || i18n::example(example),
         true,
         false,
         move || Some(value()),
@@ -101,6 +101,34 @@ pub fn secret_input(
         move || Some(value.get()),
         move |next: &SharedString| value.set(next.clone()),
     )
+}
+
+/// Several lines of text kept in `value`; `example` is the key of what it shows while empty.
+pub fn text_area(
+    test_id: &'static str,
+    label: &'static str,
+    example: &'static str,
+    value: Signal<SharedString>,
+) -> impl IntoElement {
+    textarea()
+        .test_id(test_id)
+        .accessibility_label(move || Some(tr(label)))
+        .placeholder(move || i18n::example(example))
+        .value(move || Some(value.get()))
+        .on_change(move |next: &SharedString| value.set(next.clone()))
+}
+
+/// A time of day, on this computer's clock.
+pub fn time_input(
+    test_id: &'static str,
+    label: &'static str,
+    value: Signal<TimeOfDay>,
+) -> impl IntoElement {
+    time_field()
+        .test_id(test_id)
+        .accessibility_label(move || Some(tr(label)))
+        .value(move || Some(value.get()))
+        .on_change(move |next: &TimeOfDay| value.set(*next))
 }
 
 /// One of a few: `(id, label)`.
@@ -167,12 +195,44 @@ pub fn form_dialog<M>(
     on_submit: impl Fn() + 'static,
     body: impl IntoElement,
 ) -> impl IntoElement {
+    held_dialog(
+        test_id,
+        move || tr(title),
+        open,
+        move || open.set(false),
+        (submit.0, move || tr(submit.1)),
+        disabled,
+        move || {
+            on_submit();
+            open.set(false);
+        },
+        body,
+    )
+}
+
+/// [`form_dialog`] that stays until what it asked for is done; `on_close` runs when the user
+/// gives up on it.
+#[expect(clippy::too_many_arguments, reason = "a dialog has this many parts")]
+pub fn held_dialog<M1, M2>(
+    test_id: &'static str,
+    title: impl Fn() -> SharedString + 'static,
+    open: impl IntoProp<bool, M1>,
+    on_close: impl Fn() + Copy + 'static,
+    submit: (&'static str, impl Fn() -> SharedString + 'static),
+    disabled: impl IntoProp<bool, M2>,
+    on_submit: impl Fn() + 'static,
+    body: impl IntoElement,
+) -> impl IntoElement {
     dialog()
         .dialog_test_id(test_id)
         .panel_class("max-w-md")
         .open(open)
-        .on_open_change(move |next: &bool| open.set(*next))
-        .child(dialog_header().child(dialog_title().child(text(move || tr(title)))))
+        .on_open_change(move |next: &bool| {
+            if !*next {
+                on_close();
+            }
+        })
+        .child(dialog_header().child(dialog_title().child(text(title))))
         .child(dialog_body().child(view().app_class("gap-4").child(body)))
         .child(
             dialog_footer()
@@ -181,16 +241,8 @@ pub fn form_dialog<M>(
                     move || tr("action.cancel"),
                     ButtonVariant::Ghost,
                     false,
-                    move || open.set(false),
+                    on_close,
                 ))
-                .child(primary_btn(
-                    submit.0,
-                    move || tr(submit.1),
-                    disabled,
-                    move || {
-                        on_submit();
-                        open.set(false);
-                    },
-                )),
+                .child(primary_btn(submit.0, submit.1, disabled, on_submit)),
         )
 }

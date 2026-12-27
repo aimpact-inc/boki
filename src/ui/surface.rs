@@ -30,6 +30,25 @@ pub fn page(
     )
 }
 
+/// The line over a conversation, a group or a pane: what it is, then what can be done with it.
+pub fn bar() -> View {
+    view().app_class("min-h-14 shrink-0 flex-row items-center gap-1 border-b border-border px-3")
+}
+
+/// The name in a [`bar`].
+pub fn bar_title(title: impl IntoReactive<SharedString>) -> impl IntoElement {
+    text(title)
+        .role(AccessibilityRole::Header)
+        .accessibility_level(1)
+        .app_class("min-w-0 flex-1 px-1 text-sm font-semibold text-foreground line-clamp-1")
+}
+
+/// The reading column under a [`bar`]. `more` lays out what is in it: a second `app_class` on a
+/// view takes the place of the first.
+pub fn column(more: &str) -> View {
+    view().app_class(format!("w-full max-w-3xl self-center px-6 {more}"))
+}
+
 /// A titled group.
 pub fn section(title: &'static str, body: impl IntoElement) -> impl IntoElement {
     section_with(title, view(), body)
@@ -124,6 +143,13 @@ pub fn panel(test_id: &'static str) -> View {
     view()
         .test_id(test_id)
         .app_class("gap-4 rounded-xl border border-border bg-card p-5")
+}
+
+/// A [`panel`] whose content stands in the middle: a code to scan and what to do with it.
+pub fn centered_panel(test_id: &'static str) -> View {
+    view()
+        .test_id(test_id)
+        .app_class("items-center gap-4 rounded-xl border border-border bg-card p-5")
 }
 
 /// A state that needs reading before going on: one line and, at most, one button.

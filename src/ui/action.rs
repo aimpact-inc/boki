@@ -7,8 +7,9 @@ use std::time::Duration;
 use nsh_core::element::IntoProp;
 use nsh_core::prelude::*;
 use nsh_design::{
-    ButtonSize, ButtonVariant, MenuItemVariant, SwitchSize, alert_dialog, button, dropdown_menu,
-    dropdown_menu_item, dropdown_menu_separator, icon, icon_button, show_alert_dialog, switch,
+    ButtonSize, ButtonVariant, IconButtonElement, MenuItemVariant, SwitchSize, alert_dialog,
+    button, dropdown_menu, dropdown_menu_checkbox_item, dropdown_menu_item, dropdown_menu_label,
+    dropdown_menu_separator, icon, icon_button, show_alert_dialog, switch,
 };
 
 use super::i18n::tr;
@@ -68,7 +69,7 @@ pub fn icon_btn<M>(
     label: &'static str,
     disabled: impl IntoProp<bool, M>,
     on_press: impl Fn() + 'static,
-) -> impl IntoElement {
+) -> IconButtonElement {
     icon_button()
         .test_id(test_id)
         .icon(icon_name)
@@ -77,6 +78,19 @@ pub fn icon_btn<M>(
         .compact(!untracked(is_compact_layout))
         .disabled(disabled)
         .on_press(move |_: &()| on_press())
+}
+
+/// An icon that shows or hides something beside it, lit while that shows.
+pub fn pane_btn(
+    test_id: &'static str,
+    icon_name: &'static str,
+    label: &'static str,
+    shown: Memo<bool>,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    icon_btn(test_id, icon_name, label, false, on_press)
+        .active(move || shown.get())
+        .app_class(move || shown.get().then(|| SharedString::from("bg-accent")))
 }
 
 /// Copies `value`; its own words say that it did.
@@ -113,6 +127,15 @@ pub fn copy_btn(
         .child(text(move || {
             tr(if copied.get() { "action.copied" } else { label })
         }))
+}
+
+/// [`copy_btn`] as an icon alone, for under a message.
+pub fn copy_icon(test_id: &'static str, value: SharedString) -> impl IntoElement {
+    nsh_design::copy_button()
+        .test_id(test_id)
+        .label(move || tr("action.copy"))
+        .value(value)
+        .compact(true)
 }
 
 /// Where a service signs people in: the only pages Boki opens in the browser (ADR-0001 D2).
@@ -200,6 +223,11 @@ impl MenuAction {
         }
     }
 
+    /// Its test id.
+    pub const fn id(&self) -> &'static str {
+        self.test_id
+    }
+
     /// Takes something away: drawn in red, last, after a hairline.
     pub fn destructive(mut self) -> Self {
         self.destructive = true;
@@ -252,6 +280,91 @@ pub fn row_menu(
                 .disabled(move || disabled())
                 .on_select(move |_: &()| select()),
         );
+    }
+    menu
+}
+
+/// One line of a [`pick_btn`].
+pub enum Pick {
+    /// The name of the choices below it.
+    Title(SharedString),
+    Choice {
+        label: SharedString,
+        checked: bool,
+        disabled: bool,
+        on_select: Box<dyn Fn()>,
+    },
+    /// Leads elsewhere, after a hairline.
+    Link(&'static str, Box<dyn Fn()>),
+}
+
+impl Pick {
+    pub fn choice(
+        label: impl Into<SharedString>,
+        checked: bool,
+        on_select: impl Fn() + 'static,
+    ) -> Self {
+        Self::Choice {
+            label: label.into(),
+            checked,
+            disabled: false,
+            on_select: Box::new(on_select),
+        }
+    }
+
+    pub fn disabled(mut self, off: bool) -> Self {
+        if let Self::Choice { disabled, .. } = &mut self {
+            *disabled = off;
+        }
+        self
+    }
+
+    pub fn link(label: &'static str, on_select: impl Fn() + 'static) -> Self {
+        Self::Link(label, Box::new(on_select))
+    }
+}
+
+/// A choice in place: it shows what is chosen, and opens on the rest.
+pub fn pick_btn(
+    test_id: &'static str,
+    quiet: bool,
+    label: SharedString,
+    picks: Vec<Pick>,
+) -> impl IntoElement {
+    let mut menu = dropdown_menu().trigger(
+        button()
+            .test_id(test_id)
+            .variant(if quiet {
+                ButtonVariant::Ghost
+            } else {
+                ButtonVariant::Outline
+            })
+            .size(ButtonSize::Sm)
+            .app_class("max-w-56")
+            .child(text(label).app_class("min-w-0 shrink line-clamp-1"))
+            .child(icon().name("chevron-down").size(14.0)),
+    );
+    for pick in picks {
+        menu = match pick {
+            Pick::Title(title) => menu.child(dropdown_menu_label().child(text(title))),
+            Pick::Choice {
+                label,
+                checked,
+                disabled,
+                on_select,
+            } => menu.child(
+                dropdown_menu_checkbox_item()
+                    .label(label)
+                    .checked(checked)
+                    .disabled(disabled)
+                    .on_select(move |_: &()| on_select()),
+            ),
+            Pick::Link(key, on_select) => menu.child(dropdown_menu_separator()).child(
+                dropdown_menu_item()
+                    .label(move || tr(key))
+                    .on_select(move |_: &()| on_select()),
+            ),
+        };
     }
     menu
 }

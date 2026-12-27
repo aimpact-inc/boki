@@ -8,13 +8,13 @@
 use nsh_core::prelude::*;
 use nsh_design::toast_error;
 
-use crate::conversation::{ChatIds, Conversation};
+use crate::conversation::{ChatIds, Conversation, thread_name};
 use crate::corgi::{CORGI_DISPLAY_PT, corgi_portrait};
 use crate::store::{BokiStore, MobileConnectionState, MobileScreen, boki_store};
 use crate::ui::{
     ComposerIds, TabItem, caption, confirm, empty, form_field, hairline, icon_btn, icon_tile,
-    notice, page_title, primary_btn, quiet_btn, row, row_text, rows, say, tab_bar,
-    text_input_bound, thread_row, tr, ui_font_class,
+    line_row, notice, page_title, primary_btn, quiet_btn, row, row_text, rows, say, service_name,
+    tab_bar, text_input_bound, thread_line, tr, ui_font_class, unread_dot,
 };
 
 const IDS: ChatIds = ChatIds {
@@ -269,14 +269,27 @@ fn threads_screen(store: BokiStore) -> impl IntoElement {
         .child(
             list(count, move |at| {
                 let thread = computed(move || store.read(|s| s.threads.get(at.index()).cloned()));
-                view().app_class("px-2").child(thread_row(
+                let title = computed(move || {
+                    thread.with(|t| {
+                        t.as_ref()
+                            .map(|t| store.read(|s| thread_name(s, t)))
+                            .unwrap_or_default()
+                    })
+                });
+                let line = thread_line(thread, title, computed(|| false));
+                view().app_class("px-2").child(line_row(
                     "mobile-thread-row",
-                    thread,
-                    computed(|| false),
+                    line,
                     true,
-                    move |id| {
-                        store.select_thread(id);
-                        store.set_mobile_screen(MobileScreen::Chat);
+                    view(),
+                    unread_dot(line.unread),
+                    move || {
+                        if let Some(id) =
+                            thread.with_untracked(|t| t.as_ref().map(|t| t.id.clone()))
+                        {
+                            store.select_thread(&id);
+                            store.set_mobile_screen(MobileScreen::Chat);
+                        }
                     },
                 ))
             })
@@ -411,12 +424,30 @@ fn chat_screen(store: BokiStore) -> impl IntoElement {
         )
         .child(hairline())
         .child(connection_banner(store))
-        .child(chat.messages())
+        .child(chat.messages(None))
         .child(
             view()
                 .app_class("px-3 pt-2")
                 .pb(move || px(safe_area().bottom.0 + 12.0))
                 .child(chat.attention())
-                .child(chat.composer()),
+                .child(
+                    chat.composer(
+                        view()
+                            .test_id(IDS.runtime)
+                            .app_class("pl-1.5")
+                            .child(caption(move || {
+                                store.read(|s| {
+                                    s.threads
+                                        .iter()
+                                        .find(|t| t.id == s.active_thread_id)
+                                        .map(|t| service_name(&t.runtime_label))
+                                        .unwrap_or_default()
+                                })
+                            })),
+                        view(),
+                        || {},
+                        |_| {},
+                    ),
+                ),
         )
 }

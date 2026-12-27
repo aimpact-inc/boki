@@ -1,19 +1,43 @@
 //! One conversation as both layouts draw it: Boki's state at the top, the messages, what the turn
 //! is doing, the question it stops at, and the message box.
 
+use std::rc::Rc;
+
 use nsh_core::prelude::*;
 use nsh_core::time::unix_ms;
 use nsh_design::{ButtonVariant, toast_error};
 
 use crate::corgi::{corgi_indicator, needs_you_reason_slug, thread_status_slug};
 use crate::store::{
-    ApprovalChoice, BokiStore, MessageAuthor, MessageItem, PendingApproval, PendingRequestStatus,
-    ThreadKind, ThreadStatus, ThreadSummary,
+    ApprovalChoice, BokiState, BokiStore, MessageAuthor, MessageItem, PendingApproval,
+    PendingRequestStatus, ThreadKind, ThreadStatus, ThreadSummary,
 };
+use crate::trf;
 use crate::ui::{
-    Approval, ApprovalAction, ComposerIds, approval_card, bubble, caption, chat_empty, composer,
-    say, service_name, thread_title, tr, turn_progress,
+    Approval, ApprovalAction, Composer, ComposerIds, PlainLines, approval_card, chat_empty,
+    composer, owner_bubble, prose, remark, say, tr, turn_progress,
 };
+
+/// What a layout puts under a bot's message, given the message and its words.
+pub type MessageFoot = Rc<dyn Fn(&MessageItem, SharedString) -> AnyElement>;
+
+/// The name of a conversation: the bot's for its main one, what the owner called it otherwise.
+pub fn thread_name(state: &BokiState, thread: &ThreadSummary) -> SharedString {
+    if thread.kind == ThreadKind::Main {
+        state.speaker(&thread.id)
+    } else {
+        say(&thread.title)
+    }
+}
+
+/// A bot's words without the note for the message box that may end them.
+fn spoken(raw: &SharedString) -> SharedString {
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    if let (words, Some(_)) = crate::board::split_reply(raw) {
+        return words.to_owned().into();
+    }
+    raw.clone()
+}
 
 /// The names a layout's conversation answers to in tests.
 #[derive(Clone, Copy)]
@@ -35,9 +59,11 @@ pub struct Conversation {
     store: BokiStore,
     ids: ChatIds,
     mobile: bool,
-    draft: Signal<SharedString>,
+    draft: Memo<SharedString>,
     thread: Memo<Option<ThreadSummary>>,
-    messages: Memo<Vec<MessageItem>>,
+    name: Memo<SharedString>,
+    /// Where the thread's messages are, and their keys.
+    messages: Memo<Rc<Vec<(usize, SharedString)>>>,
     approval: Memo<Option<PendingApproval>>,
     /// The turn Stop would end: `(thread, turn)`.
     turn: Memo<Option<(SharedString, SharedString)>>,
@@ -56,13 +82,21 @@ impl Conversation {
                     .cloned()
             })
         });
-        let messages = computed(move || {
+        let name = computed(move || {
             store.read(|s| {
-                s.messages
+                s.threads
                     .iter()
-                    .filter(|m| m.thread_id == s.active_thread_id)
+                    .find(|t| t.id == s.active_thread_id)
+                    .map_or_else(|| "Boki".into(), |t| thread_name(s, t))
+            })
+        });
+        let messages = computed(move || store.read(|s| s.messages.index(&s.active_thread_id)));
+        let draft = computed(move || {
+            store.read(|s| {
+                s.drafts
+                    .get(&s.active_thread_id)
                     .cloned()
-                    .collect::<Vec<_>>()
+                    .unwrap_or_default()
             })
         });
         let approval =
@@ -87,13 +121,29 @@ impl Conversation {
             store,
             ids,
             mobile,
-            draft: signal(SharedString::default()),
+            draft,
             thread,
+            name,
             messages,
             approval,
             turn,
             held,
         }
+    }
+
+    pub fn draft(self) -> Memo<SharedString> {
+        self.draft
+    }
+
+    pub fn held(self) -> Memo<bool> {
+        self.held
+    }
+
+    /// Writes `text` in the message box of the thread shown now.
+    pub fn write(self, text: SharedString) {
+        self.store.update(|s| {
+            s.drafts.insert(s.active_thread_id.clone(), text);
+        });
     }
 
     /// Boki, the thread's name, and its state.
@@ -122,25 +172,23 @@ impl Conversation {
                 })
             })
             .review_seq(move || thread.with(|t| t.as_ref().map_or(0, |t| t.review_seq)))
-            .status_text(move || {
-                thread.with(|t| t.as_ref().map_or_else(|| "Boki".into(), thread_title))
-            })
+            .status_text(self.name)
     }
 
     /// The messages, newest at the foot; ideas for a first one while there is none.
-    pub fn messages(self) -> impl IntoElement {
-        let empty = computed(move || self.messages.with(Vec::is_empty));
+    pub fn messages(self, foot: Option<MessageFoot>) -> impl IntoElement {
+        let empty = computed(move || self.messages.with(|m| m.is_empty()));
         dynamic(move || {
             if empty.get() {
                 untracked(|| self.first_message().into_element())
             } else {
-                untracked(|| self.message_list().into_element())
+                let foot = foot.clone();
+                untracked(|| self.message_list(foot).into_element())
             }
         })
     }
 
     fn first_message(self) -> impl IntoElement {
-        let draft = self.draft;
         scroll()
             .keyboard_taps(KeyboardTaps::Handled)
             .app_class("flex-1")
@@ -152,29 +200,62 @@ impl Conversation {
                     } else {
                         "text-center font-(family-name:--font-serif) text-3xl font-semibold text-foreground"
                     }))
-                    .child(chat_empty(move |idea| draft.set(idea))),
+                    .child(chat_empty(move |idea| self.write(idea))),
             )
     }
 
-    fn message_list(self) -> impl IntoElement {
+    fn message_list(self, foot: Option<MessageFoot>) -> impl IntoElement {
         let messages = self.messages;
         let store = self.store;
+        let seen = stored(PlainLines::default());
+        // The index stays small while an answer grows: only the rows shown need their words.
         list(
-            move || messages.with(Vec::len),
+            move || messages.with(|m| m.len()),
             move |at| {
-                let message = computed(move || messages.with(|list| list.get(at.index()).cloned()));
-                let author = computed(move || {
-                    message.with(|m| m.as_ref().map_or(MessageAuthor::System, |m| m.author))
-                });
-                let body = computed(move || {
-                    message.with(|m| match m {
-                        Some(m) if m.author == MessageAuthor::System => say(&m.text),
-                        Some(m) => m.text.clone(),
-                        None => SharedString::default(),
+                let foot = foot.clone();
+                let message = computed(move || {
+                    messages.with(|list| {
+                        let (index, key) = list.get(at.index())?;
+                        store.read(|s| {
+                            s.messages
+                                .get(*index)
+                                .filter(|m| m.key.0 == *key && m.thread_id == s.active_thread_id)
+                                .cloned()
+                        })
                     })
                 });
+                view()
+                    .app_class("w-full max-w-3xl self-center px-6")
+                    .child(dynamic(move || match message.get() {
+                        Some(message) => {
+                            let foot = foot.clone();
+                            untracked(move || self.message(message, foot, seen))
+                        }
+                        None => view().into_element(),
+                    }))
+            },
+        )
+        .test_id(self.ids.messages)
+        .keyboard_taps(KeyboardTaps::Handled)
+        .key_at(move |i| messages.with(|list| list[i].1.clone()))
+        .estimated_item_size(px(72.0))
+        .row_gap(px(16.0))
+        .content_padding_y(px(20.0))
+        .follow_end(Some(px(120.0)))
+        .flex_1()
+    }
+
+    fn message(
+        self,
+        message: MessageItem,
+        foot: Option<MessageFoot>,
+        seen: Stored<PlainLines>,
+    ) -> AnyElement {
+        match message.author {
+            MessageAuthor::Owner => {
+                let store = self.store;
+                let key = message.key;
                 let note = computed(move || {
-                    let key = message.with(|m| m.as_ref().map(|m| m.key.clone()))?;
                     store.read(|s| {
                         s.pending_requests
                             .iter()
@@ -187,21 +268,20 @@ impl Conversation {
                             })
                     })
                 });
-                view()
-                    .app_class("w-full max-w-3xl self-center px-6")
-                    .child(bubble(author, body, note))
-            },
-        )
-        .test_id(self.ids.messages)
-        .keyboard_taps(KeyboardTaps::Handled)
-        .keys(move || {
-            messages.with(|list| list.iter().map(|m| m.key.0.clone()).collect::<Vec<_>>())
-        })
-        .estimated_item_size(px(64.0))
-        .row_gap(px(12.0))
-        .content_padding_y(px(16.0))
-        .follow_end(Some(px(120.0)))
-        .flex_1()
+                owner_bubble(message.text, note).into_element()
+            }
+            MessageAuthor::System => remark(say(&message.text)).into_element(),
+            MessageAuthor::Assistant => {
+                let words = spoken(&message.text);
+                let mut answer = view()
+                    .app_class("gap-1.5")
+                    .child(prose(words.clone(), Some(seen)));
+                if let Some(foot) = foot {
+                    answer = answer.child(foot(&message, words));
+                }
+                answer.into_element()
+            }
+        }
     }
 
     /// What stands over the message box: the running turn's steps, or its question.
@@ -209,8 +289,8 @@ impl Conversation {
         let store = self.store;
         let count = computed(move || {
             let turn = self.turn.get()?.1;
-            store.read(|s| {
-                s.todos_by_turn
+            store.progress.with(|p| {
+                p.todos_by_turn
                     .iter()
                     .find(|(id, _)| id.0 == turn)
                     .map(|(_, items)| (items.iter().filter(|i| i.done).count(), items.len()))
@@ -219,8 +299,8 @@ impl Conversation {
         });
         let step = computed(move || {
             let turn = self.turn.get()?.1;
-            store.read(|s| {
-                s.live_steps
+            store.progress.with(|p| {
+                p.live_steps
                     .iter()
                     .rev()
                     .find(|step| step.turn_id.0 == turn)
@@ -323,40 +403,54 @@ impl Conversation {
         })
     }
 
-    /// The message box.
-    pub fn composer(self) -> impl IntoElement {
+    /// The message box. `edited` hears the owner write or send, `on_key` a key before it writes.
+    pub fn composer(
+        self,
+        lead: impl IntoElement,
+        tools: impl IntoElement,
+        edited: impl Fn() + Clone + 'static,
+        on_key: impl Fn(&KeyEvent) + 'static,
+    ) -> impl IntoElement {
         let store = self.store;
         let mobile = self.mobile;
-        let draft = self.draft;
         let turn = self.turn;
-        let disabled = computed(move || self.held.get() || self.thread.with(Option::is_none));
+        let typed = edited.clone();
         composer(
-            self.ids.composer,
-            draft,
-            disabled,
-            computed(move || turn.with(Option::is_some)),
-            view().test_id(self.ids.runtime).child(caption(move || {
-                self.thread.with(|t| {
-                    t.as_ref()
-                        .map(|t| service_name(&t.runtime_label))
-                        .unwrap_or_default()
-                })
-            })),
-            move || {
-                let thread = store.read_untracked(|s| s.active_thread_id.clone());
-                let body = draft.get_untracked();
-                match store.send_owner_message(&thread, &body, unix_ms() as u64, mobile) {
-                    Ok(_) => draft.set(SharedString::default()),
-                    Err(err) => {
-                        toast_error(say(&err));
+            Composer {
+                ids: self.ids.composer,
+                placeholder: computed(move || {
+                    let name = store.read(|s| s.speaker(&s.active_thread_id));
+                    trf!("chat.placeholder", name = name)
+                }),
+                draft: self.draft,
+                disabled: computed(move || self.held.get() || self.thread.with(Option::is_none)),
+                running: computed(move || turn.with(Option::is_some)),
+                on_change: move |next| {
+                    typed();
+                    self.write(next);
+                },
+                on_send: move || {
+                    edited();
+                    let thread = store.read_untracked(|s| s.active_thread_id.clone());
+                    let body = self.draft.get_untracked();
+                    match store.send_owner_message(&thread, &body, unix_ms() as u64, mobile) {
+                        Ok(_) => store.update(|s| {
+                            s.drafts.remove(&thread);
+                        }),
+                        Err(err) => {
+                            toast_error(say(&err));
+                        }
                     }
-                }
+                },
+                on_stop: Box::new(move || {
+                    if let Some((thread, turn)) = turn.get_untracked() {
+                        store.cancel_turn(&thread, &turn);
+                    }
+                }),
+                on_key: Box::new(on_key),
             },
-            move || {
-                if let Some((thread, turn)) = turn.get_untracked() {
-                    store.cancel_turn(&thread, &turn);
-                }
-            },
+            lead,
+            tools,
         )
     }
 }

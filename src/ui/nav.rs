@@ -2,12 +2,13 @@
 
 use nsh_base::button as base_button;
 use nsh_core::prelude::*;
-use nsh_design::{ItemSize, icon, item, kbd, sidebar_menu_button};
+use nsh_design::{AvatarSize, ItemSize, avatar, icon, item, kbd, sidebar_menu_button};
 
 use super::i18n::{say, tr};
-use super::status::{status_glyph, thread_look};
+use super::status::{StatusLook, status_glyph, thread_look};
 use super::theme::MOBILE_TOUCH_MIN_PT;
-use crate::store::{ThreadKind, ThreadStatus, ThreadSummary};
+use crate::store::{ThreadStatus, ThreadSummary};
+use crate::trf;
 
 /// A place in the sidebar: an icon and a name.
 pub fn nav_row(
@@ -17,46 +18,81 @@ pub fn nav_row(
     selected: Memo<bool>,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
+    nav_item(
+        test_id,
+        icon_name,
+        move || tr(label),
+        selected,
+        computed(|| 0),
+        on_press,
+    )
+}
+
+/// [`nav_row`] for a place the user named, with how many things wait there.
+pub fn nav_item(
+    test_id: &'static str,
+    icon_name: &'static str,
+    label: impl Fn() -> SharedString + 'static,
+    selected: Memo<bool>,
+    waiting: Memo<usize>,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
     sidebar_menu_button()
         .test_id(test_id)
-        .label(move || Some(tr(label)))
+        .label(move || Some(label()))
         .icon(icon_name)
         .active(selected)
         .on_press(move |_: &()| on_press())
+        .child(waiting_count(waiting))
 }
 
-/// A conversation: its name, then what it is doing. A heavier name and a dot: something new in it.
-pub fn thread_row(
+/// How many things wait for the user; nothing at zero.
+pub fn waiting_count(count: Memo<usize>) -> impl IntoElement {
+    when(
+        move || count.get() > 0,
+        move || {
+            view()
+                .accessible(true)
+                .label(move || trf!("nav.waiting", count = count.get()))
+                .app_class(
+                    "h-5 min-w-5 shrink-0 items-center justify-center rounded-full bg-status-unread px-1.5",
+                )
+                .child(
+                    text(move || count.get().to_string())
+                        .app_class("text-[11px] font-semibold tabular-nums text-background"),
+                )
+        },
+    )
+}
+
+/// What a [`line_row`] shows.
+#[derive(Clone, Copy)]
+pub struct Line {
+    pub title: Memo<SharedString>,
+    /// Nothing under the title while empty.
+    pub detail: Memo<SharedString>,
+    pub look: Memo<StatusLook>,
+    pub unread: Memo<bool>,
+    pub selected: Memo<bool>,
+}
+
+/// One thing that has a state: its name, then what it is doing. A heavier name: something new in
+/// it.
+pub fn line_row(
     test_id: &'static str,
-    thread: Memo<Option<ThreadSummary>>,
-    selected: Memo<bool>,
+    line: Line,
     roomy: bool,
-    on_press: impl Fn(&SharedString) + 'static,
+    lead: impl IntoElement,
+    trailing: impl IntoElement,
+    on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
-    let look =
-        move || thread_look(thread.with(|t| t.as_ref().map_or(ThreadStatus::Idle, |t| t.status)));
-    let unread = computed(move || thread.with(|t| t.as_ref().is_some_and(|t| t.unread)));
-    let title =
-        move || thread.with(|t| t.as_ref().map_or_else(SharedString::default, thread_title));
-    // The word says enough while something runs or waits; a quiet thread shows its last words and a
-    // stopped one its reason.
-    let detail = move || {
-        let word = look().word();
-        thread.with(|t| match t {
-            Some(t)
-                if matches!(
-                    t.status,
-                    ThreadStatus::Idle | ThreadStatus::Failed | ThreadStatus::Blocked
-                ) && !t.subtitle.is_empty()
-                    && t.subtitle != "Ready" =>
-            {
-                say(&t.subtitle)
-            }
-            Some(t) if t.status == ThreadStatus::Idle => SharedString::default(),
-            _ => word.clone(),
-        })
-    };
-    let detail = computed(detail);
+    let Line {
+        title,
+        detail,
+        look,
+        unread,
+        selected,
+    } = line;
     item()
         .test_id(test_id)
         .size(ItemSize::Sm)
@@ -65,21 +101,18 @@ pub fn thread_row(
         .app_class(if roomy {
             "min-h-16 rounded-xl px-3"
         } else {
-            "gap-2 px-2.5 py-2"
+            "gap-2.5 px-2 py-1.5"
         })
         .accessibility_label(move || {
             Some(SharedString::from(format!(
                 "{}, {}, {}",
-                title(),
-                look().word(),
+                title.get(),
+                look.get().word(),
                 detail.get()
             )))
         })
-        .on_press(move |_: &()| {
-            if let Some(id) = thread.with_untracked(|t| t.as_ref().map(|t| t.id.clone())) {
-                on_press(&id);
-            }
-        })
+        .on_press(move |_: &()| on_press())
+        .child(lead)
         .child(
             view()
                 .app_class("min-w-0 flex-1 gap-0.5")
@@ -99,7 +132,7 @@ pub fn thread_row(
                     move || {
                         view()
                             .app_class("flex-row items-center gap-1.5")
-                            .child(status_glyph(look))
+                            .child(status_glyph(move || look.get()))
                             .child(text(detail).app_class(if roomy {
                                 "min-w-0 flex-1 text-sm text-muted-foreground line-clamp-1"
                             } else {
@@ -108,23 +141,63 @@ pub fn thread_row(
                     },
                 )),
         )
-        .child(when(
-            move || unread.get(),
-            || {
-                view()
-                    .accessibility_elements_hidden(true)
-                    .app_class("size-2 shrink-0 rounded-full bg-status-unread")
-            },
-        ))
+        .child(trailing)
 }
 
-/// A thread's name; the main one is called Boki's own chat in every language.
-pub fn thread_title(thread: &ThreadSummary) -> SharedString {
-    if thread.kind == ThreadKind::Main && thread.title == "Main" {
-        tr("chat.main")
-    } else {
-        thread.title.clone()
+/// The dot of a row with something new in it.
+pub fn unread_dot(unread: Memo<bool>) -> impl IntoElement {
+    when(
+        move || unread.get(),
+        || {
+            view()
+                .accessibility_elements_hidden(true)
+                .app_class("size-2 shrink-0 rounded-full bg-status-unread")
+        },
+    )
+}
+
+/// What a conversation is doing, in a few words: a quiet one shows its last words and a stopped one
+/// its reason.
+fn thread_detail(thread: &ThreadSummary) -> SharedString {
+    match thread.status {
+        ThreadStatus::Idle | ThreadStatus::Failed | ThreadStatus::Blocked
+            if !thread.subtitle.is_empty() && thread.subtitle != "Ready" =>
+        {
+            say(&thread.subtitle)
+        }
+        ThreadStatus::Idle => SharedString::default(),
+        status => thread_look(status).word(),
     }
+}
+
+/// How a conversation called `title` shows in a list.
+pub fn thread_line(
+    thread: Memo<Option<ThreadSummary>>,
+    title: Memo<SharedString>,
+    selected: Memo<bool>,
+) -> Line {
+    Line {
+        title,
+        detail: computed(move || {
+            thread.with(|t| t.as_ref().map_or_else(SharedString::default, thread_detail))
+        }),
+        look: computed(move || {
+            thread_look(thread.with(|t| t.as_ref().map_or(ThreadStatus::Idle, |t| t.status)))
+        }),
+        unread: computed(move || thread.with(|t| t.as_ref().is_some_and(|t| t.unread))),
+        selected,
+    }
+}
+
+/// A bot's face in a list.
+pub fn face(name: Memo<SharedString>, small: bool) -> impl IntoElement {
+    view()
+        .accessibility_elements_hidden(true)
+        .child(avatar().name(name).size(if small {
+            AvatarSize::Xs
+        } else {
+            AvatarSize::Md
+        }))
 }
 
 /// Opens the search over chats and settings, with the keys that do the same.

@@ -23,11 +23,21 @@ use nsh_core::time::{Clock, now};
 use nsh_engine::{ColorScheme, EngineConfig, Environment, Points, Root, Size};
 use nsh_testing::{DialogAnswer, Headless};
 
+fn desktop_os() -> Os {
+    if cfg!(target_os = "windows") {
+        Os::Windows
+    } else if cfg!(target_os = "linux") {
+        Os::Linux
+    } else {
+        Os::MacOs
+    }
+}
+
 fn desktop_engine(color_scheme: ColorScheme, reduce_motion: bool) -> Headless {
     Headless::start(EngineConfig {
         viewport: Size::new(Points(1280.0), Points(820.0)),
         environment: Environment {
-            os: Os::MacOs,
+            os: desktop_os(),
             color_scheme,
             reduce_motion,
             ..Environment::default()
@@ -254,6 +264,13 @@ fn three_identity_reply_turn_coalescing_and_receipt_watchdog() {
     assert_ne!(req1, req2);
     assert_ne!(msg1, msg2);
 
+    // A new process can submit identical text while the first receipt still exists.
+    let (reopened_request, reopened_message) = BokiState::default()
+        .send_owner_message(tid, "First note", 1_000, false)
+        .expect("first send after restart");
+    assert_ne!(req1, reopened_request);
+    assert_ne!(msg1, reopened_message);
+
     // Before 15s watchdog threshold: no retry.
     assert!(
         state
@@ -328,7 +345,7 @@ fn desktop_workbench_light_dark_and_maintenance_lock() -> Result<(), String> {
         let mut app = desktop_engine(scheme, false);
         app.wait_for("id:desktop-shell")?;
         app.wait_for("id:boki-corgi-header")?;
-        app.wait_for_within("Main chat", Duration::from_secs(5))?;
+        app.wait_for_within("Ready", Duration::from_secs(5))?;
         assert!(!app.screen().shows("calendar.create_event"));
         assert!(
             !app.screen()
@@ -339,8 +356,21 @@ fn desktop_workbench_light_dark_and_maintenance_lock() -> Result<(), String> {
         app.wait_for("Ready")?;
         assert!(!app.screen().shows("Phone access on"));
 
-        app.press("id:nav-settings")?;
-        app.wait_for("id:desktop-accounts-panel")?;
+        // Closing the window keeps Boki running and the draft in it.
+        app.type_text("id:desktop-composer-input", "Draft message")?;
+        assert!(app.screen().enabled("id:desktop-send-btn")?);
+        app.press_window_close("main")?;
+        assert!(!app.quit());
+        assert!(!app.window_state("main")?.unwrap().visible);
+        app.reopen()?;
+        assert!(app.window_state("main")?.unwrap().visible);
+        assert_eq!(app.window_ids()?, ["main"]);
+        assert!(app.screen().enabled("id:desktop-send-btn")?);
+
+        app.press("id:open-settings")?;
+        app.wait_for("id:settings-page-general")?;
+        app.press("id:nav-tab-updates")?;
+        app.wait_for("id:desktop-updates-panel")?;
         app.press("id:nav-tab-remote")?;
         app.wait_for("id:desktop-remote-panel")?;
         assert!(app.screen().id("desktop-pairing-qr-card").is_err());
@@ -371,6 +401,17 @@ fn desktop_workbench_light_dark_and_maintenance_lock() -> Result<(), String> {
         app.press("id:nav-tab-chat")?;
         app.wait_for("id:desktop-chat-view")?;
         app.wait_for("Phone access on")?;
+
+        // Quitting waits until the Host has stopped.
+        app.quit_request()?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        while !app.quit() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Host did not finish quitting"
+            );
+            app.wait(Duration::from_millis(25))?;
+        }
     }
     Ok(())
 }
@@ -487,6 +528,8 @@ fn only_the_computer_offers_always_allow() -> Result<(), String> {
     }
 
     let mut desktop = start_harness::<AskHarness>(Os::MacOs, 1280.0);
+    desktop.wait_for("id:shell-all")?;
+    desktop.press("id:shell-all")?;
     desktop.wait_for("Plan the trip")?;
     desktop.press("Plan the trip")?;
     desktop.wait_for("id:desktop-approval-bar")?;
@@ -938,7 +981,7 @@ fn desktop_relay_superseded_banner_and_mobile_route_badge_render() -> Result<(),
     let mut desktop = Headless::start(EngineConfig {
         viewport: Size::new(Points(1280.0), Points(820.0)),
         environment: Environment {
-            os: Os::MacOs,
+            os: desktop_os(),
             ..Environment::default()
         },
         clock: Clock::manual(SystemTime::UNIX_EPOCH),
@@ -1002,8 +1045,9 @@ fn desktop_initializing_state_has_no_demo_placeholders_and_mobile_toast_is_top_a
     assert!(default.plugins.is_empty());
     assert!(default.mcp_servers.is_empty());
     assert!(default.mcp_allowlist.is_empty());
-    assert!(default.live_steps.is_empty());
-    assert!(default.todos_by_turn.is_empty());
+    let progress = boki_app::store::Progress::default();
+    assert!(progress.live_steps.is_empty());
+    assert!(progress.todos_by_turn.is_empty());
     assert!(default.paired_phones.is_empty());
     assert!(!default.tray_ready);
 
@@ -1021,7 +1065,7 @@ fn desktop_initializing_state_has_no_demo_placeholders_and_mobile_toast_is_top_a
 fn file_secrets_permissions_symlink_and_host_key_persistence() -> Result<(), String> {
     use boki_app::bridge::{FileSecrets, load_or_generate_host_keys};
     use byok_device::identity::Secrets;
-    use byok_platform::key_store::KeyStoreError;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     let tmp = tempfile::TempDir::new().map_err(|e| e.to_string())?;
@@ -1030,16 +1074,20 @@ fn file_secrets_permissions_symlink_and_host_key_persistence() -> Result<(), Str
 
     let secrets = FileSecrets::open(&secrets_dir).map_err(|e| e.to_string())?;
     assert_eq!(secrets.file(), Some(secrets_dir.as_path()));
-    let dir_mode = std::fs::metadata(&secrets_dir)
-        .map_err(|e| e.to_string())?
-        .permissions()
-        .mode()
-        & 0o777;
-    assert_eq!(dir_mode, 0o700);
+    #[cfg(unix)]
+    {
+        let dir_mode = std::fs::metadata(&secrets_dir)
+            .map_err(|e| e.to_string())?
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+    }
 
     secrets
         .write("api.key.test", b"secret-one")
         .map_err(|e| e.to_string())?;
+    #[cfg(unix)]
     for entry in std::fs::read_dir(&secrets_dir).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         let mode = entry
@@ -1076,19 +1124,25 @@ fn file_secrets_permissions_symlink_and_host_key_persistence() -> Result<(), Str
         None
     );
 
-    // Planted symlink must fail closed.
-    let target = root.join("outside.txt");
-    std::fs::write(&target, b"do-not-read").map_err(|e| e.to_string())?;
-    let mut hex = String::from("s-");
-    for byte in "symlink.key".as_bytes() {
-        use std::fmt::Write as _;
-        let _ = write!(hex, "{byte:02x}");
+    #[cfg(unix)]
+    {
+        // Planted symlink must fail closed.
+        let target = root.join("outside.txt");
+        std::fs::write(&target, b"do-not-read").map_err(|e| e.to_string())?;
+        let mut hex = String::from("s-");
+        for byte in "symlink.key".as_bytes() {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{byte:02x}");
+        }
+        std::os::unix::fs::symlink(&target, secrets_dir.join(hex)).map_err(|e| e.to_string())?;
+        let err = reopened
+            .read("symlink.key")
+            .expect_err("symlink secret must fail closed");
+        assert!(matches!(
+            err,
+            byok_platform::key_store::KeyStoreError::Refused(_)
+        ));
     }
-    std::os::unix::fs::symlink(&target, secrets_dir.join(hex)).map_err(|e| e.to_string())?;
-    let err = reopened
-        .read("symlink.key")
-        .expect_err("symlink secret must fail closed");
-    assert!(matches!(err, KeyStoreError::Refused(_)));
 
     // Corrupt Host key material fails closed instead of silently regenerating.
     let bad_dir = root.join("bad-secrets");
@@ -1136,6 +1190,7 @@ fn write_sample_plugin(dir: &std::path::Path, name: &str, version: &str) -> Resu
 fn nsh_json_enforces_adr_0001_zero_network_and_no_ota_capabilities() {
     let raw = include_str!("../nsh.json");
     let cfg: serde_json::Value = serde_json::from_str(raw).expect("parse nsh.json");
+    assert_eq!(cfg["singleInstance"], true);
     assert_eq!(cfg["icon"].as_str(), Some("brand/boki/icon.svg"));
     let icon_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("brand/boki/icon.svg");
     let svg = std::fs::read_to_string(&icon_path).expect("read brand/boki/icon.svg");
@@ -1144,7 +1199,12 @@ fn nsh_json_enforces_adr_0001_zero_network_and_no_ota_capabilities() {
     let caps = cfg["capabilities"]
         .as_object()
         .expect("capabilities must be explicitly declared");
-    for forbidden in ["network", "process", "fs", "host", "webview"] {
+    assert_eq!(caps["speech"], true);
+    assert_eq!(
+        caps["webview"],
+        serde_json::json!({"hosts":[],"runtimeOrigin":true})
+    );
+    for forbidden in ["network", "process", "fs", "host", "notifications"] {
         assert!(
             !caps.contains_key(forbidden),
             "ADR-0001 forbids capability `{forbidden}` in nsh.json"
@@ -1250,6 +1310,33 @@ fn device_subsystems_round_trip_and_restart_persistence() -> Result<(), String> 
             None,
         )
         .map_err(|e| e.to_string())?;
+    let pending_personal = bridge
+        .accounts()
+        .allocate("demo-rt")
+        .map_err(|e| e.to_string())?;
+    let personal = bridge
+        .accounts()
+        .commit(
+            &pending_personal,
+            AccountIdentity {
+                email: Some("personal@example.com".to_owned()),
+                ..AccountIdentity::default()
+            },
+            Some("Personal Account"),
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+    let work_home = bridge
+        .accounts()
+        .resolve_for_launch("demo-rt", &managed.id)
+        .unwrap();
+    let personal_home = bridge
+        .accounts()
+        .resolve_for_launch("demo-rt", &personal.id)
+        .unwrap();
+    assert_ne!(work_home, personal_home);
+    std::fs::write(work_home.join("fixture"), "work").map_err(|e| e.to_string())?;
+    assert!(!personal_home.join("fixture").exists());
     bridge
         .set_account_paused("demo-rt", &managed.id, true)
         .map_err(|e| e.to_string())?;
@@ -1381,6 +1468,10 @@ fn device_subsystems_round_trip_and_restart_persistence() -> Result<(), String> 
             .iter()
             .any(|p| p.name == "sample-plugin" && p.skill_count == 1 && p.mcp_count == 1)
     );
+    write_sample_plugin(&plugin_dir, "sample-plugin", "1.3.0")?;
+    bridge
+        .install_plugin(&plugin_dir)
+        .map_err(|e| e.to_string())?;
     drop(bridge);
 
     // Restart on the same root + FileSecrets: verify durable state survives!
@@ -1419,7 +1510,26 @@ fn device_subsystems_round_trip_and_restart_persistence() -> Result<(), String> 
             && p.key_state == ProviderKeyState::Stored
     }));
     assert!(snap2.skills.iter().any(|s| s.id == "boot-skill"));
-    assert!(snap2.plugins.iter().any(|p| p.name == "sample-plugin"));
+    assert!(
+        snap2
+            .plugins
+            .iter()
+            .any(|p| p.name == "sample-plugin" && p.version == "1.3.0")
+    );
+    assert_eq!(
+        snap2
+            .plugins
+            .iter()
+            .filter(|p| p.name == "sample-plugin")
+            .count(),
+        1
+    );
+    assert!(
+        !snap2
+            .mcp_allowlist
+            .iter()
+            .any(|e| e.server_url == "https://plugin-docs.example/mcp")
+    );
     assert!(
         snap2
             .mcp_servers
@@ -1433,10 +1543,49 @@ fn device_subsystems_round_trip_and_restart_persistence() -> Result<(), String> 
             .any(|e| e.tool_name == "search_docs")
     );
 
+    assert!(
+        reopened
+            .accounts()
+            .resolve_for_launch("demo-rt", &managed.id)
+            .is_err()
+    );
+    assert_eq!(
+        reopened
+            .accounts()
+            .resolve_for_launch("demo-rt", &personal.id)
+            .unwrap(),
+        personal_home
+    );
+    reopened
+        .set_account_paused("demo-rt", &managed.id, false)
+        .map_err(|e| e.to_string())?;
+    assert_eq!(
+        reopened
+            .accounts()
+            .resolve_for_launch("demo-rt", &managed.id)
+            .unwrap(),
+        work_home
+    );
     // Clean removals.
     reopened
         .delete_account("demo-rt", &managed.id)
         .map_err(|e| e.to_string())?;
+    assert!(
+        reopened
+            .accounts()
+            .resolve_for_launch("demo-rt", &managed.id)
+            .is_err()
+    );
+    assert!(!work_home.exists());
+    assert!(personal_home.is_dir());
+    reopened
+        .delete_account("demo-rt", &personal.id)
+        .map_err(|e| e.to_string())?;
+    assert!(
+        reopened
+            .remove_skill("daily-notes")
+            .map_err(|e| e.to_string())?
+    );
     assert!(
         reopened
             .remove_provider("openai-main")
@@ -1466,6 +1615,12 @@ fn device_subsystems_round_trip_and_restart_persistence() -> Result<(), String> 
     assert!(snap3.accounts.iter().all(|a| a.is_default));
     assert!(snap3.providers.is_empty());
     assert!(snap3.plugins.is_empty());
+    assert!(
+        !snap3
+            .skills
+            .iter()
+            .any(|s| s.id == "hello" || s.id == "daily-notes")
+    );
     assert!(snap3.mcp_servers.is_empty());
     assert!(snap3.mcp_allowlist.is_empty());
     Ok(())
@@ -1483,9 +1638,21 @@ fn desktop_workbench_device_panels_end_to_end() -> Result<(), String> {
     let mut app = desktop_engine(ColorScheme::Light, false);
     app.wait_for("id:desktop-shell")?;
     app.wait_for_within("Ready", Duration::from_secs(5))?;
-    app.press("id:nav-settings")?;
+    app.press("id:open-settings")?;
+    app.wait_for("id:settings-page-general")?;
+    app.press("id:theme-dark")?;
+    app.press("id:theme-system")?;
+
+    // Messaging: Feishu needs its account first, and there is a way to it.
+    app.press("id:nav-tab-channels")?;
+    app.press("id:channel-add")?;
+    app.wait_for("id:channel-dialog")?;
+    assert!(!app.screen().enabled("id:channel-enable")?);
+    app.press("id:channel-connect-account")?;
+    app.wait_for("id:connector-services")?;
 
     // Accounts: this computer itself is no account.
+    app.press("id:nav-tab-accounts")?;
     app.wait_for("id:desktop-accounts-panel")?;
     assert!(!app.screen().shows("Personal Host"));
 
@@ -1724,7 +1891,7 @@ fn desktop_accounts_interactive_login_and_quota_ui_flow() -> Result<(), String> 
     let mut app = Headless::start(EngineConfig {
         viewport: Size::new(Points(1280.0), Points(820.0)),
         environment: Environment {
-            os: Os::MacOs,
+            os: desktop_os(),
             color_scheme: ColorScheme::Light,
             ..Environment::default()
         },
@@ -1811,5 +1978,142 @@ fn desktop_accounts_interactive_login_and_quota_ui_flow() -> Result<(), String> 
         vec![("demo-rt".to_owned(), Some("acct-1".to_owned()))]
     );
     assert!(recorded.cancels >= 2);
+    Ok(())
+}
+
+#[test]
+fn desktop_voice_edits_only_current_draft() -> Result<(), String> {
+    use nsh_extra::speech::{self, SpeechBackend, SpeechControl, SpeechRequest, SpeechSink};
+    #[derive(Default)]
+    struct Dictation(std::sync::Mutex<Option<SpeechSink>>);
+    struct Listening(SpeechSink);
+    impl SpeechControl for Listening {
+        fn stop(&mut self) {
+            self.0.result("two words", true);
+            self.0.end(None);
+        }
+        fn abort(&mut self) {}
+    }
+    impl SpeechBackend for Dictation {
+        fn start(&self, _: SpeechRequest, sink: SpeechSink) -> Box<dyn SpeechControl> {
+            self.0.lock().unwrap().replace(sink.clone());
+            sink.start();
+            sink.result("one", false);
+            Box::new(Listening(sink))
+        }
+    }
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            speech::set_backend(None)
+        }
+    }
+    let _restore = Restore;
+    let backend = std::sync::Arc::new(Dictation::default());
+    speech::set_backend(Some(backend.clone()));
+    let mut app = desktop_engine(ColorScheme::Light, true);
+    app.wait_for("Ready")?;
+    app.wait_for("id:conv-voice-start")?;
+    app.type_text("id:desktop-composer-input", "Draft")?;
+    app.press("id:conv-voice-start")?;
+    app.wait_for("id:conv-voice-done")?;
+    app.run_for(Duration::from_millis(50))?;
+    assert_eq!(
+        app.screen().input_text("id:desktop-composer-input")?,
+        Some("Draft one")
+    );
+    app.press("id:conv-voice-cancel")?;
+    assert_eq!(
+        app.screen().input_text("id:desktop-composer-input")?,
+        Some("Draft")
+    );
+    app.press("id:conv-voice-start")?;
+    app.wait_for("id:conv-voice-done")?;
+    app.press("id:conv-voice-done")?;
+    app.wait_for("id:conv-voice-start")?;
+    assert_eq!(
+        app.screen().input_text("id:desktop-composer-input")?,
+        Some("Draft two words")
+    );
+    app.press("id:conv-voice-start")?;
+    app.wait_for("id:conv-voice-done")?;
+    app.run_for(Duration::from_millis(50))?;
+    app.press_window_close("main")?;
+    assert!(
+        !backend
+            .0
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .result("late", true)
+    );
+    app.reopen()?;
+    app.wait_for("id:conv-voice-start")?;
+    assert_eq!(
+        app.screen().input_text("id:desktop-composer-input")?,
+        Some("Draft two words one")
+    );
+    assert!(app.screen().enabled("id:desktop-send-btn")?);
+    Ok(())
+}
+
+#[test]
+fn desktop_accepts_model_suggestion_after_receipt() -> Result<(), String> {
+    #[component]
+    fn SuggestionHarness() -> impl IntoElement {
+        use boki_app::store::{MessageItem, MessageKey};
+        ensure_boki_theme();
+        let mut initial = BokiState {
+            active_thread_id: "thread-main".into(),
+            threads: vec![test_thread(
+                "thread-main",
+                ThreadKind::Main,
+                ThreadStatus::Idle,
+            )],
+            tray_ready: true,
+            ..BokiState::default()
+        };
+        let (request_key, _) = initial
+            .send_owner_message("thread-main", "Review", 1, false)
+            .unwrap();
+        initial.apply_receipt(HostReceipt {
+            request_key,
+            reply: ReceiptReply::Turn(TurnId::new("answer")),
+        });
+        let mut items = initial.messages.to_vec();
+        items.push(MessageItem {
+            key: MessageKey::new("reply"),
+            thread_id: "thread-main".into(),
+            request_key: None,
+            turn_id: Some(TurnId::new("answer")),
+            author: MessageAuthor::Assistant,
+            text: "Ready.\n<!-- next: Check the totals -->".into(),
+            delivery_note: None,
+            entry_animated: false,
+            coalesced: false,
+        });
+        initial.messages = items.into();
+        provide_context(BokiStore::new_with_state(initial));
+        nsh_core::element::desktop::window()
+            .id("main")
+            .content(boki_app::desktop::desktop_shell)
+    }
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(Points(1280.), Points(820.)),
+        environment: Environment {
+            os: desktop_os(),
+            ..Environment::default()
+        },
+        ..EngineConfig::new(Root::of::<SuggestionHarness>())
+    })
+    .map_err(|e| e.to_string())?;
+    app.wait_for("id:accept-next-prompt")?;
+    app.press("id:accept-next-prompt")?;
+    assert_eq!(
+        app.screen().input_text("id:desktop-composer-input")?,
+        Some("Check the totals")
+    );
+    assert!(app.screen().enabled("id:desktop-send-btn")?);
     Ok(())
 }

@@ -64,12 +64,17 @@ fn every_key_a_screen_names_exists() {
     sources(&root().join("src"), &mut files);
     let mut missing = Vec::new();
     for (path, body) in &files {
+        // What the phone and the computer say to each other is named the same way.
+        if path.ends_with("src/remote_client.rs") {
+            continue;
+        }
         for literal in body.split('"').skip(1).step_by(2) {
             let Some((group, rest)) = literal.split_once('.') else {
                 continue;
             };
             let is_key = groups.contains(group)
                 && !rest.is_empty()
+                && !["json", "sqlite"].contains(&rest)
                 && rest.chars().all(|c| c.is_ascii_alphanumeric());
             if is_key && !known.contains_key(literal) {
                 missing.push(format!("{}: {literal}", path.display()));
@@ -87,32 +92,35 @@ fn every_icon_a_screen_names_exists() {
     let known: BTreeSet<&str> = nsh_design::icon_names().collect();
     let mut seen = 0;
     for (path, text) in &files {
-        for opener in [
-            "icon_tile(",
-            "icon_btn(",
-            " empty(",
-            "notice(",
-            "nav_row(",
-            "MenuAction::new(",
-            "(DesktopTab::",
+        // Whether a test id comes before the icon.
+        for (opener, after_id) in [
+            ("icon_tile(", false),
+            (" empty(", false),
+            ("icon_btn(", true),
+            ("pane_btn(", true),
+            ("notice(", true),
+            ("nav_row(", true),
+            ("nav_item(", true),
+            ("MenuAction::new(", true),
+            (" place(", true),
         ] {
             for call in text.split(opener).skip(1) {
                 let arguments = call.split([';', '}']).next().expect("a first part");
                 let arguments = arguments.split("class(").next().expect("a first part");
-                // The icon is the first plain word: test ids name their screen, labels have a dot.
+                // The icon is the first plain word: labels have a dot.
                 let named = arguments
                     .split('"')
                     .skip(1)
                     .step_by(2)
-                    .take(6)
+                    .skip(usize::from(after_id))
+                    .take(5)
                     .find(|word| {
-                        word.chars()
-                            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-                            && !["desktop-", "mobile-", "nav-", "chat-"]
-                                .iter()
-                                .any(|p| word.starts_with(p))
+                        !word.is_empty()
+                            && word
+                                .chars()
+                                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
                     });
-                if let Some(name) = named.filter(|name| !name.is_empty()) {
+                if let Some(name) = named {
                     seen += 1;
                     assert!(known.contains(name), "{}: no icon {name:?}", path.display());
                 }
@@ -292,5 +300,31 @@ fn colors_live_in_the_theme_alone() {
             "{} builds a color",
             path.display()
         );
+    }
+}
+
+/// A second `app_class` takes the place of the first, so what a part of the kit gives with its
+/// own classes can take no more of them: `column("gap-4")`, not `column("").app_class("gap-4")`.
+#[test]
+fn no_screen_overwrites_the_classes_of_a_part() {
+    let mut files = Vec::new();
+    sources(&root().join("src"), &mut files);
+    for (path, text) in &files {
+        for part in ["row", "rows", "bar", "column", "panel", "centered_panel"] {
+            for (at, _) in text.match_indices(&format!("{part}(")) {
+                let before = text[..at].chars().next_back();
+                if before.is_some_and(|c| c.is_alphanumeric() || "_.".contains(c)) {
+                    continue;
+                }
+                let Some((_, after)) = text[at..].split_once(')') else {
+                    continue;
+                };
+                assert!(
+                    !after.trim_start().starts_with(".app_class("),
+                    "{}: {part}() already has its classes",
+                    path.display()
+                );
+            }
+        }
     }
 }

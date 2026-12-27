@@ -40,6 +40,22 @@ pub fn tr(key: &str) -> SharedString {
     SharedString::from(nsh_core::t!(key))
 }
 
+/// What an empty field shows: the words of `example` when it is a key, `example` itself when it
+/// is an address or a name that reads the same everywhere.
+pub(super) fn example(example: &'static str) -> Option<SharedString> {
+    thread_local! {
+        static KEYS: std::collections::HashSet<String> =
+            locale_tables().remove("en").unwrap_or_default().into_keys().collect();
+    }
+    if example.is_empty() {
+        None
+    } else if KEYS.with(|keys| keys.contains(example)) {
+        Some(tr(example))
+    } else {
+        Some(example.into())
+    }
+}
+
 /// `key` as a binding: `text(l("nav.settings"))`.
 pub fn l(key: &'static str) -> impl Fn() -> SharedString + Copy + 'static {
     move || tr(key)
@@ -94,6 +110,16 @@ fn moment<Z: chrono::TimeZone>(raw: &str, now: chrono::DateTime<Z>) -> Option<St
         )
         .to_string()
     })
+}
+
+/// An instant in milliseconds since 1970, as [`moment`] writes it.
+pub fn when_at(ms: u64) -> SharedString {
+    i64::try_from(ms)
+        .ok()
+        .and_then(chrono::DateTime::from_timestamp_millis)
+        .and_then(|at| moment(&at.to_rfc3339(), chrono::Local::now()))
+        .unwrap_or_default()
+        .into()
 }
 
 /// How much of an account's allowance is gone, as `Current session: 42% used`.

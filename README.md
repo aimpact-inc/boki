@@ -4,12 +4,18 @@ Boki（波奇）是基于 [byok-rust](https://github.com/aimpact-inc/byok-rust) 
 
 ![Boki 正坐、站立、侧走和趴卧](brand/boki/artwork/Turnaround.png)
 
+从左侧 **+** 创建独立 Bot，在 **Groups** 建群，点击 **@** 选择 Lead 与专家。可在 **All bots** 指派 Chief、查看待办。详见[协作与复验](docs/research/bot-collaboration.md)。
+
+打开对话顶栏的模型菜单可以为当前 Bot 选择默认模型。线程菜单提供记忆搜索、观察模式与上下文操作。设置中的 **Routines** 管理定时任务和夜间记忆整理。按 Cmd/Ctrl + K 可搜索 Bot、群组、话题及线程。见[原版页面与 Rust 对照](docs/research/desktop-parity.md)。
+
 ## 架构与工作区
 
 - **`boki-app`（根目录）**：共享 UI、状态存储、柯基四态动效、`PersonalHostBridge`（桌面端进程内 SQLite Host，默认 `0` TCP 端口）与移动远程客户端。
 - **`crates/boki-remote`**：基于 `byok_wire::direct_channel` 的 13 方法 `PHONE_REMOTE_METHODS` 契约、出站净化（`phone_sanitize`）、吊销线性化栅栏、加密中继客户端与 LAN Direct 路由。
 - **`crates/boki-worker`**：独立 Worker 二进制，拉起经 `codeSha256` 校验的 `pi-runtime` `v0.1.3` 及其他 CLI runtime。
 - **`crates/boki-relay` & `workers/boki-relay`**：可选的不存明文加密转发中继（Rust 服务端与 Cloudflare Workers + Durable Objects 版本）。
+
+[公版方案与 P0–P5 验收](docs/plan.md) · [能力矩阵](docs/research/p0-capability-baseline.md)
 
 设计规范见 [DESIGN.md](DESIGN.md)，架构决策记录见 [docs/adr/](docs/adr/)。
 
@@ -21,6 +27,8 @@ Boki（波奇）是基于 [byok-rust](https://github.com/aimpact-inc/byok-rust) 
 
 ## 开发与验收命令
 
+[Windows、Linux 和 macOS 的 P1 / P2 验收步骤](docs/research/desktop-acceptance.md)
+
 ```bash
 cargo fmt --all --check
 nsh check
@@ -30,6 +38,19 @@ cargo build -p boki-worker --locked && cargo test --workspace --locked
 nsh test
 nsh run gallery   # every screen with made-up data
 ```
+
+## 三端完整打包
+
+使用目标平台的 NSH 0.11、Rust 和 Cargo。Windows x64 和 Linux x86_64 还需要 Python 3.11 以上，Windows 需要 Inno Setup 6 的 `ISCC.exe` 在 PATH 中。按 [Pi 清单](scripts/pi-runtime-manifest.json) 取得对应平台的原始可执行文件。输出目录必须是新路径。
+
+```sh
+# Linux
+python3 scripts/package-desktop.py --offline --pi /path/to/pi-runtime --out dist/linux
+# Windows
+python scripts/package-desktop.py --offline --pi C:\tools\pi-runtime.exe --out dist/windows
+```
+
+也可以用 `BOKI_PI_RUNTIME_BIN` 指定 Pi。首次构建需要获取依赖时去掉 `--offline`。打包脚本从 Cargo 取得 release Worker，验证 Pi 的 SHA-256，生成完整归档再回读三个可执行文件。Windows 用最终目录重新编译安装程序。只运行 `nsh package` 不能生成完整的 Boki 包。
 
 ## macOS 打包与签名
 

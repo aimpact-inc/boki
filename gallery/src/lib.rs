@@ -6,13 +6,15 @@
 
 use std::collections::HashMap;
 
+mod board;
+
 use boki_app::shell::shell;
 use boki_app::store::{
     AccountLoginUiState, AccountRecord, ApprovalChoice, ApprovalTier, BokiState, BokiStore,
     DesktopTab, LiveStep, McpAllowlistEntry, McpServerRecord, MessageAuthor, MessageItem,
     MessageKey, MobileConnectionState, MobileScreen, NeedsYouReason, PairedPhone, PairingInfo,
-    PendingApproval, PluginRecord, ProviderKeyState, ProviderRecord, RelayUiState, SkillRecord,
-    ThreadKind, ThreadStatus, ThreadSummary, TodoItem, TurnId,
+    PendingApproval, PluginRecord, Progress, ProviderKeyState, ProviderRecord, RelayUiState,
+    SkillRecord, ThreadKind, ThreadStatus, ThreadSummary, TodoItem, TurnId,
 };
 use boki_app::ui::ensure_boki_theme;
 use nsh_core::element::desktop::window as app_window;
@@ -29,11 +31,20 @@ fn native(registry: &mut Registry) {
 const LOCALES: [&str; 3] = ["en", "zh-Hans", "zh-Hant"];
 
 /// The scenes, in the order F2 shows them.
-const SCENES: [fn(&mut BokiState); 12] = [
+const SCENES: [fn(&mut BokiState); 19] = [
     |_| {},
     |s| s.active_thread_id = "trip".into(),
     |s| s.active_thread_id = "invoice".into(),
     |s| s.active_thread_id = "new".into(),
+    |s| {
+        let mut first = BokiState::default();
+        first.tray_ready = true;
+        first.active_thread_id = "main".into();
+        first.threads = vec![thread("main", "Main", "", ThreadStatus::Idle)];
+        first.board = board::first();
+        *s = first;
+    },
+    |s| s.desktop_tab = DesktopTab::General,
     |s| s.desktop_tab = DesktopTab::Accounts,
     |s| {
         s.desktop_tab = DesktopTab::Accounts;
@@ -47,9 +58,14 @@ const SCENES: [fn(&mut BokiState); 12] = [
         };
     },
     |s| s.desktop_tab = DesktopTab::Providers,
+    |s| s.desktop_tab = DesktopTab::Abilities,
     |s| s.desktop_tab = DesktopTab::Skills,
+    |s| s.desktop_tab = DesktopTab::Plugins,
     |s| s.desktop_tab = DesktopTab::Mcp,
+    |s| s.desktop_tab = DesktopTab::Connections,
+    |s| s.desktop_tab = DesktopTab::Channels,
     |s| s.desktop_tab = DesktopTab::Remote,
+    |s| s.desktop_tab = DesktopTab::Automation,
     |s| s.desktop_tab = DesktopTab::Updates,
     |s| *s = BokiState::new_mobile_unpaired(),
 ];
@@ -85,7 +101,9 @@ pub fn Gallery() -> impl IntoElement {
                 untracked(move || {
                     let mut state = full();
                     SCENES[at](&mut state);
-                    provide_context(BokiStore::new_with_state(state));
+                    let store = BokiStore::new_with_state(state);
+                    store.progress.set(progress());
+                    provide_context(store);
                     shell().into_element()
                 })
             }))
@@ -97,7 +115,7 @@ fn thread(id: &str, title: &str, subtitle: &str, status: ThreadStatus) -> Thread
         id: id.to_owned().into(),
         title: title.to_owned().into(),
         subtitle: subtitle.to_owned().into(),
-        kind: if id == "main" {
+        kind: if ["main", "research", "writer"].contains(&id) {
             ThreadKind::Main
         } else {
             ThreadKind::Task
@@ -148,6 +166,28 @@ fn account(id: &str, name: &str, detail: &str, usage: Option<&str>) -> AccountRe
     }
 }
 
+fn progress() -> Progress {
+    let turn = TurnId::new("turn-main");
+    Progress {
+        live_steps: vec![LiveStep {
+            seq: 1,
+            turn_id: turn.clone(),
+            summary: "Reading “Budget 2026”".into(),
+            detail: None,
+        }],
+        todos_by_turn: HashMap::from([(
+            turn,
+            (0..4)
+                .map(|at| TodoItem {
+                    id: format!("todo-{at}").into(),
+                    label: "Step".into(),
+                    done: at < 2,
+                })
+                .collect(),
+        )]),
+    }
+}
+
 fn full() -> BokiState {
     use MessageAuthor::{Assistant, Owner, System};
     let choice = |id: &str, approve, desktop_only| ApprovalChoice {
@@ -167,9 +207,12 @@ fn full() -> BokiState {
     };
     BokiState {
         tray_ready: true,
+        board: board::full(),
         active_thread_id: "main".into(),
         threads: vec![
             thread("main", "Main", "", ThreadStatus::Working),
+            thread("research", "Main", "", ThreadStatus::Idle),
+            thread("writer", "Main", "", ThreadStatus::Idle),
             thread("trip", "Book the Lisbon trip", "", ThreadStatus::NeedsYou),
             thread(
                 "invoice",
@@ -226,23 +269,8 @@ fn full() -> BokiState {
                 ],
             ),
         ]
-        .concat(),
-        live_steps: vec![LiveStep {
-            seq: 1,
-            turn_id: TurnId::new("turn-main"),
-            summary: "Reading “Budget 2026”".into(),
-            detail: None,
-        }],
-        todos_by_turn: HashMap::from([(
-            TurnId::new("turn-main"),
-            (0..4)
-                .map(|at| TodoItem {
-                    id: format!("todo-{at}").into(),
-                    label: "Step".into(),
-                    done: at < 2,
-                })
-                .collect(),
-        )]),
+        .concat()
+        .into(),
         pending_approvals: HashMap::from([(
             "trip".into(),
             PendingApproval {

@@ -66,6 +66,45 @@ fn main() {
     let source_root = fs::read_to_string(manifest_dir.join("nsh-source-dir"))
         .map(|s| PathBuf::from(s.trim()))
         .unwrap_or(manifest_dir);
+    let identity = source_root.join("nsh.json");
+    println!("cargo:rerun-if-changed={}", identity.display());
+    let app: serde_json::Value =
+        serde_json::from_slice(&fs::read(identity).expect("read Boki identity"))
+            .expect("parse nsh.json");
+    println!(
+        "cargo:rustc-env=BOKI_APP_ID={}",
+        app["id"].as_str().expect("nsh.json id")
+    );
+    println!(
+        "cargo:rustc-env=BOKI_APP_VERSION={}",
+        app["version"].as_str().expect("nsh.json version")
+    );
+    for key in ["BYOK_UPDATE_FEED_URL", "BYOK_UPDATE_PUBLIC_KEY"] {
+        println!("cargo:rerun-if-env-changed={key}");
+    }
+    match (
+        env::var("BYOK_UPDATE_FEED_URL").ok(),
+        env::var("BYOK_UPDATE_PUBLIC_KEY").ok(),
+    ) {
+        (None, None) => {}
+        (Some(url), Some(key)) => {
+            let feed = url::Url::parse(&url).expect("invalid application update feed");
+            assert!(
+                feed.scheme() == "https"
+                    && feed.username().is_empty()
+                    && feed.password().is_none()
+                    && feed.query().is_none()
+                    && feed.fragment().is_none()
+                    && feed.path().ends_with("/latest.json")
+                    && !key.trim().is_empty()
+                    && !key.contains(['\n', '\r']),
+                "invalid update configuration"
+            );
+            println!("cargo:rustc-env=BOKI_FEED={feed}");
+            println!("cargo:rustc-env=BOKI_FEED_KEY={key}");
+        }
+        _ => panic!("BYOK_UPDATE_FEED_URL and BYOK_UPDATE_PUBLIC_KEY must be supplied together"),
+    }
     let product_dir = source_root.join("brand").join("boki").join("product");
     assert!(
         product_dir.is_dir(),

@@ -1,38 +1,32 @@
-# P0 能力基线与缺口矩阵（TS 基线 vs `byok-rust` vs `boki`）
+# P0 能力基线与缺口矩阵
 
-> **基线快照（2026-12-25）**
-> - TS 参考仓：`byok-sdk`（`docs/adr/ADR-0052-desktop-native-ui-nsh-mixed.md`、`docs/adr/ADR-0079-mobile-remote-control.md`、`examples/desktop-bot-app`、`examples/mobile-remote-app`）
-> - Rust SDK 基线：`byok-rust@1702bebb`（`api.tsv` 共 9 个 crate 的公开导出表）
-> - 品牌动效资产：`boki/brand/boki/`（`manifest.json` v0.1、`README.md`、`product/`、`sprites/`）
-> - UI 组件底座：`nsh-design` `0.6.0` @ `2980cc07aa91d6987e32f3e00c4d4d6ed15ecf18`（NSH `0.11.0`，Apache-2.0）
->
-> 本文是 `boki` P0 的单一能力盘点表。状态分类固定为三档：**继承**（保留原有语义/契约与安全不变量）、**简化淘汰**（移除 TS/Electron/双栈历史包袱或未批准能力）、**新增**（Boki 纯 Rust 新架构与品牌接入引入的新能力/上游契约）。P5（`byok-relay` 可选厂商中继）明确不属于已批准范围，仅作为 P4 之后的远期可选战略项单列门禁。
+产品验收按 [P0–P5 方案](../plan.md) 进行。下表区分继承、简化淘汰和新增。行为参考取自 [TS 桌面和手机示例](https://github.com/aimpact-inc/byok-sdk/tree/b6a75d6db91fcbbec43e65447ea2504815466bdd/examples)，SDK 公开面以 [Cargo.lock](../../Cargo.lock) 对应的 [api.tsv](https://github.com/aimpact-inc/byok-rust/blob/c0951f2affeab7369928d4fde8d01fc9e606a150/api.tsv) 为准。Boki 初始取样提交为 `9c4c237`，应用锁定 SDK 集成提交 `c0951f2a`，合并协作主线 `e15c9442` 和定时器修复 `638a7e64`。
 
----
+## 1. 产品行为与归属
 
-## 1. 总览：能力对照与缺口矩阵
+| 能力 | 处置 | 权威与验收边界 |
+| --- | --- | --- |
+| 桌面与手机 | 继承 NSH，淘汰 Mixed 壳与 Node Host | [ADR-0001](../adr/0001-pure-rust-nsh-and-shell.md) 规定 Pure Rust、共享 nsh-design 和整包更新。按目标编译，桌面专属依赖不进手机。版本由 Cargo.lock 给出。 |
+| 进程内通信 | 新增 | [bridge.rs](../../src/bridge.rs) 使用 SDK HTTP 入口和 DeviceRoot。淘汰桌面 UI 与设备之间的常驻 loopback 服务。远程入口、临时网关另计。 |
+| 账号、厂商与额度 | 继承 | SDK Accounts 和 Providers 负责账号隔离、配置和凭据。Boki 负责登录界面、额度、显式选择与脱敏状态。指定账号不可用时禁止换号。 |
+| Skills、Plugins、MCP | 继承 | 由设备锁定技能内容，安装 Agent Plugins 1.1.0 不授予任何工具权限。远端 MCP 授权绑定服务地址和工具，长期授权留在桌面。 |
+| 消息与回执 | 继承并分离身份 | [ADR-0002](../adr/0002-client-identities-and-testing.md) 区分请求、消息和执行回合。两个气泡可对应同一 Turn。Views 不能代替发送回执。 |
+| 进度和审批 | 新增 | SDK Live 负责有界回放，Runs 持久化队首审批。客户端从快照恢复显示，不能根据进度推断审批结果。见第 3 节。 |
+| 多 Bot 工作区 | 继承 | 每个 Bot 独立拥有配置、主线程、工作线程、审批及会话。一次开出多条工作线程只能验证单 Bot 调度。 |
+| 群组 BBS | 继承 | 桌面 Host 持有群组、话题、帖子、@ 路由、来源关系和话题预算。手机方法清单单独授权，不能据此裁剪桌面能力。 |
+| Chief、Topic Lead 与专家 | 新增 | Chief 可指派、可关闭。负责人直接交付，专家默认只回黑板。改派和发布使用同一事务中的版本核对。 |
+| 用户隧道与单机吊销 | 继承 | [ADR-0003](../adr/0003-mobile-remote-security-boundary.md) 保留一次性配对、每手机身份、提交时授权和闭集输出。远程仅开放第 2 节的方法。 |
+| 官方与自托管 Relay | 新增 | [ADR-0004](../adr/0004-p5-encrypted-relay-and-lan-direct.md) 扩展 TS ADR-0079 的连接选择。Cloudflare 与 Rust 服务共用传输契约，必须能独立运行。 |
+| 品牌、动效、布局 | 新增 | 第 5 节的状态来自 Host。UI 不持有执行或授权规则。 |
+| 行业功能和高权限操作 | 简化淘汰 | 盯盘、定制报告和 IM 连接器由下游或插件提供。远程桌面、任意浏览器操作和设备配置不进入手机 RPC。 |
 
-| 能力域 | TS 基线 / 资产来源 | `byok-rust@1702bebb` 公开入口（`api.tsv`） | 处置 | 缺口与落点说明 |
-| --- | --- | --- | --- | --- |
-| 桌面壳与 UI 运行时 | Electron 已于 Cutover 删除；NSH Mixed（Rust `byok-shell` + QuickJS TSX，见 `ADR-0052:34-41`） | 无 UI crate（SDK 遵守 `ADR-0006` 产品与 SDK 边界） | **简化淘汰 → 新增** | 淘汰桌面 QuickJS TSX + `bridge-contract.json` stdio 双进程壳，改用纯 Rust NSH `0.11.0` + `nsh-design` `0.6.0`（见 `docs/adr/0001-pure-rust-nsh-and-shell.md`）；保留进程内/受控宿主边界与零网络 `capabilities.json` |
-| 桌面端零网络权限边界 | `desktop-bot-app/nsh-app/capabilities.expected.json:1`、`nsh.json:8-22`、`ADR-0052:43-62, 239-247` | 无（由 Boki App 自身 `nsh.json` 声明） | **继承** | 桌面端永久拒绝 `network`、`process`、`fs`、`host` 与 `.nshpkg` OTA；`openUrl` 仅 `https`；`application: true`、`clipboard: true`、`notifications: true`；若无内置浏览器则不授予 `webview`，若启用则严格继承 `{ "hosts": [], "runtimeOrigin": true }` |
-| 整包更新与维护锁 | `MaintenanceLock`（`byok-shell/src/maintenance.rs:77-221`）+ `nsh-updater` 三态交棒（`ADR-0052:79-125, 221-228, 255-261`） | 无（宿主外壳职责） | **继承** | 保留 `MaintenanceLock` + `nsh-updater` 整包更新、`Swapped` / `RolledBackVerified` / `InstallCorrupted` 三态判定、安装锁 `<data_dir>/updates/install-<root_hash>.lock`、`<part>.lock`、`pending-swap.json`、成对 Ed25519 输入（`BYOK_UPDATE_FEED_URL` + `BYOK_UPDATE_PUBLIC_KEY`）；禁用 `.nshpkg` OTA 与 `extensions`；禁止 `on_app_quit`（`QUIT_TIMEOUT = 200ms`）与 `installOnQuit()` |
-| 客户端内嵌 HTTP 与身份打开 | TS Node Host 经 `listenLoopback` + `@byok-sdk/server` | 现有：`byok_device::http::Client::new(&str)`、`byok_device::identity::Identity::open(&DeviceRoot, Settings, Box<dyn Secrets>)` | **新增（上游待合入）** | **P1 目标入口尚未出现在 `byok-rust@1702bebb` `api.tsv`**：`Client::in_process` 与 `Identity::open_with_client`（由并行工作包 P1 补齐）。Boki 桌面端在 P1 合入前不自行复制 HTTP loopback 传输层 |
-| 多账号管理（M4-13） | TS `desktop/nsh-app/src/features/settings/AgentsPanel.tsx`、`daemon.accounts`（见 `byok-rust/docs/adr/0012-placement-of-remaining-features.md`） | 规划见 `byok-rust/docs/plan.md:149`（M4-13）；`api.tsv` 尚无独立 `accounts` 模块导出 | **新增（上游跟踪）** | 按 `M4-13`：`byok-device` 管理隔离 CLI 配置目录（`CLAUDE_CONFIG_DIR`、`CODEX_HOME`）、登录与按账号读额度，`byok-platform` 负责 macOS 删号清钥匙串，`byok-worker` 按环境变量运行；`conn.hello` 报 `accounts`、`offer` 带 `account`，未知/已删账号认领前以固定错误码拒绝，**不回退到默认账号** |
-| Providers / 模型路由与凭据 | TS `@byok-sdk/keys/model-route` + `custody` 子进程（`ADR-0052:49-53`） | 现有：`byok_device::providers::{Profile,KeyState,KeyChange,Place,Provider,Protocol,ProviderAccess,ProviderError}`、`byok_platform::key_store` | **继承（简化淘汰 TS 双份校验）** | 淘汰 QuickJS 侧方案 A 字符串滞留与 `model-route` TS 复写；纯 Rust 直接在宿主层消费 `byok_device::providers` 与 `byok_platform::key_store`，UI 只传递编辑动作与脱敏状态（`KeyState::{Stored,Missing,NotNeeded}`），不在 UI 日志/状态树留存明文 key |
-| Skills 技能包 | TS `settings.skills` / `bot.skills` | 现有：`byok_device::skills::Skills::{new,from_root,list,pin,remove,contains}`、`PinnedSkill`、`SkillError` | **继承** | 直接调用 `byok_device::skills::Skills` 与 `TaskAdmission::with_skills`、`Introduction::with_skills`，保持技能内容锁定与按 runtime 交付 |
-| Plugins 插件包 | TS 放弃 `byok.plugin.json`，迁至 Agent Plugins 1.1.0（`byok-sdk#3400`） | 现有：`byok_device::plugins::Plugins::{open,list,preview,install,remove,reserve_toolset}`（`byok-rust/docs/adr/0013-plugin-package.md:1-10`） | **继承（淘汰旧 manifest）** | 仅支持公开 Agent Plugins 1.1.0 文件夹格式；包内只声明不授权，插件自带技能与远端 MCP 经 `Plugins::skills()` / `Plugins::remote_mcp()` 接入 |
-| MCP（stdio & 远端）与 `RemoteApprover` | TS `tools.*` / `connect.mcp*` | 现有：`byok_device::gateway::{Gateway::serve_remote,RemoteMcpStore,RemoteAuth,RemoteApprover,ApprovalDecision,GatePermission,Serving}`、`byok_device::toolsets::Toolsets::{plugins,with_plugins}` | **继承** | `RemoteAuth::{None,BearerToken,ApiKey,OAuth}` 凭据全归 `KeyStore`；`ApprovalDecision::AlwaysAllow`（写入 URL 绑定 allowlist）**仅限桌面端本机**，严禁暴露给移动端远程通道 |
-| Bot 协作状态机与实时快照 | TS `@byok-sdk/bot-collaboration`、`@byok-sdk/cloud` 折叠（原 `ui-runtime` 已并入 `cloud`，`ADR-0052:248-253`） | 现有：`byok_bot_collaboration::turns::Turns::{create,describe,profile,say,command,answers,next_wake,advance,retry}`、`views::Views::{new,attempt,bots,locate,observed,routines}`、`rules::{Status,Need,Idle,Review,Live,Receipt,Reply,Request,decide_once}`、`byok_host::http::Live` | **继承 + 新增（上游待合入）** | 淘汰 Node 侧 `@byok-sdk/ui-runtime` / `cloud` 折叠；状态合法性只归 `byok_bot_collaboration::rules` 与 `byok-kernel`。**P3a 目标入口 `Settings::live_snapshot_bytes` 与统一 `Live` 快照导出尚未出现在 `byok-rust@1702bebb` `api.tsv`**（由并行工作包 P3a 补齐；当前仅有 `byok_bot_collaboration::rules::Live` 与 `byok_host::http::Live`） |
-| Run 审批决策接口 | TS `activity.approve` / `activity.reject`（经 `RemoteBridgeHost`） | 现有：`byok_host::runs::Runs::{new,apply,submit,report,offer,cancel,get,artifacts,clean,clean_blobs,give_home,greet,next_wake,put,retire,store,blobs,take_home}` | **新增（上游待合入）** | **P3b 目标入口 `Runs::pending_approval` 与 `Runs::decide_approval` 尚未出现在 `byok-rust@1702bebb` `api.tsv`**（由并行工作包 P3b 补齐），补齐前 Boki 不得在 store 或 UI 层绕过 `byok_host::runs::Runs` 自造审批表 |
-| 客户端三身份与幂等重试 | TS 依赖 `approvalId` / `cardId` / `actionKey` 与 `reactionMessageKey` | 现有：`byok_bot_collaboration::rules::{Request,Receipt,Answer,Reply::Turn,decide_once}`、`byok_bot_collaboration::TurnId`、`turns::Said` | **继承 + 新增规范** | 确立 `RequestKey` / `MessageKey` / `TurnId` 三身份与 15s watchdog 原键重试契约（见 `docs/adr/0002-client-identities-and-testing.md`），严禁通过扫描 `Views` 猜测是否提交成功 |
-| 移动端远程控制（安全边界） | `ADR-0079`、`desktop-bot-app/src/host/connect/{phone-contract.ts,mobile-listener.ts,mobile-rate-limit.ts,mobile-revocations.ts,commit-fence.ts,phone-sanitize.ts,remote-bridge.ts}`、`mobile-remote-app/` | 现有：`byok_wire::direct_channel`（v1，`SUITE = "byok-direct-v1.p256.hkdf-sha256.aes-256-gcm"`、`TRUST_MODE = "qr-pinned"`、`MAX_PLAINTEXT_BYTES = 2 MiB`、`MAX_WIRE_FRAME_BYTES = 4 MiB`、`DEFAULT_MAX_FRAMES_PER_KEY = 65_536`） | **继承** | 零修改 `byok_wire::direct_channel`；纯 Rust 宿主复刻默认关闭的 `127.0.0.1` `remote-port` 监听、HTTP framing 卫生、不消耗二维码的 `429` 限流、`PHONE_REMOTE_METHODS` 13 方法白名单、`PhoneCommitCoordinator` 撤销线性化与 `remote/revocations.json`（`0600`，fsync+rename）、`phone_sanitize` 闭集投影、前台权威对账（见 `docs/adr/0003-mobile-remote-security-boundary.md`） |
-| 移动端外壳与平台能力 | `mobile-remote-app/`（`nsh/mobile` `TabBar`、`nsh/base` `NavStack` + `NavPage`、`byok-keychain`、`capabilities.expected.json:1`） | 现有：`byok_wire::direct_channel::{PhoneKeys,PhoneSession,PendingPairing,PairedHost,QrPayload}` | **继承（简化淘汰 QuickJS crypto 副本）** | 保留 `44pt`/`48dp` 触控规范、单主题文件、底部三 tab（`Asks`/`Bots`/`Host`）、`NavStack` 侧滑返回、安全区、下拉刷新、`https`/`wss` `"*"` + 单一配对源站闸门、Keychain/Keystore 仅存不透明密钥；纯 Rust 移动端直接消费 `byok_wire::direct_channel`，淘汰 JS/Rust 双份协议实现风险 |
-| Boki 柯基 4 态动效与品牌 | `boki/brand/boki/{README.md,manifest.json,product/,sprites/}`（当前 `desktop-bot-app` 尚未接入，`boki/README.md:5`） | 无（纯前端品牌资产） | **新增** | 接入 `idle` / `working` / `needs-you` / `ready-for-review` 四态透明动效与 `static.png`（`20 fps`、`50 ms` 单调时钟、`48–64` 逻辑像素），严格映射 Host 状态，不取代 Bot 头像与列表图标，见 §5 与 `DESIGN.md` |
-| 内置浏览器 / 外部截图 / 盯盘 / 群组 | TS `ADR-0073`（`browser.*`）、`ADR-0058`（`effects.*`）、`watch.*`、`group.*`、`feishu/dingtalk/wechat/notion/google/microsoft` | `byok-rust` `ADR-0008` 明确将盯盘、做梦等排除在核心协作 crate 首版外 | **简化淘汰（P0 不包含）** | P0 聚焦个人桌面 + 移动端遥控最小闭环；上述连接器、盯盘与群组不进入 `PHONE_REMOTE_METHODS` 与 P0 桌面主路径，避免扩大能力面与 `capabilities` 授权 |
-| 厂商中继 `byok-relay`（P5） | TS `ADR-0079:158-160` 明确否决vendor relay、STUN/TURN、APNs/FCM | 无 | **明确延期（非已批准范围）** | P4 先走用户自有隧道（Cloudflare Tunnel + Access WARP / `tailscale serve` / 自建 HTTPS 反代）。**P5（`byok-relay`）必须另立 ADR 并经 owner 签核隐私、成本、威胁模型后才可进入排期** |
+### 多 Bot 和 BBS 的验收边界
 
----
+TS [ADR-0080](https://github.com/aimpact-inc/byok-sdk/blob/b6a75d6db91fcbbec43e65447ea2504815466bdd/docs/adr/ADR-0080-remove-rooms.md) 和 [ADR-0083](https://github.com/aimpact-inc/byok-sdk/blob/b6a75d6db91fcbbec43e65447ea2504815466bdd/docs/adr/ADR-0083-remove-cross-bot-delegate.md) 将跨 Bot 协作放在桌面 Host 的 BBS。旧群聊引擎和跨 Bot delegate 已退役。保留 `@Bot` 发帖、显式转发、话题预算和防循环规则。
+
+[桌面工作台](../../src/desktop/team.rs) 通过 [Personal Host](../../src/bridge.rs) 按 owner 分页载入所有 Bot。归档保留证据，工作线程归属由 SDK 决定。手机只取得原有投影。见[协作与验收](bot-collaboration.md)。
+
+以已批准的 [ADR-0022](https://github.com/aimpact-inc/byok-rust/blob/e15c9442d2f56db875fb6f25faa61fc951a22058/docs/adr/0022-chief-topic-lead-and-bbs.md) 为准。AiphaBee 的 [groups.rs](https://github.com/aimpact-inc/aiphabee/blob/ec054669c3a5aef4b48bf545014d689122728a31/desktop/host-rs/src/groups.rs) 提供行为参照。验收需让两个不同身份进入同一话题，检查成员可见性、改派后旧 Lead 只保留证据、单次交付和强杀重启。总管按变更序号读取差量，单轮最多 2,000 tokens 且不超过 8 KiB，分页读完后才推进快照水位。用 `bbs_search` 和 `bbs_inspect` 按需查证，不为汇总进度逐个唤醒专家。
 
 ## 2. `PHONE_REMOTE_METHODS` 13 方法逐项清单（单一权威）
 
@@ -69,48 +63,22 @@
 | 层级 | 触发对象与权威来源 | `byok-rust` 关键类型 / 行为证据 | 桌面端能力 | 移动端远程能力 | 安全边界 |
 | --- | --- | --- | --- | --- | --- |
 | **Tier 1：Bot Card / Question** | Bot 协作层的确认卡（`Card`）与向主人提问（`Question`） | `byok_bot_collaboration::rules::{Ask::Card,Ask::Question,Need::Card,Need::Question,Command::Card,Receipt,Reply}`（`rules/thread.rs:355-358`） | 可批准、拒绝、回答、取消卡、配置长期免确认规则 | 可 via `thread.decideCard` 确认/拒绝卡片，via `thread.act`（仅 `q*` + `answer`）回答提问；**禁止 `thread.cancelCard` 与改写免确认规则** | 写入须受 `RequestKey` + `digest` 幂等保护与 `PhoneCommitCoordinator` 撤销围栏；动画永不默认授权 |
-| **Tier 2：ToolGate（运行时工具闸门）** | 执行器在调用工具前请求宿主裁决（`Allow` / `Deny { reason }`） | `byok_runtime::{ToolGate,ToolCall,Verdict}`（`crates/byok-runtime/src/lib.rs:732-746`）；`byok_runtime::Descriptor::tool_gate: bool` | 支持单次批准/拒绝及策略管理；**仅在 `tool_gate: true` 的 runtime 上生效** | 可 via `activity.approve` / `activity.reject` 做单次批准或拒绝（待 P3b `Runs::pending_approval` / `Runs::decide_approval` 落盘后闭环） | **Runtime 差异写进 `Descriptor`，严禁按名字分支**：当前 `byok-worker/src/pi.rs:110` 声明 `tool_gate: true`（内置 `pi` + `Gateway` MCP 走 `GatePermission`），而 `byok-worker/src/cli.rs:253` 对 `codex` / `claude` 声明 `tool_gate: false`（`tasks.rs:140` 报 `approval_interactive: Some(runtime.tool_gate && host_approves)`，UI 不得伪造交互式逐工具拦截承诺） |
+| **Tier 2：ToolGate（运行时工具闸门）** | 执行器在调用工具前请求宿主裁决（`Allow` / `Deny { reason }`） | `byok_runtime::{ToolGate,ToolCall,Verdict}`（`crates/byok-runtime/src/lib.rs:732-746`）；`byok_runtime::Descriptor::tool_gate: bool` | 支持单次批准/拒绝及策略管理；**仅在 `tool_gate: true` 的 runtime 上生效** | 可 via `activity.approve` / `activity.reject` 做单次批准或拒绝，通过 `Runs::pending_approval` / `Runs::decide_approval` 处理队首 | **Runtime 差异写进 `Descriptor`，严禁按名字分支**：当前 `byok-worker/src/pi.rs:110` 声明 `tool_gate: true`（内置 `pi` + `Gateway` MCP 走 `GatePermission`），而 `byok-worker/src/cli.rs:253` 对 `codex` / `claude` 声明 `tool_gate: false`（`tasks.rs:140` 报 `approval_interactive: Some(runtime.tool_gate && host_approves)`，UI 不得伪造交互式逐工具拦截承诺） |
 | **Tier 3：RemoteApprover（远端 MCP 授权）** | 远端 MCP server 工具调用的设备级 URL 绑定 allowlist 与授权 | `byok_device::gateway::{RemoteApprover,ApprovalDecision,RemoteMcpStore,Gateway::serve_remote}`（`crates/byok-device/src/gateway/remote.rs:85,94,104,203`） | 独占支持单次批准、拒绝与 **`ApprovalDecision::AlwaysAllow`**（写入设备本机持久化 allowlist，且 `remote/store.rs:695` 持锁防止竞态复活） | **彻底禁止**（不加入 `PHONE_REMOTE_METHODS`，手机不可触发 `AlwaysAllow` 或修改设备级远端 MCP 授权表） | `AlwaysAllow` 会把授权持久化到特定远端 MCP URL，属于设备安全策略变更，必须仅由桌面端本机主人确认 |
 
 ---
 
-## 4. `byok-rust` 公开入口基线与上游待补缺口
+## 4. 固定版本的 SDK 接口与验收缺口
 
-### 4.1 `byok-rust@1702bebb` `api.tsv` 已就绪核心入口
+SDK `a82c541a` 已导出下列接口。升级依赖时直接核对新提交的 `api.tsv`，不在产品仓再维护一份完整导出清单。
 
-- **`byok-device`**：
-  - `byok_device::identity::Identity::{open,installation,pairing,has_unfinished_pairing,is_revoked,pair,resume,access_token,reject_token,sign,abandon_pairing_elsewhere,unpair}`
-  - `byok_device::http::Client::{new,origin,send,upload,download}`
-  - `byok_device::providers::{Profile,KeyState,KeyChange,Place,Provider,Protocol,ProviderAccess,DiscoveredModel,CacheRetention,ProviderError}`
-  - `byok_device::skills::Skills::{new,from_root,list,pin,remove,contains}`
-  - `byok_device::plugins::Plugins::{open,list,preview,install,remove,reserve_toolset,skills,remote_mcp}`
-  - `byok_device::gateway::{Gateway::serve_remote,GatePermission,RemoteApprover,ApprovalDecision::AlwaysAllow,RemoteAuth,RemoteMcpStore,Serving}`
-  - `byok_device::toolsets::Toolsets::{plugins,with_plugins}`
-  - `byok_device::worker::Workers::{open,runtimes,list_providers,list_models}`
-- **`byok-host`**：
-  - `byok_host::runs::Runs::{new,apply,submit,report,offer,cancel,get,artifacts,clean,clean_blobs,give_home,greet,next_wake,put,retire,store,blobs,take_home}`
-  - `byok_host::http::{App,Live}`
-  - `byok_host::extensions::{Actions,Registry,Action,Asker,Connector,Credential}`
-  - `byok_host::schedule::{Schedule,Fields,Weekday}`
-- **`byok-bot-collaboration`**：
-  - `byok_bot_collaboration::{BotId,CardId,QuestionId,ThreadId,TurnId,PersonId}`
-  - `byok_bot_collaboration::turns::{Turns,Parts,Said,Place,Choice,Answer,Approved,DeviceLimit}`
-  - `byok_bot_collaboration::views::Views::{new,attempt,bots,locate,observed,routines}`
-  - `byok_bot_collaboration::rules::{Request,Receipt,Answer,Reply,Decision,Command,Status,Need,Idle,Review,Live,Ask,Card,Question,Coalesce,decide_once}`
-  - `byok_bot_collaboration::channel::{Channels,Channel,Incoming,Outgoing,Reply,Became}`
-- **`byok-wire`**：
-  - `byok_wire::direct_channel::{HostIdentity,HostKeyId,HostKeys,PhoneId,PhoneKeys,PairingSecret,QrPayload,PendingPairing,PairedHost,Redemption,redeem,HostSession,PhoneSession,PhoneStatus,SessionId,ServerAnswer,HelloAnswer,ConfirmAnswer,FenceResult,Error,DEFAULT_MAX_FRAMES_PER_KEY,MAX_PLAINTEXT_BYTES,MAX_WIRE_FRAME_BYTES}`
-
-### 4.2 上游并行缺口（`api.tsv@1702bebb` 尚未合并，严禁在 Boki 侧伪造替身）
-
-| 工作包 | 目标公开入口 | 阻塞的 Boki 能力 | 对齐依据 |
-| --- | --- | --- | --- |
-| **P1** | `Client::in_process`、`Identity::open_with_client`（`byok-device`） | 桌面端零网络 `capabilities.json` 下进程内直连本地 Host/Store，不经过 OS TCP loopback `Client::new` | 并行分支 `swarm-p1-inproc-6feb0914` |
-| **P3a** | `Live`、`Settings::live_snapshot_bytes` | 桌面/移动端以单调字节快照读取实时运行态与设置，避免 UI 拆散多处轮询 | 并行分支 `swarm-p3a-live-3b2823e9` |
-| **P3b** | `Runs::pending_approval`、`Runs::decide_approval`（`byok-host::runs::Runs`） | 统一读取与裁决 `ToolGate` 待审批 Run，打通桌面端与手机端 `activity.approve`/`activity.reject` 真实闭环 | 并行分支 `swarm-p3b-approval-eda55a52` |
-| **M4-13** | 多账号隔离目录 / `conn.hello.accounts` / `offer.account` / 按账号额度（`byok-device`、`byok-worker`、`byok-platform`） | Settings 多账号新增、重登、改名、暂停、删除与额度展示 | `byok-rust/docs/plan.md:149`、`docs/adr/0012-placement-of-remaining-features.md` |
-
----
+| 范围 | SDK 入口 | 产品验收证据与限制 |
+| --- | --- | --- |
+| P1 | `Client::in_process`、`Identity::open_with_client`、`App::handle` | [真实进程验收](../../tests/e2e_bridge.rs) 使用临时目录、真实 Worker 和固定 Pi。模拟模型不证明外部厂商服务可用。 |
+| P2 | `Accounts::open`、`Providers`、`Workers` | 账号探测测试与真实用户登录、跨平台打包分别记录。 |
+| P3 | `Settings::live_snapshot_bytes`、`App::watch`、`Runs::pending_approval`、`Runs::decide_approval` | 进程内重连和持久化审批分别验证。Host 重启不恢复内存进度。 |
+| P4 | `byok_wire::direct_channel` | [手机合约](../../crates/boki-remote/src/contract.rs)、[响应过滤](../../crates/boki-remote/src/sanitize.rs)、[撤销协调](../../crates/boki-remote/src/fence.rs)。外部隧道测试未配置时会直接返回，必须另留真机证据。 |
+| P5 | 复用 P4 加密会话，SDK 无中继依赖 | [Rust 服务测试](../../crates/boki-relay/tests/relay_server.rs)、[调度与切换](../../crates/boki-remote/tests/p5_relay_and_direct.rs)、[Workers 测试](../../workers/boki-relay/test/relay.spec.ts)。桌面当前需要手填地址，官方入口与实际推送另验。本地测试不证明公网部署或推送到达。 |
 
 ## 5. Boki 柯基 4 态任务映射（`brand/boki`）
 
@@ -125,7 +93,6 @@
 
 ---
 
-## 6. 范围门禁
+## 6. 范围与发布
 
-- **P0–P4 已批准主线**：文档与契约（P0）→ 进程内直连（P1）→ 纯 Rust 桌面外壳与 `ui`（P2）→ `Live` 与 `ToolGate` 审批打通（P3a/P3b）→ 用户自有隧道手机远程直连（P4）。
-- **P5（`byok-relay`）未获批准**：仅记录为 P4 验证完成后的远期可选战略项。在立项 ADR 经 owner 批准前，不创建 relay crate、不预留 relay wire 字段、不引入厂商服务器或 APNs/FCM 依赖。
+官方 Relay、自托管 Relay、用户自有隧道都在产品范围内。三条路径共用手机权限和撤销规则。自托管不能依赖官方服务。发布前分别验证外部连通性、唤醒目标清除和断线恢复。产品范围的批准不授权部署，详见[验收方案](../plan.md)。

@@ -12,48 +12,28 @@ use super::i18n::tr;
 use super::motion::PRESS;
 use super::theme::is_compact_layout;
 use super::typography::{READING, caption};
-use crate::store::MessageAuthor;
 
-/// One message. The owner's stand at the right in the brand's tint, Boki's at the left in grey, and
-/// the app's own remarks are a centered line. `note` says only what the owner must know: it is still
-/// going, or it did not go.
-pub fn bubble(
-    author: Memo<MessageAuthor>,
-    body: Memo<SharedString>,
-    note: Memo<Option<SharedString>>,
-) -> impl IntoElement {
-    dynamic(move || {
-        let author = author.get();
-        untracked(move || {
-            let el = match author {
-                MessageAuthor::System => {
-                    return view()
-                        .app_class("items-center px-6 py-1")
-                        .child(
-                            text(body)
-                                .selectable(true)
-                                .app_class("text-center text-xs text-muted-foreground"),
-                        )
-                        .into_element();
-                }
-                MessageAuthor::Owner => view().app_class("items-end gap-1 pl-10").child(
-                    text(body).selectable(true).app_class(format!(
-                        "max-w-full rounded-2xl bg-bubble-user px-3.5 py-2 text-bubble-user-foreground {READING}"
-                    )),
-                ),
-                MessageAuthor::Assistant => view().app_class("items-start gap-1 pr-10").child(
-                    text(body).selectable(true).app_class(format!(
-                        "max-w-full rounded-2xl bg-muted px-4 py-2.5 text-foreground {READING}"
-                    )),
-                ),
-            };
-            el.child(when(
-                move || note.with(Option::is_some),
-                move || caption(move || note.get().unwrap_or_default()),
-            ))
-            .into_element()
-        })
-    })
+/// What the owner wrote, at the right in the brand's tint. `note` says only what the owner must
+/// know: it is still going, or it did not go.
+pub fn owner_bubble(body: SharedString, note: Memo<Option<SharedString>>) -> impl IntoElement {
+    view()
+        .app_class("items-end gap-1 pl-10")
+        .child(text(body).selectable(true).app_class(format!(
+            "max-w-full rounded-2xl bg-bubble-user px-3.5 py-2 text-bubble-user-foreground {READING}"
+        )))
+        .child(when(
+            move || note.with(Option::is_some),
+            move || caption(move || note.get().unwrap_or_default()),
+        ))
+}
+
+/// The app's own remark in a conversation: a centered line.
+pub fn remark(body: SharedString) -> impl IntoElement {
+    view().app_class("items-center px-6 py-1").child(
+        text(body)
+            .selectable(true)
+            .app_class("text-center text-xs text-muted-foreground"),
+    )
 }
 
 /// The names a [`composer`] answers to in tests.
@@ -64,20 +44,48 @@ pub struct ComposerIds {
     pub stop: &'static str,
 }
 
-/// The message box: a wide rounded field, what runs at its left foot, and the round button that
-/// sends. While Boki works, Stop stands beside it.
-pub fn composer(
-    ids: ComposerIds,
-    draft: Signal<SharedString>,
-    disabled: Memo<bool>,
-    running: Memo<bool>,
-    footer: impl IntoElement,
-    on_send: impl Fn() + Clone + 'static,
-    on_stop: impl Fn() + Clone + 'static,
-) -> impl IntoElement {
+/// What a [`composer`] writes and does.
+pub struct Composer<S, C> {
+    pub ids: ComposerIds,
+    /// What it says while empty.
+    pub placeholder: Memo<SharedString>,
+    pub draft: Memo<SharedString>,
+    pub disabled: Memo<bool>,
+    /// Something runs that Stop ends.
+    pub running: Memo<bool>,
+    pub on_change: C,
+    pub on_send: S,
+    pub on_stop: Box<dyn Fn()>,
+    /// A key pressed in the field before it changes the text.
+    pub on_key: Box<dyn Fn(&KeyEvent)>,
+}
+
+/// The message box: a wide rounded field, `lead` at its left foot, `tools` and the round button
+/// that sends at its right. While Boki works, Stop stands beside it.
+pub fn composer<S, C>(
+    composer: Composer<S, C>,
+    lead: impl IntoElement,
+    tools: impl IntoElement,
+) -> impl IntoElement
+where
+    S: Fn() + Clone + 'static,
+    C: Fn(SharedString) + 'static,
+{
+    let Composer {
+        ids,
+        placeholder,
+        draft,
+        disabled,
+        running,
+        on_change,
+        on_send,
+        on_stop,
+        on_key,
+    } = composer;
     let compact = untracked(is_compact_layout);
     let can_send = computed(move || !disabled.get() && draft.with(|d| !d.trim().is_empty()));
     let submit = on_send.clone();
+    let on_stop = std::rc::Rc::new(on_stop);
     let round = if compact {
         "size-11 rounded-2xl"
     } else {
@@ -86,29 +94,32 @@ pub fn composer(
     view()
         .app_class("rounded-3xl border border-input bg-card pb-2 shadow-sm focus-within:border-muted-foreground")
         .child(
-            textarea_base()
-                .test_id(ids.input)
-                .frame("max-h-60 min-h-12 self-stretch bg-transparent px-4 pt-3.5 pb-1")
-                .accessibility_label(move || Some(tr("chat.placeholder")))
-                .placeholder(move || Some(tr("chat.placeholder")))
-                .submit_behavior(Some(if compact {
-                    SubmitBehavior::Newline
-                } else {
-                    SubmitBehavior::Submit
-                }))
-                .disabled(disabled)
-                .value(move || Some(draft.get()))
-                .on_change(move |next: &SharedString| draft.set(next.clone()))
-                .on_submit(move |_: &SharedString| {
-                    if can_send.get_untracked() {
-                        submit();
-                    }
-                }),
+            view().on_key_down(move |e: &KeyEvent| on_key(e)).child(
+                textarea_base()
+                    .test_id(ids.input)
+                    .frame("max-h-60 min-h-12 self-stretch bg-transparent px-4 pt-3.5 pb-1")
+                    .accessibility_label(move || Some(placeholder.get()))
+                    .placeholder(move || Some(placeholder.get()))
+                    .submit_behavior(Some(if compact {
+                        SubmitBehavior::Newline
+                    } else {
+                        SubmitBehavior::Submit
+                    }))
+                    .disabled(disabled)
+                    .value(move || Some(draft.get()))
+                    .on_change(move |next: &SharedString| on_change(next.clone()))
+                    .on_submit(move |_: &SharedString| {
+                        if can_send.get_untracked() {
+                            submit();
+                        }
+                    }),
+            ),
         )
         .child(
             view()
-                .app_class("flex-row items-center gap-2 pl-4 pr-2")
-                .child(view().app_class("min-w-0 flex-1 flex-row items-center gap-2").child(footer))
+                .app_class("flex-row items-center gap-1.5 pl-2.5 pr-2")
+                .child(view().app_class("min-w-0 flex-1 flex-row items-center gap-1").child(lead))
+                .child(tools)
                 .child(when(
                     move || running.get(),
                     move || {

@@ -1,105 +1,322 @@
-//! The desktop window: chats in the sidebar, or settings in the same place, and one page beside it.
+//! The desktop window: bots and groups in the sidebar, or settings in the same place; one page
+//! beside it; and, when asked for, reports, a browser or more chats at the right.
+#![cfg(not(any(target_os = "ios", target_os = "android")))]
 
+mod abilities;
+mod apps;
+mod automation;
+mod bots;
+pub(crate) mod browser;
+mod channels;
 mod chat;
+mod general;
+mod groups;
+mod home;
+mod nav;
 mod phones;
+mod reports;
 mod settings;
+pub(crate) mod voice;
 
+use nsh_core::element::linked_signal;
 use nsh_core::prelude::*;
 use nsh_design::{
-    CommandItem, command_dialog, sidebar, sidebar_content, sidebar_footer, sidebar_group,
-    sidebar_group_label, sidebar_header, sidebar_menu,
+    ButtonVariant, CommandItem, ResizableDirection, command_dialog, resizable_panel,
+    resizable_panel_group, sidebar, sidebar_content, sidebar_footer, sidebar_group,
+    sidebar_group_label, sidebar_header, sidebar_menu, toast_error,
 };
 
-use crate::store::{BokiStore, DesktopTab, RelayUiState, boki_store};
+use crate::board::Agent;
+use crate::conversation::thread_name;
+use crate::store::{BokiStore, DesktopTab, RelayUiState, ThreadKind, ThreadSummary, boki_store};
 use crate::ui::{
-    host_status, icon_btn, nav_row, search_row, thread_row, thread_title, tr, ui_font_class,
+    btn, face, heading, host_status, icon_btn, label, line_row, nav_item, nav_row, say, search_row,
+    thread_line, tr, ui_font_class, unread_dot,
 };
+use nav::{Editor, Nav};
 
 /// Desktop layout (`>= 768pt`).
 pub fn desktop_shell() -> impl IntoElement {
     let store = boki_store();
-    let searching = signal(false);
+    general::init();
+    let save_dialog = apps::save_dialog(store);
     let tab = computed(move || store.read(|s| s.desktop_tab));
-    let in_settings = computed(move || tab.get() != DesktopTab::Chat);
+    let nav = Nav {
+        store,
+        board: computed(move || store.read(|s| s.board.clone())),
+        reports: reports::Desk::install(store),
+        group: signal(None),
+        topic: signal(None),
+        inspect: signal(false),
+        browser: linked_signal(move || {
+            let _ = tab.get();
+            false
+        }),
+        sidebar: signal(true),
+        searching: signal(false),
+        editor: signal(None),
+        leaving: signal(None),
+        draft: signal(SharedString::default()),
+        post_id: signal(None),
+        tag: signal(None),
+        archived: signal(false),
+    };
+    follow_receipts(nav);
 
     on_key("mod+k", move |_| {
-        searching.set(!searching.get_untracked());
+        nav.searching.set(!nav.searching.get_untracked());
     });
-    on_key("mod+,", move |_| {
-        store.set_desktop_tab(DesktopTab::Accounts)
+    on_key("escape", move |_| nav.searching.set(false));
+    on_key("mod+,", move |_| store.set_desktop_tab(DesktopTab::General));
+    on_key("mod+n", move |_| nav.editor.set(Some(Editor::Bot(None))));
+    on_key("mod+b", move |_| {
+        if !nav.reports.editing() {
+            nav.sidebar.set(!nav.sidebar.get_untracked());
+        }
     });
 
+    let stopped = computed(move || store.read(|s| !s.tray_ready && s.last_notice.is_some()));
     view()
         .test_id("desktop-shell")
         .app_class(ui_font_class)
         .flex_1()
-        .flex_row()
-        .child(
-            view()
-                .test_id("desktop-sidebar")
-                .app_class("w-64 shrink-0")
-                .child(sidebar().child(dynamic(move || {
-                    if in_settings.get() {
-                        untracked(|| settings_sidebar(store).into_element())
-                    } else {
-                        untracked(|| chats_sidebar(store, searching).into_element())
-                    }
-                }))),
-        )
-        .child(
-            view()
-                .app_class("min-w-0 flex-1 bg-background")
-                .child(dynamic(move || {
-                    let tab = tab.get();
-                    untracked(move || match tab {
-                        DesktopTab::Chat => chat::chat_view(store).into_element(),
-                        DesktopTab::Remote => phones::phones_page(store).into_element(),
-                        other => settings::settings_page(store, other).into_element(),
-                    })
-                })),
-        )
-        .child(search_dialog(store, searching))
+        .child(dynamic(move || {
+            if stopped.get() {
+                untracked(|| stopped_page(store).into_element())
+            } else {
+                untracked(|| panes(nav, tab).into_element())
+            }
+        }))
+        .child(search_dialog(nav))
+        .child(bots::editor(nav))
+        .child(save_dialog)
 }
 
-fn chats_sidebar(store: BokiStore, searching: Signal<bool>) -> impl IntoElement {
-    let count = computed(move || store.read(|s| s.threads.len()));
-    let ready = computed(move || store.read(|s| s.tray_ready));
-    view()
-        .flex_1()
-        .child(sidebar_header().child(
-            sidebar_menu().child(search_row("desktop-quick-switch-btn", move || {
-                searching.set(true)
-            })),
-        ))
+/// What the board answers: a refusal in its words, or the thing just made, opened.
+fn follow_receipts(nav: Nav) {
+    let store = nav.store;
+    let receipt = computed(move || store.read(|s| s.board_reply.clone()));
+    effect(move || {
+        let Some(result) = receipt.get() else { return };
+        untracked(move || {
+            nav.reports
+                .receipt(result.as_ref().ok().map(|v| v.as_str()));
+            store.update(|s| s.board_reply = None);
+            let id = match result {
+                Ok(id) => id,
+                Err(err) => {
+                    nav.leaving.set(None);
+                    toast_error(say(&err));
+                    return;
+                }
+            };
+            let main = nav
+                .board
+                .with(|b| b.agents.iter().find(|a| a.id == id).map(|a| a.main.clone()));
+            match nav.editor.get_untracked() {
+                Some(Editor::Bot(_)) => {
+                    if let Some(main) = main {
+                        nav.open_chat(&main);
+                    }
+                }
+                Some(Editor::Thread(_)) => nav.open_chat(&id),
+                Some(Editor::Group(_)) => nav.open_group(Some(id), None),
+                Some(Editor::Limit(_)) => {}
+                None if nav.leaving.get_untracked().as_ref() == Some(&id) => nav.open_home(),
+                None if nav.post_id.get_untracked().is_some()
+                    && nav.board.with(|b| b.topics.iter().any(|t| t.id == id)) =>
+                {
+                    nav.open_group(nav.group.get_untracked(), Some(id));
+                }
+                None => {}
+            }
+            nav.leaving.set(None);
+            nav.editor.set(None);
+        });
+    });
+}
+
+fn panes(nav: Nav, tab: Memo<DesktopTab>) -> impl IntoElement {
+    let in_settings = computed(move || !matches!(tab.get(), DesktopTab::Chat | DesktopTab::Team));
+    let beside = computed(move || {
+        !in_settings.get() && (nav.inspect.get() || nav.browser.get() || nav.reports.visible())
+    });
+    resizable_panel_group()
+        .test_id("desktop-panes")
+        .direction(ResizableDirection::Horizontal)
+        .handle_accessibility_label(move || Some(tr("nav.resize")))
+        .app_class("min-h-0 flex-1")
         .child(
-            view()
-                .app_class("px-2")
-                .child(sidebar_group_label().text(move || Some(tr("nav.chats")))),
+            resizable_panel()
+                .test_id("sidebar")
+                .size(px(256.0))
+                .min_size(px(208.0))
+                .max_size(px(400.0))
+                .fixed(true)
+                .visible(nav.sidebar)
+                .child(view().test_id("desktop-sidebar").flex_1().child(
+                    sidebar().app_class("border-r-0").child(dynamic(move || {
+                        if in_settings.get() {
+                            untracked(|| settings_sidebar(nav.store).into_element())
+                        } else {
+                            untracked(|| main_sidebar(nav).into_element())
+                        }
+                    })),
+                )),
         )
         .child(
-            list(count, move |at| {
-                let thread = computed(move || store.read(|s| s.threads.get(at.index()).cloned()));
-                let selected = computed(move || {
-                    thread.with(|t| {
-                        t.as_ref()
-                            .is_some_and(|t| store.read(|s| s.active_thread_id == t.id))
-                    })
-                });
-                view().app_class("px-2").child(thread_row(
-                    "desktop-thread-row",
-                    thread,
-                    selected,
-                    false,
-                    move |id| store.select_thread(id),
-                ))
+            resizable_panel()
+                .test_id("main-pane")
+                .min_size(px(400.0))
+                .child(main_pane(nav, tab)),
+        )
+        .child(
+            resizable_panel()
+                .test_id("inspector")
+                .size(px(380.0))
+                .min_size(px(320.0))
+                .max_size(px(960.0))
+                .fixed(true)
+                .visible(beside)
+                .child(side_pane(nav, tab)),
+        )
+}
+
+fn main_pane(nav: Nav, tab: Memo<DesktopTab>) -> impl IntoElement {
+    let store = nav.store;
+    let in_group = computed(move || nav.group.with(Option::is_some));
+    view()
+        .app_class("min-w-0 flex-1 bg-background")
+        .child(dynamic(move || {
+            let tab = tab.get();
+            let in_group = tab == DesktopTab::Team && in_group.get();
+            untracked(move || match tab {
+                DesktopTab::Chat => chat::chat_view(nav, false).into_element(),
+                DesktopTab::Team if in_group => groups::group_view(nav).into_element(),
+                DesktopTab::Team => home::home_page(nav).into_element(),
+                DesktopTab::General => general::general_page(store).into_element(),
+                DesktopTab::Connections => apps::apps_page(store).into_element(),
+                DesktopTab::Channels => channels::channels_page(store).into_element(),
+                DesktopTab::Abilities => abilities::abilities_page(store).into_element(),
+                DesktopTab::Automation => automation::automation_page(nav).into_element(),
+                DesktopTab::Remote => phones::phones_page(store).into_element(),
+                other => settings::settings_page(store, other).into_element(),
             })
-            .test_id("desktop-thread-list")
-            .keys(move || {
-                store.read(|s| s.threads.iter().map(|t| t.id.clone()).collect::<Vec<_>>())
-            })
-            .estimated_item_size(px(54.0))
-            .row_gap(px(2.0))
-            .flex_1(),
+        }))
+}
+
+fn side_pane(nav: Nav, tab: Memo<DesktopTab>) -> impl IntoElement {
+    view()
+        .app_class("min-w-0 flex-1 bg-background")
+        .child(dynamic(move || {
+            if nav.reports.visible() {
+                untracked(|| reports::panel(nav).into_element())
+            } else if nav.browser.get() {
+                untracked(|| browser::pane(nav).into_element())
+            } else if nav.inspect.get() {
+                let topic = tab.get() == DesktopTab::Team && nav.topic.with(Option::is_some);
+                untracked(|| bots::chats_pane(nav, topic).into_element())
+            } else {
+                view().into_element()
+            }
+        }))
+}
+
+/// Boki could not start: why, and the ways on.
+fn stopped_page(store: BokiStore) -> impl IntoElement {
+    view()
+        .test_id("host-startup-error")
+        .app_class("w-full max-w-md flex-1 items-start justify-center gap-4 self-center px-6")
+        .child(heading(move || tr("stopped.title")))
+        .child(label(move || {
+            store.read(|s| s.last_notice.as_deref().map(say).unwrap_or_default())
+        }))
+        .child(keychain_access(store))
+        .child(btn(
+            "host-exit",
+            move || tr("tray.quit"),
+            ButtonVariant::Outline,
+            false,
+            move || {
+                store.request_quit();
+            },
+        ))
+}
+
+fn keychain_access(_store: BokiStore) -> AnyElement {
+    #[cfg(target_os = "macos")]
+    if let Some(recovery) = use_context::<crate::keychain::Recovery>() {
+        return when(
+            move || recovery.available.get(),
+            move || {
+                view()
+                    .app_class("items-start gap-4")
+                    .child(label(move || tr("stopped.keychain")))
+                    .child(crate::ui::primary_btn(
+                        "keychain-recover",
+                        move || tr("stopped.unlock"),
+                        false,
+                        move || recovery.retry(_store),
+                    ))
+            },
+        )
+        .into_element();
+    }
+    view().into_element()
+}
+
+/// Bots and groups, home over them, and what the computer is doing at the foot.
+fn main_sidebar(nav: Nav) -> impl IntoElement {
+    let store = nav.store;
+    let ready = computed(move || store.read(|s| s.tray_ready));
+    let at_home = computed(move || {
+        store.read(|s| s.desktop_tab == DesktopTab::Team) && nav.group.with(Option::is_none)
+    });
+    let waiting = computed(move || nav.board.with(|b| b.inbox.len()));
+    let bots = computed(move || {
+        nav.board
+            .with(|b| nav::bots(b).cloned().collect::<Vec<_>>())
+    });
+    view()
+        .flex_1()
+        .child(
+            sidebar_header().child(
+                sidebar_menu()
+                    .child(search_row("desktop-quick-switch-btn", move || {
+                        nav.searching.set(true)
+                    }))
+                    .child(nav_item(
+                        "shell-all",
+                        "house",
+                        move || tr("nav.home"),
+                        at_home,
+                        waiting,
+                        move || nav.open_home(),
+                    )),
+            ),
+        )
+        .child(
+            sidebar_content()
+                .child(
+                    sidebar_group()
+                        .child(
+                            sidebar_group_label()
+                                .text(move || Some(tr("nav.bots")))
+                                .child(icon_btn(
+                                    "bot-new",
+                                    "plus",
+                                    "bots.new",
+                                    move || nav.busy(),
+                                    move || nav.editor.set(Some(Editor::Bot(None))),
+                                )),
+                        )
+                        .child(view().test_id("bot-list").app_class("gap-0.5").child(each(
+                            bots,
+                            |bot: &Agent| bot.id.clone(),
+                            move |bot, _| bots::bot_row(nav, computed(move || Some(bot.get()))),
+                        ))),
+                )
+                .child(groups::group_list(nav)),
         )
         .child(
             sidebar_footer().child(
@@ -120,90 +337,205 @@ fn chats_sidebar(store: BokiStore, searching: Signal<bool>) -> impl IntoElement 
                         })
                     }))
                     .child(icon_btn(
-                        "nav-settings",
+                        "open-settings",
                         "settings",
                         "nav.settings",
                         false,
-                        move || store.set_desktop_tab(DesktopTab::Accounts),
+                        move || store.set_desktop_tab(DesktopTab::General),
                     )),
             ),
         )
 }
 
-/// The settings pages, in the order the sidebar and the search show them.
-const PAGES: [(DesktopTab, &str, &str, &str); 7] = [
-    (
-        DesktopTab::Accounts,
-        "nav-tab-accounts",
-        "nav.accounts",
-        "user-round",
-    ),
-    (
-        DesktopTab::Providers,
-        "nav-tab-providers",
-        "nav.providers",
-        "cpu",
-    ),
-    (
-        DesktopTab::Skills,
-        "nav-tab-skills",
-        "nav.skills",
-        "sparkles",
-    ),
-    (
-        DesktopTab::Plugins,
-        "nav-tab-plugins",
-        "nav.plugins",
-        "blocks",
-    ),
-    (DesktopTab::Mcp, "nav-tab-mcp", "nav.mcp", "plug"),
-    (
-        DesktopTab::Remote,
-        "nav-tab-remote",
-        "nav.remote",
-        "smartphone",
-    ),
-    (
+struct Place {
+    tab: DesktopTab,
+    test_id: &'static str,
+    title: &'static str,
+    icon: &'static str,
+    /// Other words people look for it by.
+    also: &'static str,
+}
+
+const fn place(
+    tab: DesktopTab,
+    test_id: &'static str,
+    title: &'static str,
+    icon: &'static str,
+    also: &'static str,
+) -> Place {
+    Place {
+        tab,
+        test_id,
+        title,
+        icon,
+        also,
+    }
+}
+
+/// The settings pages as the sidebar groups them.
+const PAGES: [&[Place]; 5] = [
+    &[place(
+        DesktopTab::General,
+        "nav-tab-general",
+        "nav.general",
+        "settings",
+        "language theme dark light startup login 语言 外观 主题 启动 語言 外觀 主題 啟動",
+    )],
+    &[
+        place(
+            DesktopTab::Accounts,
+            "nav-tab-accounts",
+            "nav.accounts",
+            "user-round",
+            "sign in claude codex gemini 登录 登入",
+        ),
+        place(
+            DesktopTab::Providers,
+            "nav-tab-providers",
+            "nav.providers",
+            "cpu",
+            "provider api key 密钥 金鑰",
+        ),
+    ],
+    &[
+        place(
+            DesktopTab::Abilities,
+            "nav-tab-abilities",
+            "nav.abilities",
+            "shield-check",
+            "allow approve rules 允许 审批 規則 允許",
+        ),
+        place(
+            DesktopTab::Skills,
+            "nav-tab-skills",
+            "nav.skills",
+            "sparkles",
+            "",
+        ),
+        place(
+            DesktopTab::Plugins,
+            "nav-tab-plugins",
+            "nav.plugins",
+            "blocks",
+            "",
+        ),
+        place(
+            DesktopTab::Mcp,
+            "nav-tab-mcp",
+            "nav.mcp",
+            "plug",
+            "mcp server",
+        ),
+    ],
+    &[
+        place(
+            DesktopTab::Connections,
+            "nav-tab-connections",
+            "nav.connections",
+            "link-2",
+            "notion feishu lark dingtalk google drive onedrive outlook 飞书 钉钉 文档 飛書 釘釘 文件",
+        ),
+        place(
+            DesktopTab::Channels,
+            "nav-tab-channels",
+            "nav.channels",
+            "send",
+            "wechat wecom feishu lark dingtalk 微信 企业微信 飞书 钉钉 企業微信 飛書 釘釘",
+        ),
+        place(
+            DesktopTab::Remote,
+            "nav-tab-remote",
+            "nav.remote",
+            "smartphone",
+            "pair qr mobile 配对 扫码 配對 掃碼",
+        ),
+        place(
+            DesktopTab::Automation,
+            "nav-tab-automation",
+            "nav.automation",
+            "calendar-clock",
+            "daily routine memory dreaming 每天 定时 记忆 定時 記憶",
+        ),
+    ],
+    &[place(
         DesktopTab::Updates,
         "nav-tab-updates",
         "nav.updates",
         "info",
-    ),
+        "version update 版本 更新",
+    )],
 ];
 
 fn settings_sidebar(store: BokiStore) -> impl IntoElement {
-    let never = computed(|| false);
     view()
         .flex_1()
         .child(sidebar_header().child(sidebar_menu().child(nav_row(
             "nav-tab-chat",
             "arrow-left",
             "nav.back",
-            never,
+            computed(|| false),
             move || store.set_desktop_tab(DesktopTab::Chat),
         ))))
-        .child(
-            sidebar_content().child(
-                sidebar_group()
-                    .app_class("pt-0")
-                    .child(sidebar_group_label().text(move || Some(tr("nav.settings"))))
-                    .child(sidebar_menu().children(PAGES.map(
-                        move |(tab, test_id, label, icon)| {
-                            nav_row(
-                                test_id,
-                                icon,
-                                label,
-                                computed(move || store.read(|s| s.desktop_tab == tab)),
-                                move || store.set_desktop_tab(tab),
-                            )
-                        },
-                    ))),
-            ),
-        )
+        .child(sidebar_content().children(PAGES.map(move |pages| {
+            sidebar_group()
+                .app_class("py-1")
+                .child(sidebar_menu().children(pages.iter().map(move |page| {
+                    let tab = page.tab;
+                    nav_row(
+                        page.test_id,
+                        page.icon,
+                        page.title,
+                        computed(move || {
+                            let now = store.read(|s| s.desktop_tab);
+                            now == tab || (now == DesktopTab::Device && tab == DesktopTab::Updates)
+                        }),
+                        move || store.set_desktop_tab(tab),
+                    )
+                })))
+        })))
 }
 
-/// Chats and settings pages by name.
-fn search_dialog(store: BokiStore, open: Signal<bool>) -> impl IntoElement {
+/// Bots, groups, topics, chats and settings by name.
+fn search_dialog(nav: Nav) -> impl IntoElement {
+    let store = nav.store;
+    let open = nav.searching;
+    let items = computed(move || {
+        let mut items = Vec::new();
+        if !open.get() {
+            return items;
+        }
+        nav.board.with(|b| {
+            items.extend(nav::bots(b).map(|a| {
+                CommandItem::new(format!("chat/{}", a.main), a.name.clone()).group(tr("nav.bots"))
+            }));
+            items.extend(b.groups.iter().map(|g| {
+                CommandItem::new(format!("group/{}", g.id), g.name.clone()).group(tr("nav.groups"))
+            }));
+            items.extend(b.topics.iter().filter(|t| !t.archived).map(|t| {
+                CommandItem::new(format!("topic/{}", t.id), t.title.clone())
+                    .group(tr("nav.topics"))
+                    .keywords(t.tags.clone())
+            }));
+        });
+        store.read(|s| {
+            items.extend(
+                s.threads
+                    .iter()
+                    .filter(|t| t.kind != ThreadKind::Main)
+                    .map(|t| {
+                        CommandItem::new(format!("chat/{}", t.id), thread_name(s, t))
+                            .group(tr("nav.chats"))
+                    }),
+            );
+        });
+        items.push(CommandItem::new("home/", tr("nav.home")).group(tr("nav.settings")));
+        items.extend(PAGES.iter().copied().flatten().map(|page| {
+            CommandItem::new(format!("page/{}", page.tab.id()), tr(page.title))
+                .group(tr("nav.settings"))
+                .keywords(page.also.split(' ').map(str::to_owned).collect::<Vec<_>>())
+        }));
+        items
+    });
     command_dialog()
         .dialog_test_id("desktop-quick-dialog")
         .open(open)
@@ -211,29 +543,60 @@ fn search_dialog(store: BokiStore, open: Signal<bool>) -> impl IntoElement {
         .placeholder(move || Some(tr("nav.goto")))
         .empty_text(move || Some(tr("nav.noMatch")))
         .accessibility_label(move || Some(tr("nav.search")))
-        .items(move || {
-            let mut items: Vec<CommandItem> = store.read(|s| {
-                s.threads
-                    .iter()
-                    .map(|t| {
-                        CommandItem::new(format!("chat:{}", t.id), thread_title(t))
-                            .group(tr("nav.chats"))
-                    })
-                    .collect()
-            });
-            items.extend(PAGES.map(|(tab, _, label, _)| {
-                CommandItem::new(format!("page:{}", tab.id()), tr(label)).group(tr("nav.settings"))
-            }));
-            items
-        })
-        .on_select(move |id: &SharedString| {
-            if let Some(thread) = id.strip_prefix("chat:") {
-                store.select_thread(thread);
-                store.set_desktop_tab(DesktopTab::Chat);
-            } else if let Some(page) = id.strip_prefix("page:")
-                && let Some((tab, ..)) = PAGES.iter().find(|(tab, ..)| tab.id() == page)
-            {
-                store.set_desktop_tab(*tab);
+        .items(items)
+        .on_select(move |key: &SharedString| {
+            open.set(false);
+            let Some((kind, id)) = key.split_once('/') else {
+                return;
+            };
+            match kind {
+                "chat" => nav.open_chat(id),
+                "group" => nav.open_group(Some(id.to_owned()), None),
+                "topic" => nav.open_topic(id),
+                "home" => nav.open_home(),
+                _ => {
+                    if let Some(page) = PAGES.iter().copied().flatten().find(|p| p.tab.id() == id) {
+                        store.set_desktop_tab(page.tab);
+                    }
+                }
             }
         })
+}
+
+/// One chat in a list: its bot's face, its name and state.
+fn thread_row(
+    nav: Nav,
+    test_id: &'static str,
+    thread: Memo<Option<ThreadSummary>>,
+    selected: Memo<bool>,
+) -> impl IntoElement {
+    let store = nav.store;
+    let title = computed(move || {
+        thread.with(|t| {
+            t.as_ref()
+                .map(|t| store.read(|s| thread_name(s, t)))
+                .unwrap_or_default()
+        })
+    });
+    let bot = computed(move || {
+        thread.with(|t| {
+            t.as_ref()
+                .map(|t| store.read(|s| s.speaker(&t.id)))
+                .unwrap_or_default()
+        })
+    });
+    line_row(
+        test_id,
+        thread_line(thread, title, selected),
+        false,
+        face(bot, false),
+        unread_dot(computed(move || {
+            thread.with(|t| t.as_ref().is_some_and(|t| t.unread))
+        })),
+        move || {
+            if let Some(id) = thread.with_untracked(|t| t.as_ref().map(|t| t.id.clone())) {
+                nav.open_chat(&id);
+            }
+        },
+    )
 }

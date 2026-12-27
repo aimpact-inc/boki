@@ -1,5 +1,5 @@
 //! End-to-end integration test proving all five real-backend requirements against
-//! `byok-rust` (`feat/boki-sdk-p1-p3`) and `boki-remote`:
+//! the pinned `byok-rust` and `boki-remote`:
 //!
 //! 1. Desktop in-process Personal Host (`0` TCP listener ports when Mobile Remote is off).
 //! 2. 2-message coalesced `Reply::Turn` keeping both owner bubbles stable.
@@ -263,20 +263,46 @@ async fn offer_and_start_run(
     (run, attempt)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(windows)]
+fn process_listening_tcp_ports() -> usize {
+    let out = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command",
+            "$ErrorActionPreference='Stop'; @(Get-NetTCPConnection | Where-Object { $_.State -eq 'Listen' -and $_.OwningProcess -eq [int]$env:BOKI_TEST_PID }).Count"])
+        .env("BOKI_TEST_PID", std::process::id().to_string())
+        .output().expect("inspect TCP listeners");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .trim()
+        .parse::<usize>()
+        .unwrap()
+}
+
+#[cfg(unix)]
 fn process_listening_tcp_ports() -> usize {
     let pid = std::process::id().to_string();
-    let output = Command::new("lsof")
-        .args(["-nP", "-a", "-p", &pid, "-iTCP", "-sTCP:LISTEN"])
-        .output();
-    match output {
-        Ok(out) => String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .skip(1)
-            .filter(|l| !l.trim().is_empty())
-            .count(),
-        Err(_) => 0,
+    let out = Command::new("lsof")
+        .args(["-nP", "-a", "-p", &pid, "-iTCP", "-sTCP:LISTEN", "-Fn"])
+        .output()
+        .expect("inspect TCP listeners with lsof");
+    // lsof exits 1 with no output when no descriptors match.
+    if out.status.code() == Some(1) && out.stdout.is_empty() && out.stderr.is_empty() {
+        return 0;
     }
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .filter(|line| line.starts_with('n'))
+        .count()
 }
 
 static TCP_PORT_TEST_GUARD: std::sync::OnceLock<tokio::sync::Mutex<()>> =
@@ -311,7 +337,6 @@ async fn end_to_end_inproc_live_approval_coalesce_and_remote_revocation() {
     // 1. Desktop in-process Personal Host opens ZERO TCP listener ports while Mobile Remote is off.
     assert_eq!(bridge.identity_origin(), IN_PROCESS_ORIGIN);
     assert_eq!(bridge.listening_port_count(), 0);
-    #[cfg(target_os = "macos")]
     assert_eq!(
         process_listening_tcp_ports(),
         0,
@@ -548,6 +573,7 @@ async fn end_to_end_inproc_live_approval_coalesce_and_remote_revocation() {
     // 5. Mobile `PhoneSession` over `boki-remote` pairing, approving, and mid-flight revocation.
     let addr = bridge.enable_remote().await.expect("enable remote");
     assert_eq!(bridge.listening_port_count(), 1);
+    assert_eq!(process_listening_tcp_ports(), 1);
     let endpoint = RemoteEndpoint::LoopbackWs { port: addr.port() };
     let pairing = bridge
         .start_pairing("https://boki-tunnel.example")
@@ -718,6 +744,7 @@ async fn end_to_end_inproc_live_approval_coalesce_and_remote_revocation() {
 
     bridge.shutdown().await;
     assert_eq!(bridge.listening_port_count(), 0);
+    assert_eq!(process_listening_tcp_ports(), 0);
 }
 
 struct CloudflaredGuard(std::process::Child);
@@ -1444,6 +1471,11 @@ async fn desktop_restart_preserves_host_identity_phones_revocation_and_device_st
     .await
     .expect("restart test assistant answer");
 
+    use boki_app::board::{BoardAction as Action, Control, ThreadOp};
+    use byok_bot_collaboration::{
+        dream::Nightly,
+        rules::{Edit, Lifecycle, Mode},
+    };
     let provider_secret = "sk-boki-restart-never-expose-741";
     bridge
         .save_provider(
@@ -1454,6 +1486,96 @@ async fn desktop_restart_preserves_host_identity_phones_revocation_and_device_st
             provider_secret,
         )
         .expect("save provider");
+    let bot = "boki".to_string();
+    let command = |op| bridge.board_action(Action::Manage(op));
+    assert!(
+        command(Control::Model {
+            bot: bot.clone(),
+            provider: Some("missing".into())
+        })
+        .await
+        .is_err()
+    );
+    command(Control::Model {
+        bot: bot.clone(),
+        provider: Some("openai-main".into()),
+    })
+    .await
+    .unwrap();
+    let thread = bridge
+        .board_action(Action::OpenThread {
+            bot: bot.clone(),
+            request: "test-edit".into(),
+            title: "Original".into(),
+        })
+        .await
+        .unwrap();
+    for op in [
+        ThreadOp::Rename("Edited".into()),
+        ThreadOp::Close,
+        ThreadOp::Reopen,
+    ] {
+        command(Control::Thread {
+            thread: thread.clone(),
+            op,
+        })
+        .await
+        .unwrap();
+    }
+    command(Control::Thread {
+        thread: "thread-main".into(),
+        op: ThreadOp::Clear,
+    })
+    .await
+    .unwrap();
+    let now = boki_remote::now_unix_ms();
+    let hour = (((now / 3600000) + 3) % 24) as i8;
+    let schedule = Control::Schedule {
+        bot: bot.clone(),
+        id: "routine-weekly".into(),
+        prompt: "Compile yesterday’s notes".into(),
+        hour,
+        minute: 17,
+        zone: "UTC".into(),
+    };
+    for _ in 0..2 {
+        command(schedule.clone()).await.unwrap();
+    }
+    let routine = |edit| {
+        Action::Manage(Control::Routine {
+            id: "routine-weekly".into(),
+            edit,
+        })
+    };
+    bridge.board_action(routine(Edit::Pause)).await.unwrap();
+    command(Control::Dream {
+        bot: bot.clone(),
+        night: Some(Nightly::new(hour, 18, "UTC").unwrap()),
+    })
+    .await
+    .unwrap();
+    command(Control::Mode {
+        bot: bot.clone(),
+        mode: Mode::Observe,
+    })
+    .await
+    .unwrap();
+    assert!(bridge.memory("unknown", "").await.is_err());
+    let home = root.join("device/agents/boki");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("MEMORY.md"), "Quarterly research source").unwrap();
+    assert_eq!(
+        bridge.memory("boki", "").await.unwrap()[0].1,
+        "Quarterly research source"
+    );
+    assert!(
+        bridge
+            .memory("boki", "quarterly")
+            .await
+            .unwrap()
+            .iter()
+            .any(|(path, _)| path == "MEMORY.md")
+    );
     bridge
         .pin_skill("daily-notes", &ext_skill)
         .expect("pin skill");
@@ -1466,6 +1588,18 @@ async fn desktop_restart_preserves_host_identity_phones_revocation_and_device_st
     bridge
         .allow_mcp_tool("https://mcp.example/mcp", "search_docs")
         .expect("allow mcp tool");
+    let tool = |url: &str| Control::Tool {
+        bot: bot.clone(),
+        id: "docs".into(),
+        url: url.into(),
+        attach: true,
+    };
+    assert!(
+        command(tool("https://different.example/mcp"))
+            .await
+            .is_err()
+    );
+    command(tool("https://mcp.example/mcp")).await.unwrap();
 
     let addr1 = bridge.enable_remote().await.expect("enable remote 1");
     let endpoint1 = RemoteEndpoint::LoopbackWs { port: addr1.port() };
@@ -1526,6 +1660,48 @@ async fn desktop_restart_preserves_host_identity_phones_revocation_and_device_st
     assert!(!phones_after_reopen.contains(&revoked_id));
 
     let snap = reopened.snapshot().await.expect("snapshot after restart");
+    let automation = &snap.board.automation;
+    assert_eq!(automation.models["boki"], "openai-main");
+    assert_eq!(automation.tools["boki"]["docs"], "https://mcp.example/mcp");
+    assert_eq!(snap.board.agents[0].mode, Mode::Observe);
+    assert!(snap.board.thread_info[&thread].open);
+    assert!(
+        snap.threads
+            .iter()
+            .any(|t| t.id == thread && t.title == "Edited")
+    );
+    assert_eq!(automation.routines.len(), 1);
+    assert_eq!(automation.routines[0].lifecycle, Lifecycle::Paused);
+    assert!(automation.dreams.values().any(|d| d.is_enabled()));
+    reopened
+        .board_action(Action::Manage(Control::Mode {
+            bot: bot.clone(),
+            mode: Mode::Auto,
+        }))
+        .await
+        .unwrap();
+    reopened.board_action(routine(Edit::Resume)).await.unwrap();
+    assert!(
+        reopened.snapshot().await.unwrap().board.automation.routines[0]
+            .next
+            .is_some()
+    );
+    reopened.board_action(routine(Edit::End)).await.unwrap();
+    reopened
+        .board_action(Action::Manage(Control::Dream { bot, night: None }))
+        .await
+        .unwrap();
+    assert!(
+        !reopened
+            .snapshot()
+            .await
+            .unwrap()
+            .board
+            .automation
+            .dreams
+            .values()
+            .any(|d| d.is_enabled())
+    );
     let snap_debug = format!("{snap:?}");
     assert!(!snap_debug.contains(provider_secret));
     assert!(!snap_debug.contains("mcp-secret-951"));
@@ -1585,6 +1761,36 @@ async fn desktop_restart_preserves_host_identity_phones_revocation_and_device_st
     let board_str = board.to_string();
     assert!(board_str.contains("Restart check [[gate]]"), "{board}");
     assert!(board_str.contains("Gated turn completed."), "{board}");
+    let lock = reopened.pause_for_update().await;
+    let before = reopened.snapshot().await.unwrap().messages.len();
+    // A refused write still gets a successfully transported RPC envelope.
+    let refused=kept_client.call("thread.send",json!({"threadId":"thread-main","text":"must not run","requestKey":"maintenance-check"})).await.unwrap();
+    assert_eq!(refused["ok"], false);
+    assert!(
+        reopened
+            .submit_owner_message(
+                "thread-main",
+                "blocked-by-handover",
+                None,
+                "must not run",
+                now_unix_ms()
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(reopened.snapshot().await.unwrap().messages.len(), before);
+    drop(lock);
+    reopened.remove_remote_mcp("docs").unwrap();
+    reopened
+        .board_action(Action::Manage(Control::Tool {
+            bot: "boki".into(),
+            id: "docs".into(),
+            url: "https://mcp.example/mcp".into(),
+            attach: false,
+        }))
+        .await
+        .unwrap();
+    assert!(reopened.snapshot().await.unwrap().board.automation.tools["boki"].is_empty());
     kept_client.close().await;
 
     let revoked_err = PhoneClient::connect(&endpoint2, &revoked_paired, revoked_keys, true)
@@ -1669,26 +1875,14 @@ fn pi_runtime_manifest_entry() -> (String, String, String) {
 }
 
 fn sha256_file_hex(path: &std::path::Path) -> String {
-    let out = if cfg!(target_os = "macos") {
-        Command::new("shasum")
-            .args(["-a", "256"])
-            .arg(path)
-            .output()
-    } else {
-        Command::new("sha256sum").arg(path).output()
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(std::fs::read(path).expect("read pinned pi-runtime"));
+    use std::fmt::Write as _;
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        write!(&mut hex, "{byte:02x}").unwrap();
     }
-    .expect("run sha256 tool");
-    assert!(
-        out.status.success(),
-        "sha256 tool failed on {}: {}",
-        path.display(),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout)
-        .split_whitespace()
-        .next()
-        .expect("sha256 digest")
-        .to_owned()
+    hex
 }
 
 fn find_pi_runtime_binary() -> std::path::PathBuf {
@@ -1764,6 +1958,12 @@ fn extract_tool_names(body: &Value) -> Vec<String> {
                 .map(str::to_owned)
         })
         .collect()
+}
+
+fn shell_tool(tools: &[String]) -> Option<&'static str> {
+    ["bash", "Bash"]
+        .into_iter()
+        .find(|n| tools.iter().any(|t| t == n))
 }
 
 fn write_chat_sse_chunk(stream: &mut std::net::TcpStream, payload: Value) -> std::io::Result<()> {
@@ -1884,9 +2084,7 @@ fn serve_mock_openai_chat(
     }
 
     let tools = extract_tool_names(&body);
-    let shell_name = ["bash", "Bash"]
-        .into_iter()
-        .find(|n| tools.iter().any(|t| t == n));
+    let shell_name = shell_tool(&tools);
     let has_bash_tool = shell_name.is_some();
     let submit_name = tools
         .iter()
@@ -1910,7 +2108,122 @@ fn serve_mock_openai_chat(
 
     write_chat_sse_chunk(&mut stream, chunk(json!({ "role": "assistant" }), None))?;
 
-    if saw_submit_result {
+    if expected_key == "bbs-local" {
+        let prompt = body["messages"].to_string();
+        let answer = if prompt.contains("Review my note number") {
+            if prompt.contains("[Boki composer]") {
+                "Reviewed.\n<!-- next: Check the totals -->"
+            } else {
+                "Reviewed."
+            }
+        } else if prompt.contains("Cost desk") {
+            "Cost is 17."
+        } else if prompt.contains("Sales desk") {
+            "Revenue is 45. @cost please check."
+        } else if prompt.contains("Previous desk") {
+            "Superseded report"
+        } else if prompt.contains("New desk")
+            && prompt.contains("Cost is 17")
+            && prompt.contains("Revenue is 45")
+        {
+            "Margin is 28."
+        } else if prompt.contains("<bbs_delta>") {
+            "Chief reviewed board"
+        } else {
+            "Incomplete inputs"
+        };
+        if saw_submit_result {
+            write_chat_sse_chunk(&mut stream, chunk(json!({"content":answer}), None))?;
+            write_chat_sse_chunk(&mut stream, chunk(json!({}), Some("stop")))?;
+        } else {
+            if answer == "Superseded report" {
+                std::thread::sleep(Duration::from_secs(2));
+            }
+            let search = tools.iter().find(|s| s.ends_with("bbs_search"));
+            let inspect = tools.iter().find(|s| s.ends_with("bbs_inspect"));
+            let calls = turn_messages.iter().filter(|m| m["role"] == "tool").count();
+            let (name, args) = match (answer, calls, search, inspect) {
+                _ if turn_messages[0]["content"]
+                    .to_string()
+                    .contains("Prepare a local report") =>
+                {
+                    (
+                        submit_name,
+                        json!({"confirmable_action":[{"action":"compose_report","summary":"Quarterly review","draft":{"schemaVersion":"dynamic_report.v2","root":"root","elements":[{"type":"report_root","id":"root","props":{"layout":"report","title":"Quarterly review"},"children":["body"]},{"type":"narrative","id":"body","props":{"markdown":"Initial findings","citations":[]}}],"sources":[]}}]}),
+                    )
+                }
+                _ if turn_messages[0]["content"]
+                    .to_string()
+                    .contains("Revise local report") =>
+                {
+                    let raw = turn_messages[0]["content"].as_str().unwrap();
+                    let id = raw
+                        .split("Revise local report ")
+                        .nth(1)
+                        .unwrap()
+                        .split_whitespace()
+                        .next()
+                        .unwrap();
+                    if calls == 0 {
+                        (
+                            tools
+                                .iter()
+                                .find(|name| name.ends_with("read_report"))
+                                .unwrap()
+                                .clone(),
+                            json!({"reportId":id}),
+                        )
+                    } else {
+                        (
+                            submit_name,
+                            json!({"confirmable_action":[{"action":"patch_report","summary":"Revise findings","draft":{"reportId":id,"baseRev":1,"ops":[{"op":"update_element","elementId":"body","props":{"markdown":"Revised findings"}}]}}]}),
+                        )
+                    }
+                }
+                _ if prompt.contains("Prepare a local Outlook draft") => {
+                    let account = body["messages"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter_map(|m| m["content"].as_str())
+                        .flat_map(str::lines)
+                        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                        .find_map(|line| {
+                            line["accounts"]
+                                .as_array()?
+                                .iter()
+                                .find(|a| a["action"] == "outlook_create_draft")?["id"]
+                                .as_str()
+                                .map(String::from)
+                        });
+                    (
+                        submit_name,
+                        json!({"confirmable_action":[{"action":"outlook_create_draft","account":account,"summary":"Prepare a draft","draft":{"subject":"Review","body":"Please review"}}]}),
+                    )
+                }
+                ("Chief reviewed board", 0, Some(s), _) => (s.clone(), json!({"query":"Margin"})),
+                ("Chief reviewed board", 1, _, Some(i)) => {
+                    let topic = prompt
+                        .split("tp-")
+                        .nth(1)
+                        .unwrap()
+                        .chars()
+                        .take(24)
+                        .collect::<String>();
+                    (i.clone(), json!({"topic_id":format!("tp-{topic}")}))
+                }
+                _ => (submit_name, json!({})),
+            };
+            write_chat_sse_chunk(
+                &mut stream,
+                chunk(
+                    json!({"tool_calls":[{"index":0,"id":format!("call-board-{req_num}"),"type":"function","function":{"name":name,"arguments":args.to_string()}}]}),
+                    None,
+                ),
+            )?;
+            write_chat_sse_chunk(&mut stream, chunk(json!({}), Some("tool_calls")))?;
+        }
+    } else if saw_submit_result {
         let final_text = if has_bash_tool {
             "P7 persistent answer verified"
         } else {
@@ -2006,6 +2319,27 @@ fn serve_mock_openai_chat(
     stream.flush()
 }
 
+#[cfg(windows)]
+fn live_matching_pids(bin: &std::path::Path) -> Vec<String> {
+    let path = bin.to_str().unwrap().trim_start_matches(r"\\?\");
+    let out = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command",
+            "$ErrorActionPreference='Stop'; Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -eq $env:BOKI_TEST_BIN } | ForEach-Object { $_.ProcessId }"])
+        .env("BOKI_TEST_BIN", path)
+        .output().expect("inspect runtime processes");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+#[cfg(unix)]
 fn live_matching_pids(bin: &std::path::Path) -> Vec<String> {
     let needle = bin.to_string_lossy();
     let out = Command::new("ps")
@@ -2019,7 +2353,15 @@ fn live_matching_pids(bin: &std::path::Path) -> Vec<String> {
             let mut parts = line.split_whitespace();
             let pid = parts.next()?;
             let stat = parts.next()?;
-            if stat.starts_with('Z') || !line.contains(needle.as_ref()) {
+            // A wrapper may mention the binary in its script or arguments.
+            let command = line
+                .trim_start()
+                .strip_prefix(pid)?
+                .trim_start()
+                .strip_prefix(stat)?
+                .trim_start();
+            let rest = command.strip_prefix(needle.as_ref())?;
+            if stat.starts_with('Z') || !(rest.is_empty() || rest.starts_with(' ')) {
                 return None;
             }
             (!pid.is_empty()).then(|| line.trim().to_owned())
@@ -2085,16 +2427,361 @@ impl Drop for MockOpenAiServer {
     }
 }
 
+// The download manifest binds the original Mach-O. Local ad-hoc bundles sign it again.
+// Reproduce the packaging step on a verified copy and compare the entire resulting file.
+fn runtime_for_real_host() -> std::path::PathBuf {
+    let pinned = find_pi_runtime_binary();
+    #[cfg(target_os = "macos")]
+    if let Some(app) = std::env::var_os("BOKI_TEST_ADHOC_APP") {
+        let app = std::path::PathBuf::from(app)
+            .canonicalize()
+            .expect("test .app");
+        let bin = app.join("Contents/MacOS");
+        assert_eq!(find_boki_worker_binary(), bin.join("boki-worker"));
+        assert!(
+            Command::new("codesign")
+                .args(["--verify", "--deep", "--strict"])
+                .arg(&app)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let scratch = TempDir::new().unwrap();
+        let reference = scratch.path().join("pi-runtime");
+        std::fs::copy(pinned, &reference).unwrap();
+        assert!(
+            Command::new("codesign")
+                .args(["--force", "--options", "runtime", "--sign", "-"])
+                .arg(&reference)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let bundled = bin.join("pi-runtime");
+        assert_eq!(sha256_file_hex(&bundled), sha256_file_hex(&reference));
+        return bundled;
+    }
+    pinned
+}
+
+async fn real_host_config(root: &std::path::Path) -> PersonalHostConfig {
+    let worker_bin = find_boki_worker_binary();
+    let discovered = boki_app::bridge::discover_worker_descriptors(
+        &RuntimeSource::WorkerBinary(worker_bin.clone()),
+        root,
+    )
+    .await
+    .expect("discover real boki-worker descriptors");
+    let tenant = TenantId::new("tenant-boki-p7-real").expect("tenant");
+    PersonalHostConfig::new(root, "boki-desktop", tenant)
+        .with_account_descriptors(discovered)
+        .with_runtime_source(RuntimeSource::WorkerBinary(worker_bin))
+        .with_runtime_executable("pi", runtime_for_real_host())
+}
+
+fn open_real_host(cfg: PersonalHostConfig) -> PersonalHostBridge {
+    use boki_app::bridge::{FileSecrets, SharedSecrets, load_or_generate_host_keys};
+    let secrets_dir = cfg.storage_root.join("secrets");
+    let file_secrets = Arc::new(FileSecrets::open(&secrets_dir).expect("open FileSecrets"));
+    let shared = SharedSecrets::new(file_secrets);
+    let (sign_key, host_keys) = load_or_generate_host_keys(&shared).expect("load host keys");
+    PersonalHostBridge::open(cfg, host_keys, sign_key, Box::new(shared)).expect("open bridge")
+}
+
+async fn wait_for_tool_gate(bridge: &PersonalHostBridge) -> boki_app::bridge::HostApprovalSnapshot {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let snap = bridge.snapshot().await.expect("snapshot");
+            if let Some(pa) = snap.pending_approvals.first() {
+                return pa.clone();
+            }
+            let failed = snap.messages.iter().find(|m| {
+                m.author_kind == "system" && m.delivery_note.as_deref() == Some("Failed")
+            });
+            if let Some(f) = failed {
+                panic!("turn failed before ToolGate approval: {f:?}");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("real pi-runtime ToolGate approval should arrive")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn killed_personal_host_recovers_the_interrupted_attempt_without_reexecution() {
+    use byok_kernel::attempt::{Phase, Report, Settlement};
+    #[cfg(unix)]
+    use std::os::unix::process::ExitStatusExt as _;
+
+    const MOCK_PORT: &str = "BOKI_TEST_CRASH_PROVIDER_PORT";
+    const KEY: &str = "mock-crash-recovery";
+    let _guard = lock_tcp_port_test().await;
+    if let Ok(port) = std::env::var(MOCK_PORT) {
+        let port: u16 = port.parse().unwrap();
+        let root = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let host = Arc::new(open_real_host(real_host_config(&root).await));
+        host.bootstrap_host().await.unwrap();
+        host.save_provider(
+            "local-openai",
+            "openai-chat",
+            &format!("http://127.0.0.1:{port}/v1"),
+            "gpt-4.1-mini",
+            KEY,
+        )
+        .unwrap();
+        host.submit_owner_message(
+            "thread-main",
+            "crash-request",
+            None,
+            "Run p7 diagnostic",
+            boki_remote::now_unix_ms(),
+        )
+        .await
+        .unwrap();
+        // This approval proves that the real worker has started and cannot finish before the kill.
+        let head = wait_for_tool_gate(&host).await;
+        // Commit a separate board handoff in the same Host while the first Bot awaits approval.
+        use boki_app::board::BoardAction::*;
+        host.board_action(Bot {
+            id: "reviewer".into(),
+            name: "Reviewer".into(),
+            instructions: "Check findings".into(),
+            edit: false,
+        })
+        .await
+        .unwrap();
+        host.board_action(Group {
+            id: "checkpoint".into(),
+            name: "Checkpoints".into(),
+            announcement: String::new(),
+        })
+        .await
+        .unwrap();
+        let post = |topic, action: &str| Post {
+            group: "checkpoint".into(),
+            topic,
+            action: action.into(),
+            text: format!("Check {action} @reviewer"),
+            targets: vec!["boki".into()],
+            budget: Some(0),
+            pinned: false,
+        };
+        let topic = host.board_action(post(None, "first")).await.unwrap();
+        let (a, b) = tokio::join!(
+            host.board_action(post(Some(topic.clone()), "second")),
+            host.board_action(post(Some(topic.clone()), "third"))
+        );
+        assert_eq!(a.unwrap(), topic);
+        assert_eq!(b.unwrap(), topic);
+        // Drive the same production coordinator one step without its pump, so the kill
+        // lands after Turn submission and before the root limit has been applied.
+        let separate = root.join("pending-limit");
+        std::fs::create_dir_all(&separate).unwrap();
+        let pending = open_real_host(real_host_config(&separate).await);
+        for id in ["previous", "replacement"] {
+            pending
+                .board_action(Bot {
+                    id: id.into(),
+                    name: id.into(),
+                    instructions: "Summarize".into(),
+                    edit: false,
+                })
+                .await
+                .unwrap();
+        }
+        pending
+            .board_action(Group {
+                id: "review".into(),
+                name: "Review".into(),
+                announcement: String::new(),
+            })
+            .await
+            .unwrap();
+        let id = pending
+            .board_action(Post {
+                group: "review".into(),
+                topic: None,
+                action: "deferred".into(),
+                text: "Review evidence".into(),
+                targets: vec!["previous".into()],
+                budget: Some(0),
+                pinned: false,
+            })
+            .await
+            .unwrap();
+        pending
+            .board_action(Standing {
+                id: "previous".into(),
+                standing: byok_bot_collaboration::rules::Standing::Archived,
+            })
+            .await
+            .unwrap();
+        pending
+            .board_action(Lead {
+                topic: id.clone(),
+                bot: "replacement".into(),
+                revision: 1,
+            })
+            .await
+            .unwrap();
+        pending
+            .board_action(Options {
+                topic: id,
+                pinned: false,
+                archived: false,
+                budget: Some(77),
+            })
+            .await
+            .unwrap();
+        let store = byok_store::SqliteStore::open(&separate.join("host/byok.sqlite")).unwrap();
+        let board = boki_app::board::GroupsStore::new(Arc::new(store), pending.tenant_id().clone());
+        let owner = byok_bot_collaboration::PersonId::new("owner").unwrap();
+        let coordinator = boki_app::board::Coordinator {
+            board: &board,
+            turns: pending.turns(),
+            owner: &owner,
+            now: boki_remote::now_unix_ms(),
+        };
+        assert!(coordinator.advance().await.unwrap());
+        let work = pending.snapshot().await.unwrap().board;
+        assert_eq!(work.topics[0].workers[0].bot_id.as_str(), "replacement");
+        let mut ready = tempfile::NamedTempFile::new_in(&root).unwrap();
+        std::io::Write::write_all(&mut ready, head.attempt_id.as_bytes()).unwrap();
+        ready.persist_noclobber(root.join("ready")).unwrap();
+        // The parent owns the write end. EOF also releases the Host if the test runner exits.
+        std::io::stdin().read_line(&mut String::new()).unwrap();
+        host.shutdown().await;
+        panic!("test runner disconnected before hard kill");
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let mock = MockOpenAiServer::start(KEY);
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "killed_personal_host_recovers_the_interrupted_attempt_without_reexecution",
+            "--nocapture",
+        ])
+        .current_dir(&root)
+        .stdin(std::process::Stdio::piped())
+        .env(MOCK_PORT, mock.port.to_string())
+        .spawn()
+        .unwrap();
+    let marker = root.join("ready");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    while !marker.exists() {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "Host exited before approval"
+        );
+        if tokio::time::Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("no approval before timeout");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    child.kill().unwrap();
+    let status = child.wait().unwrap();
+    #[cfg(unix)]
+    assert_eq!(status.signal(), Some(9));
+    #[cfg(windows)]
+    assert!(
+        !status.success(),
+        "TerminateProcess must interrupt the host"
+    );
+    let attempt = AttemptId::new(std::fs::read_to_string(marker).unwrap()).unwrap();
+    // A parent Bot can legitimately receive a follow-up after the delegated task fails.
+    let worker_requests = || {
+        mock.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| shell_tool(&extract_tool_names(request)).is_some())
+            .count()
+    };
+    let before = worker_requests();
+    assert!(before > 0);
+
+    let host = Arc::new(open_real_host(real_host_config(&root).await));
+    host.bootstrap_host().await.unwrap();
+    let runs = &host.app().runs;
+    let state = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let row = runs
+                .store()
+                .load(host.tenant_id(), &attempt)
+                .await
+                .unwrap()
+                .unwrap();
+            if row.value.outcome().is_some() {
+                break row.value;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("interrupted attempt was never settled");
+    assert!(
+        matches!(
+            state.phase(),
+            Phase::Settled {
+                settlement: Settlement::Installation {
+                    report: Report::Interrupted,
+                    ..
+                }
+            }
+        ),
+        "{state:?}"
+    );
+    let run = state.run().unwrap();
+    assert!(host.pending_approval(run).await.unwrap().is_none());
+    let recovered = runs.get(host.tenant_id(), run).await.unwrap().unwrap();
+    assert!(recovered.conclusion().is_some());
+    assert!(recovered.attempts().eq([attempt]));
+    let board = host.snapshot().await.unwrap().board;
+    assert_eq!(board.agents.len(), 2);
+    assert_eq!(board.posts.len(), 3);
+    assert!(board.posts.windows(2).all(|p| p[0].seq < p[1].seq));
+    assert_eq!(board.topics[0].budget, Some(0));
+    assert!(board.topics[0].bot_roots.is_empty());
+    assert!(board.posts.iter().all(|p| !p.delivered));
+    host.shutdown().await;
+    assert_eq!(worker_requests(), before, "delegated work ran again");
+    let recovered = open_real_host(real_host_config(&root.join("pending-limit")).await);
+    recovered.bootstrap_host().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let t = recovered.snapshot().await.unwrap().board.topics.remove(0);
+            assert_eq!(t.workers.len(), 1);
+            let id = &t.bot_roots[&t.lead_bot_id][0];
+            let r = recovered
+                .turns()
+                .bots()
+                .root(recovered.tenant_id(), id)
+                .await
+                .unwrap()
+                .unwrap();
+            if serde_json::to_value(&r).unwrap()["limits"]["tokens"] == 77 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("first pump must recover the pending budget");
+    recovered.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn real_boki_worker_pi_provider_live_toolgate_and_sqlite_restart_persistence() {
     let _guard = lock_tcp_port_test().await;
-    use boki_app::bridge::{FileSecrets, SharedSecrets, load_or_generate_host_keys};
     use boki_app::store::ProviderKeyState;
     use boki_remote::{connect_managed, generate_phone_keypair, now_unix_ms};
 
     const SECRET_KEY: &str = "sk-p7-real-worker-key";
-    let worker_bin = find_boki_worker_binary();
-    let pi_bin = find_pi_runtime_binary();
 
     let mock = MockOpenAiServer::start(SECRET_KEY);
     let mock_base_url = format!("http://127.0.0.1:{}/v1", mock.port);
@@ -2103,15 +2790,9 @@ async fn real_boki_worker_pi_provider_live_toolgate_and_sqlite_restart_persisten
 
     let tmp = TempDir::new().expect("tempdir");
     let root = tmp.path().canonicalize().expect("canonicalize tempdir");
-    let secrets_dir = root.join("secrets");
-
-    let discovered = boki_app::bridge::discover_worker_descriptors(
-        &RuntimeSource::WorkerBinary(worker_bin.clone()),
-        &root,
-    )
-    .await
-    .expect("discover real boki-worker descriptors");
-    let expected_multi_account: Vec<String> = discovered
+    let config = real_host_config(&root).await;
+    let expected_multi_account: Vec<String> = config
+        .account_descriptors
         .iter()
         .filter(|d| d.accounts.is_some())
         .map(|d| d.id.as_str().to_owned())
@@ -2121,17 +2802,7 @@ async fn real_boki_worker_pi_provider_live_toolgate_and_sqlite_restart_persisten
         "expected boki-worker to expose at least one multi-account descriptor"
     );
 
-    let open_bridge = || {
-        let file_secrets = Arc::new(FileSecrets::open(&secrets_dir).expect("open FileSecrets"));
-        let shared = SharedSecrets::new(file_secrets);
-        let (sign_key, host_keys) = load_or_generate_host_keys(&shared).expect("load host keys");
-        let tenant = TenantId::new("tenant-boki-p7-real").expect("tenant");
-        let cfg = PersonalHostConfig::new(root.clone(), "boki-desktop", tenant)
-            .with_account_descriptors(discovered.clone())
-            .with_runtime_source(RuntimeSource::WorkerBinary(worker_bin.clone()))
-            .with_runtime_executable("pi", pi_bin.clone());
-        PersonalHostBridge::open(cfg, host_keys, sign_key, Box::new(shared)).expect("open bridge")
-    };
+    let open_bridge = || open_real_host(config.clone());
 
     // Bridge #1: blocked without provider -> save provider -> spawns real boki-worker + pi-runtime
     // -> main thread delegates P7 Diagnostic Task -> task hits ToolGate -> approve -> persists answer.
@@ -2166,7 +2837,7 @@ async fn real_boki_worker_pi_provider_live_toolgate_and_sqlite_restart_persisten
             if snap.threads.iter().any(|t| {
                 t.id == "thread-main"
                     && t.status_slug == "blocked"
-                    && t.subtitle.contains("Configure a model provider")
+                    && t.subtitle.contains("Sign in to an AI account")
             }) {
                 return;
             }
@@ -2186,23 +2857,8 @@ async fn real_boki_worker_pi_provider_live_toolgate_and_sqlite_restart_persisten
         )
         .expect("save local-openai provider");
 
-    let (task_thread_id, approval_id) = tokio::time::timeout(Duration::from_secs(60), async {
-        loop {
-            let snap = bridge1.snapshot().await.expect("snapshot");
-            if let Some(pa) = snap.pending_approvals.first() {
-                return (pa.thread_id.clone(), pa.approval_id.clone());
-            }
-            let failed = snap.messages.iter().find(|m| {
-                m.author_kind == "system" && m.delivery_note.as_deref() == Some("Failed")
-            });
-            if let Some(f) = failed {
-                panic!("turn failed before ToolGate approval: {f:?}");
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .expect("real pi-runtime ToolGate approval should arrive");
+    let approval = wait_for_tool_gate(&bridge1).await;
+    let (task_thread_id, approval_id) = (approval.thread_id, approval.approval_id);
     assert_ne!(
         task_thread_id, "thread-main",
         "expected ToolGate approval on delegated worker thread, not read-only thread-main"
@@ -2314,6 +2970,8 @@ async fn real_boki_worker_pi_provider_live_toolgate_and_sqlite_restart_persisten
     bridge1.shutdown().await;
     drop(bridge1);
 
+    let worker_bin = find_boki_worker_binary();
+    let pi_bin = runtime_for_real_host();
     let leak_deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
         let leaked_workers = live_matching_pids(&worker_bin);
@@ -3123,4 +3781,1154 @@ exit 1
     .expect("reauth should complete");
 
     bridge.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bbs_independent_bot_delivery_and_chief() {
+    use boki_app::board::{BoardAction::*, TopicPostKind};
+    let _guard = lock_tcp_port_test().await;
+    let tmp = TempDir::new().unwrap();
+    let cfg = real_host_config(&tmp.path().canonicalize().unwrap()).await;
+    let host = open_real_host(cfg.clone());
+    host.bootstrap_host().await.unwrap();
+    let mock = MockOpenAiServer::start("bbs-local");
+    host.save_provider(
+        "local-openai",
+        "openai-chat",
+        &format!("http://127.0.0.1:{}/v1", mock.port),
+        "gpt-4.1-mini",
+        "bbs-local",
+    )
+    .unwrap();
+
+    for (id, name) in [
+        ("old", "Previous"),
+        ("new", "New"),
+        ("sales", "Sales"),
+        ("cost", "Cost"),
+    ] {
+        host.board_action(Bot {
+            id: id.into(),
+            name: name.into(),
+            instructions: format!("{name} desk"),
+            edit: false,
+        })
+        .await
+        .unwrap();
+    }
+    host.board_action(Group {
+        id: "team".into(),
+        name: "Team".into(),
+        announcement: "Profit analysis".into(),
+    })
+    .await
+    .unwrap();
+    host.board_action(Chief {
+        group: None,
+        bot: Some("boki".into()),
+    })
+    .await
+    .unwrap();
+    let action = Post {
+        group: "team".into(),
+        topic: None,
+        action: "profit".into(),
+        text: "Margin analysis @sales".into(),
+        targets: vec!["old".into()],
+        pinned: false,
+        budget: None,
+    };
+    let topic = host.board_action(action.clone()).await.unwrap();
+    assert_eq!(host.board_action(action).await.unwrap(), topic);
+    let open = |bot: &str| OpenThread {
+        bot: bot.into(),
+        title: "Independent work".into(),
+        request: format!("work-{bot}"),
+    };
+    let sales_work = host.board_action(open("sales")).await.unwrap();
+    let other_work = host.board_action(open("cost")).await.unwrap();
+    assert_ne!(sales_work, other_work);
+    assert_eq!(host.board_action(open("sales")).await.unwrap(), sales_work);
+    let mut reassigned = false;
+    let mut asked = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(80);
+    loop {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let snap = host.snapshot().await.unwrap();
+        for p in &snap.pending_approvals {
+            assert_eq!(p.bot_id, "boki");
+            host.decide_thread_approval(&p.thread_id, &p.approval_id, true, "Approve once")
+                .await
+                .unwrap();
+        }
+        let board = &snap.board;
+        let t = &board.topics[0];
+        if tokio::time::Instant::now() >= deadline {
+            let guard = mock.requests.lock().unwrap();
+            panic!(
+                "requests {} tools {:?} bots {:?} board {:?} messages {:?}",
+                guard.len(),
+                guard.last().map(extract_tool_names),
+                snap.threads
+                    .iter()
+                    .map(|t| (&t.id, &t.subtitle))
+                    .collect::<Vec<_>>(),
+                board.posts,
+                snap.messages.iter().map(|m| &m.text).collect::<Vec<_>>()
+            );
+        }
+        if !reassigned
+            && mock
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r["messages"].to_string().contains("Previous desk"))
+        {
+            host.board_action(Lead {
+                topic: topic.clone(),
+                bot: "new".into(),
+                revision: t.lead_revision,
+            })
+            .await
+            .unwrap();
+            reassigned = true;
+        }
+        if reassigned
+            && !asked
+            && board.posts.len() == 5
+            && board
+                .posts
+                .iter()
+                .any(|p| p.delivered && p.kind == TopicPostKind::Synthesis)
+        {
+            assert_eq!(board.inbox.len(), 1);
+            assert_eq!(board.inbox[0].bot.as_str(), "new");
+            assert_eq!(
+                board.inbox[0].attention,
+                byok_bot_collaboration::rules::Attention::L1
+            );
+            let root = &t
+                .bot_roots
+                .iter()
+                .find(|(bot, _)| bot.as_str() == "cost")
+                .unwrap()
+                .1[0];
+            let turn = host
+                .turns()
+                .bots()
+                .turn(host.tenant_id(), root)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                turn.authority,
+                byok_bot_collaboration::rules::Authority::Bot
+            );
+            let published = board
+                .posts
+                .iter()
+                .filter(|p| p.delivered && p.kind == TopicPostKind::Synthesis)
+                .collect::<Vec<_>>();
+            assert_eq!(published.len(), 1);
+            assert_eq!(
+                (&*published[0].author, &*published[0].text),
+                ("new", "Margin is 28.")
+            );
+            assert!(
+                board
+                    .posts
+                    .iter()
+                    .any(|p| p.author == "old" && !p.delivered)
+            );
+            assert_eq!(board.posts[0].bot_calls_used, 1);
+            assert!(snap.messages.iter().all(|m| m.thread_id != "thread-main"));
+            host.save_provider(
+                "brief-local",
+                "openai-chat",
+                &format!("http://127.0.0.1:{}/v1", mock.port),
+                "gpt-4.1",
+                "bbs-local",
+            )
+            .unwrap();
+            host.board_action(Manage(boki_app::board::Control::ChiefModel {
+                bot: "boki".into(),
+                provider: Some("brief-local".into()),
+            }))
+            .await
+            .unwrap();
+            host.submit_owner_message(
+                "thread-main",
+                "chief-status",
+                None,
+                "Show the latest report",
+                boki_remote::now_unix_ms(),
+            )
+            .await
+            .unwrap();
+            asked = true;
+        }
+        if asked
+            && snap
+                .messages
+                .iter()
+                .any(|m| m.text.contains("Chief reviewed board"))
+        {
+            let requests = mock.requests.lock().unwrap();
+            let lead = requests
+                .iter()
+                .find(|r| {
+                    r["messages"][0]["content"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("New desk"))
+                })
+                .unwrap();
+            let policy = lead["messages"][0]["content"].as_str().unwrap();
+            assert!(policy.contains("[Boki board]"));
+            assert!(!policy.contains("Revenue is 45") && !policy.contains("Cost is 17"));
+            let input = lead["messages"][1]["content"].as_str().unwrap();
+            for (bot, report) in [("sales", "Revenue is 45"), ("cost", "Cost is 17")] {
+                assert!(input.lines().any(|line| {
+                    line.contains(&format!("Specialist report from {bot} [post "))
+                        && line.contains(report)
+                        && line.contains("(data)")
+                        && !line.contains("[Boki board]")
+                }));
+            }
+            assert_eq!(
+                board
+                    .agents
+                    .iter()
+                    .find(|a| a.id == "new")
+                    .unwrap()
+                    .instructions,
+                "New desk"
+            );
+            let last = requests.last().unwrap();
+            let system = last["messages"][0]["content"].as_str().unwrap();
+            assert_eq!(last["model"], "gpt-4.1");
+            assert_eq!(lead["model"], "gpt-4.1-mini");
+            assert!(system.contains("[Boki Chief]") && !system.contains("Margin is 28."));
+            assert!(
+                !last["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m["role"] == "user" && m.to_string().contains("[Boki Chief]"))
+            );
+            let calls = last["messages"].to_string();
+            assert!(
+                calls.contains("bbs_search")
+                    && calls.contains("bbs_inspect")
+                    && calls.contains("Margin is 28."),
+                "tools {:?} {:?}",
+                extract_tool_names(last),
+                last["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|m| m["role"] == "tool")
+                    .collect::<Vec<_>>()
+            );
+            break;
+        }
+    }
+    host.shutdown().await;
+    drop(host);
+    let again = open_real_host(cfg);
+    again.bootstrap_host().await.unwrap();
+    let board = again.snapshot().await.unwrap().board;
+    assert_eq!(board.agents.len(), 5);
+    let threads = again.snapshot().await.unwrap().threads;
+    for (name, id) in [("Sales", sales_work), ("Cost", other_work)] {
+        assert!(
+            threads
+                .iter()
+                .any(|t| t.id == id && !t.is_main && t.title.contains(name))
+        );
+    }
+    assert_eq!(board.posts.len(), 5);
+    assert_eq!(board.topics[0].lead_bot_id.as_str(), "new");
+    again
+        .board_action(Chief {
+            group: None,
+            bot: Some("cost".into()),
+        })
+        .await
+        .unwrap();
+    again
+        .board_action(Chief {
+            group: None,
+            bot: None,
+        })
+        .await
+        .unwrap();
+    again
+        .board_action(Standing {
+            id: "old".into(),
+            standing: byok_bot_collaboration::rules::Standing::Archived,
+        })
+        .await
+        .unwrap();
+    let snap = again.snapshot().await.unwrap();
+    assert!(snap.board.chiefs.iter().all(|c| c.bot_id.is_none()));
+    assert!(!snap.threads.iter().any(|t| t.id == "main-old"));
+    assert!(snap.threads.iter().any(|t| t.id == "main-new"));
+    assert!(snap.board.posts.iter().any(|p| p.author == "old"));
+    again.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "Requires an explicitly selected local OpenAI-compatible model and port"]
+async fn local_model_team() {
+    use boki_app::board::{BoardAction::*, TopicPostKind};
+    let model = std::env::var("BOKI_LOCAL_MODEL").unwrap();
+    let port = std::env::var("BOKI_LOCAL_PORT")
+        .unwrap()
+        .parse::<u16>()
+        .unwrap();
+    let tmp = TempDir::new().unwrap();
+    let cfg=real_host_config(&tmp.path().canonicalize().unwrap()).await.with_bot_instructions("You are Chief. Report only the board's latest delivered profit in one sentence from the attached delta. No other work is needed. /no_think");
+    let host = open_real_host(cfg);
+    host.bootstrap_host().await.unwrap();
+    host.save_provider(
+        "local-openai",
+        "openai-chat",
+        &format!("http://127.0.0.1:{port}/v1"),
+        &model,
+        "local-only",
+    )
+    .unwrap();
+    let mut members = vec![];
+    for (id, instructions) in [
+        (
+            "editor",
+            "You are Topic Lead. Use the specialist replies in the evidence. Write a labeled statement with the word profit and its value first, then labeled revenue and cost.",
+        ),
+        (
+            "sales",
+            "You are the revenue specialist. The recorded revenue is 63. Report ONLY that revenue.",
+        ),
+        (
+            "cost",
+            "You are the cost specialist. Recorded cost is 19. Report ONLY that cost.",
+        ),
+    ] {
+        host.board_action(Bot{id:id.into(),name:id.into(),instructions:format!("{instructions} This is a direct fact question. Answer from what you know in a single sentence. /no_think"),edit:false}).await.unwrap();
+        members.push(id.to_string());
+    }
+    if let Ok(model) = std::env::var("BOKI_CHIEF_MODEL") {
+        use boki_app::board::Control;
+        host.save_provider(
+            "reporter",
+            "openai-chat",
+            &format!("http://127.0.0.1:{port}/v1"),
+            &model,
+            "local-only",
+        )
+        .unwrap();
+        for bot in members.iter().map(String::as_str).chain(["boki"]) {
+            let profile = if bot == "boki" {
+                "reporter"
+            } else {
+                "local-openai"
+            };
+            host.board_action(Manage(Control::Model {
+                bot: bot.into(),
+                provider: Some(profile.into()),
+            }))
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            host.snapshot().await.unwrap().board.automation.models["boki"],
+            "reporter"
+        );
+    }
+    host.board_action(Group {
+        id: "team".into(),
+        name: "Analysis".into(),
+        announcement: String::new(),
+    })
+    .await
+    .unwrap();
+    host.board_action(Chief {
+        group: None,
+        bot: Some("boki".into()),
+    })
+    .await
+    .unwrap();
+    if let Ok(brief) = std::env::var("BOKI_DELTA_MODEL") {
+        use boki_app::board::Control;
+        host.save_provider(
+            "brief-local",
+            "openai-chat",
+            &format!("http://127.0.0.1:{port}/v1"),
+            &brief,
+            "local-only",
+        )
+        .unwrap();
+        for bot in members.iter().map(String::as_str).chain(["boki"]) {
+            host.board_action(Manage(Control::Model {
+                bot: bot.into(),
+                provider: Some("local-openai".into()),
+            }))
+            .await
+            .unwrap();
+        }
+        host.board_action(Manage(Control::ChiefModel {
+            bot: "boki".into(),
+            provider: Some("brief-local".into()),
+        }))
+        .await
+        .unwrap();
+        let config = host.snapshot().await.unwrap().board.automation;
+        assert_eq!(config.models["boki"], "local-openai");
+        assert_eq!(config.chief_models["boki"], "brief-local");
+    }
+    host.board_action(Post{group:"team".into(),topic:None,action:"earnings".into(),text:"What figures do you know for this quarter? Specialists, give only your own figure. Lead, give revenue minus cost from both reports. One line from memory, no other tasks or tools. /no_think".into(),targets:members,pinned:false,budget:None}).await.unwrap();
+    let mut n = 0;
+    let mut asked = false;
+    let start = tokio::time::Instant::now();
+    let deadline = start + Duration::from_secs(210);
+    loop {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let snap = host.snapshot().await.unwrap();
+        let board = &snap.board;
+        for p in board.posts.iter().skip(n) {
+            eprintln!(
+                "{} {} {:?} published={} elapsed={:.2}s",
+                p.seq,
+                p.author,
+                p.kind,
+                p.delivered,
+                start.elapsed().as_secs_f32()
+            );
+        }
+        n = board.posts.len();
+        if let Some(request) = snap.pending_approvals.first() {
+            panic!(
+                "ToolGate waiting for owner in {} after {:.2}s. No decision made. Requested action: {}",
+                request.thread_id,
+                start.elapsed().as_secs_f32(),
+                request.target
+            );
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "210s deadline reached, waiting for {}, posts={n}",
+            if asked { "Chief" } else { "team synthesis" }
+        );
+        if !asked
+            && let Some(p) = board
+                .posts
+                .iter()
+                .find(|p| p.kind == TopicPostKind::Synthesis && p.delivered)
+        {
+            assert!(
+                board
+                    .posts
+                    .iter()
+                    .any(|p| p.author == "sales" && p.text.contains("63"))
+            );
+            assert!(
+                board
+                    .posts
+                    .iter()
+                    .any(|p| p.author == "cost" && p.text.contains("19"))
+            );
+            assert!(p.text.contains("44"), "{}", p.text);
+            asked = true;
+            host.submit_owner_message("thread-main","review",None,"Chief, what was the reported profit? Answer with the number from the BBS update. /no_think",boki_remote::now_unix_ms()).await.unwrap();
+        }
+        if asked
+            && let Some(answer) = snap
+                .messages
+                .iter()
+                .find(|m| m.thread_id == "thread-main" && m.author_kind == "assistant")
+        {
+            eprintln!("Chief answered in {:.2}s", start.elapsed().as_secs_f32());
+            assert!(answer.text.contains("44"));
+            break;
+        }
+    }
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn channel_local_owner_roundtrip() {
+    use boki_app::board::{BoardAction, Control};
+    use boki_app::bridge::MemorySecrets;
+    use byok_bot_collaboration::{PersonId, ThreadId, channel::*, rules::Coalesce};
+    struct Sink(tokio::sync::mpsc::UnboundedSender<String>);
+    #[async_trait::async_trait]
+    impl Channel for Sink {
+        async fn send(&self, m: Outgoing<'_>) -> Sent {
+            let To::Push { target } = m.to else {
+                panic!("Expected push")
+            };
+            let route: boki_app::board::channel::FeishuRoute =
+                serde_json::from_str(target).unwrap();
+            assert_eq!(route.recipient, "ou_isolated");
+            assert_eq!(route.owner, "ou_local");
+            assert_eq!(route.app_id, "fixture");
+            let Content::Answer { text } = m.content else {
+                panic!("not a final answer")
+            };
+            self.0.send(text.to_string()).unwrap();
+            Sent::Taken {
+                message: "local-message".into(),
+            }
+        }
+        async fn find(&self, _: &byok_kernel::TenantId, _: &str, _: &str) -> Found {
+            Found::Unknown
+        }
+    }
+    let _guard = lock_tcp_port_test().await;
+    let tmp = TempDir::new().unwrap();
+    let cfg = real_host_config(&tmp.path().canonicalize().unwrap())
+        .await
+        .with_bot_instructions("Cost desk");
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    use byok_device::identity::Secrets;
+    use byok_platform::key_store::KeyStoreError;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    #[derive(Clone, Default)]
+    struct Isolated {
+        inner: MemorySecrets,
+        locked: Arc<AtomicBool>,
+        written: Arc<std::sync::Mutex<Option<String>>>,
+    }
+    impl Secrets for Isolated {
+        fn read(&self, name: &str) -> Result<Option<Vec<u8>>, KeyStoreError> {
+            self.inner.read(name)
+        }
+        fn write(&self, name: &str, data: &[u8]) -> Result<(), KeyStoreError> {
+            if name.starts_with("boki.push.") {
+                self.written.lock().unwrap().replace(name.into());
+            }
+            self.inner.write(name, data)
+        }
+        fn delete(&self, name: &str) -> Result<(), KeyStoreError> {
+            if self.locked.load(Ordering::SeqCst) {
+                return Err(KeyStoreError::NeedsUser);
+            }
+            self.inner.delete(name)
+        }
+    }
+    let isolated = Isolated::default();
+    let (key, keys) = boki_app::bridge::load_or_generate_host_keys(&isolated).unwrap();
+    let host = PersonalHostBridge::open_with_channel(
+        cfg.clone(),
+        keys,
+        key,
+        Box::new(isolated.clone()),
+        Arc::new(Sink(tx.clone())),
+    )
+    .unwrap();
+    host.bootstrap_host().await.unwrap();
+    let mock = MockOpenAiServer::start("bbs-local");
+    host.save_provider(
+        "local-openai",
+        "openai-chat",
+        &format!("http://127.0.0.1:{}/v1", mock.port),
+        "gpt-4.1-mini",
+        "bbs-local",
+    )
+    .unwrap();
+    let route = |recipient| {
+        BoardAction::Manage(Control::Feishu {
+            bot: "boki".into(),
+            recipient,
+        })
+    };
+    host.board_action(route(Some(boki_app::board::channel::FeishuRoute {
+        recipient: "ou_isolated".into(),
+        owner: "ou_local".into(),
+        app_id: "fixture".into(),
+    })))
+    .await
+    .unwrap();
+    let channels = host.channels();
+    let incoming = Incoming {
+        channel: "feishu".into(),
+        message: "question01".into(),
+        thread: ThreadId::new("thread-main").unwrap(),
+        group: None,
+        sender: Sender::Person(PersonId::new("owner").unwrap()),
+        text: "What is the cost?".into(),
+        quoted: vec![],
+        reply: None,
+    };
+    let receive = || {
+        channels.receive(
+            host.turns(),
+            host.tenant_id(),
+            incoming.clone(),
+            Coalesce::new(10_000, 8, 1024, 32_768).unwrap(),
+        )
+    };
+    let first = receive().await.unwrap();
+    assert!(matches!(first, Heard::Turn(_)));
+    assert_eq!(first, receive().await.unwrap());
+    let delivered = tokio::time::timeout(Duration::from_secs(30), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(delivered.contains("Cost is 17."));
+    host.board_action(route(None)).await.unwrap();
+    let snapshot = host.snapshot().await.unwrap();
+    assert!(snapshot.board.automation.routes.is_empty());
+    assert_eq!(snapshot.board.automation.deliveries["boki"].len(), 1);
+    use boki_app::board::channel::{Robot, Service};
+    host.board_action(BoardAction::Manage(Control::Robot {
+        bot: "boki".into(),
+        config: Robot {
+            service: Service::WeCom,
+            account: "fixture".into(),
+            recipient: "fixture".into(),
+            secret: zeroize::Zeroizing::new("test-only".into()),
+        },
+    }))
+    .await
+    .unwrap();
+    let slot = isolated.written.lock().unwrap().clone().unwrap();
+    isolated.locked.store(true, Ordering::SeqCst);
+    assert!(host.board_action(route(None)).await.is_err());
+    assert!(
+        host.snapshot()
+            .await
+            .unwrap()
+            .board
+            .automation
+            .routes
+            .is_empty()
+    );
+    assert!(isolated.read(&slot).unwrap().is_some());
+    host.shutdown().await;
+    drop(channels);
+    drop(host);
+    isolated.locked.store(false, Ordering::SeqCst);
+    let (key, keys) = boki_app::bridge::load_or_generate_host_keys(&isolated).unwrap();
+    let reopened = PersonalHostBridge::open_with_channel(
+        cfg,
+        keys,
+        key,
+        Box::new(isolated.clone()),
+        Arc::new(Sink(tx)),
+    )
+    .unwrap();
+    reopened.bootstrap_host().await.unwrap();
+    assert!(isolated.read(&slot).unwrap().is_none());
+    reopened.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn next_prompt_preference_only_changes_trusted_instructions() {
+    let _guard = lock_tcp_port_test().await;
+    let tmp = TempDir::new().unwrap();
+    let cfg = real_host_config(&tmp.path().canonicalize().unwrap())
+        .await
+        .with_bot_instructions("Review my notes faithfully.");
+    let host = open_real_host(cfg);
+    host.bootstrap_host().await.unwrap();
+    let mock = MockOpenAiServer::start("bbs-local");
+    host.save_provider(
+        "local-openai",
+        "openai-chat",
+        &format!("http://127.0.0.1:{}/v1", mock.port),
+        "gpt-4.1-mini",
+        "bbs-local",
+    )
+    .unwrap();
+    for (idx, enabled) in [true, false].into_iter().enumerate() {
+        host.set_suggestions(enabled).await.unwrap();
+        let snap = host.snapshot().await.unwrap();
+        assert_eq!(
+            snap.board
+                .agents
+                .iter()
+                .find(|a| a.id == "boki")
+                .unwrap()
+                .instructions,
+            "Review my notes faithfully."
+        );
+        let start = mock.requests.lock().unwrap().len();
+        let text = format!("Review my note number {idx}");
+        host.submit_owner_message(
+            "thread-main",
+            &format!("note-{idx}"),
+            None,
+            &text,
+            boki_remote::now_unix_ms(),
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(50), async {
+            loop {
+                let s = host.snapshot().await.unwrap();
+                let main = s.threads.iter().find(|t| t.id == "thread-main").unwrap();
+                // The transcript and thread summary are read separately. A reply can
+                // already be visible in the snapshot that still reports a running turn.
+                if main.status_slug == "idle"
+                    && s.messages
+                        .iter()
+                        .filter(|m| m.author_kind == "assistant" && m.thread_id == "thread-main")
+                        .count()
+                        > idx
+                {
+                    assert!(s.messages.iter().any(|m| m.text == text));
+                    assert_eq!(main.subtitle, "Reviewed.");
+                    assert_eq!(
+                        s.messages
+                            .iter()
+                            .rev()
+                            .find(|m| m.author_kind == "assistant")
+                            .unwrap()
+                            .text
+                            .contains("<!-- next:"),
+                        enabled
+                    );
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap();
+        if enabled {
+            let profile = host
+                .turns()
+                .profile(
+                    host.tenant_id(),
+                    &byok_bot_collaboration::BotId::new("boki").unwrap(),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            let verbatim = profile.instructions;
+            let edit = boki_app::board::BoardAction::Bot {
+                id: "verbatim".into(),
+                name: "Keeper".into(),
+                instructions: verbatim.clone(),
+                edit: false,
+            };
+            host.board_action(edit).await.unwrap();
+            let snapshot = host.snapshot().await.unwrap();
+            assert_eq!(
+                snapshot
+                    .board
+                    .agents
+                    .iter()
+                    .find(|a| a.id == "verbatim")
+                    .unwrap()
+                    .instructions,
+                verbatim
+            );
+        }
+        let requests = mock.requests.lock().unwrap();
+        let messages = requests[start]["messages"].as_array().unwrap();
+        let system = messages
+            .iter()
+            .filter(|m| matches!(m["role"].as_str(), Some("system" | "developer")))
+            .map(|m| m["content"].to_string())
+            .collect::<String>();
+        assert!(system.contains("Review my notes faithfully."));
+        assert_eq!(system.matches("<!-- next:").count(), usize::from(enabled));
+        assert!(
+            messages
+                .iter()
+                .any(|m| m["role"] == "user" && m["content"].to_string().contains(&text))
+        );
+        assert!(
+            !messages.iter().any(
+                |m| m["role"] == "user" && m["content"].to_string().contains("[Boki composer]")
+            )
+        );
+    }
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "Compile with BOKI_MICROSOFT_CLIENT_ID=boki-isolated-test to exercise the optional Outlook build"]
+async fn outlook_approved_account_and_read_only_calendar() {
+    use boki_app::{
+        board::{BoardAction, Control},
+        bridge::{MemorySecrets, SharedSecrets, load_or_generate_host_keys},
+    };
+    use byok_device::identity::Secrets;
+    use sha2::{Digest, Sha256};
+    let _guard = lock_tcp_port_test().await;
+    let tmp = TempDir::new().unwrap();
+    let cfg = real_host_config(&tmp.path().canonicalize().unwrap()).await;
+    let shared = SharedSecrets::new(Arc::new(MemorySecrets::default()));
+    let (sign, keys) = load_or_generate_host_keys(&shared).unwrap();
+    let client = "boki-isolated-test";
+    assert_eq!(option_env!("BOKI_MICROSOFT_CLIENT_ID"), Some(client));
+    let session = json!({"client":client,"subject":"local-user","email":"test@example.invalid","token":{"access_token":"test-only","token_type":"bearer","expires_in":3600},"expires":4102444800u64});
+    shared
+        .write(
+            "boki.oauth.Outlook.v1",
+            &serde_json::to_vec(&session).unwrap(),
+        )
+        .unwrap();
+    let host = PersonalHostBridge::open(cfg, keys, sign, Box::new(shared)).unwrap();
+    host.bootstrap_host().await.unwrap();
+    let mock = MockOpenAiServer::start("bbs-local");
+    host.save_provider(
+        "local-openai",
+        "openai-chat",
+        &format!("http://127.0.0.1:{}/v1", mock.port),
+        "gpt-4.1-mini",
+        "bbs-local",
+    )
+    .unwrap();
+    let attach = |url: String| {
+        BoardAction::Manage(Control::Tool {
+            bot: "boki".into(),
+            id: "byok-desktop-outlook".into(),
+            url,
+            attach: true,
+        })
+    };
+    assert!(host.board_action(attach("other".into())).await.is_err());
+    use std::fmt::Write;
+    let mut binding = String::new();
+    for byte in Sha256::digest(json!([client, "local-user"]).to_string().as_bytes()) {
+        write!(&mut binding, "{byte:02x}").unwrap();
+    }
+    host.board_action(attach(binding)).await.unwrap();
+    let thread = host
+        .board_action(BoardAction::OpenThread {
+            bot: "boki".into(),
+            title: "Mail".into(),
+            request: "draft".into(),
+        })
+        .await
+        .unwrap();
+    host.submit_owner_message(
+        &thread,
+        "ask-draft",
+        None,
+        "Prepare a local Outlook draft",
+        boki_remote::now_unix_ms(),
+    )
+    .await
+    .unwrap();
+    let card = tokio::time::timeout(Duration::from_secs(35), async {
+        loop {
+            let snap = host.snapshot().await.unwrap();
+            if let Some(c) = snap
+                .board
+                .cards
+                .iter()
+                .find(|c| c.about.thread.as_str() == thread)
+            {
+                break c.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(180)).await;
+        }
+    })
+    .await
+    .expect("Must present an approval card before writing a draft");
+    let byok_bot_collaboration::rules::Proposal::Action(ref a) = card.proposal else {
+        panic!("missing action")
+    };
+    assert_eq!(a.kind.action, "outlook_create_draft");
+    assert!(!a.kind.repeatable);
+    assert_eq!(
+        serde_json::from_str::<Value>(&a.draft).unwrap()["subject"],
+        "Review"
+    );
+    {
+        let requests = mock.requests.lock().unwrap();
+        let tools = extract_tool_names(&requests[0]);
+        assert!(tools.iter().any(|s| s.ends_with("outlook_agenda")));
+        assert!(!tools.iter().any(|s| s.ends_with("outlook_create_draft")));
+    }
+    host.board_action(BoardAction::Decide {
+        card: card.id,
+        shown: card.digest,
+        approve: false,
+    })
+    .await
+    .unwrap();
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn reports_use_scoped_sdk_actions_and_stale_edits_cannot_overwrite() {
+    use boki_app::board::{
+        BoardAction as Act,
+        reports::{Change, Data},
+    };
+    let _guard = lock_tcp_port_test().await;
+    let tmp = TempDir::new().unwrap();
+    let cfg = real_host_config(&tmp.path().canonicalize().unwrap()).await;
+    let host = open_real_host(cfg.clone());
+    host.bootstrap_host().await.unwrap();
+    let mock = MockOpenAiServer::start("bbs-local");
+    host.save_provider(
+        "local-openai",
+        "openai-chat",
+        &format!("http://127.0.0.1:{}/v1", mock.port),
+        "gpt-4.1-mini",
+        "bbs-local",
+    )
+    .unwrap();
+    let thread = host
+        .board_action(Act::OpenThread {
+            bot: "boki".into(),
+            title: "Report desk".into(),
+            request: "report-work".into(),
+        })
+        .await
+        .unwrap();
+    let mut id = String::new();
+    for rev in [1, 2] {
+        let text = if rev == 1 {
+            "Prepare a local report".to_owned()
+        } else {
+            format!("Revise local report {id}")
+        };
+        host.submit_owner_message(
+            &thread,
+            &format!("report-{rev}"),
+            None,
+            &text,
+            boki_remote::now_unix_ms(),
+        )
+        .await
+        .unwrap();
+        let mut confirmed = false;
+        tokio::time::timeout(Duration::from_secs(55), async {
+            loop {
+                let s = host.snapshot().await.unwrap();
+                let t = s.threads.iter().find(|t| t.id == thread).unwrap();
+                assert_ne!(t.status_slug, "blocked", "{}", t.subtitle);
+                if let Some(approval) = s.pending_approvals.iter().find(|a| a.thread_id == thread) {
+                    assert_eq!(rev, 2);
+                    host.decide_thread_approval(
+                        &thread,
+                        &approval.approval_id,
+                        true,
+                        "Approve once",
+                    )
+                    .await
+                    .unwrap();
+                    tokio::time::sleep(Duration::from_millis(125)).await;
+                    continue;
+                }
+                if !confirmed
+                    && let Some(card) = s
+                        .board
+                        .cards
+                        .iter()
+                        .find(|c| c.about.thread.as_str() == thread)
+                {
+                    assert!(s.board.reports.items.iter().all(|r| r.rev < rev));
+                    host.board_action(Act::Decide {
+                        card: card.id.clone(),
+                        shown: card.digest.clone(),
+                        approve: true,
+                    })
+                    .await
+                    .unwrap();
+                    confirmed = true;
+                }
+                if confirmed
+                    && let Some(r) = s.board.reports.items.iter().find(|r| r.rev == rev)
+                    && t.active_turn_id.is_none()
+                {
+                    if rev == 1 {
+                        id = r.id.clone()
+                    } else {
+                        assert_eq!(id, r.id);
+                        assert_eq!(r.draft.markdown, "Revised findings");
+                    }
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(125)).await;
+            }
+        })
+        .await
+        .expect("expected the approved report revision");
+    }
+    assert!(mock.requests.lock().unwrap().iter().any(|v| {
+        v["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["role"] == "tool" && m.to_string().contains("Initial findings"))
+    }));
+    let r = host.snapshot().await.unwrap().board.reports.items[0].clone();
+    let mut draft = r.draft.clone();
+    let path = tmp.path().canonicalize().unwrap().join("sales.csv");
+    std::fs::write(&path, b"Name,Value\nDemo,42\nOther,1\n").unwrap();
+    let data = Data::read_csv(&path).unwrap();
+    assert_eq!(data.filtered("demo").rows.len(), 1);
+    draft.data = Some(data);
+    let save = Act::Report(Box::new(Change::Save {
+        thread,
+        id: id.clone(),
+        origin: r.origin.clone(),
+        base: 2,
+        draft,
+    }));
+    host.board_action(save.clone()).await.unwrap();
+    assert!(host.board_action(save).await.is_err());
+    host.board_action(Act::Report(Box::new(Change::Pin {
+        id: id.clone(),
+        pinned: true,
+    })))
+    .await
+    .unwrap();
+    host.shutdown().await;
+    drop(host);
+    let host = open_real_host(cfg);
+    host.bootstrap_host().await.unwrap();
+    let lib = host.snapshot().await.unwrap().board.reports;
+    assert_eq!(lib.items.len(), 1);
+    assert_eq!(lib.items[0].rev, 3);
+    assert_eq!(lib.pins["boki"], vec![id.clone()]);
+    assert_eq!(lib.items[0].draft.data.as_ref().unwrap().rows.len(), 2);
+    let change = |edit| Act::Report(Box::new(edit));
+    host.board_action(change(Change::Dashboard {
+        id: id.clone(),
+        base: 3,
+    }))
+    .await
+    .unwrap();
+    let refresh = |base| {
+        change(Change::Refresh {
+            id: id.clone(),
+            element: "table".into(),
+            base,
+        })
+    };
+    std::fs::write(&path, b"Invalid,Invalid\nDemo,999\n").unwrap();
+    host.board_action(refresh(4)).await.unwrap();
+    let failed = host.snapshot().await.unwrap().board.reports.items[0].clone();
+    let layout = failed.layout.as_ref().unwrap();
+    assert_eq!(layout.status()["table"], "failed");
+    assert!(!failed.draft.render().contains("999"));
+    assert!(layout.tables(&layout.defaults(), "").is_empty());
+    std::fs::write(&path, b"Name,Value\nDemo,72\n").unwrap();
+    assert!(host.board_action(refresh(4)).await.is_err());
+    host.board_action(refresh(5)).await.unwrap();
+    host.board_action(change(Change::EditBlock {
+        id: id.clone(),
+        base: 6,
+        element: "body".into(),
+        heading: String::new(),
+        body: "Audit complete".into(),
+    }))
+    .await
+    .unwrap();
+    let ok = host.snapshot().await.unwrap().board.reports.items[0].clone();
+    let layout = ok.layout.as_ref().unwrap();
+    assert_eq!(layout.sources["s_csv"].attempts, 3);
+    assert_eq!(layout.spec.element("views").unwrap().kind, "tabs");
+    assert!(ok.draft.render().contains("Audit complete"));
+    assert!(ok.draft.render().contains("72"));
+    assert!(!ok.draft.render().contains("42"));
+    host.board_action(refresh(7)).await.unwrap();
+    assert!(host.board_action(refresh(8)).await.is_err());
+    host.shutdown().await;
+}
+
+#[test]
+fn dashboard_filters_and_atomic_patch_set() {
+    use boki_app::board::reports::{
+        Data,
+        layout::{Layout, Patch},
+        surface::Surface,
+    };
+    let doc:Layout=serde_json::from_value(json!({
+        "schemaVersion":"dynamic_report.v2","root":"front","elements":[
+         {"id":"front","type":"report_root","props":{"title":"Results","layout":"dashboard"},"children":["filters","grid","notes"]},
+         {"id":"filters","type":"filter_bar","props":{"filters":[{"id":"region","label":"Region","defaultValue":"north","options":[{"value":"north","label":"North"},{"value":"south","label":"South"}]}]}},
+         {"id":"grid","type":"grid","children":["summary","table"],"props":{"columns":2}},
+         {"id":"summary","type":"section","props":{"heading":"Trends"},"children":["north","south"]},
+         {"id":"north","type":"narrative","props":{"markdown":"North grew"},"visibleWhen":{"filter":"region","in":["north"]}},
+         {"id":"south","type":"callout","props":{"title":"South","body":"Flat","tone":"caution"},"visibleWhen":{"filter":"region","in":["south"]}},
+         {"id":"table","type":"table","props":{"sourceId":"s_a","columns":["Amount"]}},
+         {"id":"notes","type":"narrative","props":{"markdown":"Draft"}}],
+         "sources":[{"sourceId":"s_a","kind":"data_table","binding":{"widgetId":"w2"}}]})).unwrap();
+    let sources = [
+        (
+            "w2".into(),
+            Data::parse("North.csv".into(), b"Name,Amount\nDemo,17\n").unwrap(),
+        ),
+        (
+            "w3".into(),
+            Data::parse("South.csv".into(), b"Name,Amount\nDemo,31\n").unwrap(),
+        ),
+    ]
+    .into();
+    let base = Surface::admit(doc, None, &sources).unwrap();
+    {
+        use nsh_core::element::EngineContext;
+        use nsh_core::prelude::*;
+        use nsh_engine::EngineConfig;
+        use nsh_testing::{Headless, windowed_root};
+        struct ReportWindow;
+        impl Component for ReportWindow {
+            type Props = ();
+            type Event = NoEvent;
+            fn view(_: (), _: Scope<NoEvent>) -> impl IntoElement {
+                let s = engine_context::<Surface>().unwrap();
+                gen_ui_nsh::gen_ui_surface()
+                    .bot_id("tester")
+                    .item_key("doc")
+                    .surface(Some(s.model("doc", "")))
+                    .actions_enabled(false)
+            }
+        }
+        let mut app = Headless::start(EngineConfig {
+            viewport: Size::new(Points(1200.), Points(1800.)),
+            context: EngineContext::default().with(base.clone()),
+            ..EngineConfig::new(windowed_root::<ReportWindow>())
+        })
+        .unwrap();
+        app.wait_for("text:North grew").unwrap();
+        assert!(app.shows("17") && !app.shows("Flat"));
+        app.press("id:a2ui-doc-F_region-option-south").unwrap();
+        app.wait_for("text:Flat").unwrap();
+        assert!(!app.shows("North grew"));
+    }
+    let standard = base.project(&base.defaults(), "").render();
+    assert!(
+        standard.contains("North grew")
+            && !standard.contains("Flat")
+            && !standard.contains("Demo")
+            && standard.contains("17")
+    );
+    let south = base
+        .project(&[("region".into(), "south".into())].into(), "")
+        .render();
+    assert!(south.contains("Flat") && !south.contains("North grew"));
+    let patch = |ops| {
+        serde_json::from_value::<Patch>(json!({"reportId":"r","baseRev":1,"ops":ops}))
+            .unwrap()
+            .apply(&base.spec)
+    };
+    let invalid = patch(
+        json!([{"op":"update_element","elementId":"notes","props":{"markdown":"discard"}},
+       {"op":"remove_source","sourceId":"s_a"}]),
+    );
+    assert!(invalid.is_err());
+    assert_eq!(base.spec.element("notes").unwrap().get("markdown"), "Draft");
+    let spec=patch(json!([
+      {"op":"remove_element","elementId":"table"},{"op":"remove_source","sourceId":"s_a"},
+      {"op":"add_source","source":{"sourceId":"s_b","kind":"data_table","binding":{"widgetId":"w3"}}},
+      {"op":"add_element","parentId":"grid","index":0,"element":{"id":"next","type":"data_block","props":{"sourceId":"s_b","emphasis":"primary"}}},
+      {"op":"set_children","elementId":"front","children":["filters","notes","grid"]},
+      {"op":"update_element","elementId":"notes","props":{"markdown":"Amount 31","citations":["s_b"]}}
+    ])).unwrap();
+    assert!(Surface::admit(spec.clone(), Some(&base), &Default::default()).is_err());
+    let updated = Surface::admit(spec, Some(&base), &sources).unwrap();
+    let output = updated.project(&updated.defaults(), "").render();
+    assert!(output.contains("Amount 31") && !output.contains("17"));
+    assert!(Surface::admit(base.spec.clone(), Some(&updated), &sources).is_err());
 }

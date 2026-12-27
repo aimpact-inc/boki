@@ -9,6 +9,7 @@ pub mod form;
 pub mod i18n;
 pub mod motion;
 pub mod nav;
+pub mod prose;
 pub mod qr;
 pub mod status;
 pub mod surface;
@@ -16,22 +17,28 @@ pub mod theme;
 pub mod typography;
 
 pub use action::{
-    MenuAction, btn, confirm, copy_btn, icon_btn, may_open, open_link, primary_btn, quiet_btn,
-    row_menu, toggle,
+    MenuAction, Pick, btn, confirm, copy_btn, copy_icon, icon_btn, may_open, open_link, pane_btn,
+    pick_btn, primary_btn, quiet_btn, row_menu, toggle,
 };
 pub use chat::{
-    Approval, ApprovalAction, ComposerIds, approval_card, bubble, chat_empty, composer, hairline,
-    turn_progress,
+    Approval, ApprovalAction, Composer, ComposerIds, approval_card, chat_empty, composer, hairline,
+    owner_bubble, remark, turn_progress,
 };
 pub use form::{
-    choice_input, folder_input, form_dialog, form_field, secret_input, text_input, text_input_bound,
+    choice_input, folder_input, form_dialog, form_field, held_dialog, secret_input, text_area,
+    text_input, text_input_bound, time_input,
 };
-pub use i18n::{l, lo, say, say_each, service_name, tr};
-pub use nav::{TabItem, host_status, nav_row, search_row, tab_bar, thread_row, thread_title};
+pub use i18n::{l, lo, say, say_each, service_name, tr, when_at};
+pub use nav::{
+    Line, TabItem, face, host_status, line_row, nav_item, nav_row, search_row, tab_bar,
+    thread_line, unread_dot, waiting_count,
+};
+pub use prose::{PlainLines, prose};
 pub use qr::{qr_code, qr_svg};
 pub use status::{StatusLook, status_glyph, thread_look};
 pub use surface::{
-    badge_text, empty, icon_tile, notice, page, panel, row, row_text, rows, section, section_with,
+    badge_text, bar, bar_title, centered_panel, column, empty, icon_tile, notice, page, panel, row,
+    row_text, rows, section, section_with,
 };
 pub use theme::{
     MOBILE_BREAKPOINT_PT, MOBILE_TOUCH_MIN_PT, ensure_boki_theme, is_compact_layout,

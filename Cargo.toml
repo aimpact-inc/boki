@@ -7,43 +7,70 @@ description = "Boki personal AI agent desktop and mobile client built with pure 
 
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+getrandom = "0.4"
 nsh-core = "0.11"
-nsh-base = { version = "0.11", default-features = false }
+nsh-base = { version = "0.11", default-features = false, features = ["rich-editor"] }
 nsh-design = { git = "https://github.com/aimpact-inc/nsh-design", rev = "40121a4f8b8eadb14d87fac232195052ab28c82d" }
 boki-remote = { path = "crates/boki-remote" }
 qrcodegen = "1.8"
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 tokio = { version = "1", features = ["macros", "sync", "time"] }
 
 [target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
+gen-ui-nsh = "=0.8.0"
+gen-ui-host = "=0.8.0"
+gen-ui-core = "=0.8.0"
+csv = "1.4"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
+markdown = "1"
+regex = "1"
+oauth2 = { version = "5", default-features = false, features = ["reqwest","rustls-tls"] }
+uuid = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+subtle = { version = "2.6", default-features = false }
+base64 = "0.22"
+nsh-updater = "=0.11.0"
+nsh-extra = { version = "=0.11.0", default-features = false, features = ["speech"] }
+tempfile = "3"
+url = "2"
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.11"
 async-trait = "0.1"
-byok-bot-collaboration = { git = "https://github.com/aimpact-inc/byok-rust", rev = "a82c541a74ef5a54d6ad77e6903511813a461a1a" }
-byok-device = { git = "https://github.com/aimpact-inc/byok-rust", rev = "a82c541a74ef5a54d6ad77e6903511813a461a1a" }
-byok-host = { git = "https://github.com/aimpact-inc/byok-rust", rev = "a82c541a74ef5a54d6ad77e6903511813a461a1a" }
-byok-kernel = { git = "https://github.com/aimpact-inc/byok-rust", rev = "a82c541a74ef5a54d6ad77e6903511813a461a1a" }
-byok-platform = { git = "https://github.com/aimpact-inc/byok-rust", rev = "a82c541a74ef5a54d6ad77e6903511813a461a1a" }
-byok-runtime = { git = "https://github.com/aimpact-inc/byok-rust", rev = "a82c541a74ef5a54d6ad77e6903511813a461a1a" }
-byok-store = { git = "https://github.com/aimpact-inc/byok-rust", rev = "a82c541a74ef5a54d6ad77e6903511813a461a1a", features = ["files", "sqlite"] }
-byok-wire = { git = "https://github.com/aimpact-inc/byok-rust", rev = "a82c541a74ef5a54d6ad77e6903511813a461a1a" }
+byok-bot-collaboration = { git = "https://github.com/aimpact-inc/byok-rust", rev = "c0951f2affeab7369928d4fde8d01fc9e606a150" }
+byok-device = { git = "https://github.com/aimpact-inc/byok-rust", rev = "c0951f2affeab7369928d4fde8d01fc9e606a150" }
+byok-host = { git = "https://github.com/aimpact-inc/byok-rust", rev = "c0951f2affeab7369928d4fde8d01fc9e606a150" }
+byok-kernel = { git = "https://github.com/aimpact-inc/byok-rust", rev = "c0951f2affeab7369928d4fde8d01fc9e606a150" }
+byok-platform = { git = "https://github.com/aimpact-inc/byok-rust", rev = "c0951f2affeab7369928d4fde8d01fc9e606a150" }
+byok-runtime = { git = "https://github.com/aimpact-inc/byok-rust", rev = "c0951f2affeab7369928d4fde8d01fc9e606a150" }
+byok-store = { git = "https://github.com/aimpact-inc/byok-rust", rev = "c0951f2affeab7369928d4fde8d01fc9e606a150", features = ["files", "sqlite"] }
+byok-wire = { git = "https://github.com/aimpact-inc/byok-rust", rev = "c0951f2affeab7369928d4fde8d01fc9e606a150" }
 bytes = "1"
-getrandom = "0.4"
 http = "1"
 http-body-util = "0.1"
 log = "0.4"
 thiserror = "2"
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["macros", "net", "io-util", "process", "rt-multi-thread", "sync", "time"] }
 zeroize = "1"
 
+[build-dependencies]
+serde_json = "1"
+url = "2"
+
 [dev-dependencies]
+ed25519-dalek="3"
+sha2 = "0.11"
 nsh-engine = { version = "0.11", default-features = false }
 nsh-testing = { version = "0.11", default-features = false }
 p256 = { version = "0.14", default-features = false, features = ["ecdh", "ecdsa"] }
 tempfile = "3"
 
 [target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dev-dependencies]
+axum = { version="0.8",default-features=false,features=["http1","tokio"] }
 boki-relay = { path = "crates/boki-relay" }
-futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
-tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "handshake"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3.7"
 
 [workspace]
 resolver = "3"

@@ -10,6 +10,45 @@
 //! - Desktop-only `RemoteApprover` `AlwaysAllow` policy mutation.
 
 pub mod identities;
+
+/// Only appends or wholesale host projections change row membership. Receipts
+/// mutate delivery state in place and never invalidate unrelated thread keys.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Transcript {
+    rows: Vec<MessageItem>,
+    by_thread: HashMap<SharedString, ThreadIndex>,
+}
+pub type ThreadIndex = Rc<Vec<(usize, SharedString)>>;
+impl std::ops::Deref for Transcript {
+    type Target = [MessageItem];
+    fn deref(&self) -> &Self::Target {
+        &self.rows
+    }
+}
+impl Transcript {
+    fn push(&mut self, item: MessageItem) {
+        Rc::make_mut(self.by_thread.entry(item.thread_id.clone()).or_default())
+            .push((self.rows.len(), item.key.0.clone()));
+        self.rows.push(item)
+    }
+    pub fn index(&self, id: &SharedString) -> ThreadIndex {
+        self.by_thread.get(id).cloned().unwrap_or_default()
+    }
+}
+impl FromIterator<MessageItem> for Transcript {
+    fn from_iter<T: IntoIterator<Item = MessageItem>>(items: T) -> Self {
+        let mut this = Self::default();
+        for item in items {
+            this.push(item)
+        }
+        this
+    }
+}
+impl From<Vec<MessageItem>> for Transcript {
+    fn from(items: Vec<MessageItem>) -> Self {
+        items.into_iter().collect()
+    }
+}
 pub mod types;
 
 use std::collections::HashMap;
@@ -23,15 +62,34 @@ pub use identities::{
 };
 pub use types::{
     AccountLoginUiState, AccountRecord, ApprovalChoice, ApprovalTier, DesktopTab, LiveStep,
-    MaintenanceLockState, McpAllowlistEntry, McpServerRecord, MessageAuthor, MessageItem,
-    MobileConnectionState, MobileScreen, NeedsYouReason, PairedPhone, PairingInfo, PendingApproval,
-    PluginRecord, ProviderKeyState, ProviderRecord, RelayUiState, SkillRecord, ThreadKind,
-    ThreadStatus, ThreadSummary, TodoItem,
+    MaintenanceLockState, McpAllowlistEntry, McpServerRecord, MemoryView, MessageAuthor,
+    MessageItem, MobileConnectionState, MobileScreen, NeedsYouReason, PairedPhone, PairingInfo,
+    PendingApproval, PluginRecord, ProviderKeyState, ProviderRecord, RelayUiState, SkillRecord,
+    ThreadKind, ThreadStatus, ThreadSummary, TodoItem,
 };
 
 /// Engine-thread backend trait decoupling [`BokiStore`] from desktop Host IPC and mobile remote
 /// WebSocket transport.
 pub trait StoreBackend: 'static {
+    fn maintenance(&self, _next: MaintenanceLockState) {}
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    fn wechat(&self, _command: crate::wechat::Command) {}
+    fn set_suggestions(&self, _enabled: bool) {}
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    fn connection(
+        &self,
+        _provider: crate::connectors::Provider,
+        _action: crate::connectors::Action,
+    ) {
+    }
+    fn check_update(&self) {}
+    fn read_memory(&self, _bot: String, _query: String) {}
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    fn board_action(&self, _action: crate::board::BoardAction) {}
+    fn shutdown(&self) -> Option<tokio::sync::oneshot::Receiver<()>> {
+        None
+    }
+
     fn select_thread(&self, _thread_id: &str) {}
 
     fn send_owner_message(
@@ -41,7 +99,7 @@ pub trait StoreBackend: 'static {
         _now_ms: u64,
         _from_mobile: bool,
     ) -> Result<(RequestKey, MessageKey), SharedString> {
-        Err("Messaging backend unavailable".into())
+        Err("Boki isn’t ready yet.".into())
     }
 
     fn decide_approval(
@@ -51,7 +109,7 @@ pub trait StoreBackend: 'static {
         _choice_id: &str,
         _from_mobile: bool,
     ) -> Result<(), SharedString> {
-        Err("Approval backend unavailable".into())
+        Err("Boki isn’t ready yet.".into())
     }
 
     fn set_remote_listener_enabled(&self, _enabled: bool) {}
@@ -131,14 +189,26 @@ pub trait StoreBackend: 'static {
 /// Plain Rust state snapshot driving both the reactive UI store and headless unit tests.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BokiState {
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    pub board: crate::board::Board,
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    pub board_reply: Option<Result<String, String>>,
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    pub board_busy: bool,
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    pub wechat: crate::wechat::State,
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    pub connections:
+        std::collections::BTreeMap<crate::connectors::Provider, crate::connectors::State>,
+    pub drafts: HashMap<SharedString, SharedString>,
+    pub memory_view: Option<MemoryView>,
+    pub remote_speakers: HashMap<SharedString, SharedString>,
     pub desktop_tab: DesktopTab,
     pub mobile_screen: MobileScreen,
     pub active_thread_id: SharedString,
     pub threads: Vec<ThreadSummary>,
-    pub messages: Vec<MessageItem>,
+    pub messages: Transcript,
     pub pending_requests: Vec<PendingRequest>,
-    pub live_steps: Vec<LiveStep>,
-    pub todos_by_turn: HashMap<TurnId, Vec<TodoItem>>,
     pub pending_approvals: HashMap<SharedString, PendingApproval>,
     pub approval_in_flight: Option<SharedString>,
     pub maintenance_lock: MaintenanceLockState,
@@ -166,20 +236,30 @@ pub struct BokiState {
     pub mobile_tunnel_url: SharedString,
     pub mobile_pairing_code: SharedString,
     pub last_notice: Option<SharedString>,
-    pub next_seq: u64,
 }
 
 impl Default for BokiState {
     fn default() -> Self {
         Self {
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            board: Default::default(),
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            board_reply: None,
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            board_busy: false,
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            wechat: Default::default(),
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            connections: Default::default(),
+            drafts: HashMap::new(),
+            memory_view: None,
+            remote_speakers: HashMap::new(),
             desktop_tab: DesktopTab::Chat,
             mobile_screen: MobileScreen::Pairing,
             active_thread_id: SharedString::default(),
             threads: Vec::new(),
-            messages: Vec::new(),
+            messages: Transcript::default(),
             pending_requests: Vec::new(),
-            live_steps: Vec::new(),
-            todos_by_turn: HashMap::new(),
             pending_approvals: HashMap::new(),
             approval_in_flight: None,
             maintenance_lock: MaintenanceLockState::Unlocked,
@@ -214,12 +294,25 @@ impl Default for BokiState {
             mobile_tunnel_url: "".into(),
             mobile_pairing_code: "".into(),
             last_notice: None,
-            next_seq: 1,
         }
     }
 }
 
 impl BokiState {
+    pub fn speaker(&self, id: &str) -> SharedString {
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        if let Some(bot) = self.board.thread_bots.get(id)
+            && let Some(a) = self.board.agents.iter().find(|a| a.id == *bot)
+        {
+            return a.name.clone().into();
+        }
+        self.remote_speakers
+            .iter()
+            .find(|(tid, _)| tid.as_ref() == id)
+            .map(|(_, name)| name.clone())
+            .unwrap_or_else(|| "Boki".into())
+    }
+
     /// Empty initial state for Desktop while `PersonalHostBridge` opens and hydrates from SQLite
     /// and `DeviceRoot`.
     pub fn new_desktop_initializing() -> Self {
@@ -231,10 +324,11 @@ impl BokiState {
         Self::default()
     }
 
-    fn alloc_id(&mut self, prefix: &str) -> SharedString {
-        let seq = self.next_seq;
-        self.next_seq += 1;
-        SharedString::from(format!("{prefix}-{seq}"))
+    // The Host retains request keys beyond the lifetime of this store.
+    pub(crate) fn alloc_id(prefix: &str) -> Result<SharedString, &'static str> {
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce).map_err(|_| "Boki couldn’t do that. Try again.")?;
+        Ok(format!("{prefix}-{:032x}", u128::from_be_bytes(nonce)).into())
     }
 
     /// Selects a thread without auto-marking `ready-for-review` read/accepted/closed.
@@ -257,7 +351,7 @@ impl BokiState {
     ) -> Result<(RequestKey, MessageKey), &'static str> {
         let trimmed = body.trim();
         if trimmed.is_empty() {
-            return Err("empty message");
+            return Err("Write something first.");
         }
         if self.maintenance_lock.blocks_mutations() {
             return Err("Boki is updating. Try again in a moment.");
@@ -266,8 +360,8 @@ impl BokiState {
             return Err("Still catching up with your computer.");
         }
 
-        let request_key = RequestKey(self.alloc_id("req"));
-        let message_key = MessageKey(self.alloc_id("msg"));
+        let request_key = RequestKey(Self::alloc_id("req")?);
+        let message_key = MessageKey(Self::alloc_id("msg")?);
         let thread = SharedString::from(thread_id.to_owned());
         let text = SharedString::from(trimmed.to_owned());
 
@@ -309,7 +403,12 @@ impl BokiState {
                 req.retry_count += 1;
                 req.status = PendingRequestStatus::Retrying;
                 to_retry.push(req.request_key.clone());
-                if let Some(msg) = self.messages.iter_mut().find(|m| m.key == req.message_key) {
+                if let Some(msg) = self
+                    .messages
+                    .rows
+                    .iter_mut()
+                    .find(|m| m.key == req.message_key)
+                {
                     msg.delivery_note = Some(SharedString::from(format!(
                         "Retrying {} (#{})",
                         req.request_key.as_str(),
@@ -344,7 +443,7 @@ impl BokiState {
                 });
                 self.pending_requests[req_idx].status =
                     PendingRequestStatus::Settled(turn_id.clone());
-                if let Some(msg) = self.messages.iter_mut().find(|m| m.key == message_key) {
+                if let Some(msg) = self.messages.rows.iter_mut().find(|m| m.key == message_key) {
                     msg.turn_id = Some(turn_id.clone());
                     msg.coalesced = already_has_turn;
                     msg.delivery_note = Some(if already_has_turn {
@@ -361,7 +460,7 @@ impl BokiState {
                 self.pending_requests[req_idx].status = PendingRequestStatus::Rejected {
                     reason: reason.clone(),
                 };
-                if let Some(msg) = self.messages.iter_mut().find(|m| m.key == message_key) {
+                if let Some(msg) = self.messages.rows.iter_mut().find(|m| m.key == message_key) {
                     msg.delivery_note = Some(SharedString::from(format!("Rejected: {reason}")));
                 }
             }
@@ -396,6 +495,7 @@ impl BokiState {
             return Err("That can only be done on your computer.");
         }
 
+        let key = MessageKey(Self::alloc_id("msg")?);
         let target = approval.target.clone();
         let turn_id = approval.turn_id.clone();
         let approved = choice.approve;
@@ -413,12 +513,11 @@ impl BokiState {
             };
             thread.needs_you_reason = None;
             thread.subtitle = if approved {
-                "Executing approved step".into()
+                "Working".into()
             } else {
-                "Rejected by owner".into()
+                "Ready".into()
             };
         }
-        let key = MessageKey(self.alloc_id("msg"));
         self.messages.push(MessageItem {
             key,
             thread_id: SharedString::from(thread_id.to_owned()),
@@ -478,16 +577,25 @@ impl BokiState {
     /// Marks the active message list entries as having played their single entry animation so
     /// subsequent updates or coalesced turns never replay entry motion.
     pub fn mark_message_animated(&mut self, key: &MessageKey) {
-        if let Some(msg) = self.messages.iter_mut().find(|m| m.key == *key) {
+        if let Some(msg) = self.messages.rows.iter_mut().find(|m| m.key == *key) {
             msg.entry_animated = true;
         }
     }
+}
+
+/// Progress ticks have a different cadence from workspace snapshots. Keep history and
+/// navigation out of the dependency graph of a streaming step.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Progress {
+    pub live_steps: Vec<LiveStep>,
+    pub todos_by_turn: HashMap<TurnId, Vec<TodoItem>>,
 }
 
 /// Reactive `Copy` store handle backed by private signals.
 #[derive(Clone, Copy)]
 pub struct BokiStore {
     state: Signal<BokiState>,
+    pub progress: Signal<Progress>,
     backend: Stored<Option<Rc<dyn StoreBackend>>>,
 }
 
@@ -505,6 +613,7 @@ impl BokiStore {
     pub fn new_with_state(initial: BokiState) -> Self {
         Self {
             state: signal(initial),
+            progress: signal(Progress::default()),
             backend: stored(None),
         }
     }
@@ -523,6 +632,54 @@ impl BokiStore {
 
     pub fn update(&self, f: impl FnOnce(&mut BokiState)) {
         self.state.update(f);
+    }
+
+    pub(crate) fn request_quit(&self) -> bool {
+        if self.read_untracked(|s| s.maintenance_lock.blocks_mutations()) {
+            nsh_design::toast_error(crate::ui::tr("tray.updating"));
+            return false;
+        }
+        let stopped = self
+            .backend
+            .with(|backend| backend.as_ref().and_then(|b| b.shutdown()));
+        // The platform's final quit callback gives the worker too little time to drain.
+        spawn(async move {
+            if let Some(stopped) = stopped {
+                let _ = stopped.await;
+            }
+            nsh_core::element::desktop::quit();
+        });
+        true
+    }
+
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    pub fn board_action(&self, action: crate::board::BoardAction) {
+        if self.read(|s| s.maintenance_lock.blocks_mutations()) {
+            self.set_notice(Some("Boki is updating. Try again in a moment.".into()));
+            return;
+        }
+        if self.read_untracked(|s| s.board_busy) {
+            return;
+        }
+        if let Some(backend) = self.backend.with(|b| b.clone()) {
+            self.update(|s| {
+                s.board_reply = None;
+                s.board_busy = true;
+            });
+            backend.board_action(action)
+        }
+    }
+    pub fn read_memory(&self, bot: String, query: String) {
+        if let Some(b) = self.backend.with(|b| b.clone()) {
+            self.update(|s| {
+                s.memory_view = Some(MemoryView {
+                    bot: bot.clone(),
+                    query: query.clone(),
+                    result: None,
+                })
+            });
+            b.read_memory(bot, query)
+        }
     }
 
     pub fn set_desktop_tab(&self, tab: DesktopTab) {
@@ -591,7 +748,48 @@ impl BokiStore {
     }
 
     pub fn set_maintenance_lock(&self, next: MaintenanceLockState) {
+        if self.read_untracked(|s| matches!(s.maintenance_lock, MaintenanceLockState::Installing)) {
+            return;
+        }
+        if let Some(b) = self.backend.with(|b| b.clone()) {
+            b.maintenance(next.clone())
+        }
         self.state.update(|s| s.maintenance_lock = next);
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    pub fn wechat(&self, cmd: crate::wechat::Command) {
+        if self.read_untracked(|s| s.maintenance_lock.blocks_mutations()) {
+            return;
+        }
+        if let Some(b) = self.backend.with(|b| b.clone()) {
+            b.wechat(cmd)
+        }
+    }
+    pub fn set_suggestions(&self, enabled: bool) {
+        if let Some(backend) = self.backend.get() {
+            backend.set_suggestions(enabled)
+        }
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    pub fn connection(&self, p: crate::connectors::Provider, op: crate::connectors::Action) {
+        if self.read_untracked(|s| s.maintenance_lock.blocks_mutations()) {
+            return;
+        }
+        if let Some(b) = self.backend.get() {
+            b.connection(p, op)
+        }
+    }
+    pub fn check_update(&self) {
+        if let Some(b) = self.backend.with(|b| b.clone()) {
+            if self.read_untracked(|s| s.maintenance_lock.blocks_mutations()) {
+                return;
+            }
+            self.update(|s| {
+                s.maintenance_lock = MaintenanceLockState::Checking;
+                s.last_notice = None;
+            });
+            b.check_update();
+        }
     }
 
     pub fn set_account_paused(&self, runtime: &str, id: &str, paused: bool) {
@@ -718,7 +916,7 @@ impl BokiStore {
                 a.runtime.as_ref() == runtime_trimmed.as_str()
                     && a.id.as_ref() == target_id.as_str()
             }) {
-                acct.quota_summary = Some("Checking quota…".into());
+                acct.quota_summary = Some("Checking…".into());
             }
         });
         if let Some(backend) = self.backend.with(|b| b.clone()) {

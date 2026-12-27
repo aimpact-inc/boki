@@ -1,9 +1,10 @@
-//! Settings: accounts, models, skills, plugins, connections, about. Each page is a list and one
+//! Settings: accounts, models, skills, plugins, tools, about. Each page is a list and one
 //! button that adds to it.
 
 use nsh_core::prelude::*;
 use nsh_design::{BadgeVariant, spinner};
 
+use super::abilities::{bots_pick, lost_tools};
 use crate::corgi::{CORGI_DISPLAY_PT, corgi_portrait};
 use crate::store::{
     AccountLoginUiState, AccountRecord, BokiStore, DesktopTab, MaintenanceLockState,
@@ -24,9 +25,10 @@ pub fn settings_page(store: BokiStore, tab: DesktopTab) -> AnyElement {
         DesktopTab::Providers => providers_page(store).into_element(),
         DesktopTab::Skills => skills_page(store).into_element(),
         DesktopTab::Plugins => plugins_page(store).into_element(),
-        DesktopTab::Mcp => connections_page(store).into_element(),
-        DesktopTab::Updates => about_page(store).into_element(),
-        DesktopTab::Chat | DesktopTab::Remote => view().into_element(),
+        DesktopTab::Mcp => tools_page(store).into_element(),
+        DesktopTab::Updates | DesktopTab::Device => about_page(store).into_element(),
+        // The window draws the others itself.
+        _ => view().into_element(),
     }
 }
 
@@ -855,7 +857,7 @@ fn plugin_row(store: BokiStore, plugin: PluginRecord) -> impl IntoElement {
 
 // Connections
 
-fn connections_page(store: BokiStore) -> impl IntoElement {
+fn tools_page(store: BokiStore) -> impl IntoElement {
     let servers = computed(move || store.read(|s| s.mcp_servers.clone()));
     let allowed = computed(move || store.read(|s| s.mcp_allowlist.clone()));
     let adding = signal(false);
@@ -896,6 +898,7 @@ fn connections_page(store: BokiStore) -> impl IntoElement {
                 move |record| server_row(store, record),
                 move || empty("plug", "mcp.empty", add_button()),
             ))
+            .child(lost_tools(store))
             .child(when(
                 move || has_servers.get() || allowed.with(|a| !a.is_empty()),
                 move || {
@@ -1011,11 +1014,12 @@ fn connections_page(store: BokiStore) -> impl IntoElement {
 }
 
 fn server_row(store: BokiStore, server: McpServerRecord) -> impl IntoElement {
-    let id = server.id;
+    let id = server.id.clone();
     row()
         .test_id("desktop-mcp-card")
         .child(icon_tile("plug"))
         .child(row_text(server.name.clone(), host_of(&server.url)))
+        .child(bots_pick(store, server.id.clone(), server.url.clone()))
         .child(remove_menu(
             "desktop-mcp-menu",
             "desktop-mcp-remove-btn",
@@ -1031,40 +1035,129 @@ fn server_row(store: BokiStore, server: McpServerRecord) -> impl IntoElement {
 
 fn about_page(store: BokiStore) -> impl IntoElement {
     let update = computed(move || store.read(|s| s.maintenance_lock.clone()));
+    let state = move || {
+        update.with(|u| match u {
+            MaintenanceLockState::Unlocked => SharedString::default(),
+            MaintenanceLockState::Checking => tr("about.checking"),
+            MaintenanceLockState::Draining { .. } => tr("about.preparing"),
+            MaintenanceLockState::ReadyForHandover { version } => {
+                trf!("about.ready", version = version)
+            }
+            MaintenanceLockState::Installing => tr("about.installing"),
+            MaintenanceLockState::Failed { message } => say(message),
+        })
+    };
     page(
         "desktop-updates-panel",
         "nav.updates",
         view(),
         view()
-            .app_class("flex-row items-center gap-4")
-            .child(corgi_portrait(CORGI_DISPLAY_PT))
+            .app_class("gap-8")
             .child(
                 view()
                     .test_id("desktop-lock-card")
-                    .app_class("min-w-0 flex-1 gap-0.5")
-                    .child(heading("Boki"))
-                    .child(caption(|| {
-                        SharedString::from(format!(
-                            "{} {}",
-                            tr("about.version"),
-                            env!("CARGO_PKG_VERSION")
-                        ))
-                    }))
-                    .child(when(
-                        move || update.with(|u| *u != MaintenanceLockState::Unlocked),
+                    .app_class("flex-row items-center gap-4")
+                    .child(corgi_portrait(CORGI_DISPLAY_PT))
+                    .child(
+                        view()
+                            .app_class("min-w-0 flex-1 gap-0.5")
+                            .child(heading("Boki"))
+                            .child(caption(|| {
+                                trf!("about.versionIs", version = crate::updates::VERSION)
+                            }))
+                            .child(when(move || !state().is_empty(), move || caption(state))),
+                    )
+                    .child(dynamic(move || {
+                        let update = update.get();
+                        untracked(move || update_buttons(store, &update).into_element())
+                    })),
+            )
+            // What the last check found.
+            .child(when(
+                move || store.read(|s| s.last_notice.is_some()),
+                move || {
+                    notice(
+                        "desktop-workbench-notice",
+                        "info",
+                        false,
                         move || {
-                            caption(move || {
-                                update.with(|u| match u {
-                                    MaintenanceLockState::Unlocked => SharedString::default(),
-                                    MaintenanceLockState::Draining { .. } => tr("about.preparing"),
-                                    MaintenanceLockState::ReadyForHandover { version } => {
-                                        trf!("about.ready", version = version)
-                                    }
-                                    MaintenanceLockState::Failed { .. } => tr("about.failed"),
-                                })
-                            })
+                            store.read(|s| s.last_notice.as_deref().map(say).unwrap_or_default())
                         },
-                    )),
+                        quiet_btn(
+                            "desktop-notice-dismiss",
+                            move || tr("action.dismiss"),
+                            false,
+                            move || store.set_notice(None),
+                        ),
+                    )
+                },
+            ))
+            .child(
+                rows().child(
+                    row()
+                        .child(row_text(
+                            move || tr("about.help"),
+                            move || tr("about.helpNote"),
+                        ))
+                        .child(copy_btn("device-copy-report", "action.copy", move || {
+                            Some(diagnostics(store))
+                        })),
+                ),
             ),
     )
+}
+
+fn update_buttons(store: BokiStore, update: &MaintenanceLockState) -> impl IntoElement + use<> {
+    let line = view().app_class("flex-row items-center gap-2");
+    let later = move || {
+        quiet_btn(
+            "desktop-lock-unlock",
+            move || tr("about.later"),
+            false,
+            move || store.set_maintenance_lock(MaintenanceLockState::Unlocked),
+        )
+    };
+    match update {
+        MaintenanceLockState::Checking | MaintenanceLockState::Installing => line.child(spinner()),
+        MaintenanceLockState::Draining { .. } => line.child(later()),
+        MaintenanceLockState::ReadyForHandover { .. } => line.child(later()).child(primary_btn(
+            "install-update",
+            move || tr("about.install"),
+            false,
+            move || store.set_maintenance_lock(MaintenanceLockState::Installing),
+        )),
+        MaintenanceLockState::Unlocked | MaintenanceLockState::Failed { .. } => {
+            line.child(crate::updates::configured().then(|| {
+                quiet_btn(
+                    "check-updates",
+                    move || tr("about.check"),
+                    false,
+                    move || store.check_update(),
+                )
+                .into_element()
+            }))
+        }
+    }
+}
+
+/// What helps to find a fault: the version, the system, and how many of each thing there are.
+fn diagnostics(store: BokiStore) -> SharedString {
+    store
+        .read(|s| {
+            serde_json::json!({
+                "version": crate::updates::VERSION,
+                "os": std::env::consts::OS,
+                "arch": std::env::consts::ARCH,
+                "running": s.tray_ready,
+                "threads": s.threads.len(),
+                "agents": s.board.agents.len(),
+                "providers": s.providers.len(),
+                "plugins": s.plugins.len(),
+                "skills": s.skills.len(),
+                "mcp": s.mcp_servers.len(),
+                "pending_approvals": s.pending_approvals.len(),
+            })
+        })
+        .to_string()
+        .into()
 }

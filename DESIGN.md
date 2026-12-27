@@ -55,18 +55,28 @@
 | 设置页 | `page` → `section` → `rows` → `row` | `surface.rs` |
 | 一行的图标、名称和状态 | `icon_tile` `row_text` | `surface.rs` |
 | 空列表和它的下一步 | `empty` | `surface.rs` |
+| 内容区顶栏：标题在左，动作在右 | `bar` `bar_title` | `surface.rs` |
+| 对话、话题、报告、首页的正文宽度 | `column` | `surface.rs` |
+| 标签 | `badge_text` | `surface.rs` |
 | 自成一件的东西（登录、配对码） | `panel` | `surface.rs` |
 | 需要先看到的事 | `notice`，最多带一个按钮 | `surface.rs` |
 | 主按钮 / 次按钮 / 图标按钮 | `primary_btn` / `quiet_btn` / `icon_btn` | `action.rs` |
+| 收起、打开旁边的面板 | `pane_btn` | `action.rs` |
+| 复制 | `copy_btn` `copy_icon` | `action.rs` |
+| 从几个里选一个 | `pick_btn`（即选即用）`choice_input`（在表单里） | `action.rs` `form.rs` |
 | 一行的其他动作 | `row_menu`，删除类排最后、标红 | `action.rs` |
 | 不能撤销的事 | `confirm`，系统原生对话框 | `action.rs` |
 | 即开即关 | `toggle` | `action.rs` |
-| 新增、修改 | `form_dialog` + `form_field` | `form.rs` |
+| 新增、修改 | `form_dialog` + `form_field`；要等结果的用 `held_dialog` | `form.rs` |
+| 时刻 | `time_input` | `form.rs` |
 | 密钥、口令 | `secret_input`，提交前先清空 | `form.rs` |
 | 选文件夹 | `folder_input` | `form.rs` |
-| 侧栏里的去处和对话 | `nav_row` `thread_row` `search_row` `host_status` | `nav.rs` |
+| 侧栏里的去处和对话 | `nav_row` `nav_item` `search_row` `host_status` | `nav.rs` |
+| 两行的列表：对话、话题、报告 | `line_row` `thread_line` | `nav.rs` |
+| 机器人、群组的头像 | `face`，取名字的第一个字 | `nav.rs` |
 | 手机底栏 | `tab_bar` | `nav.rs` |
-| 对话 | `bubble` `composer` `turn_progress` `chat_empty` | `chat.rs` |
+| 对话 | `owner_bubble` `remark` `composer` `turn_progress` `chat_empty` | `chat.rs` |
+| 机器人写的正文 | `prose` | `prose.rs` |
 | 后端传来的话 | `say`，`said.*` 里有译文；时刻换成当地时间 | `i18n.rs` |
 | 等用户决定 | `approval_card` | `chat.rs` |
 | 配对码 | `qr_code` | `qr.rs` |
@@ -95,7 +105,7 @@
 
 | | 桌面 | 手机 |
 | --- | --- | --- |
-| 骨架 | 侧栏 256 pt + 内容，最小窗口 840 × 560 | 单列 + 底栏，进入对话后底栏让位 |
+| 骨架 | 侧栏 256 pt + 内容 + 右侧面板（报告、浏览器、记忆），最小窗口 840 × 560 | 单列 + 底栏，进入对话后底栏让位 |
 | 控件 | 32–36 pt | 触控区不小于 44 pt |
 | 列表行 | 侧栏 32 pt，对话两行 | 64 pt |
 | 次要动作 | ⋯ 菜单，图标按钮有名称 | ⋯ 菜单，没有悬停 |

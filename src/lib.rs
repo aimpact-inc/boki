@@ -1,27 +1,38 @@
 //! Pure Rust NSH `0.11.0` Boki client (`nsh.json` `"root"` names [`App`]).
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub mod board;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod bridge;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub mod connectors;
 pub mod conversation;
 pub mod corgi;
 pub mod desktop;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod desktop_runtime;
+#[cfg(target_os = "macos")]
+mod keychain;
 pub mod mobile;
 pub mod remote_client;
 pub mod shell;
 pub mod store;
 pub mod ui;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub mod updates;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub mod wechat;
 
 use nsh_base::theme;
 use nsh_core::{
+    desktop::{QuitMode, QuitRequestOptions, WindowAttributes},
     element::desktop::{
-        MenuItem, cancel_quit_request, on_quit_request, quit, set_tray, tray, window as app_window,
+        MenuItem, cancel_quit_request, current_window, on_quit_request, on_reopen, set_quit_mode,
+        set_quit_request_options, set_tray, tray, window as app_window,
     },
     geometry::{Points, Size},
     prelude::*,
 };
-use nsh_design::toast_error;
 
 use crate::store::{BokiState, BokiStore, DesktopTab};
 use crate::ui::{ensure_boki_theme, tr};
@@ -59,24 +70,43 @@ fn provide_runtime_store() -> BokiStore {
 }
 
 fn install_desktop_lifecycle(store: BokiStore) {
+    set_quit_mode(QuitMode::Explicit);
+    // In NSH v2 the root is invisible. Only the content's ref can show this window.
+    let window = current_window();
+    let close = window.clone();
+    // AppKit can classify a menu close with no current input event as System.
+    // Actual logout and shutdown arrive through the application quit request.
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    let voice = stored(None::<desktop::voice::Voice>);
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    provide_context(voice);
+    window.on_close_press(move |_| {
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        if let Some(active) = voice.get() {
+            active.hide();
+        }
+        close.hide()
+    });
+    set_quit_request_options(QuitRequestOptions::default().system(true));
+    let reopen = window.clone();
+    on_reopen(move || reopen.focus());
     on_quit_request(move || {
-        let blocked = store.read_untracked(|s| s.maintenance_lock.blocks_mutations());
-        if blocked {
+        if !store.request_quit() {
             cancel_quit_request();
-            toast_error(tr("tray.updating"));
-        } else {
-            quit();
         }
     });
 
-    effect(move || {
-        let (tray_ready, waiting, updating) = store.read(|s| {
+    let state = computed(move || {
+        store.read(|s| {
             (
                 s.tray_ready,
                 s.pending_approvals.len(),
                 s.maintenance_lock.blocks_mutations(),
             )
-        });
+        })
+    });
+    effect(move || {
+        let (tray_ready, waiting, updating) = state.get();
         let status = if updating {
             tr("about.preparing")
         } else if !tray_ready {
@@ -86,24 +116,25 @@ fn install_desktop_lifecycle(store: BokiStore) {
         } else {
             tr("host.ready")
         };
-        let mut tray_item = tray().tooltip(format!("Boki · {status}")).menu([
-            MenuItem::new(status.to_string()).disabled(true),
-            MenuItem::separator(),
-            MenuItem::new(tr("tray.open").to_string()).on_select(move || {
-                store.set_desktop_tab(DesktopTab::Chat);
-            }),
-            MenuItem::new(tr("nav.remote").to_string()).on_select(move || {
-                store.set_desktop_tab(DesktopTab::Remote);
-            }),
-            MenuItem::separator(),
-            MenuItem::new(tr("tray.quit").to_string()).on_select(move || {
-                if store.read_untracked(|s| s.maintenance_lock.blocks_mutations()) {
-                    toast_error(tr("tray.updating"));
-                } else {
-                    quit();
-                }
-            }),
-        ]);
+        let primary = window.clone();
+        let chat = window.clone();
+        let phones = window.clone();
+        let mut tray_item = tray()
+            .tooltip(format!("Boki · {status}"))
+            .on_click(move |_| primary.focus())
+            .menu([
+                MenuItem::new(status.to_string()).disabled(true),
+                MenuItem::separator(),
+                MenuItem::new(tr("tray.open").to_string()).on_select(move || chat.focus()),
+                MenuItem::new(tr("nav.remote").to_string()).on_select(move || {
+                    store.set_desktop_tab(DesktopTab::Remote);
+                    phones.focus();
+                }),
+                MenuItem::separator(),
+                MenuItem::new(tr("tray.quit").to_string()).on_select(move || {
+                    store.request_quit();
+                }),
+            ]);
         if let Some(icon) = corgi::corgi_image_asset(corgi::CorgiState::Idle.static_asset()) {
             tray_item = tray_item.icon(icon);
         }
@@ -127,13 +158,16 @@ fn receive_pairing_links(store: BokiStore) {
 pub fn App() -> impl IntoElement {
     ensure_boki_theme();
     let store = provide_runtime_store();
+    let mut attributes = WindowAttributes::default();
     if !ui::is_mobile_platform() {
-        install_desktop_lifecycle(store);
+        attributes.close_on_press = Some(false);
     } else {
         receive_pairing_links(store);
     }
-
-    let content = || {
+    let content = move || {
+        if !ui::is_mobile_platform() {
+            install_desktop_lifecycle(store);
+        }
         view()
             .flex_1()
             .bg(move || theme().background)
@@ -141,6 +175,7 @@ pub fn App() -> impl IntoElement {
     };
     app_window()
         .id("main")
+        .attributes(attributes)
         .title("Boki")
         .default_size(Size::new(Points(1200.0), Points(780.0)))
         .restore_bounds(true)

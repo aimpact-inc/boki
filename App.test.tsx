@@ -25,7 +25,6 @@ test("desktop workbench boots clean SQLite Main thread, saves provider, and pair
   });
   await app.waitFor("id:desktop-shell");
   await app.waitFor("id:boki-corgi-header");
-  await app.waitFor("Main chat");
   await app.waitFor("Ready");
   expect(app.texts()).not.toContain("Phone access on");
   expect(app.texts().join("\n")).not.toContain("calendar.create_event");
@@ -33,7 +32,7 @@ test("desktop workbench boots clean SQLite Main thread, saves provider, and pair
     "Creates one calendar event for tomorrow at 09:00.",
   );
 
-  await app.press("id:nav-settings");
+  await app.press("id:open-settings");
   await app.press("id:nav-tab-providers");
   await app.waitFor("id:desktop-providers-panel");
   await app.press("id:desktop-provider-add-btn");
@@ -80,8 +79,8 @@ test("desktop and mobile live pair, message persists to SQLite Turns, and revoke
     platform: "macos",
   });
   await desktop.waitFor("id:desktop-shell");
-  await desktop.waitFor("Main chat");
-  await desktop.press("id:nav-settings");
+  await desktop.waitFor("Ready");
+  await desktop.press("id:open-settings");
   await desktop.press("id:nav-tab-remote");
   await desktop.waitFor("id:desktop-remote-panel");
   const qrUri = await pairingCode(desktop, "https://boki-e2e.example");
@@ -126,7 +125,7 @@ test("desktop relay and LAN direct controls default off and blank URL pairing fa
   });
   await desktop.waitFor("id:desktop-shell");
   await desktop.waitFor("Ready");
-  await desktop.press("id:nav-settings");
+  await desktop.press("id:open-settings");
   await desktop.press("id:nav-tab-remote");
   await desktop.waitFor("id:desktop-relay-card");
   await desktop.waitFor("id:desktop-lan-direct-card");
@@ -155,4 +154,150 @@ test("desktop relay and LAN direct controls default off and blank URL pairing fa
   await mobile.waitFor("id:mobile-pairing-screen");
   await mobile.waitFor("id:mobile-pairing-error");
   await mobile.waitFor("id:mobile-route-badge", { state: "gone" });
+});
+
+test("desktop creates an independent bot and posts to a group from the board", async () => {
+  const app = await open(".", { width: 1280, height: 900, colorScheme: "dark", platform: "macos" });
+  await app.waitFor("Ready");
+  await app.press("id:bot-new");
+  await app.type("id:bot-name", "Research");
+  await app.type("id:bot-instructions", "Collect evidence");
+  await app.press("id:bot-save");
+  // The name field can already match "Research" while the save is still pending.
+  await app.waitFor("id:bot-dialog", { state: "gone" });
+  await app.waitFor("Research");
+  await app.type("id:desktop-composer-input", "Research draft");
+  await app.press("id:inspector-toggle");
+  await app.waitFor("id:inspector-close");
+  await app.press("id:inspector-close");
+  await app.press("id:group-new");
+  await app.type("id:group-dialog-name", "Research desk");
+  await app.type("id:group-dialog-announcement", "Review quarterly results");
+  await app.press("id:group-dialog-save");
+  await app.waitFor("id:group-dialog", { state: "gone" });
+  await app.waitFor("id:group-screen");
+  await app.waitFor("Review quarterly results");
+  await app.type("id:group-composer-input", "Check quarterly results @Research");
+  await app.waitFor("To Research");
+  await app.press("id:group-send");
+  await app.waitFor("id:topic-screen");
+  expect(app.texts().join("\n")).toContain("Lead: Research");
+  expect(app.texts().join("\n")).toContain("Check quarterly results");
+  await app.press("id:topic-back");
+  await app.waitFor("id:topic-row");
+  await app.press("id:shell-all");
+  await app.waitFor("id:chief-menu");
+});
+
+test("desktop model setup, memory, routines and device diagnostics use the live Host", async () => {
+  const app = await open(".", { width: 1280, height: 900, colorScheme: "light", platform: "macos" });
+  await app.waitFor("id:onboarding");
+  await app.press("id:onboarding-model");
+  await app.waitFor("id:desktop-provider-model-input");
+  await app.press("id:nav-tab-chat");
+  await app.press("id:thread-menu");
+  await app.press("id:bot-memory");
+  await app.waitFor("Nothing yet");
+  await app.press("id:memory-close");
+  await app.press("id:open-settings");
+  await app.press("id:nav-tab-updates");
+  await app.press("id:device-copy-report");
+  await app.waitFor("Copied");
+  expect(JSON.parse(app.clipboard() ?? "{}").running).toBe(true);
+  await app.press("id:nav-tab-automation");
+  await app.waitFor("id:automation-panel");
+  await app.press("id:schedule-new");
+  await app.type("id:schedule-prompt", "Check the weekly docket");
+  await app.press("id:schedule-create");
+  await app.waitFor("id:schedule-dialog", { state: "gone" });
+  await app.waitFor("id:routine-open");
+  await app.press("id:routine-menu");
+  await app.press("id:routine-pause");
+  await app.waitFor("Boki · Paused");
+  await app.press("id:settings-dreaming-switch");
+  await app.waitFor("id:dream-time");
+  await app.press("id:settings-dreaming-switch");
+  await app.waitFor("id:dream-time", { state: "gone" });
+  app.onDialog(() => "Remove");
+  await app.press("id:routine-menu");
+  await app.press("id:routine-end");
+  await app.waitFor("id:routine-open", { state: "gone" });
+});
+
+test("desktop send indicator stops when the Host accepts an offline message", async () => {
+  const app = await open(".", { width: 1280, height: 820, platform: "macos" });
+  await app.waitFor("Ready");
+  await app.type("id:desktop-composer-input", "Queue my first task");
+  await app.press("id:desktop-send-btn");
+  await app.waitFor("Queue my first task");
+  await app.waitFor("Sending…", { state: "gone" });
+  expect(app.texts()).toContain("Queue my first task");
+});
+
+test("desktop private tabs and searchable settings retain the active workspace", async () => {
+  const app = await open(".", { width: 1280, height: 900, colorScheme: "light", platform: "macos" });
+  await app.waitFor("Ready");
+  await app.press("id:browser-open");
+  await app.waitFor("id:browser-tab-1");
+  await app.press("id:browser-add");
+  await app.waitFor("id:browser-tab-2");
+  await app.press("id:browser-tab-1");
+  await app.press("id:browser-more-close");
+  await app.waitUntil(() => !app.shows("id:browser-tab-1"));
+  await app.waitFor("id:browser-tab-2");
+  await app.waitFor("id:browser-more-close", { state: "gone" });
+  await app.press("id:browser-close-pane");
+  await app.press("id:open-settings");
+  await app.press("id:language-pick");
+  await app.press("简体中文");
+  await app.waitFor("通用");
+  await app.press("id:nav-tab-connections");
+  await app.waitFor("飞书文档");
+  await app.waitFor("钉钉文档");
+  await app.waitFor("Notion");
+  await app.press("id:nav-tab-channels");
+  await app.waitFor("微信");
+  await app.waitFor("在自己的微信里和 Boki 聊天");
+  await app.press("id:nav-tab-general");
+  await app.press("id:language-pick");
+  await app.press("繁體中文");
+  await app.waitFor("一般");
+  await app.press("id:nav-tab-chat");
+  await app.waitFor("機器人");
+  await app.press("id:open-settings");
+  await app.press("id:language-pick");
+  await app.press("English");
+  await app.waitFor("General");
+  await app.press("id:nav-tab-abilities");
+  await app.waitFor("id:abilities-page");
+  await app.press("id:nav-tab-connections");
+  await app.waitFor("id:connector-services");
+  await app.pressKey("Meta+k");
+  await app.type("id:desktop-quick-dialog", "WeChat");
+  await app.pressKey("Enter");
+  await app.waitFor("id:wechat-connect");
+});
+
+test("desktop report editor saves, pins and revises a report with the native editor", async () => {
+  const app = await open(".", {width: 1380, height: 900, colorScheme: "light", platform: "macos"});
+  await app.waitFor("id:report-library");
+  await app.press("id:report-library");
+  await app.waitFor("id:report-new");
+  await app.press("id:report-new");
+  await app.waitFor("id:report-editor");
+  await app.type("id:report-title", "Quarterly review");
+  await app.type("id:report-date", "2026-12-27");
+  await app.type("id:report-body", "Operations update");
+  await app.press("id:report-save");
+  await app.waitFor("id:report-edit");
+  await app.waitFor("Operations update");
+  await app.press("id:report-pin");
+  await app.waitFor("label:Unpin");
+  await app.press("id:report-edit");
+  await app.type("id:report-title", " revised");
+  await app.press("id:report-save");
+  await app.waitFor("id:report-edit");
+  await app.waitFor("Quarterly review revised");
+  await app.press("id:reports-back");
+  await app.waitFor("id:report-item");
 });

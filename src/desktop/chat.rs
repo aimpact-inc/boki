@@ -1,10 +1,20 @@
-//! The desktop conversation.
+//! A conversation on the desktop: what can be done with it over the messages, and the message box
+//! with dictation and the bot's own suggestion for what to say next.
 
 use nsh_core::prelude::*;
+use nsh_design::{ButtonSize, ButtonVariant, button, icon};
 
+use super::nav::{Editor, Nav, bot_name, sidebar_btn};
+use super::{apps, bots, general, reports, voice};
+use crate::board::{BoardScope, TopicPostKind, split_reply};
 use crate::conversation::{ChatIds, Conversation};
-use crate::store::{BokiStore, MaintenanceLockState};
-use crate::ui::{ComposerIds, hairline, notice, say, tr};
+use crate::store::{
+    BokiStore, DesktopTab, MaintenanceLockState, MessageAuthor, MessageItem, MessageKey,
+    PendingRequestStatus,
+};
+use crate::ui::{
+    ComposerIds, bar, copy_icon, icon_btn, notice, pane_btn, primary_btn, quiet_btn, say, tr,
+};
 
 const IDS: ChatIds = ChatIds {
     messages: "desktop-message-list",
@@ -22,64 +32,359 @@ const IDS: ChatIds = ChatIds {
     },
 };
 
-pub fn chat_view(store: BokiStore) -> impl IntoElement {
+/// The chat shown now. `aside`: beside a topic, where its own bar already stands.
+pub fn chat_view(nav: Nav, aside: bool) -> impl IntoElement {
+    let store = nav.store;
     let locked = computed(move || store.read(|s| s.maintenance_lock.blocks_mutations()));
     let chat = Conversation::new(store, IDS, false, locked);
-    // Before there is a thread, a reason why there is none.
-    let trouble = computed(move || {
-        store.read(|s| {
-            s.threads
-                .is_empty()
-                .then(|| s.last_notice.clone())
-                .flatten()
-        })
-    });
+    let voice = voice::Voice::new(store);
+    let next = Suggestion::new(store, chat, voice);
     view()
         .test_id("desktop-chat-view")
         .flex_1()
-        .child(
-            view()
-                .app_class("min-h-16 flex-row items-center px-6 py-1")
-                .child(chat.header()),
-        )
-        .child(hairline())
-        .child(chat.messages())
+        .child((!aside).then(|| toolbar(nav, chat).into_element()))
+        .child(chat.messages(Some(std::rc::Rc::new(message_foot))))
         .child(
             view()
                 .app_class("w-full max-w-3xl self-center gap-3 px-6 pb-5")
-                .child(when(
-                    move || trouble.with(Option::is_some),
-                    move || {
-                        notice(
-                            "desktop-start-trouble",
-                            "triangle-alert",
-                            true,
-                            move || trouble.with(|t| t.as_deref().map(say).unwrap_or_default()),
-                            view(),
-                        )
-                    },
-                ))
-                .child(when(
-                    move || {
-                        store
-                            .read(|s| !matches!(s.maintenance_lock, MaintenanceLockState::Unlocked))
-                    },
-                    move || {
-                        notice(
-                            "desktop-maintenance-banner",
-                            "download",
-                            false,
+                .child(onboarding(store))
+                .child(latest_result(nav))
+                .child(updating(store, locked))
+                .child(
+                    view()
+                        .child(chat.attention())
+                        .child(next.pill(locked))
+                        .child(chat.composer(
+                            bots::model_pick(nav),
+                            voice.controls(locked),
                             move || {
-                                tr(if locked.get() {
-                                    "chat.locked"
-                                } else {
-                                    "about.failed"
-                                })
+                                next.set_aside();
+                                voice.release(false);
                             },
-                            view(),
-                        )
-                    },
-                ))
-                .child(view().child(chat.attention()).child(chat.composer())),
+                            move |e| {
+                                if matches!(e.key.as_ref(), "Tab" | "ArrowRight")
+                                    && !locked.get_untracked()
+                                {
+                                    next.accept();
+                                }
+                            },
+                        )),
+                ),
         )
+}
+
+fn toolbar(nav: Nav, chat: Conversation) -> impl IntoElement {
+    let store = nav.store;
+    let has_bot = computed(move || nav.active().is_some());
+    bar()
+        .test_id("conv-header")
+        .child(sidebar_btn(nav))
+        .child(
+            view()
+                .app_class("min-w-0 flex-1 flex-row items-center px-1")
+                .child(chat.header()),
+        )
+        .child(icon_btn(
+            "thread-new-start",
+            "square-pen",
+            "thread.new",
+            move || nav.busy() || !has_bot.get(),
+            move || {
+                if let Some(bot) = untracked(|| nav.active()) {
+                    nav.editor.set(Some(Editor::Thread(bot.id)));
+                }
+            },
+        ))
+        .child(when(
+            // A report belongs to a chat: there must be one.
+            move || store.read(|s| s.tray_ready && !s.active_thread_id.is_empty()),
+            move || {
+                pane_btn(
+                    "report-library",
+                    "files",
+                    "reports.title",
+                    computed(move || nav.reports.visible()),
+                    move || {
+                        nav.browser.set(false);
+                        nav.inspect.set(false);
+                        nav.reports.toggle();
+                    },
+                )
+            },
+        ))
+        .child(pane_btn(
+            "browser-open",
+            "globe",
+            "browser.title",
+            computed(move || nav.browser.get() && !nav.reports.visible()),
+            move || {
+                let shown = nav.browser.get_untracked() && !untracked(|| nav.reports.visible());
+                nav.reports.hide();
+                nav.browser.set(!shown);
+            },
+        ))
+        .child(pane_btn(
+            "inspector-toggle",
+            "messages-square",
+            "nav.chats",
+            computed(move || nav.inspect.get() && !nav.browser.get() && !nav.reports.visible()),
+            move || {
+                let shown = nav.inspect.get_untracked()
+                    && !nav.browser.get_untracked()
+                    && !untracked(|| nav.reports.visible());
+                nav.reports.hide();
+                nav.browser.set(false);
+                nav.inspect.set(!shown);
+            },
+        ))
+        .child(bots::chat_menu(nav))
+}
+
+/// Under an answer: copy it, keep it as a report or a document, and the reports made from it.
+fn message_foot(message: &MessageItem, words: SharedString) -> AnyElement {
+    let key = message.key.as_str().to_owned();
+    let identity =
+        serde_json::json!(["thread", message.thread_id.as_ref(), message.key.as_str()]).to_string();
+    let copied = words.clone();
+    view()
+        .app_class("gap-2")
+        .child(reports::chips(&key))
+        .child(
+            view()
+                .app_class("-ml-2 flex-row items-center")
+                .child(copy_icon("message-copy", copied))
+                .child(reports::create_btn(key, words.clone()))
+                .child(apps::save_menu(identity, None, words)),
+        )
+        .into_element()
+}
+
+/// The first thing to do in a new Boki: give it something to think with.
+fn onboarding(store: BokiStore) -> impl IntoElement {
+    let later = signal(false);
+    when(
+        move || {
+            !later.get()
+                && store.read(|s| {
+                    s.tray_ready
+                        && !s.providers.iter().any(|p| p.enabled)
+                        && !s.accounts.iter().any(|a| a.active)
+                        && s.messages.is_empty()
+                })
+        },
+        move || {
+            view().test_id("onboarding").child(notice(
+                "onboarding-notice",
+                "sparkles",
+                false,
+                move || tr("onboarding.title"),
+                view()
+                    .app_class("flex-row flex-wrap items-center gap-1")
+                    .child(quiet_btn(
+                        "onboarding-later",
+                        move || tr("onboarding.later"),
+                        false,
+                        move || later.set(true),
+                    ))
+                    .child(quiet_btn(
+                        "onboarding-model",
+                        move || tr("onboarding.key"),
+                        false,
+                        move || store.set_desktop_tab(DesktopTab::Providers),
+                    ))
+                    .child(primary_btn(
+                        "onboarding-accounts",
+                        move || tr("accounts.signIn"),
+                        false,
+                        move || store.set_desktop_tab(DesktopTab::Accounts),
+                    )),
+            ))
+        },
+    )
+}
+
+/// The newest result in the groups this bot sums up. It shows at once, before the bot gets to it.
+fn latest_result(nav: Nav) -> impl IntoElement {
+    let store = nav.store;
+    let latest = computed(move || {
+        let thread = store.read(|s| s.active_thread_id.clone());
+        nav.board.with(|board| {
+            let bot = board.agents.iter().find(|a| a.main == thread.as_ref())?;
+            let (topic, post) = board
+                .topics
+                .iter()
+                .filter(|topic| {
+                    !topic.archived
+                        && board.chiefs.iter().any(|chief| {
+                            chief
+                                .bot_id
+                                .as_ref()
+                                .is_some_and(|id| id.as_str() == bot.id)
+                                && match &chief.scope {
+                                    BoardScope::Global => true,
+                                    BoardScope::Group { group_id } => group_id == &topic.group_id,
+                                }
+                        })
+                })
+                .filter_map(|topic| {
+                    board
+                        .posts
+                        .iter()
+                        .filter(|p| {
+                            p.topic_id == topic.id
+                                && p.delivered
+                                && p.kind == TopicPostKind::Synthesis
+                        })
+                        .max_by_key(|p| p.seq)
+                        .map(|p| (topic, p))
+                })
+                .max_by_key(|(_, p)| p.at)?;
+            Some((
+                topic.id.clone(),
+                SharedString::from(format!(
+                    "{}: {}",
+                    bot_name(board, &post.author),
+                    topic.title
+                )),
+            ))
+        })
+    });
+    when(
+        move || latest.with(Option::is_some),
+        move || {
+            notice(
+                "chief-latest-report",
+                "hash",
+                false,
+                move || latest.with(|l| l.as_ref().map(|l| l.1.clone()).unwrap_or_default()),
+                quiet_btn(
+                    "chief-report-source",
+                    move || tr("action.open"),
+                    false,
+                    move || {
+                        if let Some((topic, _)) = latest.get_untracked() {
+                            nav.open_topic(&topic);
+                        }
+                    },
+                ),
+            )
+        },
+    )
+}
+
+fn updating(store: BokiStore, locked: Memo<bool>) -> impl IntoElement {
+    when(
+        move || store.read(|s| !matches!(s.maintenance_lock, MaintenanceLockState::Unlocked)),
+        move || {
+            notice(
+                "desktop-maintenance-banner",
+                "download",
+                false,
+                move || {
+                    if locked.get() {
+                        return tr("chat.locked");
+                    }
+                    store.read(|s| match &s.maintenance_lock {
+                        MaintenanceLockState::Failed { message } => say(message),
+                        _ => tr("chat.locked"),
+                    })
+                },
+                view(),
+            )
+        },
+    )
+}
+
+/// What the bot thinks the owner may want to say next.
+#[derive(Clone, Copy)]
+struct Suggestion {
+    chat: Conversation,
+    voice: voice::Voice,
+    latest: Memo<Option<MessageKey>>,
+    /// The answer whose suggestion was used or written over.
+    done: Signal<Option<MessageKey>>,
+    offered: Memo<Option<SharedString>>,
+}
+
+impl Suggestion {
+    fn new(store: BokiStore, chat: Conversation, voice: voice::Voice) -> Self {
+        let done = signal(None::<MessageKey>);
+        let answer = computed(move || {
+            store.read(|s| {
+                let index = s.messages.index(&s.active_thread_id);
+                let last = s.messages.get(index.last()?.0)?;
+                (last.author == MessageAuthor::Assistant)
+                    .then(|| (last.key.clone(), last.text.clone()))
+            })
+        });
+        let latest = computed(move || answer.with(|a| a.as_ref().map(|a| a.0.clone())));
+        let offered = computed(move || {
+            if voice.listening()
+                || !general::suggests()
+                || !chat.draft().with(|d| d.is_empty())
+                || done.get() == latest.get()
+            {
+                return None;
+            }
+            let on_the_way = store.read(|s| {
+                s.pending_requests.iter().any(|r| {
+                    r.thread_id == s.active_thread_id
+                        && matches!(
+                            r.status,
+                            PendingRequestStatus::InFlight | PendingRequestStatus::Retrying
+                        )
+                })
+            });
+            if on_the_way {
+                return None;
+            }
+            answer.with(|a| {
+                split_reply(&a.as_ref()?.1)
+                    .1
+                    .map(|s| SharedString::from(s.to_owned()))
+            })
+        });
+        Self {
+            chat,
+            voice,
+            latest,
+            done,
+            offered,
+        }
+    }
+
+    fn set_aside(self) {
+        self.done.set(self.latest.get_untracked());
+    }
+
+    fn accept(self) {
+        if let Some(words) = self.offered.get_untracked() {
+            self.set_aside();
+            self.voice.release(false);
+            self.chat.write(words);
+        }
+    }
+
+    /// The suggestion over the message box; a press or Tab writes it there.
+    fn pill(self, locked: Memo<bool>) -> impl IntoElement {
+        when(
+            move || self.offered.with(Option::is_some),
+            move || {
+                view().app_class("flex-row pb-2").child(
+                    button()
+                        .test_id("accept-next-prompt")
+                        .variant(ButtonVariant::Outline)
+                        .size(ButtonSize::Sm)
+                        .app_class("min-w-0 shrink rounded-full")
+                        .disabled(locked)
+                        .on_press(move |_: &()| self.accept())
+                        .child(
+                            text(move || self.offered.get().unwrap_or_default())
+                                .app_class("min-w-0 shrink line-clamp-1"),
+                        )
+                        .child(icon().name("corner-down-left").size(12.0)),
+                )
+            },
+        )
+    }
 }

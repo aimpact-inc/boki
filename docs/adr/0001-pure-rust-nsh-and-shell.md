@@ -40,7 +40,7 @@ TS 版 `desktop-bot-app` 为复用 JS 包 `@byok-sdk/keys/model-route` 与 `zod`
   - 允许 `notifications: true`（仅用于应用图标角标 / 桌面提醒）与 `clipboard: true`（仅响应用户显式点击复制按钮时写入，不主动读取）。
   - **禁止 `.nshpkg` OTA 与 `extensions`**：构建与运行期门禁必须断言 `updater.packages` 与 `extensions` 不存在，且 `Config::package_roots().is_empty()` 与 `config.extension_roots().is_empty()`（`ADR-0052:56, 86, 259`）。
   - 若桌面端不包含内置浏览器，则完全不声明 `webview`；若后续启用仅限本机回环查看页的内置浏览器，严格继承 `{ "hosts": [], "runtimeOrigin": true }`。
-- **与 `byok-rust` 通信方式**：纯 Rust 桌面端直接经 **P1 的 `Client::in_process` 与 `Identity::open_with_client`**（在 `byok-rust` 对应工作包合入后接入）在进程内访问 `byok-host` / `byok-device`；Provider API Key 等秘密只经 `byok_platform::key_store` 与临时清零缓冲流转，不落盘明文、不进入 UI 日志或渲染状态。
+- **与 `byok-rust` 通信方式**：纯 Rust 桌面端直接经 **P1 的 `Client::in_process` 与 `Identity::open_with_client`**在进程内访问 `byok-host` / `byok-device`；Provider API Key 等秘密只经 `byok_platform::key_store` 与临时清零缓冲流转，不落盘明文、不进入 UI 日志或渲染状态。
 - **发布期隔离验收**：以 `capabilities.expected.json` 作为 CI/发布检查的 golden 断言基准，验证构建输出 `capabilities.json` 中 `network`、`process`、`fs` 为空且 `openUrl` 仅允许 `https`。
 
 ### D3. 继承 `MaintenanceLock` + `nsh-updater` 三态整包更新交棒契约
@@ -93,7 +93,7 @@ TS 版 `desktop-bot-app` 为复用 JS 包 `@byok-sdk/keys/model-route` 与 `zod`
 
 ## 3. 不在本 ADR 批准范围内的事项
 
-- **P5 可选厂商中继（`byok-relay`）**：本文不批准任何 vendor relay、STUN/TURN 或 APNs/FCM 服务端设计；远程连接先由 P4 用户自有隧道承载（见 ADR-0003）。
+- 官方与自托管 Relay 的决定见 [ADR-0004](0004-p5-encrypted-relay-and-lan-direct.md)。两者与用户自有隧道共用 [ADR-0003](0003-mobile-remote-security-boundary.md) 的手机权限边界。
 - **TS 旧版 Electron 升级脚本**：Boki 为独立纯 Rust 客户端仓库，不维护 `electron-updater` 桥接或旧 Chromium 缓存兼容。
 
 ---

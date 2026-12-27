@@ -5,6 +5,7 @@ use nsh_base::{Anchor, theme};
 use nsh_core::prelude::*;
 use nsh_design::toaster;
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 use crate::desktop::desktop_shell;
 use crate::mobile::mobile_shell;
 use crate::ui::is_compact_layout;
@@ -25,7 +26,14 @@ pub fn shell() -> impl IntoElement {
                 if use_mobile {
                     mobile_shell().into_element()
                 } else {
-                    desktop_shell().into_element()
+                    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+                    {
+                        desktop_shell().into_element()
+                    }
+                    #[cfg(any(target_os = "ios", target_os = "android"))]
+                    {
+                        mobile_shell().into_element()
+                    }
                 }
             })
         }))
