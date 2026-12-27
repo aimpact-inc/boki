@@ -59,7 +59,7 @@ Host 与 Device 仍说 wire v9。手机与 Host 用 direct-channel v1 建立加�
 
 **通过条件**　macOS、Windows 和 Linux 分别用打包产物从空目录走通上述路径。包含后台驻留、重复启动、凭据隔离和升级失败回滚。使用虚拟列表与稳定消息身份。Headless 验证状态更新范围，真机另测长会话的帧耗时和内存。120 Hz 是支持该刷新率设备上的测量目标。
 
-**多 Bot 协作单独验收。** 按[能力基线](research/p0-capability-baseline.md)和 [#21](https://github.com/aimpact-inc/boki/issues/21) 验证多 Bot 切换、群组 BBS、Topic Lead 改派、专家回报、可选 Chief 的态势差量与只读查询。单 Bot 的 Main 和工作线程通过后，这项仍须单列。手机远程权限维持 [ADR-0003](adr/0003-mobile-remote-security-boundary.md) 的边界。
+**多 Bot 协作单独验收。** 按[能力基线](research/p0-capability-baseline.md)和 [#21](https://github.com/aimpact-inc/boki/issues/21) 验证多 Bot 切换、频道 BBS、Topic Lead 改派、专家回报、可选 Chief 的态势差量与只读查询。单 Bot 的 Main 和工作线程通过后，这项仍须单列。手机远程权限维持 [ADR-0003](adr/0003-mobile-remote-security-boundary.md) 的边界。
 
 ### P3　恢复进展、发送回执与审批
 
@@ -83,7 +83,7 @@ Host 与 Device 仍说 wire v9。手机与 Host 用 direct-channel v1 建立加�
 | [自托管 Relay](../crates/boki-relay/) | Rust 二进制或容器，公网用可信 TLS 反代。允许不配置推送 | 屏蔽官方服务后独立启动、配对、收发、重启重连与吊销 |
 | LAN / Tailnet Direct | 默认关闭，用户开启后才探测和监听 | 只在空闲窗口切换，重建加密会话后再发业务请求。失败仅回用户选定的路径 |
 
-**产品入口**　[桌面设置](../src/desktop/remote.rs) 目前需要手填 Relay URL，[桌面运行时](../src/desktop_runtime.rs) 拒绝空地址。官方上线时提供显式的「官方」和「自托管」选项，前者使用已发布的官方端点，后者由用户指定 HTTPS 地址。不能把空地址解释成同意连接官方服务。切换服务前显示目的地，关闭旧连接，按新地址重新校验配对，禁止把唤醒目标静默转移给另一服务。
+**产品入口**　[桌面设置](../src/desktop/phones.rs) 目前需要手填 Relay URL，[桌面运行时](../src/desktop_runtime.rs) 拒绝空地址。官方上线时提供显式的「官方」和「自托管」选项，前者使用已发布的官方端点，后者由用户指定 HTTPS 地址。不能把空地址解释成同意连接官方服务。切换服务前显示目的地，关闭旧连接，按新地址重新校验配对，禁止把唤醒目标静默转移给另一服务。
 
 两种 Relay 运行同一组黑盒场景。桌面主动出站，手机加入相同房间。测试离线、配对超限、慢消费者、替换旧连接、断线重连，以及单机撤销。选择自托管或自有隧道后，不得因连接失败把流量转给官方服务。全部远程路径不可用时保留本机运行能力。
 

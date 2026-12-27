@@ -1,0 +1,456 @@
+//! One conversation as both layouts draw it: Boki's state at the top, the messages, what the turn
+//! is doing, the question it stops at, and the message box.
+
+use std::rc::Rc;
+
+use nsh_core::prelude::*;
+use nsh_core::time::unix_ms;
+use nsh_design::{ButtonVariant, toast_error};
+
+use crate::corgi::{corgi_indicator, needs_you_reason_slug, thread_status_slug};
+use crate::store::{
+    ApprovalChoice, BokiState, BokiStore, MessageAuthor, MessageItem, PendingApproval,
+    PendingRequestStatus, ThreadKind, ThreadStatus, ThreadSummary,
+};
+use crate::trf;
+use crate::ui::{
+    Approval, ApprovalAction, Composer, ComposerIds, PlainLines, approval_card, chat_empty,
+    composer, owner_bubble, prose, remark, say, tr, turn_progress,
+};
+
+/// What a layout puts under a bot's message, given the message and its words.
+pub type MessageFoot = Rc<dyn Fn(&MessageItem, SharedString) -> AnyElement>;
+
+/// The name of a conversation: the bot's for its main one, what the owner called it otherwise.
+pub fn thread_name(state: &BokiState, thread: &ThreadSummary) -> SharedString {
+    if thread.kind == ThreadKind::Main {
+        state.speaker(&thread.id)
+    } else {
+        say(&thread.title)
+    }
+}
+
+/// A bot's words without the note for the message box that may end them.
+fn spoken(raw: &SharedString) -> SharedString {
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    if let (words, Some(_)) = crate::board::split_reply(raw) {
+        return words.to_owned().into();
+    }
+    raw.clone()
+}
+
+/// The names a layout's conversation answers to in tests.
+#[derive(Clone, Copy)]
+pub struct ChatIds {
+    pub messages: &'static str,
+    pub approval: &'static str,
+    pub approve_once: &'static str,
+    pub reject: &'static str,
+    pub always_allow: &'static str,
+    pub choice: &'static str,
+    pub progress: &'static str,
+    pub runtime: &'static str,
+    pub composer: ComposerIds,
+}
+
+/// The selected thread, read from the store.
+#[derive(Clone, Copy)]
+pub struct Conversation {
+    store: BokiStore,
+    ids: ChatIds,
+    mobile: bool,
+    draft: Memo<SharedString>,
+    thread: Memo<Option<ThreadSummary>>,
+    name: Memo<SharedString>,
+    /// Where the thread's messages are, and their keys.
+    messages: Memo<Rc<Vec<(usize, SharedString)>>>,
+    approval: Memo<Option<PendingApproval>>,
+    /// The turn Stop would end: `(thread, turn)`.
+    turn: Memo<Option<(SharedString, SharedString)>>,
+    /// Nothing may be sent or decided now.
+    held: Memo<bool>,
+}
+
+impl Conversation {
+    /// `held` is the layout's own reason to wait, on top of there being no thread.
+    pub fn new(store: BokiStore, ids: ChatIds, mobile: bool, held: Memo<bool>) -> Self {
+        let thread = computed(move || {
+            store.read(|s| {
+                s.threads
+                    .iter()
+                    .find(|t| t.id == s.active_thread_id)
+                    .cloned()
+            })
+        });
+        let name = computed(move || {
+            store.read(|s| {
+                s.threads
+                    .iter()
+                    .find(|t| t.id == s.active_thread_id)
+                    .map_or_else(|| "Boki".into(), |t| thread_name(s, t))
+            })
+        });
+        let messages = computed(move || store.read(|s| s.messages.index(&s.active_thread_id)));
+        let draft = computed(move || {
+            store.read(|s| {
+                s.drafts
+                    .get(&s.active_thread_id)
+                    .cloned()
+                    .unwrap_or_default()
+            })
+        });
+        let approval =
+            computed(move || store.read(|s| s.pending_approvals.get(&s.active_thread_id).cloned()));
+        let turn = computed(move || {
+            thread.with(|t| {
+                t.as_ref()
+                    .filter(|t| {
+                        matches!(
+                            t.status,
+                            ThreadStatus::Working | ThreadStatus::Waiting | ThreadStatus::NeedsYou
+                        )
+                    })
+                    .and_then(|t| {
+                        t.active_turn_id
+                            .as_ref()
+                            .map(|turn| (t.id.clone(), turn.0.clone()))
+                    })
+            })
+        });
+        Self {
+            store,
+            ids,
+            mobile,
+            draft,
+            thread,
+            name,
+            messages,
+            approval,
+            turn,
+            held,
+        }
+    }
+
+    pub fn draft(self) -> Memo<SharedString> {
+        self.draft
+    }
+
+    pub fn held(self) -> Memo<bool> {
+        self.held
+    }
+
+    /// Writes `text` in the message box of the thread shown now.
+    pub fn write(self, text: SharedString) {
+        self.store.update(|s| {
+            s.drafts.insert(s.active_thread_id.clone(), text);
+        });
+    }
+
+    /// Boki, the thread's name, and its state.
+    pub fn header(self) -> impl IntoElement {
+        let thread = self.thread;
+        corgi_indicator()
+            .thread_id(move || {
+                thread.with(|t| t.as_ref().map_or_else(|| "none".into(), |t| t.id.clone()))
+            })
+            .is_main(move || {
+                thread.with(|t| t.as_ref().is_some_and(|t| t.kind == ThreadKind::Main))
+            })
+            .status(move || {
+                thread.with(|t| {
+                    SharedString::from(
+                        t.as_ref()
+                            .map_or("waiting", |t| thread_status_slug(t.status)),
+                    )
+                })
+            })
+            .needs_you_reason(move || {
+                thread.with(|t| {
+                    t.as_ref()
+                        .and_then(|t| t.needs_you_reason)
+                        .map(|r| SharedString::from(needs_you_reason_slug(r)))
+                })
+            })
+            .review_seq(move || thread.with(|t| t.as_ref().map_or(0, |t| t.review_seq)))
+            .status_text(self.name)
+    }
+
+    /// The messages, newest at the foot; ideas for a first one while there is none.
+    pub fn messages(self, foot: Option<MessageFoot>) -> impl IntoElement {
+        let empty = computed(move || self.messages.with(|m| m.is_empty()));
+        dynamic(move || {
+            if empty.get() {
+                untracked(|| self.first_message().into_element())
+            } else {
+                let foot = foot.clone();
+                untracked(|| self.message_list(foot).into_element())
+            }
+        })
+    }
+
+    fn first_message(self) -> impl IntoElement {
+        scroll()
+            .keyboard_taps(KeyboardTaps::Handled)
+            .app_class("flex-1")
+            .child(
+                view()
+                    .app_class("w-full max-w-3xl self-center gap-6 px-6 py-16")
+                    .child(text(move || tr("chat.hello")).app_class(if self.mobile {
+                        "text-center font-(family-name:--font-serif) text-2xl font-semibold text-foreground"
+                    } else {
+                        "text-center font-(family-name:--font-serif) text-3xl font-semibold text-foreground"
+                    }))
+                    .child(chat_empty(move |idea| self.write(idea))),
+            )
+    }
+
+    fn message_list(self, foot: Option<MessageFoot>) -> impl IntoElement {
+        let messages = self.messages;
+        let store = self.store;
+        let seen = stored(PlainLines::default());
+        // The index stays small while an answer grows: only the rows shown need their words.
+        list(
+            move || messages.with(|m| m.len()),
+            move |at| {
+                let foot = foot.clone();
+                let message = computed(move || {
+                    messages.with(|list| {
+                        let (index, key) = list.get(at.index())?;
+                        store.read(|s| {
+                            s.messages
+                                .get(*index)
+                                .filter(|m| m.key.0 == *key && m.thread_id == s.active_thread_id)
+                                .cloned()
+                        })
+                    })
+                });
+                view()
+                    .app_class("w-full max-w-3xl self-center px-6")
+                    .child(dynamic(move || match message.get() {
+                        Some(message) => {
+                            let foot = foot.clone();
+                            untracked(move || self.message(message, foot, seen))
+                        }
+                        None => view().into_element(),
+                    }))
+            },
+        )
+        .test_id(self.ids.messages)
+        .keyboard_taps(KeyboardTaps::Handled)
+        .key_at(move |i| messages.with(|list| list[i].1.clone()))
+        .estimated_item_size(px(72.0))
+        .row_gap(px(16.0))
+        .content_padding_y(px(20.0))
+        .follow_end(Some(px(120.0)))
+        .flex_1()
+    }
+
+    fn message(
+        self,
+        message: MessageItem,
+        foot: Option<MessageFoot>,
+        seen: Stored<PlainLines>,
+    ) -> AnyElement {
+        match message.author {
+            MessageAuthor::Owner => {
+                let store = self.store;
+                let key = message.key;
+                let note = computed(move || {
+                    store.read(|s| {
+                        s.pending_requests
+                            .iter()
+                            .find(|r| r.message_key == key)
+                            .and_then(|r| match r.status {
+                                PendingRequestStatus::InFlight => Some(tr("chat.sending")),
+                                PendingRequestStatus::Retrying => Some(tr("chat.retrying")),
+                                PendingRequestStatus::Rejected { .. } => Some(tr("chat.notSent")),
+                                PendingRequestStatus::Settled(_) => None,
+                            })
+                    })
+                });
+                owner_bubble(message.text, note).into_element()
+            }
+            MessageAuthor::System => remark(say(&message.text)).into_element(),
+            MessageAuthor::Assistant => {
+                let words = spoken(&message.text);
+                let mut answer = view()
+                    .app_class("gap-1.5")
+                    .child(prose(words.clone(), Some(seen)));
+                if let Some(foot) = foot {
+                    answer = answer.child(foot(&message, words));
+                }
+                answer.into_element()
+            }
+        }
+    }
+
+    /// What stands over the message box: the running turn's steps, or its question.
+    pub fn attention(self) -> impl IntoElement {
+        let store = self.store;
+        let count = computed(move || {
+            let turn = self.turn.get()?.1;
+            store.progress.with(|p| {
+                p.todos_by_turn
+                    .iter()
+                    .find(|(id, _)| id.0 == turn)
+                    .map(|(_, items)| (items.iter().filter(|i| i.done).count(), items.len()))
+                    .filter(|(_, total)| *total > 0)
+            })
+        });
+        let step = computed(move || {
+            let turn = self.turn.get()?.1;
+            store.progress.with(|p| {
+                p.live_steps
+                    .iter()
+                    .rev()
+                    .find(|step| step.turn_id.0 == turn)
+                    .map(|step| step.summary.clone())
+            })
+        });
+        let progress = computed(move || {
+            self.approval.with(Option::is_none)
+                && (count.with(Option::is_some) || step.with(Option::is_some))
+        });
+        view()
+            .child(when(
+                move || progress.get(),
+                move || {
+                    view()
+                        .app_class("pb-3")
+                        .child(turn_progress(self.ids.progress, step, count))
+                },
+            ))
+            .child(dynamic(move || match self.approval.get() {
+                Some(ask) => untracked(|| {
+                    view()
+                        .app_class("pb-3")
+                        .child(self.question(ask))
+                        .into_element()
+                }),
+                None => view().into_element(),
+            }))
+    }
+
+    fn question(self, ask: PendingApproval) -> impl IntoElement {
+        let store = self.store;
+        let mobile = self.mobile;
+        let thread_id = store.read_untracked(|s| s.active_thread_id.clone());
+        let answered = computed(move || {
+            self.held.get() || (mobile && store.read(|s| s.approval_in_flight.is_some()))
+        });
+        // A phone never offers what only the computer may grant.
+        let mut choices: Vec<_> = ask
+            .choices
+            .into_iter()
+            .filter(|c| !(mobile && c.desktop_only))
+            .collect();
+        choices.sort_by_key(|c| match (c.approve, c.desktop_only) {
+            (false, _) => 0,
+            (true, true) => 1,
+            (true, false) => 2,
+        });
+        let title = match ask.reason {
+            crate::store::NeedsYouReason::Question => "ask.question",
+            crate::store::NeedsYouReason::Card => "ask.card",
+            crate::store::NeedsYouReason::ToolApproval => "ask.tool",
+        };
+        let approval_id = ask.approval_id;
+        let ids = self.ids;
+        approval_card(Approval {
+            test_id: ids.approval,
+            title: (move || tr(title)).into_reactive(),
+            target: say(&ask.target),
+            detail: ask.impact,
+            disabled: answered,
+            actions: choices
+                .into_iter()
+                .map(move |choice| {
+                    let ApprovalChoice {
+                        id,
+                        label,
+                        approve,
+                        desktop_only,
+                    } = choice;
+                    let (test_id, label) = match id.as_ref() {
+                        "approve-once" => {
+                            (ids.approve_once, (move || tr("ask.allow")).into_reactive())
+                        }
+                        "reject" => (ids.reject, (move || tr("ask.reject")).into_reactive()),
+                        "always-allow" => {
+                            (ids.always_allow, (move || tr("ask.always")).into_reactive())
+                        }
+                        _ => (ids.choice, label.into_reactive()),
+                    };
+                    let (thread_id, approval_id) = (thread_id.clone(), approval_id.clone());
+                    ApprovalAction {
+                        test_id,
+                        label,
+                        variant: if approve && !desktop_only {
+                            ButtonVariant::Default
+                        } else {
+                            ButtonVariant::Outline
+                        },
+                        on_press: Box::new(move || {
+                            if let Err(err) =
+                                store.decide_approval(&thread_id, &approval_id, &id, mobile)
+                            {
+                                toast_error(say(&err));
+                            }
+                        }),
+                    }
+                })
+                .collect(),
+        })
+    }
+
+    /// The message box. `edited` hears the owner write or send, `on_key` a key before it writes.
+    pub fn composer(
+        self,
+        lead: impl IntoElement,
+        tools: impl IntoElement,
+        edited: impl Fn() + Clone + 'static,
+        on_key: impl Fn(&KeyEvent) + 'static,
+    ) -> impl IntoElement {
+        let store = self.store;
+        let mobile = self.mobile;
+        let turn = self.turn;
+        let typed = edited.clone();
+        composer(
+            Composer {
+                ids: self.ids.composer,
+                placeholder: computed(move || {
+                    let name = store.read(|s| s.speaker(&s.active_thread_id));
+                    trf!("chat.placeholder", name = name)
+                }),
+                draft: self.draft,
+                disabled: computed(move || self.held.get() || self.thread.with(Option::is_none)),
+                running: computed(move || turn.with(Option::is_some)),
+                on_change: move |next| {
+                    typed();
+                    self.write(next);
+                },
+                on_send: move || {
+                    edited();
+                    let thread = store.read_untracked(|s| s.active_thread_id.clone());
+                    let body = self.draft.get_untracked();
+                    match store.send_owner_message(&thread, &body, unix_ms() as u64, mobile) {
+                        Ok(_) => store.update(|s| {
+                            s.drafts.remove(&thread);
+                        }),
+                        Err(err) => {
+                            toast_error(say(&err));
+                        }
+                    }
+                },
+                on_stop: Box::new(move || {
+                    if let Some((thread, turn)) = turn.get_untracked() {
+                        store.cancel_turn(&thread, &turn);
+                    }
+                }),
+                on_key: Box::new(on_key),
+            },
+            lead,
+            tools,
+        )
+    }
+}

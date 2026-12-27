@@ -25,38 +25,12 @@ pub enum ThreadStatus {
     Offline,
 }
 
-impl ThreadStatus {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Idle => crate::ui::locale::l("Ready"),
-            Self::Waiting => crate::ui::locale::l("Waiting"),
-            Self::Working => crate::ui::locale::l("Working"),
-            Self::NeedsYou => crate::ui::locale::l("Needs you"),
-            Self::ReadyForReview => crate::ui::locale::l("Ready for review"),
-            Self::Resolved => crate::ui::locale::l("Resolved"),
-            Self::Failed => crate::ui::locale::l("Failed"),
-            Self::Blocked => crate::ui::locale::l("Blocked"),
-            Self::Offline => crate::ui::locale::l("Offline"),
-        }
-    }
-}
-
 /// Explicit reason triggering `needs-you` (other failures stay in status alerts).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NeedsYouReason {
     Question,
     Card,
     ToolApproval,
-}
-
-impl NeedsYouReason {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Question => crate::ui::locale::l("Question"),
-            Self::Card => crate::ui::locale::l("Card decision"),
-            Self::ToolApproval => crate::ui::locale::l("Tool approval"),
-        }
-    }
 }
 
 /// Three-tier approval boundary aligned with Host ADR-0019.
@@ -172,33 +146,6 @@ impl MaintenanceLockState {
                 | Self::Checking
         )
     }
-
-    pub fn label(&self) -> SharedString {
-        match self {
-            Self::Unlocked => SharedString::from(crate::ui::locale::l("Unlocked")),
-            Self::Checking => SharedString::from(crate::ui::locale::l("Checking signed releases…")),
-            Self::Installing => {
-                SharedString::from(crate::ui::locale::l("Installing verified update…"))
-            }
-            Self::Draining { reason } => SharedString::from(crate::ui::locale::local_format!(
-                "Draining: {reason}",
-                "正在等待任务完成 · {reason}",
-                "正在等待任務完成 · {reason}"
-            )),
-            Self::ReadyForHandover { version } => {
-                SharedString::from(crate::ui::locale::local_format!(
-                    "Ready to install {version}",
-                    "已准备安装 {version}",
-                    "已準備安裝 {version}"
-                ))
-            }
-            Self::Failed { message } => SharedString::from(crate::ui::locale::local_format!(
-                "Handover failed: {message}",
-                "交接失败 · {message}",
-                "交接失敗 · {message}"
-            )),
-        }
-    }
 }
 
 /// Key custody status projected to Desktop UI without exposing secret key bytes.
@@ -207,16 +154,6 @@ pub enum ProviderKeyState {
     Stored,
     Missing,
     NotNeeded,
-}
-
-impl ProviderKeyState {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Stored => crate::ui::locale::l("Key stored"),
-            Self::Missing => crate::ui::locale::l("Key missing"),
-            Self::NotNeeded => crate::ui::locale::l("No key needed"),
-        }
-    }
 }
 
 /// Interactive desktop sign-in lifecycle state (desktop-only; never projected to mobile).
@@ -347,22 +284,6 @@ pub enum RelayUiState {
     Offline { reason: SharedString },
 }
 
-impl RelayUiState {
-    pub fn label(&self) -> SharedString {
-        match self {
-            Self::Disabled => SharedString::from(crate::ui::locale::l("Disabled")),
-            Self::Connecting => SharedString::from(crate::ui::locale::l("Connecting")),
-            Self::Connected { .. } => SharedString::from(crate::ui::locale::l("Connected")),
-            Self::Superseded => SharedString::from(crate::ui::locale::l("Superseded")),
-            Self::Offline { reason } => SharedString::from(crate::ui::locale::local_format!(
-                "Offline: {reason}",
-                "离线 · {reason}",
-                "離線 · {reason}"
-            )),
-        }
-    }
-}
-
 /// Mobile client connection and foreground reconciliation state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MobileConnectionState {
@@ -382,21 +303,6 @@ impl MobileConnectionState {
     pub const fn actions_enabled(&self) -> bool {
         matches!(self, Self::Ready)
     }
-
-    pub fn label(&self) -> SharedString {
-        match self {
-            Self::Unpaired => SharedString::from(crate::ui::locale::l("Not paired")),
-            Self::Connecting => SharedString::from(crate::ui::locale::l("Connecting")),
-            Self::Reconciling => SharedString::from(crate::ui::locale::l("Syncing Host state")),
-            Self::Ready => SharedString::from(crate::ui::locale::l("Connected")),
-            Self::Offline { reason } => SharedString::from(crate::ui::locale::local_format!(
-                "Offline: {reason}",
-                "离线 · {reason}",
-                "離線 · {reason}"
-            )),
-            Self::Revoked => SharedString::from(crate::ui::locale::l("Device revoked")),
-        }
-    }
 }
 
 /// Primary desktop workbench navigation sections.
@@ -405,7 +311,7 @@ pub enum DesktopTab {
     Abilities,
     Connections,
     General,
-    Channels,
+    Messaging,
     Automation,
     Device,
     Team,
@@ -426,7 +332,7 @@ impl DesktopTab {
         Self::General,
         Self::Abilities,
         Self::Connections,
-        Self::Channels,
+        Self::Messaging,
         Self::Device,
         Self::Automation,
         Self::Accounts,
@@ -443,7 +349,7 @@ impl DesktopTab {
             Self::Abilities => "abilities",
             Self::Connections => "connections",
             Self::General => "general",
-            Self::Channels => "channels",
+            Self::Messaging => "messaging",
             Self::Chat => "chat",
             Self::Automation => "automation",
             Self::Device => "device",
@@ -458,32 +364,12 @@ impl DesktopTab {
         }
     }
 
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Abilities => crate::ui::locale::l("Abilities"),
-            Self::Connections => crate::ui::locale::l("Connections"),
-            Self::General => crate::ui::locale::l("General"),
-            Self::Channels => crate::ui::locale::l("Channels"),
-            Self::Chat => crate::ui::locale::l("Chat"),
-            Self::Automation => crate::ui::locale::l("Routines"),
-            Self::Device => crate::ui::locale::l("Device"),
-            Self::Team => crate::ui::locale::l("All bots"),
-            Self::Accounts => crate::ui::locale::l("Accounts"),
-            Self::Providers => crate::ui::locale::l("Providers"),
-            Self::Skills => crate::ui::locale::l("Skills"),
-            Self::Plugins => crate::ui::locale::l("Plugins"),
-            Self::Mcp => "MCP",
-            Self::Remote => crate::ui::locale::l("Mobile Remote"),
-            Self::Updates => crate::ui::locale::l("Updates"),
-        }
-    }
-
     pub const fn icon(self) -> &'static str {
         match self {
             Self::Abilities => "sliders-horizontal",
             Self::Connections => "link-2",
             Self::General => "settings",
-            Self::Channels => "send",
+            Self::Messaging => "send",
             Self::Chat => "message-square",
             Self::Automation => "calendar-clock",
             Self::Device => "cpu",

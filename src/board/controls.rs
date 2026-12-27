@@ -1,6 +1,6 @@
-//! Owner operations are issued to SDK services. Channel delivery state comes from the SDK outbox.
+//! Owner operations are issued to SDK services. Platform delivery state comes from the SDK outbox.
 use super::*;
-use byok_bot_collaboration::channel::{Allowed, Channels, Content, Shown};
+use byok_bot_collaboration::messaging::{Allowed, Content, Messaging, Shown};
 use byok_bot_collaboration::{
     dream::{Dream, Dreaming, Nightly},
     routine::{New, Routines},
@@ -17,11 +17,11 @@ const MODEL: &str = "boki.preferred_provider";
 pub enum Control {
     Robot {
         bot: String,
-        config: channel::Robot,
+        config: messaging::Robot,
     },
     Feishu {
         bot: String,
-        recipient: Option<channel::FeishuRoute>,
+        recipient: Option<messaging::FeishuRoute>,
     },
     Resend(String),
     Tool {
@@ -87,7 +87,7 @@ pub struct Automation {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeliveryRow {
     pub id: String,
-    pub channel: String,
+    pub platform: String,
     pub at: u64,
     pub state: &'static str,
     pub resend: bool,
@@ -99,31 +99,34 @@ pub struct ThreadInfo {
     pub last: Option<TurnId>,
     pub review: Option<TurnId>,
 }
-fn problem(e: impl ToString) -> GroupError {
-    GroupError::InvalidParams(e.to_string())
+fn problem(e: impl ToString) -> ChannelError {
+    ChannelError::InvalidParams(e.to_string())
 }
 
-impl GroupsStore {
+impl ChannelsStore {
     pub async fn tool_choices(
         &self,
         id: &BotId,
-    ) -> Result<Option<Versioned<BTreeMap<String, String>>>, GroupError> {
+    ) -> Result<Option<Versioned<BTreeMap<String, String>>>, ChannelError> {
         load_json(&*self.store, &self.tenant, TOOLS, id.as_str()).await
     }
     pub async fn preferred(
         &self,
         id: &BotId,
-    ) -> Result<Option<Versioned<Option<String>>>, GroupError> {
+    ) -> Result<Option<Versioned<Option<String>>>, ChannelError> {
         load_json(&*self.store, &self.tenant, MODEL, id.as_str()).await
     }
-    async fn briefing(&self, id: &BotId) -> Result<Option<Versioned<Option<String>>>, GroupError> {
+    async fn briefing(
+        &self,
+        id: &BotId,
+    ) -> Result<Option<Versioned<Option<String>>>, ChannelError> {
         load_json(&*self.store, &self.tenant, BRIEFING, id.as_str()).await
     }
     pub async fn model_and_basis(
         &self,
         id: &BotId,
         next: Option<&TurnId>,
-    ) -> Result<(Option<String>, Vec<RowCheck>), GroupError> {
+    ) -> Result<(Option<String>, Vec<RowCheck>), ChannelError> {
         // Only the exact main turn to which this assignment bound a BBS page
         // can use the briefing profile. Other conversations keep their selection.
         if let Some(turn) = next
@@ -176,15 +179,15 @@ impl GroupsStore {
 }
 
 pub struct Timers {
-    pub(crate) channels: Channels,
+    pub(crate) messaging: Messaging,
     routines: Routines,
     dreams: Dreaming,
 }
 impl Timers {
-    pub fn new(turns: &Turns, board: &GroupsStore) -> Self {
+    pub fn new(turns: &Turns, board: &ChannelsStore) -> Self {
         let bots = Bots::new(turns.runs().clone());
         Self {
-            channels: Channels::new(board.store.clone(), turns.actions().clone()),
+            messaging: Messaging::new(board.store.clone(), turns.actions().clone()),
             routines: Routines::new(bots.clone()),
             dreams: Dreaming::new(bots),
         }
@@ -213,7 +216,7 @@ impl Timers {
             turns.actions().next_wake().await,
             self.routines.next_wake().await,
             self.dreams.next_wake().await,
-            self.channels.next_wake().await,
+            self.messaging.next_wake().await,
         ]
         .into_iter()
         .filter_map(|v| v.ok().flatten())
@@ -222,18 +225,18 @@ impl Timers {
 }
 
 impl Coordinator<'_> {
-    pub async fn automation(&self, agents: &[Agent]) -> Result<Automation, GroupError> {
+    pub async fn automation(&self, agents: &[Agent]) -> Result<Automation, ChannelError> {
         let views = Views::new(self.board.store.clone());
         let timers = Timers::new(self.turns, self.board);
         let tenant = &self.board.tenant;
         let mut out = Automation::default();
         for a in agents.iter().filter(|a| a.standing != Standing::Archived) {
             let id = BotId::new(a.id.clone()).map_err(problem)?;
-            if let Some(route) = timers.channels.allowed(tenant, &id).await? {
+            if let Some(route) = timers.messaging.allowed(tenant, &id).await? {
                 out.routes.insert(a.id.clone(), route);
             }
             let rows = timers
-                .channels
+                .messaging
                 .deliveries(tenant, &id, 12)
                 .await?
                 .into_iter()
@@ -242,13 +245,16 @@ impl Coordinator<'_> {
                     let (state, resend) = match d.shown(self.now) {
                         Shown::Arrived => ("Delivered", false),
                         Shown::OnItsWay => ("Sending", false),
-                        Shown::Superseded => ("Replaced", false),
+                        Shown::Superseded => ("Replaced by a newer one", false),
                         Shown::Refused(_) => ("Not delivered", true),
-                        Shown::Unknown => ("Unconfirmed · check before resending", true),
+                        Shown::Unknown => (
+                            "May not have arrived. Look there before sending again.",
+                            true,
+                        ),
                     };
                     DeliveryRow {
                         id: d.id,
-                        channel: d.channel,
+                        platform: d.platform,
                         at: d.created_at,
                         state,
                         resend,
@@ -297,7 +303,7 @@ impl Coordinator<'_> {
         out.routines.sort_by_key(|r| r.next.unwrap_or(u64::MAX));
         Ok(out)
     }
-    pub(super) async fn control(&self, action: Control) -> Result<String, GroupError> {
+    pub(super) async fn control(&self, action: Control) -> Result<String, ChannelError> {
         let t = &self.board.tenant;
         let now = self.now;
         let owner = self.owner;
@@ -310,12 +316,12 @@ impl Coordinator<'_> {
                 let id = BotId::new(&bot).map_err(problem)?;
                 match recipient {
                     Some(target) => timers
-                        .channels
+                        .messaging
                         .allow(t, owner, &id, "feishu".into(), target.encode()?)
                         .await
                         .map_err(problem)?,
                     None => timers
-                        .channels
+                        .messaging
                         .disallow(t, owner, &id)
                         .await
                         .map_err(problem)?,
@@ -323,7 +329,7 @@ impl Coordinator<'_> {
                 return Ok(bot);
             }
             Control::Resend(id) => {
-                return timers.channels.again(t, owner, &id).await.map_err(problem);
+                return timers.messaging.again(t, owner, &id).await.map_err(problem);
             }
             Control::Tool {
                 bot,
@@ -338,7 +344,7 @@ impl Coordinator<'_> {
                     .await?
                     .is_none_or(|p| p.owner != *owner)
                 {
-                    return Err(GroupError::NotFound);
+                    return Err(ChannelError::NotFound);
                 }
                 let old = self.board.tool_choices(&bot).await?;
                 let revision = old.as_ref().map(|v| v.revision);
@@ -368,7 +374,7 @@ impl Coordinator<'_> {
                     .await?
                     .is_none_or(|p| p.owner != *owner)
                 {
-                    return Err(GroupError::NotFound);
+                    return Err(ChannelError::NotFound);
                 }
                 let revision =
                     load_json::<Option<String>>(&*self.board.store, t, area, id.as_str())

@@ -1,7 +1,7 @@
 use super::*;
 /// Product-namespace SQLite persistence over `byok-store` `extension_rows` (`Format::version = 8`).
 #[derive(Clone)]
-pub struct GroupsStore {
+pub struct ChannelsStore {
     pub(super) retries: Arc<reports::surface::Retries>,
     pub(crate) profile_lock: Arc<tokio::sync::Mutex<()>>,
     pub(crate) suggest: Arc<std::sync::atomic::AtomicBool>,
@@ -9,7 +9,7 @@ pub struct GroupsStore {
     pub tenant: TenantId,
 }
 
-impl GroupsStore {
+impl ChannelsStore {
     pub fn new(store: Arc<SqliteStore>, tenant: TenantId) -> Self {
         Self {
             store,
@@ -20,47 +20,50 @@ impl GroupsStore {
         }
     }
 
-    pub async fn load_group(&self, id: &str) -> Result<Option<Versioned<GroupRow>>, GroupError> {
-        load_json(&*self.store, &self.tenant, GROUP_AREA, id).await
+    pub async fn load_channel(
+        &self,
+        id: &str,
+    ) -> Result<Option<Versioned<ChannelRow>>, ChannelError> {
+        load_json(&*self.store, &self.tenant, CHANNEL_AREA, id).await
     }
 
-    pub async fn save_group(
+    pub async fn save_channel(
         &self,
-        group: &GroupRow,
+        channel: &ChannelRow,
         expected: Option<u64>,
-    ) -> Result<(), GroupError> {
+    ) -> Result<(), ChannelError> {
         let change = json_change(
-            GROUP_AREA,
-            group.id.clone(),
+            CHANNEL_AREA,
+            channel.id.clone(),
             expected,
-            group,
+            channel,
             vec![Place {
                 index: "all".into(),
                 group: String::new(),
-                at: group.updated_at,
+                at: channel.updated_at,
             }],
         )?;
         write_rows(&*self.store, &self.tenant, Vec::new(), vec![change]).await?;
         Ok(())
     }
 
-    pub async fn list_groups(&self) -> Result<Vec<GroupRow>, GroupError> {
-        let mut groups: Vec<GroupRow> = self
-            .list_all_groups()
+    pub async fn list_channels(&self) -> Result<Vec<ChannelRow>, ChannelError> {
+        let mut channels: Vec<ChannelRow> = self
+            .list_all_channels()
             .await?
             .into_iter()
-            .filter(|group| !group.archived)
+            .filter(|channel| !channel.archived)
             .collect();
-        groups.sort_by(|left, right| {
+        channels.sort_by(|left, right| {
             right
                 .updated_at
                 .cmp(&left.updated_at)
                 .then_with(|| left.id.cmp(&right.id))
         });
-        Ok(groups)
+        Ok(channels)
     }
 
-    pub async fn list_all_groups(&self) -> Result<Vec<GroupRow>, GroupError> {
+    pub async fn list_all_channels(&self) -> Result<Vec<ChannelRow>, ChannelError> {
         let mut out = Vec::new();
         let mut last = None;
         loop {
@@ -68,7 +71,7 @@ impl GroupsStore {
                 .store
                 .places(
                     &self.tenant,
-                    GROUP_AREA,
+                    CHANNEL_AREA,
                     "all",
                     "",
                     last.as_ref(),
@@ -81,7 +84,7 @@ impl GroupsStore {
             last = page.last().cloned();
             let done = page.len() < STORE_PAGE as usize;
             for (_, key) in page {
-                if let Some(row) = self.load_group(&key).await? {
+                if let Some(row) = self.load_channel(&key).await? {
                     out.push(row.value);
                 }
             }
@@ -94,7 +97,7 @@ impl GroupsStore {
     pub async fn load_chief_assignment(
         &self,
         scope: &BoardScope,
-    ) -> Result<Option<Versioned<ChiefAssignment>>, GroupError> {
+    ) -> Result<Option<Versioned<ChiefAssignment>>, ChannelError> {
         load_json(&*self.store, &self.tenant, CHIEF_AREA, &scope.key()).await
     }
 
@@ -102,7 +105,7 @@ impl GroupsStore {
         &self,
         assignment: &ChiefAssignment,
         expected: Option<u64>,
-    ) -> Result<(), GroupError> {
+    ) -> Result<(), ChannelError> {
         let places = assignment
             .bot_id
             .as_ref()
@@ -156,8 +159,8 @@ impl GroupsStore {
     pub async fn list_chief_scopes_for_bot(
         &self,
         bot_id: &BotId,
-    ) -> Result<Vec<(BoardScope, u64)>, GroupError> {
-        let group = bot_id.to_string();
+    ) -> Result<Vec<(BoardScope, u64)>, ChannelError> {
+        let channel = bot_id.to_string();
         let mut out = Vec::new();
         let mut last = None;
         loop {
@@ -167,7 +170,7 @@ impl GroupsStore {
                     &self.tenant,
                     CHIEF_AREA,
                     "bot",
-                    &group,
+                    &channel,
                     last.as_ref(),
                     STORE_PAGE,
                 )
@@ -195,11 +198,11 @@ impl GroupsStore {
     pub async fn load_topic(
         &self,
         topic_id: &str,
-    ) -> Result<Option<Versioned<TopicRow>>, GroupError> {
+    ) -> Result<Option<Versioned<TopicRow>>, ChannelError> {
         load_json(&*self.store, &self.tenant, TOPIC_AREA, topic_id).await
     }
 
-    pub async fn archive_stale(&self, now: u64) -> Result<(), GroupError> {
+    pub async fn archive_stale(&self, now: u64) -> Result<(), ChannelError> {
         for id in stale_topic_ids(&self.list_all_topics().await?, now) {
             let Some(mut current) = self.load_topic(&id).await? else {
                 continue;
@@ -224,7 +227,7 @@ impl GroupsStore {
         Ok(())
     }
 
-    pub async fn list_topics(&self, group_id: &str) -> Result<Vec<TopicRow>, GroupError> {
+    pub async fn list_topics(&self, channel_id: &str) -> Result<Vec<TopicRow>, ChannelError> {
         let mut out = Vec::new();
         let mut last = None;
         loop {
@@ -234,7 +237,7 @@ impl GroupsStore {
                     &self.tenant,
                     TOPIC_AREA,
                     "group",
-                    group_id,
+                    channel_id,
                     last.as_ref(),
                     STORE_PAGE,
                 )
@@ -255,15 +258,15 @@ impl GroupsStore {
         }
     }
 
-    pub async fn list_all_topics(&self) -> Result<Vec<TopicRow>, GroupError> {
+    pub async fn list_all_topics(&self) -> Result<Vec<TopicRow>, ChannelError> {
         let mut out = Vec::new();
-        for group in self.list_all_groups().await? {
-            out.extend(self.list_topics(&group.id).await?);
+        for channel in self.list_all_channels().await? {
+            out.extend(self.list_topics(&channel.id).await?);
         }
         Ok(out)
     }
 
-    pub async fn list_posts(&self, topic_id: &str) -> Result<Vec<TopicPostRecord>, GroupError> {
+    pub async fn list_posts(&self, topic_id: &str) -> Result<Vec<TopicPostRecord>, ChannelError> {
         let mut out = Vec::new();
         let mut last = None;
         loop {
@@ -302,7 +305,7 @@ impl GroupsStore {
     pub async fn find_post_by_action(
         &self,
         action_id: &str,
-    ) -> Result<Option<Versioned<TopicPostRecord>>, GroupError> {
+    ) -> Result<Option<Versioned<TopicPostRecord>>, ChannelError> {
         let page = self
             .store
             .places(&self.tenant, TOPIC_POST_AREA, "action", action_id, None, 1)
@@ -313,7 +316,7 @@ impl GroupsStore {
         load_json(&*self.store, &self.tenant, TOPIC_POST_AREA, &key).await
     }
 
-    pub async fn load_bbs_head_seq(&self, scope: &BoardScope) -> Result<u64, GroupError> {
+    pub async fn load_bbs_head_seq(&self, scope: &BoardScope) -> Result<u64, ChannelError> {
         let row: Option<Versioned<BbsHead>> =
             load_json(&*self.store, &self.tenant, BBS_HEAD_AREA, &scope.key()).await?;
         Ok(row.map_or(0, |row| row.value.latest_seq()))
@@ -325,7 +328,7 @@ impl GroupsStore {
         scope: &BoardScope,
         next: &mut TopicRow,
         expected: Option<u64>,
-    ) -> Result<Vec<RowChange>, GroupError> {
+    ) -> Result<Vec<RowChange>, ChannelError> {
         let old =
             load_json::<BbsHead>(&*self.store, &self.tenant, BBS_HEAD_AREA, &scope.key()).await?;
         let head_rev = old.as_ref().map(|row| row.revision);
@@ -340,7 +343,7 @@ impl GroupsStore {
                 next,
                 vec![Place {
                     index: "group".into(),
-                    group: next.group_id.clone(),
+                    group: next.channel_id.clone(),
                     at: next.changed_seq,
                 }],
             )?,
@@ -352,12 +355,12 @@ impl GroupsStore {
         scope: &BoardScope,
         topic_id: &str,
         mut update: impl FnMut(&mut TopicRow),
-    ) -> Result<TopicRow, GroupError> {
+    ) -> Result<TopicRow, ChannelError> {
         for _ in 0..MAX_CAS_RETRIES {
             let current = self
                 .load_topic(topic_id)
                 .await?
-                .ok_or(GroupError::NotFound)?;
+                .ok_or(ChannelError::NotFound)?;
             let mut next = current.value;
             update(&mut next);
             let changes = self
@@ -379,16 +382,16 @@ impl GroupsStore {
         scope: &BoardScope,
         topic: &TopicRow,
         mut post: TopicPostRecord,
-    ) -> Result<(u64, TopicRow, TopicPostRecord), GroupError> {
+    ) -> Result<(u64, TopicRow, TopicPostRecord), ChannelError> {
         for _ in 0..MAX_CAS_RETRIES {
             let current = self.load_topic(&topic.id).await?;
             let expected = current.as_ref().map(|row| row.revision);
             let mut next_topic = current.map_or_else(|| topic.clone(), |row| row.value);
             if next_topic.archived {
-                return Err(GroupError::InvalidParams("topic is archived".into()));
+                return Err(ChannelError::InvalidParams("topic is archived".into()));
             }
-            if next_topic.group_id != topic.group_id {
-                return Err(GroupError::NotFound);
+            if next_topic.channel_id != topic.channel_id {
+                return Err(ChannelError::NotFound);
             }
             next_topic.updated_at = next_topic.updated_at.max(post.at);
             next_topic.summary = excerpt(&post.text, 768);
@@ -402,12 +405,12 @@ impl GroupsStore {
                     || old.value.targets != post.targets
                     || old.value.author != post.author
                 {
-                    return Err(GroupError::Conflict("action ID already used".into()));
+                    return Err(ChannelError::Conflict("action ID already used".into()));
                 }
                 let saved = self
                     .load_topic(&old.value.topic_id)
                     .await?
-                    .ok_or(GroupError::NotFound)?;
+                    .ok_or(ChannelError::NotFound)?;
                 return Ok((old.value.seq, saved.value, old.value));
             }
             let seq = next_topic.changed_seq;
@@ -437,21 +440,21 @@ impl GroupsStore {
         new_lead: BotId,
         expected_lead_revision: u64,
         now: u64,
-    ) -> Result<TopicRow, GroupError> {
+    ) -> Result<TopicRow, ChannelError> {
         for _ in 0..MAX_CAS_RETRIES {
             let current = self
                 .load_topic(topic_id)
                 .await?
-                .ok_or(GroupError::NotFound)?;
+                .ok_or(ChannelError::NotFound)?;
             if current.value.lead_revision != expected_lead_revision {
-                return Err(GroupError::Conflict("lead revision mismatch".into()));
+                return Err(ChannelError::Conflict("lead revision mismatch".into()));
             }
             let mut next = current.value;
             next.lead_bot_id = new_lead.clone();
             next.lead_revision = next
                 .lead_revision
                 .checked_add(1)
-                .ok_or_else(|| GroupError::Conflict("lead revision exhausted".into()))?;
+                .ok_or_else(|| ChannelError::Conflict("lead revision exhausted".into()))?;
             next.updated_at = next.updated_at.max(now);
             let changes = self
                 .topic_changes(&BoardScope::Global, &mut next, Some(current.revision))
@@ -474,7 +477,7 @@ impl GroupsStore {
         answer: &str,
         made: &[byok_bot_collaboration::rules::Row],
         at: u64,
-    ) -> Result<LeadAnswer, GroupError> {
+    ) -> Result<LeadAnswer, ChannelError> {
         use byok_bot_collaboration::rules::Row;
         // An interim response must not consume the assignment's only publication.
         // Cards and questions are still surfaced independently by the SDK.
@@ -534,7 +537,7 @@ impl GroupsStore {
         &self,
         scope: &BoardScope,
         chief_bot_id: &BotId,
-    ) -> Result<Versioned<ChiefCursor>, GroupError> {
+    ) -> Result<Versioned<ChiefCursor>, ChannelError> {
         let key = chief_cursor_key(scope, chief_bot_id);
         let row: Option<Versioned<ChiefCursor>> =
             load_json(&*self.store, &self.tenant, CHIEF_CURSOR_AREA, &key).await?;
@@ -548,7 +551,7 @@ impl GroupsStore {
         &self,
         cursor: &ChiefCursor,
         expected_store_revision: Option<u64>,
-    ) -> Result<(), GroupError> {
+    ) -> Result<(), ChannelError> {
         let places = cursor
             .pending
             .as_ref()
@@ -572,7 +575,7 @@ impl GroupsStore {
 
     pub async fn list_pending_chief_cursors(
         &self,
-    ) -> Result<Vec<Versioned<ChiefCursor>>, GroupError> {
+    ) -> Result<Vec<Versioned<ChiefCursor>>, ChannelError> {
         let mut out = Vec::new();
         let mut last = None;
         loop {
@@ -612,9 +615,9 @@ impl GroupsStore {
         &self,
         tenant: &TenantId,
         caller_bot_id: &BotId,
-    ) -> Result<BbsAuth, GroupError> {
+    ) -> Result<BbsAuth, ChannelError> {
         if *tenant != self.tenant {
-            return Err(GroupError::NotFound);
+            return Err(ChannelError::NotFound);
         }
         let mut authorized_scopes = BTreeSet::new();
         for (scope, _) in self.list_chief_scopes_for_bot(caller_bot_id).await? {
@@ -625,8 +628,8 @@ impl GroupsStore {
                 if &topic.lead_bot_id == caller_bot_id
                     || topic.bot_roots.contains_key(caller_bot_id)
                 {
-                    authorized_scopes.insert(BoardScope::Group {
-                        group_id: topic.group_id,
+                    authorized_scopes.insert(BoardScope::Channel {
+                        channel_id: topic.channel_id,
                     });
                 }
             }
@@ -646,7 +649,7 @@ impl GroupsStore {
         is_main_thread: bool,
         turn_id: &TurnId,
         _now: u64,
-    ) -> Result<BoundChiefDelta, GroupError> {
+    ) -> Result<BoundChiefDelta, ChannelError> {
         if !is_main_thread {
             return Ok(BoundChiefDelta::default());
         }
@@ -670,7 +673,7 @@ impl GroupsStore {
             let assignment = self
                 .load_chief_assignment(&scope)
                 .await?
-                .ok_or(GroupError::NotFound)?;
+                .ok_or(ChannelError::NotFound)?;
             if assignment.value.bot_id.as_ref() != Some(caller_bot_id)
                 || assignment.value.revision != assignment_revision
             {
@@ -695,11 +698,11 @@ impl GroupsStore {
             if cursor.pending.is_none() && head_seq > cursor.observed_seq {
                 let topics = match &scope {
                     BoardScope::Global => self.list_all_topics().await?,
-                    BoardScope::Group { group_id } => self.list_topics(group_id).await?,
+                    BoardScope::Channel { channel_id } => self.list_topics(channel_id).await?,
                 };
-                // Never persist a mixed snapshot under a head that changed while reading groups.
+                // Never persist a mixed snapshot under a head that changed while reading channels.
                 if self.load_bbs_head_seq(&BoardScope::Global).await? != head_seq {
-                    return Err(GroupError::Conflict(
+                    return Err(ChannelError::Conflict(
                         "Board changed while preparing the Chief update. Retry.".into(),
                     ));
                 }
@@ -745,7 +748,7 @@ impl GroupsStore {
                         pages,
                     };
                     match self.save_snapshot(&snapshot).await {
-                        Ok(()) | Err(GroupError::Store(StoreError::Conflict)) => {}
+                        Ok(()) | Err(ChannelError::Store(StoreError::Conflict)) => {}
                         Err(error) => return Err(error),
                     }
                     cursor = next_cursor;
@@ -757,16 +760,16 @@ impl GroupsStore {
             let (next, index) = match cursor.bind_page_turn(turn_id, assignment_revision) {
                 Ok(v) => v,
                 Err(ChiefCursorError::PageAlreadyInFlight) => continue,
-                Err(e) => return Err(GroupError::Conflict(e.to_string())),
+                Err(e) => return Err(ChannelError::Conflict(e.to_string())),
             };
             let snapshot = self
                 .load_snapshot(&pending.snapshot_ref)
                 .await?
-                .ok_or(GroupError::NotFound)?;
+                .ok_or(ChannelError::NotFound)?;
             let page = snapshot
                 .pages
                 .get(index as usize)
-                .ok_or(GroupError::NotFound)?;
+                .ok_or(ChannelError::NotFound)?;
             bound.quoted.push(render_trailing_data_block(page));
             bound.basis.push(check);
             bound.changes.push(json_change(
@@ -785,7 +788,7 @@ impl GroupsStore {
         Ok(bound)
     }
 
-    pub async fn reconcile_chief_cursors(&self, bots: &Reader) -> Result<(), GroupError> {
+    pub async fn reconcile_chief_cursors(&self, bots: &Reader) -> Result<(), ChannelError> {
         for versioned in self.list_pending_chief_cursors().await? {
             let Some(pending) = &versioned.value.pending else {
                 continue;
@@ -829,16 +832,16 @@ impl GroupsStore {
             )?;
             match write_rows(&*self.store, &self.tenant, vec![check], vec![change])
                 .await
-                .map_err(GroupError::from)
+                .map_err(ChannelError::from)
             {
-                Ok(()) | Err(GroupError::Store(StoreError::Conflict)) => {}
+                Ok(()) | Err(ChannelError::Store(StoreError::Conflict)) => {}
                 Err(error) => return Err(error),
             }
         }
         Ok(())
     }
 
-    pub async fn save_snapshot(&self, snapshot: &PersistedBbsSnapshot) -> Result<(), GroupError> {
+    pub async fn save_snapshot(&self, snapshot: &PersistedBbsSnapshot) -> Result<(), ChannelError> {
         let change = json_change(
             BBS_SNAPSHOT_AREA,
             snapshot.snapshot_ref.clone(),
@@ -853,7 +856,7 @@ impl GroupsStore {
     pub async fn load_snapshot(
         &self,
         snapshot_ref: &str,
-    ) -> Result<Option<PersistedBbsSnapshot>, GroupError> {
+    ) -> Result<Option<PersistedBbsSnapshot>, ChannelError> {
         let row: Option<Versioned<PersistedBbsSnapshot>> =
             load_json(&*self.store, &self.tenant, BBS_SNAPSHOT_AREA, snapshot_ref).await?;
         Ok(row.map(|row| row.value))
@@ -915,7 +918,7 @@ pub fn definitions() -> Vec<(Definition, bool)> {
     ]
 }
 
-pub fn tools(store: &GroupsStore) -> Vec<Box<dyn Tool>> {
+pub fn tools(store: &ChannelsStore) -> Vec<Box<dyn Tool>> {
     [BbsToolKind::Inspect, BbsToolKind::Search]
         .into_iter()
         .map(|kind| {
@@ -938,9 +941,10 @@ fn bbs_tool_definition(kind: BbsToolKind) -> Definition {
         },
         BbsToolKind::Search => Definition {
             name: "bbs_search".into(),
-            description: "Searches authorized group topics by keyword (lexical and CJK bigrams), \
+            description:
+                "Searches authorized channel topics by keyword (lexical and CJK bigrams), \
                 status, scope, or lead, or drains an omitted.cursor from a BBS delta."
-                .into(),
+                    .into(),
             input_schema: bbs_search_schema().to_string(),
         },
     }
@@ -948,7 +952,7 @@ fn bbs_tool_definition(kind: BbsToolKind) -> Definition {
 
 struct BbsTool {
     kind: BbsToolKind,
-    store: GroupsStore,
+    store: ChannelsStore,
 }
 
 #[async_trait]

@@ -18,12 +18,12 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use nsh_base::theme;
 use nsh_core::element::ImageSrc;
 use nsh_core::prelude::*;
 use nsh_core::time::{Instant, now};
 
 use crate::store::{NeedsYouReason, ThreadKind, ThreadStatus};
+use crate::ui::{status_glyph, thread_look};
 
 include!(concat!(env!("OUT_DIR"), "/corgi_assets.rs"));
 
@@ -129,16 +129,6 @@ impl CorgiState {
             Self::ReadyForReview => {
                 format!("brand/boki/product/ready-for-review/frames/{clamped:03}.png")
             }
-        }
-    }
-
-    /// Short human-readable status label announced by screen readers alongside the visual mascot.
-    pub const fn status_label(self) -> &'static str {
-        match self {
-            Self::Idle => "Ready",
-            Self::Working => "Working",
-            Self::NeedsYou => "Needs your decision",
-            Self::ReadyForReview => "Ready for review",
         }
     }
 }
@@ -489,8 +479,12 @@ pub fn CorgiIndicator(props: CorgiIndicatorProps) -> impl IntoElement {
         }
     });
 
+    let look = move || thread_look(parse_thread_status(&props.status.get()));
+
     view()
         .test_id("boki-corgi-header")
+        .min_w(px(0.0))
+        .flex_1()
         .flex_row()
         .items_center()
         .gap_3()
@@ -500,8 +494,6 @@ pub fn CorgiIndicator(props: CorgiIndicatorProps) -> impl IntoElement {
                 view()
                     .w(px(CORGI_DISPLAY_PT))
                     .h(px(CORGI_DISPLAY_PT))
-                    .rounded(move || theme().radius)
-                    .bg(move || theme().muted)
                     .items_center()
                     .justify_center()
                     .accessible(false)
@@ -531,28 +523,37 @@ pub fn CorgiIndicator(props: CorgiIndicatorProps) -> impl IntoElement {
         ))
         .child(
             view()
-                .flex_1()
-                .min_w(px(0.0))
-                .gap_0p5()
-                .child(
-                    text(move || {
-                        view_state.with(|s| match s {
-                            Some(frame) => SharedString::from(frame.key.state.status_label()),
-                            None => SharedString::from("Status"),
-                        })
-                    })
-                    .test_id("boki-corgi-state")
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(move || theme().muted_foreground),
-                )
+                .app_class("min-w-0 flex-1 gap-0.5")
                 .child(
                     text(props.status_text)
                         .test_id("boki-corgi-status-text")
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || theme().foreground)
-                        .number_of_lines(1),
+                        .role(AccessibilityRole::Header)
+                        .accessibility_level(1)
+                        .app_class("text-base font-semibold text-foreground line-clamp-1"),
+                )
+                .child(
+                    view()
+                        .app_class("flex-row items-center gap-1.5")
+                        .child(status_glyph(look))
+                        .child(
+                            text(move || look().word())
+                                .test_id("boki-corgi-state")
+                                .app_class("text-xs text-muted-foreground"),
+                        ),
                 ),
         )
+}
+
+/// Boki sitting still, `side` points wide, for a page with no task to follow. Screen readers pass
+/// over it.
+pub fn corgi_portrait(side: f32) -> impl IntoElement {
+    let portrait = CorgiState::Idle.static_asset();
+    image(corgi_image_asset(portrait).map_or_else(
+        || ImageSrc::from(SharedString::from(format!("asset:/@boki-app/{portrait}"))),
+        ImageSrc::from,
+    ))
+    .w(px(side))
+    .h(px(side))
+    .accessible(false)
+    .accessibility_elements_hidden(true)
 }

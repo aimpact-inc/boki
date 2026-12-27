@@ -605,7 +605,7 @@ fi
                 Err(Problem::Changed)
             );
             assert_eq!(cli.status().await.unwrap(), account);
-            let mut route = crate::board::channel::FeishuRoute {
+            let mut route = crate::board::messaging::FeishuRoute {
                 app_id: "app".into(),
                 owner: "ou_fixture".into(),
                 recipient: "ou_test".into(),

@@ -2,6 +2,7 @@
 
 mod common;
 
+use std::collections::HashMap;
 use std::time::{Duration, SystemTime};
 
 use boki_app::corgi::{
@@ -20,7 +21,7 @@ use nsh_core::platform::Os;
 use nsh_core::prelude::*;
 use nsh_core::time::{Clock, now};
 use nsh_engine::{ColorScheme, EngineConfig, Environment, Points, Root, Size};
-use nsh_testing::Headless;
+use nsh_testing::{DialogAnswer, Headless};
 
 fn desktop_os() -> Os {
     if cfg!(target_os = "windows") {
@@ -344,17 +345,18 @@ fn desktop_workbench_light_dark_and_maintenance_lock() -> Result<(), String> {
         let mut app = desktop_engine(scheme, false);
         app.wait_for("id:desktop-shell")?;
         app.wait_for("id:boki-corgi-header")?;
-        app.wait_for_within("Main", Duration::from_secs(5))?;
+        app.wait_for_within("Ready", Duration::from_secs(5))?;
         assert!(!app.screen().shows("calendar.create_event"));
         assert!(
             !app.screen()
                 .shows("Creates one calendar event for tomorrow at 09:00.")
         );
 
-        // Default-off loopback listener has 0 TCP ports.
-        app.wait_for("Remote listeners · 0")?;
+        // Nothing listens until the owner turns it on.
+        app.wait_for("Ready")?;
+        assert!(!app.screen().shows("Phone access on"));
 
-        // Toggle MaintenanceLock drain blocks mutating actions in chat.
+        // Closing the window keeps Boki running and the draft in it.
         app.type_text("id:desktop-composer-input", "Draft message")?;
         assert!(app.screen().enabled("id:desktop-send-btn")?);
         app.press_window_close("main")?;
@@ -364,48 +366,44 @@ fn desktop_workbench_light_dark_and_maintenance_lock() -> Result<(), String> {
         assert!(app.window_state("main")?.unwrap().visible);
         assert_eq!(app.window_ids()?, ["main"]);
         assert!(app.screen().enabled("id:desktop-send-btn")?);
+
         app.press("id:open-settings")?;
+        app.wait_for("id:settings-page-general")?;
         app.press("id:nav-tab-updates")?;
         app.wait_for("id:desktop-updates-panel")?;
-        app.press("id:desktop-lock-drain")?;
-        app.wait_for("text:Draining: Preparing native package handover")?;
-        app.press("id:desktop-quit")?;
-        assert!(!app.quit());
-        app.press("id:nav-tab-chat")?;
-        app.wait_for("id:desktop-maintenance-banner")?;
-        assert!(!app.screen().enabled("id:desktop-send-btn")?);
-
-        // Unlocking re-enables composer send actions once a draft is present.
-        app.press("id:open-settings")?;
-        app.press("id:nav-tab-updates")?;
-        app.press("id:desktop-lock-unlock")?;
-        app.press("id:nav-tab-chat")?;
-        app.type_text("id:desktop-composer-input", "Draft message")?;
-        assert!(app.screen().enabled("id:desktop-send-btn")?);
-
-        // Desktop-only RemoteApprover AlwaysAllow lives in MCP panel.
-        app.press("id:open-settings")?;
-        app.press("id:nav-tab-mcp")?;
-        app.wait_for("Desktop-only AlwaysAllow")?;
-
-        // Opt-in Mobile Remote pairing opens loopback listener only when toggled ON.
         app.press("id:nav-tab-remote")?;
         app.wait_for("id:desktop-remote-panel")?;
+        assert!(app.screen().id("desktop-pairing-qr-card").is_err());
+        app.press("id:desktop-remote-enable-switch")?;
+        app.wait_for("id:desktop-pairing-qr-card")?;
+        app.wait_for("id:desktop-tunnel-address-add-btn")?;
+        let shown = app.screen().texts().join("\n");
+        assert!(shown.contains("Send it to 127.0.0.1:"), "{shown}");
+
+        // With an address the code is drawn, never spelled out, and copies whole.
+        app.press("id:desktop-tunnel-address-add-btn")?;
         app.type_text(
             "id:desktop-remote-tunnel-input",
             "https://boki-desktop-test.example",
         )?;
-        app.press("id:desktop-remote-enable-switch")?;
-        app.wait_for("id:desktop-pairing-qr-card")?;
-        app.wait_for("Remote listeners · 1")?;
-        app.wait_for("QR Pairing Ready")?;
+        app.press("id:desktop-tunnel-save-btn")?;
+        app.wait_for("id:desktop-pairing-qr")?;
+        app.wait_for("Scan with your phone")?;
+        assert!(!app.screen().texts().join("\n").contains("byok-remote://"));
+        app.press("id:desktop-copy-pairing-uri")?;
+        app.wait_for("Copied")?;
         assert!(
             app.screen()
-                .texts()
-                .iter()
-                .any(|t| t.starts_with("byok-remote://v1/pair?"))
+                .clipboard()
+                .is_some_and(|code| code.starts_with("byok-remote://v1/pair?"))
         );
-        app.press("id:desktop-quit")?;
+
+        app.press("id:nav-tab-chat")?;
+        app.wait_for("id:desktop-chat-view")?;
+        app.wait_for("Phone access on")?;
+
+        // Quitting waits until the Host has stopped.
+        app.quit_request()?;
         let deadline = std::time::Instant::now() + Duration::from_secs(8);
         while !app.quit() {
             assert!(
@@ -415,6 +413,209 @@ fn desktop_workbench_light_dark_and_maintenance_lock() -> Result<(), String> {
             app.wait(Duration::from_millis(25))?;
         }
     }
+    Ok(())
+}
+
+fn harness_window(shell: impl Fn() -> nsh_core::element::AnyElement + 'static) -> impl IntoElement {
+    nsh_core::element::desktop::window()
+        .id("main")
+        .content(move || {
+            view()
+                .flex_1()
+                .bg(move || nsh_base::theme().background)
+                .child(shell())
+        })
+}
+
+fn start_harness<C: nsh_core::element::Component>(os: Os, width: f32) -> Headless
+where
+    C::Props: Default,
+{
+    Headless::start(EngineConfig {
+        viewport: Size::new(Points(width), Points(820.0)),
+        environment: Environment {
+            os,
+            ..Environment::default()
+        },
+        clock: Clock::manual(SystemTime::UNIX_EPOCH),
+        ..EngineConfig::new(Root::of::<C>())
+    })
+    .expect("start harness")
+}
+
+fn chat_state() -> BokiState {
+    BokiState {
+        tray_ready: true,
+        active_thread_id: "thread-main".into(),
+        threads: vec![
+            test_thread("thread-main", ThreadKind::Main, ThreadStatus::Idle),
+            test_thread("Plan the trip", ThreadKind::Task, ThreadStatus::NeedsYou),
+        ],
+        pending_approvals: HashMap::from([(
+            "Plan the trip".into(),
+            test_pending_approval("approval-1", "turn-1"),
+        )]),
+        ..BokiState::default()
+    }
+}
+
+#[test]
+fn an_update_holds_the_message_box_and_keeps_the_draft() -> Result<(), String> {
+    #[component]
+    fn UpdateHarness() -> impl IntoElement {
+        ensure_boki_theme();
+        let store = BokiStore::new_with_state(chat_state());
+        provide_context(store);
+        harness_window(move || {
+            view()
+                .flex_1()
+                .child(boki_app::desktop::desktop_shell())
+                .children([true, false].map(|draining| {
+                    nsh_base::button()
+                        .test_id(if draining { "drain" } else { "unlock" })
+                        .child(text(if draining { "drain" } else { "unlock" }))
+                        .on_press(move || {
+                            store.set_maintenance_lock(if draining {
+                                MaintenanceLockState::Draining {
+                                    reason: "updating".into(),
+                                }
+                            } else {
+                                MaintenanceLockState::Unlocked
+                            });
+                        })
+                }))
+                .into_element()
+        })
+    }
+
+    let mut app = start_harness::<UpdateHarness>(Os::MacOs, 1280.0);
+    app.wait_for("id:desktop-composer-input")?;
+    app.type_text("id:desktop-composer-input", "Draft message")?;
+    assert!(app.screen().enabled("id:desktop-send-btn")?);
+    app.press("id:drain")?;
+    app.wait_for("id:desktop-maintenance-banner")?;
+    assert!(!app.screen().enabled("id:desktop-send-btn")?);
+    app.press("id:unlock")?;
+    app.wait_for_gone("id:desktop-maintenance-banner", Duration::from_secs(1))?;
+    assert!(app.screen().enabled("id:desktop-send-btn")?);
+    app.press("id:desktop-send-btn")?;
+    app.wait_for("id:desktop-message-list")?;
+    app.wait_for("Draft message")?;
+    app.wait_for("Sending…")?;
+    Ok(())
+}
+
+#[test]
+fn only_the_computer_offers_always_allow() -> Result<(), String> {
+    #[component]
+    fn AskHarness() -> impl IntoElement {
+        ensure_boki_theme();
+        let phone = boki_app::ui::is_mobile_platform();
+        let store = BokiStore::new_with_state(BokiState {
+            has_saved_mobile_pairing: phone,
+            mobile_connection: MobileConnectionState::Ready,
+            mobile_screen: MobileScreen::Threads,
+            ..chat_state()
+        });
+        provide_context(store);
+        harness_window(move || {
+            if phone {
+                boki_app::mobile::mobile_shell().into_element()
+            } else {
+                boki_app::desktop::desktop_shell().into_element()
+            }
+        })
+    }
+
+    let mut desktop = start_harness::<AskHarness>(Os::MacOs, 1280.0);
+    desktop.wait_for("id:shell-all")?;
+    desktop.press("id:shell-all")?;
+    desktop.wait_for("Plan the trip")?;
+    desktop.press("Plan the trip")?;
+    desktop.wait_for("id:desktop-approval-bar")?;
+    desktop.wait_for("write diagnostic.txt")?;
+    desktop.wait_for("id:desktop-approve-always-allow")?;
+    desktop.press("id:desktop-approve-reject")?;
+    desktop.wait_for_gone("id:desktop-approval-bar", Duration::from_secs(1))?;
+    desktop.wait_for("Not allowed: write diagnostic.txt")?;
+
+    let mut phone = start_harness::<AskHarness>(Os::Ios, 390.0);
+    phone.wait_for("Plan the trip")?;
+    phone.press("Plan the trip")?;
+    phone.wait_for("id:mobile-approval-bar")?;
+    phone.wait_for("id:mobile-approve-once")?;
+    assert!(!phone.screen().shows("Always allow"));
+    assert!(phone.screen().id("mobile-approve-choice").is_err());
+    phone.press("id:mobile-chat-back")?;
+    phone.wait_for("id:mobile-threads-screen")?;
+    Ok(())
+}
+
+#[test]
+fn search_reaches_chats_and_settings_from_the_keyboard() -> Result<(), String> {
+    #[component]
+    fn SearchHarness() -> impl IntoElement {
+        ensure_boki_theme();
+        provide_context(BokiStore::new_with_state(chat_state()));
+        harness_window(|| boki_app::desktop::desktop_shell().into_element())
+    }
+
+    let mut app = start_harness::<SearchHarness>(Os::MacOs, 1280.0);
+    app.wait_for("id:desktop-shell")?;
+    app.press_key("Meta+k")?;
+    app.wait_for("id:desktop-quick-dialog")?;
+    app.type_text("id:desktop-quick-dialog", "skills")?;
+    app.press_key("Enter")?;
+    app.wait_for("id:desktop-skills-panel")?;
+    app.press_key("Meta+k")?;
+    app.wait_for("id:desktop-quick-dialog")?;
+    app.type_text("id:desktop-quick-dialog", "trip")?;
+    app.press_key("Enter")?;
+    app.wait_for("id:desktop-approval-bar")?;
+    app.press_key("Meta+k")?;
+    app.wait_for("id:desktop-quick-dialog")?;
+    app.press_key("Escape")?;
+    app.wait_for_gone("id:desktop-quick-dialog", Duration::from_secs(5))?;
+    app.press_key("Meta+n")?;
+    app.wait_for("id:bot-dialog")?;
+    app.press_key("Escape")?;
+    app.wait_for_gone("id:bot-dialog", Duration::from_secs(5))?;
+    Ok(())
+}
+
+#[test]
+fn a_scanned_code_fills_the_form_and_pairs_nothing_by_itself() -> Result<(), String> {
+    #[component]
+    fn LinkHarness() -> impl IntoElement {
+        ensure_boki_theme();
+        let store = BokiStore::new_with_state(BokiState::new_mobile_unpaired());
+        provide_context(store);
+        harness_window(move || {
+            view()
+                .flex_1()
+                .child(boki_app::mobile::mobile_shell())
+                .child(
+                    nsh_base::button()
+                        .test_id("scan")
+                        .child(text("scan"))
+                        .on_press(move || {
+                            store.receive_pairing_link("byok-remote://v1/pair?x=1".to_owned());
+                        }),
+                )
+                .into_element()
+        })
+    }
+
+    let mut app = start_harness::<LinkHarness>(Os::Ios, 390.0);
+    app.wait_for("id:mobile-pairing-screen")?;
+    assert!(!app.screen().enabled("id:mobile-pair-connect-btn")?);
+    app.press("id:scan")?;
+    assert_eq!(
+        app.screen().input_text("id:mobile-pairing-code-input")?,
+        Some("byok-remote://v1/pair?x=1")
+    );
+    assert!(app.screen().enabled("id:mobile-pair-connect-btn")?);
+    app.wait_for("id:mobile-pairing-screen")?;
     Ok(())
 }
 
@@ -480,15 +681,17 @@ fn mobile_shell_reconciliation_and_no_admin_controls() -> Result<(), String> {
     app.wait_for("id:mobile-pairing-screen")?;
 
     // Strictly zero AlwaysAllow / MCP / provider / account / update admin UI on mobile.
-    assert!(!app.screen().shows("Always allow (Desktop)"));
-    assert!(!app.screen().shows("Accounts (M4-13)"));
-    assert!(!app.screen().shows("MCP & RemoteApprover"));
-    assert!(!app.screen().shows("Updates & MaintenanceLock"));
+    assert!(!app.screen().shows("Always allow"));
+    for admin in ["Accounts", "Models", "Skills", "Plugins", "Connections"] {
+        assert!(!app.screen().shows(admin), "{admin} on a phone");
+    }
 
     // Invalid QR code fails closed on the pairing screen (never enters chat).
+    app.press("id:mobile-add-address-btn")?;
     app.type_text("id:mobile-tunnel-input", "https://my-boki.example")?;
     app.type_text("id:mobile-pairing-code-input", "code-123")?;
     app.press("id:mobile-pair-connect-btn")?;
+    app.wait_for("id:mobile-pairing-error")?;
     app.wait_for("id:mobile-pairing-screen")?;
     assert!(!app.screen().shows("Connected"));
 
@@ -503,7 +706,7 @@ fn mobile_shell_reconciliation_and_no_admin_controls() -> Result<(), String> {
     app.wait_for_within("id:mobile-approve-once", Duration::from_secs(5))?;
     app.wait_for_gone("id:mobile-reconcile-banner", Duration::from_secs(5))?;
     assert!(app.screen().enabled("id:mobile-approve-once")?);
-    assert!(!app.screen().shows("Always allow (Desktop)"));
+    assert!(!app.screen().shows("Always allow"));
 
     // Single-shot approval commits straight into SQLite PersonalHostBridge.
     app.press("id:mobile-approve-once")?;
@@ -545,6 +748,7 @@ fn mobile_shell_reconciliation_and_no_admin_controls() -> Result<(), String> {
 fn headless_corgi_manual_clock_and_reduce_motion() -> Result<(), String> {
     #[component]
     fn Harness() -> impl IntoElement {
+        ensure_boki_theme();
         let tick = signal(0u64);
         let started = now();
         view()
@@ -579,7 +783,7 @@ fn headless_corgi_manual_clock_and_reduce_motion() -> Result<(), String> {
     })
     .expect("start harness");
 
-    app.wait_for("Needs your decision")?;
+    app.wait_for("Needs you")?;
     app.run_for(Duration::from_millis(1200))?;
     app.press("id:sample")?;
     let shown = app
@@ -643,6 +847,7 @@ fn corgi_ready_for_review_switch_away_and_back_holds_static_without_stale_frame(
 -> Result<(), String> {
     #[component]
     fn SwitchHarness() -> impl IntoElement {
+        ensure_boki_theme();
         let on_a = signal(true);
         let thread_id = computed(move || {
             if on_a.get() {
@@ -693,13 +898,13 @@ fn corgi_ready_for_review_switch_away_and_back_holds_static_without_stale_frame(
     .expect("start switch harness");
 
     // Advance partway into task-a's 1.6s ready-for-review playback (frame ~10), switch A -> B -> A.
-    app.wait_for("Ready for review")?;
+    app.wait_for("Ready for you")?;
     app.run_for(Duration::from_millis(500))?;
     app.press("id:toggle-thread")?;
     app.wait_for("Thread B")?;
     app.press("id:toggle-thread")?;
     app.wait_for("Thread A")?;
-    app.wait_for("Ready for review")?;
+    app.wait_for("Ready for you")?;
 
     // Verify superseded tick from gen 1 (frame 10) is ignored when returning to A on gen 3 (or 2).
     let key_a = PlaybackKey {
@@ -794,7 +999,7 @@ fn desktop_relay_superseded_banner_and_mobile_route_badge_render() -> Result<(),
     desktop.wait_for("id:desktop-shell")?;
     desktop.wait_for("id:desktop-relay-superseded-banner")?;
     desktop.wait_for("id:desktop-remote-resume-relay-btn")?;
-    desktop.wait_for("Superseded")?;
+    desktop.wait_for("Boki is connected from another computer")?;
 
     #[component]
     fn MobileRouteHarness() -> impl IntoElement {
@@ -809,7 +1014,7 @@ fn desktop_relay_superseded_banner_and_mobile_route_badge_render() -> Result<(),
         initial.has_saved_mobile_pairing = true;
         initial.mobile_connection = MobileConnectionState::Ready;
         initial.mobile_route_label = Some("Tailnet".into());
-        initial.mobile_screen = MobileScreen::Chat;
+        initial.mobile_screen = MobileScreen::Pairing;
         let store = BokiStore::new_with_state(initial);
         provide_context(store);
         nsh_core::element::desktop::window().id("main").content(|| {
@@ -832,7 +1037,7 @@ fn desktop_relay_superseded_banner_and_mobile_route_badge_render() -> Result<(),
     .expect("start mobile harness");
     mobile.wait_for("id:mobile-shell")?;
     mobile.wait_for("id:mobile-route-badge")?;
-    mobile.wait_for("Tailnet")?;
+    mobile.wait_for("On the same network")?;
     Ok(())
 }
 
@@ -1007,19 +1212,17 @@ fn nsh_json_enforces_adr_0001_zero_network_and_no_ota_capabilities() {
         caps["webview"],
         serde_json::json!({"hosts":[],"runtimeOrigin":true})
     );
-    for forbidden in [
-        "network",
-        "process",
-        "fs",
-        "host",
-        "openUrl",
-        "notifications",
-    ] {
+    for forbidden in ["network", "process", "fs", "host", "notifications"] {
         assert!(
             !caps.contains_key(forbidden),
             "ADR-0001 forbids capability `{forbidden}` in nsh.json"
         );
     }
+    assert_eq!(
+        caps["openUrl"],
+        serde_json::json!({ "schemes": ["https"] }),
+        "ADR-0001 opens https links alone"
+    );
     assert!(
         cfg.get("extensions").is_none(),
         "ADR-0001 forbids extensions in nsh.json"
@@ -1442,34 +1645,37 @@ fn desktop_workbench_device_panels_end_to_end() -> Result<(), String> {
 
     let mut app = desktop_engine(ColorScheme::Light, false);
     app.wait_for("id:desktop-shell")?;
-    app.wait_for("Remote listeners · 0")?;
-
+    app.wait_for_within("Ready", Duration::from_secs(5))?;
     app.press("id:open-settings")?;
     app.wait_for("id:settings-page-general")?;
     app.press("id:theme-dark")?;
     app.press("id:theme-system")?;
-    app.press("id:nav-tab-channels")?;
-    app.wait_for("id:channel-address")?;
-    app.type_text("id:channel-address", "ou_isolated")?;
-    assert!(!app.screen().enabled("id:channel-enable")?);
-    app.press("id:channel-connect-account")?;
-    app.wait_for("id:connections-page")?;
-    // Accounts: real default Personal Host entry shown.
+
+    // Messaging: Feishu needs its account first, and there is a way to it.
+    app.press("id:nav-tab-messaging")?;
+    app.press("id:messaging-add")?;
+    app.wait_for("id:messaging-dialog")?;
+    assert!(!app.screen().enabled("id:messaging-enable")?);
+    app.press("id:messaging-connect-account")?;
+    app.wait_for("id:connector-services")?;
+
+    // Accounts: this computer itself is no account.
     app.press("id:nav-tab-accounts")?;
     app.wait_for("id:desktop-accounts-panel")?;
-    app.wait_for("Personal Host")?;
-    app.wait_for("System default")?;
+    assert!(!app.screen().shows("Personal Host"));
 
-    // Providers: save with secret key, confirm Key stored shown and key never leaks in UI text.
+    // Models: the key is saved and never shown.
     app.press("id:nav-tab-providers")?;
-    app.wait_for("id:desktop-providers-panel")?;
+    app.press("id:desktop-provider-add-btn")?;
+    assert!(!app.screen().enabled("id:desktop-provider-save-btn")?);
     app.type_text("id:desktop-provider-name-input", "openai-ui")?;
     app.type_text("id:desktop-provider-url-input", "https://api.openai.com/v1")?;
     app.type_text("id:desktop-provider-model-input", "gpt-4.1")?;
     app.type_text("id:desktop-provider-key-input", "sk-ui-secret-42")?;
     app.press("id:desktop-provider-save-btn")?;
     app.wait_for_within("openai-ui", Duration::from_secs(5))?;
-    app.wait_for_within("Key stored", Duration::from_secs(5))?;
+    app.wait_for_within("Key saved", Duration::from_secs(5))?;
+    app.wait_for("gpt-4.1 · api.openai.com")?;
     assert!(
         !app.screen()
             .texts()
@@ -1477,11 +1683,10 @@ fn desktop_workbench_device_panels_end_to_end() -> Result<(), String> {
             .any(|t| t.contains("sk-ui-secret-42"))
     );
 
-    // Switching protocol pill persists anthropic-messages.
-    app.press("id:desktop-provider-proto-anthropic-messages")?;
-    app.clear("id:desktop-provider-name-input")?;
-    app.clear("id:desktop-provider-url-input")?;
-    app.clear("id:desktop-provider-model-input")?;
+    // Another kind of service, with no key.
+    app.press("id:desktop-provider-add-btn")?;
+    app.press("id:desktop-provider-protocol")?;
+    app.press("Anthropic")?;
     app.type_text("id:desktop-provider-name-input", "anthropic-ui")?;
     app.type_text(
         "id:desktop-provider-url-input",
@@ -1491,45 +1696,52 @@ fn desktop_workbench_device_panels_end_to_end() -> Result<(), String> {
     app.press("id:desktop-provider-save-btn")?;
     app.wait_for_within("anthropic-ui", Duration::from_secs(5))?;
     app.wait_for_within(
-        "anthropic-messages · https://api.anthropic.com/v1 · claude-sonnet-4-5",
+        "claude-sonnet-4-5 · api.anthropic.com",
         Duration::from_secs(5),
     )?;
+    app.wait_for("Needs a key")?;
 
-    // Skills: pin real local SKILL.md directory.
+    // Skills: a real local SKILL.md folder.
     app.press("id:nav-tab-skills")?;
-    app.wait_for("id:desktop-skills-panel")?;
-    app.type_text("id:desktop-skill-id-input", "ui-skill")?;
+    app.press("id:desktop-skill-add-btn")?;
     app.type_text(
         "id:desktop-skill-path-input",
         &skill_dir.display().to_string(),
     )?;
+    app.type_text("id:desktop-skill-id-input", "ui-skill")?;
     app.press("id:desktop-skill-pin-btn")?;
-    app.wait_for_within("ui-skill · UI pinned skill", Duration::from_secs(5))?;
+    app.wait_for_within("UI pinned skill", Duration::from_secs(5))?;
 
-    // Plugins: install real Agent Plugins 1.1.0 directory.
+    // Plugins: a real Agent Plugins 1.1.0 folder.
     app.press("id:nav-tab-plugins")?;
-    app.wait_for("id:desktop-plugins-panel")?;
+    app.press("id:desktop-plugin-add-btn")?;
     app.type_text(
         "id:desktop-plugin-path-input",
         &plugin_dir.display().to_string(),
     )?;
     app.press("id:desktop-plugin-install-btn")?;
     app.wait_for_within("ui-plugin", Duration::from_secs(5))?;
-    app.wait_for_within(
-        "Version 0.9.0 · 1 skills · 1 MCP servers",
-        Duration::from_secs(5),
-    )?;
+    let shown = app.screen().texts().join("\n");
+    assert!(shown.contains("0.9.0"), "{shown}");
 
-    // MCP: register server and allowlist a tool (defaults to first server URL).
+    // Connections: add a server, then always allow one of its tools.
     app.press("id:nav-tab-mcp")?;
-    app.wait_for("id:desktop-mcp-panel")?;
+    app.press("id:desktop-mcp-new-btn")?;
     app.type_text("id:desktop-mcp-name-input", "docs")?;
     app.type_text("id:desktop-mcp-url-input", "https://mcp.example/mcp")?;
     app.press("id:desktop-mcp-add-btn")?;
-    app.wait_for_within("docs", Duration::from_secs(5))?;
+    app.wait_for_within("mcp.example", Duration::from_secs(5))?;
+    app.press("id:desktop-mcp-allow-open-btn")?;
     app.type_text("id:desktop-mcp-allow-tool-input", "search_docs")?;
     app.press("id:desktop-mcp-allow-btn")?;
-    app.wait_for_within("search_docs", Duration::from_secs(5))?;
+    app.wait_for_within("id:desktop-mcp-allowlist-entry", Duration::from_secs(5))?;
+    app.wait_for("search_docs")?;
+
+    // Removing asks first.
+    app.on_dialog(|_| DialogAnswer::Press("Disconnect".into()));
+    app.press("label:More docs")?;
+    app.press("id:desktop-mcp-remove-btn")?;
+    app.wait_for_gone("label:More docs", Duration::from_secs(5))?;
 
     Ok(())
 }
@@ -1612,7 +1824,7 @@ fn desktop_accounts_interactive_login_and_quota_ui_flow() -> Result<(), String> 
                     .find(|a| a.runtime == runtime && a.id == target_id)
                 {
                     acct.quota_summary =
-                        Some("Subscription active · Plan: Pro · 5h window: 42% used".into());
+                        Some("Subscription active · Plan: Pro · Current session: 42% used".into());
                 }
             });
         }
@@ -1696,19 +1908,30 @@ fn desktop_accounts_interactive_login_and_quota_ui_flow() -> Result<(), String> 
     })
     .expect("start accounts harness");
 
-    app.wait_for("id:desktop-account-add-card")?;
-    app.wait_for("Multi-account runtimes: demo-rt")?;
+    app.wait_for("Work Team")?;
+    app.wait_for("Sign in again")?;
 
     // Check quota on managed account.
+    app.press("label:More Work Team")?;
     app.press("id:desktop-account-quota-btn")?;
-    app.wait_for("Subscription active · Plan: Pro · 5h window: 42% used")?;
+    app.wait_for(
+        "demo-rt · work@demo.example\nSubscription active · Plan: Pro · Current session: 42% used",
+    )?;
 
     // Start new login with label -> challenge URL + code rendered -> submit masked code without leaking.
+    app.press("id:desktop-account-add-btn")?;
     app.type_text("id:desktop-account-new-label-input", "Second Team")?;
     app.press("id:desktop-account-start-login-btn")?;
     app.wait_for("id:desktop-account-login-active-card")?;
-    app.wait_for("text:https://auth.demo.example/oauth/authorize?state=ui")?;
-    app.wait_for("text:Verification code: WXYZ-1234")?;
+    app.wait_for("auth.demo.example")?;
+    app.wait_for("WXYZ-1234")?;
+    // Not a page Boki knows as a sign-in page, so it is copied and never opened from here.
+    assert!(app.screen().id("desktop-account-login-open-btn").is_err());
+    app.press("id:desktop-account-login-copy-url-btn")?;
+    assert_eq!(
+        app.screen().clipboard(),
+        Some("https://auth.demo.example/oauth/authorize?state=ui")
+    );
 
     app.type_text("id:desktop-account-login-code-input", "SECRET-UI-CODE-999")?;
     app.press("id:desktop-account-login-submit-code-btn")?;
@@ -1741,7 +1964,9 @@ fn desktop_accounts_interactive_login_and_quota_ui_flow() -> Result<(), String> 
     // MaintenanceLock::Draining blocks starting a new login.
     app.press("id:test-lock-drain")?;
     let starts_before = events.lock().expect("events lock").starts.len();
-    let _ = app.press("id:desktop-account-start-login-btn");
+    assert!(!app.screen().enabled("id:desktop-account-add-btn")?);
+    assert!(!app.screen().enabled("id:desktop-account-reauth-btn")?);
+    let _ = app.press("id:desktop-account-reauth-btn");
     assert_eq!(
         events.lock().expect("events lock").starts.len(),
         starts_before
@@ -1795,7 +2020,7 @@ fn desktop_voice_edits_only_current_draft() -> Result<(), String> {
     let backend = std::sync::Arc::new(Dictation::default());
     speech::set_backend(Some(backend.clone()));
     let mut app = desktop_engine(ColorScheme::Light, true);
-    app.wait_for("Remote listeners · 0")?;
+    app.wait_for("Ready")?;
     app.wait_for("id:conv-voice-start")?;
     app.type_text("id:desktop-composer-input", "Draft")?;
     app.press("id:conv-voice-start")?;

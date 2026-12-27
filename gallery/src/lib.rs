@@ -1,0 +1,380 @@
+//! Boki's screens with made-up data and no computer behind them.
+//!
+//! `nsh run gallery` from the repository root. F2 shows the next scene (Shift+F2 the one before),
+//! F3 turns light to dark and back, F4 goes through the languages. Drag the window narrow for the
+//! phone.
+
+use std::collections::HashMap;
+
+mod board;
+
+use boki_app::shell::shell;
+use boki_app::store::{
+    AccountLoginUiState, AccountRecord, ApprovalChoice, ApprovalTier, BokiState, BokiStore,
+    DesktopTab, LiveStep, McpAllowlistEntry, McpServerRecord, MessageAuthor, MessageItem,
+    MessageKey, MobileConnectionState, MobileScreen, NeedsYouReason, PairedPhone, PairingInfo,
+    PendingApproval, PluginRecord, Progress, ProviderKeyState, ProviderRecord, RelayUiState,
+    SkillRecord, ThreadKind, ThreadStatus, ThreadSummary, TodoItem, TurnId,
+};
+use boki_app::ui::ensure_boki_theme;
+use nsh_core::element::desktop::window as app_window;
+use nsh_core::geometry::{Points, Size};
+use nsh_core::i18n::set_locale;
+use nsh_core::platform::{Appearance, Locale};
+use nsh_core::prelude::*;
+
+#[native_module("boki/gallery")]
+fn native(registry: &mut Registry) {
+    registry.register::<Gallery>();
+}
+
+const LOCALES: [&str; 3] = ["en", "zh-Hans", "zh-Hant"];
+
+/// The scenes, in the order F2 shows them.
+const SCENES: [fn(&mut BokiState); 19] = [
+    |_| {},
+    |s| s.active_thread_id = "trip".into(),
+    |s| s.active_thread_id = "invoice".into(),
+    |s| s.active_thread_id = "new".into(),
+    |s| {
+        let mut first = BokiState::default();
+        first.tray_ready = true;
+        first.active_thread_id = "main".into();
+        first.threads = vec![thread("main", "Main", "", ThreadStatus::Idle)];
+        first.board = board::first();
+        *s = first;
+    },
+    |s| s.desktop_tab = DesktopTab::General,
+    |s| s.desktop_tab = DesktopTab::Accounts,
+    |s| {
+        s.desktop_tab = DesktopTab::Accounts;
+        s.account_login = AccountLoginUiState::Running {
+            runtime: "claude".into(),
+            account_id: None,
+            url: Some("https://claude.ai/oauth/authorize?code=true".into()),
+            user_code: Some("WXYZ-1234".into()),
+            needs_code: true,
+            code_submitted: false,
+        };
+    },
+    |s| s.desktop_tab = DesktopTab::Providers,
+    |s| s.desktop_tab = DesktopTab::Abilities,
+    |s| s.desktop_tab = DesktopTab::Skills,
+    |s| s.desktop_tab = DesktopTab::Plugins,
+    |s| s.desktop_tab = DesktopTab::Mcp,
+    |s| s.desktop_tab = DesktopTab::Connections,
+    |s| s.desktop_tab = DesktopTab::Messaging,
+    |s| s.desktop_tab = DesktopTab::Remote,
+    |s| s.desktop_tab = DesktopTab::Automation,
+    |s| s.desktop_tab = DesktopTab::Updates,
+    |s| *s = BokiState::new_mobile_unpaired(),
+];
+
+#[component]
+pub fn Gallery() -> impl IntoElement {
+    ensure_boki_theme();
+    let scene = signal(0usize);
+    let dark = signal(false);
+    let locale = signal(0usize);
+    let step = move |by: usize| scene.set((scene.get_untracked() + by) % SCENES.len());
+    on_key("f2", move |_| step(1));
+    on_key("shift+f2", move |_| step(SCENES.len() - 1));
+    on_key("f3", move |_| {
+        dark.set(!dark.get_untracked());
+        set_color_scheme(if dark.get_untracked() {
+            Appearance::Dark
+        } else {
+            Appearance::Light
+        });
+    });
+    on_key("f4", move |_| {
+        locale.set((locale.get_untracked() + 1) % LOCALES.len());
+        set_locale(Locale::parse(LOCALES[locale.get_untracked()]));
+    });
+    app_window()
+        .id("main")
+        .title("Boki Gallery")
+        .default_size(Size::new(Points(1200.0), Points(780.0)))
+        .content(move || {
+            view().flex_1().child(dynamic(move || {
+                let at = scene.get();
+                untracked(move || {
+                    let mut state = full();
+                    SCENES[at](&mut state);
+                    let store = BokiStore::new_with_state(state);
+                    store.progress.set(progress());
+                    provide_context(store);
+                    shell().into_element()
+                })
+            }))
+        })
+}
+
+fn thread(id: &str, title: &str, subtitle: &str, status: ThreadStatus) -> ThreadSummary {
+    ThreadSummary {
+        id: id.to_owned().into(),
+        title: title.to_owned().into(),
+        subtitle: subtitle.to_owned().into(),
+        kind: if ["main", "research", "writer"].contains(&id) {
+            ThreadKind::Main
+        } else {
+            ThreadKind::Task
+        },
+        status,
+        needs_you_reason: (status == ThreadStatus::NeedsYou)
+            .then_some(NeedsYouReason::ToolApproval),
+        review_seq: 1,
+        unread: status == ThreadStatus::ReadyForReview,
+        active_turn_id: matches!(status, ThreadStatus::Working | ThreadStatus::NeedsYou)
+            .then(|| TurnId::new(format!("turn-{id}"))),
+        runtime_label: "claude".into(),
+        tool_gate_supported: true,
+    }
+}
+
+fn messages(thread: &str, said: &[(MessageAuthor, &str)]) -> Vec<MessageItem> {
+    said.iter()
+        .enumerate()
+        .map(|(at, (author, text))| MessageItem {
+            key: MessageKey::new(format!("{thread}-{at}")),
+            thread_id: thread.to_owned().into(),
+            request_key: None,
+            turn_id: None,
+            author: *author,
+            text: (*text).to_owned().into(),
+            delivery_note: None,
+            entry_animated: true,
+            coalesced: false,
+        })
+        .collect()
+}
+
+fn account(id: &str, name: &str, detail: &str, usage: Option<&str>) -> AccountRecord {
+    let runtime = detail.split(" · ").next().unwrap_or_default().to_owned();
+    AccountRecord {
+        id: id.to_owned().into(),
+        runtime: runtime.into(),
+        display_name: name.to_owned().into(),
+        active: id != "side",
+        paused: false,
+        verification_required: id == "side",
+        is_default: id == "default",
+        host_state: detail.to_owned().into(),
+        supports_login: true,
+        supports_quota_probe: true,
+        quota_summary: usage.map(|u| u.to_owned().into()),
+    }
+}
+
+fn progress() -> Progress {
+    let turn = TurnId::new("turn-main");
+    Progress {
+        live_steps: vec![LiveStep {
+            seq: 1,
+            turn_id: turn.clone(),
+            summary: "Reading “Budget 2026”".into(),
+            detail: None,
+        }],
+        todos_by_turn: HashMap::from([(
+            turn,
+            (0..4)
+                .map(|at| TodoItem {
+                    id: format!("todo-{at}").into(),
+                    label: "Step".into(),
+                    done: at < 2,
+                })
+                .collect(),
+        )]),
+    }
+}
+
+fn full() -> BokiState {
+    use MessageAuthor::{Assistant, Owner, System};
+    let choice = |id: &str, approve, desktop_only| ApprovalChoice {
+        id: id.to_owned().into(),
+        label: id.to_owned().into(),
+        approve,
+        desktop_only,
+    };
+    let skill = |name: &str, about: &str| SkillRecord {
+        id: name.to_owned().into(),
+        name: name.to_owned().into(),
+        description: about.to_owned().into(),
+        files: 3,
+        digest: "0f3a".into(),
+        enabled: true,
+        scope: SharedString::default(),
+    };
+    BokiState {
+        tray_ready: true,
+        board: board::full(),
+        active_thread_id: "main".into(),
+        threads: vec![
+            thread("main", "Main", "", ThreadStatus::Working),
+            thread("research", "Main", "", ThreadStatus::Idle),
+            thread("writer", "Main", "", ThreadStatus::Idle),
+            thread("trip", "Book the Lisbon trip", "", ThreadStatus::NeedsYou),
+            thread(
+                "invoice",
+                "Chase the March invoices",
+                "Three reminders are drafted.",
+                ThreadStatus::ReadyForReview,
+            ),
+            thread(
+                "notes",
+                "周会纪要整理成行动项",
+                "已经发到群里了。",
+                ThreadStatus::Idle,
+            ),
+            thread(
+                "report",
+                "Quarterly report",
+                "This account’s limit is used up until 18:00.",
+                ThreadStatus::Failed,
+            ),
+            thread("new", "New idea", "", ThreadStatus::Idle),
+        ],
+        messages: [
+            messages(
+                "main",
+                &[
+                    (Owner, "What’s on my plate this week?"),
+                    (
+                        Assistant,
+                        "Two things need you before Wednesday:\n\n1. The Lisbon hotel wants a decision on dates.\n2. Mira is waiting for your notes on the budget.\n\nEverything else can wait until Friday. Shall I block an hour tomorrow morning for the budget?",
+                    ),
+                    (Owner, "Yes, 9 to 10. And draft the notes for Mira."),
+                ],
+            ),
+            messages(
+                "trip",
+                &[
+                    (Owner, "Find a hotel near Alfama, 12 to 15 May, under €180."),
+                    (
+                        Assistant,
+                        "Casa do Miradouro has a room at €164 a night with free cancellation. I can hold it for you.",
+                    ),
+                    (Owner, "Hold it."),
+                ],
+            ),
+            messages(
+                "invoice",
+                &[
+                    (Owner, "Who still owes us for March?"),
+                    (System, "Allowed: Read “Invoices 2026”"),
+                    (
+                        Assistant,
+                        "Three customers. I drafted a short reminder for each; the oldest is 21 days late.",
+                    ),
+                ],
+            ),
+        ]
+        .concat()
+        .into(),
+        pending_approvals: HashMap::from([(
+            "trip".into(),
+            PendingApproval {
+                approval_id: "approval-1".into(),
+                attempt_id: "attempt-1".into(),
+                turn_id: TurnId::new("turn-trip"),
+                tier: ApprovalTier::ToolGate,
+                reason: NeedsYouReason::ToolApproval,
+                actor: "Boki".into(),
+                target: "Hold a room at Casa do Miradouro, 12–15 May, €492".into(),
+                impact: SharedString::default(),
+                tool_name: None,
+                choices: vec![
+                    choice("approve-once", true, false),
+                    choice("reject", false, false),
+                    choice("always-allow", true, true),
+                ],
+                allow_always_on_desktop: true,
+            },
+        )]),
+        supported_account_runtimes: vec!["claude".into(), "codex".into()],
+        accounts: vec![
+            account(
+                "default",
+                "",
+                "claude · system default profile",
+                Some("Subscription active · Plan: Pro · Current session: 42% used"),
+            ),
+            account("work", "Work", "claude · mira@example.com", None),
+            account("side", "Side project", "codex · hello@example.com", None),
+        ],
+        providers: [
+            ("work", "claude-sonnet-4-5", "https://api.anthropic.com", ProviderKeyState::Stored),
+            ("home-server", "qwen3-32b", "https://llm.home.example/v1", ProviderKeyState::NotNeeded),
+            ("backup", "gpt-4.1", "https://api.openai.com/v1", ProviderKeyState::Missing),
+        ]
+        .map(|(name, model, url, key_state)| ProviderRecord {
+            id: name.into(),
+            name: name.into(),
+            protocol: "openai-chat".into(),
+            base_url: url.into(),
+            model: model.into(),
+            key_state,
+            enabled: true,
+            model_hint: SharedString::default(),
+        })
+        .to_vec(),
+        skills: vec![
+            skill("daily-summary", "Sums up the day’s messages and what is left to do"),
+            skill("meeting-notes", "Turns a transcript into decisions and next steps"),
+            skill("周报", "把一周的进展整理成一页"),
+        ],
+        plugins: vec![PluginRecord {
+            id: "calendar".into(),
+            name: "calendar".into(),
+            enabled: true,
+            version: "1.2.0".into(),
+            skill_count: 2,
+            mcp_count: 1,
+            diagnostics: Vec::new(),
+        }],
+        mcp_servers: vec![McpServerRecord {
+            id: "docs".into(),
+            name: "Team docs".into(),
+            url: "https://mcp.docs.example/mcp".into(),
+            auth_summary: "bearer".into(),
+            has_secret: true,
+            enabled: true,
+            always_allow_desktop_only: true,
+            transport_note: SharedString::default(),
+        }],
+        mcp_allowlist: vec![McpAllowlistEntry {
+            server_url: "https://mcp.docs.example/mcp".into(),
+            tool_name: "search_docs".into(),
+        }],
+        host_port_count: 1,
+        relay_url: "https://relay.example".into(),
+        relay_enabled: true,
+        relay_state: RelayUiState::Connected {
+            room_url: "https://relay.example/r/1".into(),
+        },
+        pairing: PairingInfo {
+            listener_enabled: true,
+            bind_addr: "127.0.0.1:49152".into(),
+            tunnel_url: SharedString::default(),
+            pairing_uri: Some(
+                format!("byok-remote://v1/pair?example={}", "gallery".repeat(24)).into(),
+            ),
+            qr_expires_in_secs: 600,
+            rate_limited_count: 0,
+        },
+        paired_phones: ["Mira’s iPhone", "Pixel 9"]
+            .map(|name| PairedPhone {
+                phone_id: name.into(),
+                device_name: name.into(),
+                paired_at: SharedString::default(),
+                last_seen: SharedString::default(),
+                revoked: name == "Pixel 9",
+            })
+            .to_vec(),
+        mobile_connection: MobileConnectionState::Ready,
+        mobile_route_label: Some("Relay".into()),
+        has_saved_mobile_pairing: true,
+        mobile_screen: MobileScreen::Chat,
+        ..BokiState::default()
+    }
+}

@@ -6,11 +6,13 @@ publish = false
 description = "Boki personal AI agent desktop and mobile client built with pure Rust NSH 0.11.0"
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 getrandom = "0.4"
 nsh-core = "0.11"
 nsh-base = { version = "0.11", default-features = false, features = ["rich-editor"] }
-nsh-design = { git = "https://github.com/aimpact-inc/nsh-design", rev = "22dcaf0445b73869fd0e636e1b1347ce28493636" }
+nsh-design = { git = "https://github.com/aimpact-inc/nsh-design", rev = "f1202846658dbc4b7aa295c284f61f8c1b9baf1f" }
 boki-remote = { path = "crates/boki-remote" }
+qrcodegen = "1.8"
 serde_json = { version = "1", features = ["raw_value"] }
 tokio = { version = "1", features = ["macros", "sync", "time"] }
 
@@ -21,10 +23,8 @@ gen-ui-core = "=0.8.0"
 csv = "1.4"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
-chrono = { version = "0.4", default-features = false, features = ["std"] }
 markdown = "1"
 regex = "1"
-qrcode = {version="0.14.1",default-features=false,features=["svg"]}
 oauth2 = { version = "5", default-features = false, features = ["reqwest","rustls-tls"] }
 uuid = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
@@ -37,14 +37,14 @@ url = "2"
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.11"
 async-trait = "0.1"
-byok-bot-collaboration = { git = "https://github.com/aimpact-inc/byok-rust", rev = "c0951f2affeab7369928d4fde8d01fc9e606a150" }
-byok-device = { git = "https://github.com/aimpact-inc/byok-rust", rev = "c0951f2affeab7369928d4fde8d01fc9e606a150" }
-byok-host = { git = "https://github.com/aimpact-inc/byok-rust", rev = "c0951f2affeab7369928d4fde8d01fc9e606a150" }
-byok-kernel = { git = "https://github.com/aimpact-inc/byok-rust", rev = "c0951f2affeab7369928d4fde8d01fc9e606a150" }
-byok-platform = { git = "https://github.com/aimpact-inc/byok-rust", rev = "c0951f2affeab7369928d4fde8d01fc9e606a150" }
-byok-runtime = { git = "https://github.com/aimpact-inc/byok-rust", rev = "c0951f2affeab7369928d4fde8d01fc9e606a150" }
-byok-store = { git = "https://github.com/aimpact-inc/byok-rust", rev = "c0951f2affeab7369928d4fde8d01fc9e606a150", features = ["files", "sqlite"] }
-byok-wire = { git = "https://github.com/aimpact-inc/byok-rust", rev = "c0951f2affeab7369928d4fde8d01fc9e606a150" }
+byok-bot-collaboration = { git = "https://github.com/aimpact-inc/byok-rust", rev = "3cb24e3807ffa74c256b54c25d60aeefea3d9bda" }
+byok-device = { git = "https://github.com/aimpact-inc/byok-rust", rev = "3cb24e3807ffa74c256b54c25d60aeefea3d9bda" }
+byok-host = { git = "https://github.com/aimpact-inc/byok-rust", rev = "3cb24e3807ffa74c256b54c25d60aeefea3d9bda" }
+byok-kernel = { git = "https://github.com/aimpact-inc/byok-rust", rev = "3cb24e3807ffa74c256b54c25d60aeefea3d9bda" }
+byok-platform = { git = "https://github.com/aimpact-inc/byok-rust", rev = "3cb24e3807ffa74c256b54c25d60aeefea3d9bda" }
+byok-runtime = { git = "https://github.com/aimpact-inc/byok-rust", rev = "3cb24e3807ffa74c256b54c25d60aeefea3d9bda" }
+byok-store = { git = "https://github.com/aimpact-inc/byok-rust", rev = "3cb24e3807ffa74c256b54c25d60aeefea3d9bda", features = ["files", "sqlite"] }
+byok-wire = { git = "https://github.com/aimpact-inc/byok-rust", rev = "3cb24e3807ffa74c256b54c25d60aeefea3d9bda" }
 bytes = "1"
 http = "1"
 http-body-util = "0.1"

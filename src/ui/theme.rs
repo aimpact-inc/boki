@@ -1,7 +1,7 @@
-//! Semantic theme bootstrap and responsive target classification.
+//! Theme bootstrap: fonts, words, control defaults, and which of the two layouts to draw.
 //!
-//! All colors come from `theme.json` and `nsh-design` tokens (`theme()`). Presentation code never
-//! embeds raw hex, RGB/RGBA, or HSL/HSLA literals.
+//! Colors live in `theme.json` and are read as classes (`bg-card`, `text-muted-foreground`); no
+//! Rust file holds a color literal.
 
 use nsh_core::platform::Os;
 use nsh_core::prelude::*;
@@ -9,17 +9,25 @@ use nsh_design::{
     ControlDefaults, DarkSelection, StatusColors, ensure_fonts, provide_control_defaults,
 };
 
-/// Viewport width threshold (in logical points) below which the adaptive shell switches from the
-/// Desktop workbench to the Mobile shell.
+use super::i18n::{FONTS, ensure_translations};
+
+/// Below this window width the phone layout shows.
 pub const MOBILE_BREAKPOINT_PT: f32 = 768.0;
 
-/// Minimum touch target height (in logical points) enforced on mobile controls (`44pt`/`48dp`).
+/// Smallest touch target on a phone.
 pub const MOBILE_TOUCH_MIN_PT: f32 = 44.0;
 
-/// Initializes per-runtime `nsh-design` defaults and bundled font registration without overwriting
-/// the host's `theme.json` semantic token palette.
+/// Registers fonts and words and sets the control defaults. Called once by the root component.
 pub fn ensure_boki_theme() {
+    ensure_translations();
+    // JetBrains Mono, for codes and addresses.
     ensure_fonts();
+    for font in FONTS {
+        let registered = register_font(*font);
+        spawn(async move {
+            let _ = registered.await;
+        });
+    }
     provide_control_defaults(ControlDefaults {
         status_colors: Some(StatusColors::SeparateText),
         dark_selection: Some(DarkSelection::Input),
@@ -27,13 +35,23 @@ pub fn ensure_boki_theme() {
     });
 }
 
-/// Returns `true` when running on iOS or Android (reactive-free OS check).
+/// The window's font: Geist, then the Chinese sans of the script the app shows, so one label never
+/// mixes two Chinese faces.
+pub fn ui_font_class() -> Option<SharedString> {
+    let hant = super::tr("meta.script").as_str() == "hant";
+    Some(SharedString::from(if hant {
+        "font-(family-name:--font-ui-hant)"
+    } else {
+        "font-(family-name:--font-ui-hans)"
+    }))
+}
+
+/// `true` on iOS and Android.
 pub fn is_mobile_platform() -> bool {
     matches!(try_os(), Some(Os::Ios | Os::Android))
 }
 
-/// Returns `true` when the active surface should render the Mobile shell (phone/tablet OS or
-/// narrow viewport below [`MOBILE_BREAKPOINT_PT`]).
+/// `true` when the phone layout shows: a phone, or a narrow window.
 pub fn is_compact_layout() -> bool {
     is_mobile_platform() || window().width.0 < MOBILE_BREAKPOINT_PT
 }
