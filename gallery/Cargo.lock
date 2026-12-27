@@ -206,6 +206,7 @@ dependencies = [
  "byok-host",
  "byok-kernel",
  "byok-platform",
+ "byok-remote",
  "byok-runtime",
  "byok-store",
  "byok-wire",
@@ -257,44 +258,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "boki-relay"
-version = "0.1.0"
-dependencies = [
- "base64 0.23.1",
- "p256",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "thiserror 2.0.24",
- "url",
-]
-
-[[package]]
 name = "boki-remote"
 version = "0.1.0"
 dependencies = [
- "base64 0.23.1",
- "boki-relay",
- "byok-platform",
+ "byok-remote",
  "byok-wire",
- "futures-util",
- "getrandom 0.4.4",
- "if-addrs",
- "p256",
- "parking_lot",
  "regex",
- "rustls",
- "rustls-pki-types",
  "serde",
  "serde_json",
  "thiserror 2.0.24",
- "tokio",
- "tokio-rustls",
- "tokio-tungstenite",
  "url",
- "uuid",
- "webpki-roots 1.0.12",
- "zeroize",
 ]
 
 [[package]]
@@ -325,7 +298,7 @@ checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 [[package]]
 name = "byok-bot-collaboration"
 version = "0.0.0"
-source = "git+https://github.com/aimpact-inc/byok-rust?rev=3cb24e3807ffa74c256b54c25d60aeefea3d9bda#3cb24e3807ffa74c256b54c25d60aeefea3d9bda"
+source = "git+https://github.com/aimpact-inc/byok-rust?rev=eb1ca74df177c1f36374f7cfbcf6d4e078a8f568#eb1ca74df177c1f36374f7cfbcf6d4e078a8f568"
 dependencies = [
  "async-trait",
  "byok-host",
@@ -342,7 +315,7 @@ dependencies = [
 [[package]]
 name = "byok-device"
 version = "0.0.0"
-source = "git+https://github.com/aimpact-inc/byok-rust?rev=3cb24e3807ffa74c256b54c25d60aeefea3d9bda#3cb24e3807ffa74c256b54c25d60aeefea3d9bda"
+source = "git+https://github.com/aimpact-inc/byok-rust?rev=eb1ca74df177c1f36374f7cfbcf6d4e078a8f568#eb1ca74df177c1f36374f7cfbcf6d4e078a8f568"
 dependencies = [
  "async-trait",
  "base16ct",
@@ -376,7 +349,7 @@ dependencies = [
 [[package]]
 name = "byok-host"
 version = "0.0.0"
-source = "git+https://github.com/aimpact-inc/byok-rust?rev=3cb24e3807ffa74c256b54c25d60aeefea3d9bda#3cb24e3807ffa74c256b54c25d60aeefea3d9bda"
+source = "git+https://github.com/aimpact-inc/byok-rust?rev=eb1ca74df177c1f36374f7cfbcf6d4e078a8f568#eb1ca74df177c1f36374f7cfbcf6d4e078a8f568"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -400,7 +373,7 @@ dependencies = [
 [[package]]
 name = "byok-kernel"
 version = "0.0.0"
-source = "git+https://github.com/aimpact-inc/byok-rust?rev=3cb24e3807ffa74c256b54c25d60aeefea3d9bda#3cb24e3807ffa74c256b54c25d60aeefea3d9bda"
+source = "git+https://github.com/aimpact-inc/byok-rust?rev=eb1ca74df177c1f36374f7cfbcf6d4e078a8f568#eb1ca74df177c1f36374f7cfbcf6d4e078a8f568"
 dependencies = [
  "serde",
  "thiserror 2.0.24",
@@ -409,7 +382,7 @@ dependencies = [
 [[package]]
 name = "byok-platform"
 version = "0.0.0"
-source = "git+https://github.com/aimpact-inc/byok-rust?rev=3cb24e3807ffa74c256b54c25d60aeefea3d9bda#3cb24e3807ffa74c256b54c25d60aeefea3d9bda"
+source = "git+https://github.com/aimpact-inc/byok-rust?rev=eb1ca74df177c1f36374f7cfbcf6d4e078a8f568#eb1ca74df177c1f36374f7cfbcf6d4e078a8f568"
 dependencies = [
  "libc",
  "parking_lot",
@@ -419,9 +392,51 @@ dependencies = [
 ]
 
 [[package]]
+name = "byok-relay-wire"
+version = "0.0.0"
+source = "git+https://github.com/aimpact-inc/byok-rust?rev=eb1ca74df177c1f36374f7cfbcf6d4e078a8f568#eb1ca74df177c1f36374f7cfbcf6d4e078a8f568"
+dependencies = [
+ "base64 0.23.1",
+ "p256",
+ "serde",
+ "sha2 0.11.3",
+ "thiserror 2.0.24",
+ "url",
+]
+
+[[package]]
+name = "byok-remote"
+version = "0.0.0"
+source = "git+https://github.com/aimpact-inc/byok-rust?rev=eb1ca74df177c1f36374f7cfbcf6d4e078a8f568#eb1ca74df177c1f36374f7cfbcf6d4e078a8f568"
+dependencies = [
+ "async-trait",
+ "base16ct",
+ "base64 0.23.1",
+ "byok-platform",
+ "byok-relay-wire",
+ "byok-wire",
+ "futures-util",
+ "getrandom 0.4.4",
+ "if-addrs",
+ "parking_lot",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "url",
+ "uuid",
+ "webpki-roots 1.0.12",
+ "zeroize",
+]
+
+[[package]]
 name = "byok-runtime"
 version = "0.0.0"
-source = "git+https://github.com/aimpact-inc/byok-rust?rev=3cb24e3807ffa74c256b54c25d60aeefea3d9bda#3cb24e3807ffa74c256b54c25d60aeefea3d9bda"
+source = "git+https://github.com/aimpact-inc/byok-rust?rev=eb1ca74df177c1f36374f7cfbcf6d4e078a8f568#eb1ca74df177c1f36374f7cfbcf6d4e078a8f568"
 dependencies = [
  "async-trait",
  "byok-kernel",
@@ -435,7 +450,7 @@ dependencies = [
 [[package]]
 name = "byok-store"
 version = "0.0.0"
-source = "git+https://github.com/aimpact-inc/byok-rust?rev=3cb24e3807ffa74c256b54c25d60aeefea3d9bda#3cb24e3807ffa74c256b54c25d60aeefea3d9bda"
+source = "git+https://github.com/aimpact-inc/byok-rust?rev=eb1ca74df177c1f36374f7cfbcf6d4e078a8f568#eb1ca74df177c1f36374f7cfbcf6d4e078a8f568"
 dependencies = [
  "async-trait",
  "base16ct",
@@ -451,7 +466,7 @@ dependencies = [
 [[package]]
 name = "byok-wire"
 version = "0.0.0"
-source = "git+https://github.com/aimpact-inc/byok-rust?rev=3cb24e3807ffa74c256b54c25d60aeefea3d9bda#3cb24e3807ffa74c256b54c25d60aeefea3d9bda"
+source = "git+https://github.com/aimpact-inc/byok-rust?rev=eb1ca74df177c1f36374f7cfbcf6d4e078a8f568#eb1ca74df177c1f36374f7cfbcf6d4e078a8f568"
 dependencies = [
  "aes-gcm",
  "base16ct",
@@ -3436,7 +3451,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

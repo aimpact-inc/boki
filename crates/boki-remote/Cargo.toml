@@ -6,36 +6,15 @@ license = "Apache-2.0"
 publish = false
 
 [dependencies]
-base64 = { version = "0.23", default-features = false, features = ["alloc"] }
-boki-relay = { path = "../boki-relay", default-features = false }
-byok-wire = { git = "https://github.com/aimpact-inc/byok-rust", rev = "3cb24e3807ffa74c256b54c25d60aeefea3d9bda" }
-futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
-getrandom = "0.4"
-p256 = { version = "0.14", default-features = false, features = ["ecdh", "ecdsa"] }
-parking_lot = "0.12"
-regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-rustls-pki-types = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
-tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
 url = "2"
-uuid = { version = "1", features = ["v4"] }
-webpki-roots = "1"
-zeroize = "1"
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
 
 [target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
-byok-platform = { git = "https://github.com/aimpact-inc/byok-rust", rev = "3cb24e3807ffa74c256b54c25d60aeefea3d9bda" }
-if-addrs = "0.16"
-
-[dev-dependencies]
-tempfile = "3"
-
-[target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dev-dependencies]
-boki-relay = { path = "../boki-relay" }
+byok-remote = { git = "https://github.com/aimpact-inc/byok-rust", rev = "eb1ca74df177c1f36374f7cfbcf6d4e078a8f568" }
+byok-wire = { git = "https://github.com/aimpact-inc/byok-rust", rev = "eb1ca74df177c1f36374f7cfbcf6d4e078a8f568" }
 
 [lints.rust]
 unsafe_code = "forbid"
@@ -44,3 +23,15 @@ missing_debug_implementations = "warn"
 [lints.clippy]
 unwrap_used = "warn"
 wildcard_enum_match_arm = "warn"
+
+[target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dev-dependencies]
+async-trait = "0.1"
+boki-relay = { path = "../boki-relay" }
+byok-relay-wire = { git = "https://github.com/aimpact-inc/byok-rust", rev = "eb1ca74df177c1f36374f7cfbcf6d4e078a8f568" }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+getrandom = "0.4"
+p256 = { version = "0.14", default-features = false, features = ["ecdh"] }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "handshake"] }

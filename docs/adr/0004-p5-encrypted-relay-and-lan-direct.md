@@ -21,13 +21,11 @@ P4 定义了基于用户自有隧道（Cloudflare Tunnel + Access WARP、`tailsc
 
 ### D1. 同仓库收口：`crates/boki-relay`（不新建独立仓库）
 
-- 将纯 Rust `boki-relay` 直接放入 `boki` workspace 的 `crates/boki-relay/`，与桌面/移动端共享同一份线协议真源与版本演化节奏，避免跨仓库协议漂移。
-- 通过 feature gate 解耦客户端与服务端：
-  - `default = ["server"]`：构建独立 `boki-relay` 二进制与 `RelayServer` / `PushWakeAdapter`。
-  - `default-features = false`：仅编译纯线协议类型、`room_url` / `host_ws_url`、`PushWakeTarget` 与 P-256 `HostHello` 签名/验签逻辑，无 `tokio` 依赖，可直接编入 `aarch64-apple-ios-sim` 与 Android 目标。
-- `boki-relay` 运行时仅依赖 `p256`、`sha2`、`base64`、`serde`、`serde_json`、`url`、`thiserror`（服务端额外启用 `tokio`、`tokio-tungstenite`、`tokio-rustls`、`rustls`、`webpki-roots`、`futures-util`、`uuid`、`async-trait`），**不依赖 `byok-wire`**：
+- 将纯 Rust `boki-relay` 直接放入 `boki` workspace 的 `crates/boki-relay/`。桌面、手机与 Rust 服务端按同一个 SDK 提交构建，线协议不会漂移。
+- 线协议类型、房间地址与 `HostHello` 签名/验签的唯一来源是 SDK 的 `byok-relay-wire`，桌面、手机与 Rust 服务端共用它。`crates/boki-relay` 只剩服务端与唤醒适配器。
+- `boki-relay` 运行时仅依赖 `byok-relay-wire`、`base64`、`serde`、`serde_json`、`url`、`thiserror`、`tokio`、`tokio-tungstenite`、`tokio-rustls`、`rustls`、`webpki-roots`、`futures-util`、`uuid`、`async-trait`，**不依赖 `byok-wire`**：
   - 物理层面确保中继二进制不包含 `AES-256-GCM`、`HPKE` 或 `direct_channel` 解密逻辑；
-  - 自托管 `crates/boki-relay/Dockerfile` 无需任何私有 Git 仓库凭证即可完成独立多阶段构建。
+  - 自托管 `crates/boki-relay/Dockerfile` 无需任何私有 Git 仓库凭证即可完成独立多阶段构建：`byok-relay-wire` 来自公开的 `byok-rust`，且不依赖别的 byok crate。
 
 ### D2. 非托管隐私承诺（Zero-Knowledge / Non-Custodial）
 
@@ -91,12 +89,12 @@ P4 定义了基于用户自有隧道（Cloudflare Tunnel + Access WARP、`tailsc
 
 - **默认关闭**（严格保持 ADR-0003 D1 的“默认仅 `127.0.0.1`”原则）。
 - 仅在用户显式开启后，桌面端额外绑定一个**仅暴露 `/remote/v1/ws`** 的直连监听器（拒绝 `/remote/v1/pair` 返回 `404`），发现并通告 RFC1918 LAN、Tailscale CGNAT **`100.64.0.0/10`**、全局单播 IPv6 与可选手工 userspace Tailnet 地址（`__bokiRoutes` 控制帧，始终走已加密 `HostSession` 内部）。
-- 手机端仅在 **`in_flight_rpcs == 0` 空闲窗口**探测候选直连地址，完成完整的 `PhoneSession` 双向密钥握手（严格核对固定 `PairedHost` 公钥，无明文降级），成功后原子热切换至 `TailnetDirect` / `LanDirect`；直连断开或心跳超时时自动无缝回落至中继/隧道。
+- 手机端仅在 **`in_flight_rpcs == 0` 空闲窗口**探测候选直连地址（只限局域网、Tailnet 与全局单播 IPv6），完成完整的 `PhoneSession` 双向密钥握手（严格核对固定 `PairedHost` 公钥，无明文降级），成功后原子热切换至 `TailnetDirect` / `LanDirect`；直连断开或心跳超时时自动无缝回落至中继/隧道。
 
 ### D8. `8 KiB` 双优先级成帧与 `20s` 主动心跳
 
 - **高优先级通道**：RPC 调用、小回复（`<= 8192` 字节）、撤销通知、`__bokiRoutes` 以及每 **`20s`** 主动发送的 `{"__bokiPing":ts}` / `{"__bokiPong":ts}` 心跳（`10s` pong 超时）。
-- **低优先级通道**：超过 `8192` 字节的载荷按 UTF-8 安全边界拆分为 `8192` 字节分片，受 `16 KiB` 待发水位线约束，保证任意高优先级帧最多等待一个 `8 KiB` 分片即可插队发送，消除弱网下的队头阻塞。
+- **低优先级通道**：超过 `8192` 字节的载荷按 UTF-8 安全边界拆分为 `8192` 字节分片，会话一次只发一帧，保证任意高优先级帧最多等待一个 `8 KiB` 分片即可插队发送，消除弱网下的队头阻塞。
 - 接收端重组器严格有界（总大小 `<= 2 MiB`、最多 `8` 条并发分片消息），并保持对未分片普通 JSON 帧的兼容。
 
 ---
@@ -104,6 +102,7 @@ P4 定义了基于用户自有隧道（Cloudflare Tunnel + Access WARP、`tailsc
 ## 3. 已接受残余风险与部署约束
 
 - **元数据可见性**：中继运营方可见房间 ID（公钥哈希）、连接源 IP、连接时机、在线时长与密文帧长度，但无法解密载荷或冒充 Host。
+- **`HostHello` 可在中继之间转交**：签名里没有中继地址。恶意中继可在 5 分钟内用它占走另一个中继上的房间，并改写那里的唤醒目标，桌面随后停在待机；它读不到内容，也不能冒充桌面。堵住它需要新的协议版本。
 - **TLS 终结**：`boki-relay` 监听纯 HTTP/WS，公网自托管必须前置于可信 TLS 终结器（如 Caddy、Nginx、Traefik、Cloudflare Proxy 或 Tailscale Funnel）。
 - **抗滥用**：自托管公网入口应在反代层配置连接速率限制与 IP 限流；`boki-relay` 内部已强制 `64 KiB` 配对请求体上限、`16` 并发手机上限、`64` 并发挂起配对上限及慢消费者断连保护（`1008 slow_consumer`）。
 - **时钟同步**：`HostHello` 允许 ±5 分钟偏移，宿主与中继服务器需保持基础 NTP 同步。
