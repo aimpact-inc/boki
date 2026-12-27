@@ -1058,6 +1058,9 @@ fn about_page(store: BokiStore) -> impl IntoElement {
         update.with(|u| match u {
             MaintenanceLockState::Unlocked => SharedString::default(),
             MaintenanceLockState::Checking => tr("about.checking"),
+            MaintenanceLockState::Downloading { version } => {
+                trf!("about.downloading", version = version)
+            }
             MaintenanceLockState::Draining { .. } => tr("about.preparing"),
             MaintenanceLockState::ReadyForHandover { version } => {
                 trf!("about.ready", version = version)
@@ -1137,7 +1140,9 @@ fn update_buttons(store: BokiStore, update: &MaintenanceLockState) -> impl IntoE
         )
     };
     match update {
-        MaintenanceLockState::Checking | MaintenanceLockState::Installing => line.child(spinner()),
+        MaintenanceLockState::Checking
+        | MaintenanceLockState::Downloading { .. }
+        | MaintenanceLockState::Installing => line.child(spinner()),
         MaintenanceLockState::Draining { .. } => line.child(later()),
         MaintenanceLockState::ReadyForHandover { .. } => line.child(later()).child(primary_btn(
             "install-update",

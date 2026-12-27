@@ -11,11 +11,11 @@ pub mod corgi;
 pub mod desktop;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod desktop_runtime;
-#[cfg(target_os = "macos")]
-mod keychain;
 pub mod mobile;
 pub mod remote_client;
 pub mod shell;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+mod startup_keys;
 pub mod store;
 pub mod ui;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -102,13 +102,16 @@ fn install_desktop_lifecycle(store: BokiStore) {
                 s.tray_ready,
                 s.pending_approvals.len(),
                 s.maintenance_lock.blocks_mutations(),
+                s.host_stopped.is_some(),
             )
         })
     });
     effect(move || {
-        let (tray_ready, waiting, updating) = state.get();
+        let (tray_ready, waiting, updating, stopped) = state.get();
         let status = if updating {
             tr("about.preparing")
+        } else if stopped {
+            tr("stopped.title")
         } else if !tray_ready {
             tr("host.starting")
         } else if waiting > 0 {

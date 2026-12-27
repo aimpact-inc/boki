@@ -11,10 +11,10 @@ mod board;
 use boki_app::shell::shell;
 use boki_app::store::{
     AccountLoginUiState, AccountRecord, ApprovalChoice, ApprovalTier, BokiState, BokiStore,
-    DesktopTab, LiveStep, McpAllowlistEntry, McpServerRecord, MessageAuthor, MessageItem,
+    DesktopTab, HostStopped, LiveStep, MaintenanceLockState, McpAllowlistEntry, McpServerRecord, MessageAuthor, MessageItem,
     MessageKey, MobileConnectionState, MobileScreen, NeedsYouReason, PairedPhone, PairingInfo,
     PendingApproval, PluginRecord, Progress, ProviderKeyState, ProviderRecord, RelayUiState,
-    SkillRecord, ThreadKind, ThreadStatus, ThreadSummary, TodoItem, TurnId,
+    SkillRecord, StartHelp, ThreadKind, ThreadStatus, ThreadSummary, TodoItem, TurnId,
 };
 use boki_app::ui::ensure_boki_theme;
 use nsh_core::element::desktop::window as app_window;
@@ -31,7 +31,7 @@ fn native(registry: &mut Registry) {
 const LOCALES: [&str; 3] = ["en", "zh-Hans", "zh-Hant"];
 
 /// The scenes, in the order F2 shows them.
-const SCENES: [fn(&mut BokiState); 19] = [
+const SCENES: [fn(&mut BokiState); 23] = [
     |_| {},
     |s| s.active_thread_id = "trip".into(),
     |s| s.active_thread_id = "invoice".into(),
@@ -67,6 +67,19 @@ const SCENES: [fn(&mut BokiState); 19] = [
     |s| s.desktop_tab = DesktopTab::Remote,
     |s| s.desktop_tab = DesktopTab::Automation,
     |s| s.desktop_tab = DesktopTab::Updates,
+    |s| {
+        s.desktop_tab = DesktopTab::Updates;
+        s.maintenance_lock = MaintenanceLockState::ReadyForHandover {
+            version: "0.2.0".into(),
+        };
+    },
+    |s| {
+        s.maintenance_lock = MaintenanceLockState::Failed {
+            message: "The update didn’t go through. You still have the version you had, with everything in it.".into(),
+        };
+    },
+    |s| *s = stopped("This copy of Boki needs your OK to use its key in the keychain. When your Mac asks, choose Always Allow. Your bots and chats are safe.", StartHelp::AllowKeys),
+    |s| *s = stopped("An update stopped halfway and some of Boki’s files are missing. Install Boki again. Your bots and chats are still here.", StartHelp::Quit),
     |s| *s = BokiState::new_mobile_unpaired(),
 ];
 
@@ -108,6 +121,17 @@ pub fn Gallery() -> impl IntoElement {
                 })
             }))
         })
+}
+
+fn stopped(why: &'static str, help: StartHelp) -> BokiState {
+    BokiState {
+        host_stopped: Some(HostStopped {
+            why: why.into(),
+            help,
+            trying: false,
+        }),
+        ..BokiState::default()
+    }
 }
 
 fn thread(id: &str, title: &str, subtitle: &str, status: ThreadStatus) -> ThreadSummary {

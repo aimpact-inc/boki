@@ -61,11 +61,11 @@ pub use identities::{
     RequestKey, TurnId,
 };
 pub use types::{
-    AccountLoginUiState, AccountRecord, ApprovalChoice, ApprovalTier, DesktopTab, LiveStep,
-    MaintenanceLockState, McpAllowlistEntry, McpServerRecord, MemoryView, MessageAuthor,
+    AccountLoginUiState, AccountRecord, ApprovalChoice, ApprovalTier, DesktopTab, HostStopped,
+    LiveStep, MaintenanceLockState, McpAllowlistEntry, McpServerRecord, MemoryView, MessageAuthor,
     MessageItem, MobileConnectionState, MobileScreen, NeedsYouReason, PairedPhone, PairingInfo,
     PendingApproval, PluginRecord, ProviderKeyState, ProviderRecord, RelayUiState, SkillRecord,
-    ThreadKind, ThreadStatus, ThreadSummary, TodoItem,
+    StartHelp, ThreadKind, ThreadStatus, ThreadSummary, TodoItem,
 };
 
 /// Engine-thread backend trait decoupling [`BokiStore`] from desktop Host IPC and mobile remote
@@ -83,6 +83,8 @@ pub trait StoreBackend: 'static {
     ) {
     }
     fn check_update(&self) {}
+    /// Starts this computer's part of Boki again after it stopped.
+    fn start_again(&self) {}
     fn read_memory(&self, _bot: String, _query: String) {}
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     fn board_action(&self, _action: crate::board::BoardAction) {}
@@ -215,6 +217,7 @@ pub struct BokiState {
     pub maintenance_lock: MaintenanceLockState,
     pub host_port_count: u16,
     pub tray_ready: bool,
+    pub host_stopped: Option<HostStopped>,
     pub accounts: Vec<AccountRecord>,
     pub supported_account_runtimes: Vec<SharedString>,
     pub account_login: AccountLoginUiState,
@@ -266,6 +269,7 @@ impl Default for BokiState {
             maintenance_lock: MaintenanceLockState::Unlocked,
             host_port_count: 0,
             tray_ready: false,
+            host_stopped: None,
             accounts: Vec::new(),
             supported_account_runtimes: Vec::new(),
             account_login: AccountLoginUiState::Idle,
@@ -782,7 +786,13 @@ impl BokiStore {
     }
     pub fn check_update(&self) {
         if let Some(b) = self.backend.with(|b| b.clone()) {
-            if self.read_untracked(|s| s.maintenance_lock.blocks_mutations()) {
+            // One update at a time.
+            if !self.read_untracked(|s| {
+                matches!(
+                    s.maintenance_lock,
+                    MaintenanceLockState::Unlocked | MaintenanceLockState::Failed { .. }
+                )
+            }) {
                 return;
             }
             self.update(|s| {
@@ -790,6 +800,18 @@ impl BokiStore {
                 s.last_notice = None;
             });
             b.check_update();
+        }
+    }
+
+    pub fn start_again(&self) {
+        let idle = self.read_untracked(|s| s.host_stopped.as_ref().is_some_and(|h| !h.trying));
+        if let Some(backend) = self.backend.get().filter(|_| idle) {
+            self.update(|s| {
+                if let Some(stopped) = &mut s.host_stopped {
+                    stopped.trying = true;
+                }
+            });
+            backend.start_again();
         }
     }
 

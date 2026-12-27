@@ -2,27 +2,31 @@
 //! on a single FIFO background worker thread.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
+use byok_device::identity::Secrets;
 use byok_kernel::TenantId;
+use byok_platform::key_store::{KeyStore, KeyStoreError};
 use byok_remote::{LanDirectConfig, RelayConnectionState, RouteKind};
 use nsh_core::prelude::*;
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
 use crate::bridge::{
-    FileSecrets, HostAccountLoginSnapshot, HostUiSnapshot, PersonalHostBridge, PersonalHostConfig,
-    SharedSecrets, desktop_identity,
+    BridgeError, FileSecrets, HostAccountLoginSnapshot, HostUiSnapshot, PersonalHostBridge,
+    PersonalHostConfig, SharedSecrets, desktop_identity,
 };
+use crate::startup_keys::{Ask, StartupKeys, request_access};
 use crate::store::{
     AccountLoginUiState, AccountRecord, ApprovalChoice, ApprovalTier, BokiState, BokiStore,
-    HostReceipt, LiveStep, McpAllowlistEntry, McpServerRecord, MessageAuthor, MessageItem,
-    MessageKey, NeedsYouReason, PairedPhone, PendingApproval, PendingRequestStatus, PluginRecord,
-    ProviderRecord, ReceiptReply, RelayUiState, RequestKey, SkillRecord, StoreBackend, ThreadKind,
-    ThreadStatus, ThreadSummary, TodoItem, TurnId,
+    HostReceipt, HostStopped, LiveStep, McpAllowlistEntry, McpServerRecord, MessageAuthor,
+    MessageItem, MessageKey, NeedsYouReason, PairedPhone, PendingApproval, PendingRequestStatus,
+    PluginRecord, ProviderRecord, ReceiptReply, RelayUiState, RequestKey, SkillRecord, StartHelp,
+    StoreBackend, ThreadKind, ThreadStatus, ThreadSummary, TodoItem, TurnId,
 };
 
 struct TempRootGuard(PathBuf);
@@ -130,7 +134,7 @@ enum DesktopUpdate {
     Connection(crate::connectors::Provider, crate::connectors::State, bool),
     Wechat(crate::wechat::State),
     Progress(crate::bridge::HostProgress),
-    Fatal(String),
+    Stopped(HostStopped),
     Maintenance(crate::store::MaintenanceLockState),
     Restart,
     Memory(crate::store::MemoryView),
@@ -329,6 +333,7 @@ fn apply_host_snapshot_to_state(store: BokiStore, state: &mut BokiState, snap: H
         },
     );
     state.tray_ready = true;
+    state.host_stopped = None;
     state.host_port_count = snap.pairing.host_port_count;
     state.pairing.listener_enabled = snap.pairing.listener_enabled;
     state.pairing.bind_addr = SharedString::from(snap.pairing.bind_addr);
@@ -509,6 +514,7 @@ fn apply_host_snapshot_to_state(store: BokiStore, state: &mut BokiState, snap: H
 
 struct DesktopHostBackend {
     store: BokiStore,
+    owner: Owner,
     tx: mpsc::UnboundedSender<DesktopCmd>,
 }
 
@@ -533,6 +539,11 @@ impl StoreBackend for DesktopHostBackend {
     }
     fn check_update(&self) {
         let _ = self.tx.send(DesktopCmd::CheckUpdate);
+    }
+    fn start_again(&self) {
+        if self.owner.is_live() {
+            self.owner.run(|| attach_backend(self.store, true));
+        }
     }
     fn read_memory(&self, bot: String, query: String) {
         let _ = self.tx.send(DesktopCmd::Memory(bot, query));
@@ -804,125 +815,203 @@ impl StoreBackend for DesktopHostBackend {
 /// Attaches a real SQLite-backed [`PersonalHostBridge`] onto `store` with zero TCP ports open
 /// until the user explicitly toggles Mobile Remote on.
 pub fn attach_desktop_backend(store: BokiStore) {
-    #[cfg(target_os = "macos")]
-    attach_backend(store, crate::keychain::Recovery::install(), false);
-    #[cfg(not(target_os = "macos"))]
-    attach_backend(store);
+    attach_backend(store, false);
 }
-pub(crate) fn attach_backend(
-    store: BokiStore,
-    #[cfg(target_os = "macos")] recovery: crate::keychain::Recovery,
-    #[cfg(target_os = "macos")] interactive: bool,
-) {
+
+/// Where the Host keeps its data and its keys.
+struct Place {
+    root: PathBuf,
+    keys: Box<dyn Fn() -> Result<Box<dyn Secrets>, KeyStoreError> + Send + Sync>,
+    ask: Ask,
+    /// The installed application's own data, and not a run that leaves nothing behind.
+    installed: bool,
+    _temp: Option<TempRootGuard>,
+}
+impl Place {
+    fn choose() -> Self {
+        #[cfg(test)]
+        if let Some(fixture) = use_context::<tests::Fixture>() {
+            return fixture.place();
+        }
+        let (root, temp, installed) = allocate_storage_root();
+        let secrets = root.join("secrets");
+        Self {
+            root,
+            keys: if installed {
+                Box::new(|| KeyStore::open().map(|keys| Box::new(keys) as Box<dyn Secrets>))
+            } else {
+                Box::new(move || {
+                    FileSecrets::open(&secrets).map(|keys| Box::new(keys) as Box<dyn Secrets>)
+                })
+            },
+            ask: Arc::new(request_access),
+            installed,
+            _temp: temp,
+        }
+    }
+}
+
+/// A Host that runs, its keys, and whether the last update was given up.
+struct Running {
+    bridge: Arc<PersonalHostBridge>,
+    secrets: SharedSecrets,
+    kept_version: bool,
+}
+
+fn stopped(why: impl Into<SharedString>, help: StartHelp) -> HostStopped {
+    HostStopped {
+        why: why.into(),
+        help,
+        trying: false,
+    }
+}
+
+/// What to tell the person about keys that stay out of reach. `asked`: they were asked just now.
+fn keys_refused(asked: bool) -> HostStopped {
+    stopped(
+        if cfg!(not(target_os = "macos")) {
+            "This computer’s keychain is locked. Unlock it, then try again."
+        } else if asked {
+            "Boki still can’t open its key. Try again and choose Always Allow, not Allow."
+        } else {
+            "This copy of Boki needs your OK to use its key in the keychain. When your Mac asks, choose Always Allow. Your bots and chats are safe."
+        },
+        // Elsewhere the person unlocks the keychain themselves.
+        if cfg!(target_os = "macos") {
+            StartHelp::AllowKeys
+        } else {
+            StartHelp::TryAgain
+        },
+    )
+}
+
+async fn start_host(place: &Place, ask: bool) -> Result<Running, HostStopped> {
+    let root = place.root.clone();
+    let couldnt = |err: &dyn std::fmt::Display| {
+        log::error!("The Host did not start: {err}");
+        stopped(format!("Boki couldn’t start: {err}"), StartHelp::TryAgain)
+    };
+    let kept_version = match root.parent().filter(|_| place.installed) {
+        Some(data) => crate::updates::recover(data).map_err(|err| {
+            log::error!("The last update is unsettled: {err}");
+            let why = err.to_string();
+            let help = if why == crate::updates::MIXED {
+                StartHelp::Quit
+            } else {
+                StartHelp::TryAgain
+            };
+            stopped(why, help)
+        })?,
+        None => false,
+    };
+    let keys = match (place.keys)() {
+        Ok(inner) => Arc::new(StartupKeys::new(inner, place.ask.clone(), ask)),
+        Err(KeyStoreError::NeedsUser) => return Err(keys_refused(ask)),
+        Err(err) => {
+            log::error!("Failed to open the key store: {err}");
+            return Err(stopped(
+                format!("Boki can’t open this computer’s keychain: {err}"),
+                StartHelp::TryAgain,
+            ));
+        }
+    };
+    let secrets = SharedSecrets::new(keys.clone());
+    let started = async {
+        let (sign_key, host_keys) = desktop_identity(&secrets, &root).map_err(|err| match err {
+            // These are whole sentences.
+            BridgeError::HostKeys(why) => {
+                log::error!("The Host has no usable identity: {why}");
+                stopped(why, StartHelp::TryAgain)
+            }
+            err => couldnt(&err),
+        })?;
+        let tenant = TenantId::new("tenant-boki").map_err(|err| couldnt(&err))?;
+        let _ = std::fs::create_dir_all(&root);
+        let mut config = PersonalHostConfig::new(root.clone(), "boki-desktop", tenant);
+        match crate::bridge::discover_worker_descriptors(&config.runtime_source, &root).await {
+            Ok(descriptors) if !descriptors.is_empty() => {
+                config = config.with_account_descriptors(descriptors);
+            }
+            Ok(_) => {}
+            Err(err) => {
+                log::warn!("Skipping initial account descriptor discovery: {err}");
+            }
+        }
+        let bridge = Arc::new(
+            PersonalHostBridge::open(config, host_keys, sign_key, Box::new(secrets.clone()))
+                .map_err(|err| couldnt(&err))?,
+        );
+        bridge.bootstrap_host().await.map_err(|err| couldnt(&err))?;
+        Ok(bridge)
+    }
+    .await;
+    match started {
+        Ok(bridge) => {
+            keys.finish();
+            Ok(Running {
+                bridge,
+                secrets,
+                kept_version,
+            })
+        }
+        Err(_) if keys.denied() => Err(keys_refused(ask)),
+        Err(why) => Err(why),
+    }
+}
+
+/// Stops all that works on this computer's data, then swaps the application. `Err` when neither
+/// version is whole, so that Boki must not start again.
+async fn hand_over(
+    bridge: Arc<PersonalHostBridge>,
+    connectors: crate::connectors::Service,
+    wechat: crate::wechat::Service,
+    update: crate::updates::Prepared,
+    root: &Path,
+) -> std::io::Result<crate::updates::Outcome> {
+    let quiet = tokio::time::timeout(Duration::from_secs(10), async {
+        connectors.stop().await;
+        wechat.stop().await;
+        bridge.shutdown().await;
+        // Something may still be on its way out with the database open.
+        while Arc::strong_count(&bridge) > 1 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    drop(bridge);
+    if quiet.is_err() {
+        return Ok(update.give_up("The Host took too long to stop"));
+    }
+    update.finish(root)
+}
+
+/// `ask`: the system may ask the person about the keys, since they chose so.
+fn attach_backend(store: BokiStore, ask: bool) {
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<DesktopCmd>();
     let (upd_tx, mut upd_rx) = mpsc::unbounded_channel::<DesktopUpdate>();
     store.attach_backend(Rc::new(DesktopHostBackend {
         store,
+        owner: Owner::current(),
         tx: cmd_tx.clone(),
     }));
+    let place = Place::choose();
 
     let task = spawn(async move {
-        let (root, temp_guard, is_production) = allocate_storage_root();
         let worker_upd = upd_tx;
-        #[cfg(target_os = "macos")]
-        let denied = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        #[cfg(target_os = "macos")]
-        let worker_denied = denied.clone();
         let _worker = background(async move {
-            let _temp_guard = temp_guard;
-            let data = root
-                .parent()
-                .expect("personal host directory")
-                .to_path_buf();
-            if is_production && let Err(e) = crate::updates::recover(&data) {
-                let _ = worker_upd.send(DesktopUpdate::Notice(Some(format!(
-                    "The last update didn’t finish: {e}"
-                ))));
-                return;
-            }
-            #[cfg(target_os = "macos")]
-            let mut startup = None;
-            let shared_secrets = if is_production {
-                match byok_platform::key_store::KeyStore::open() {
-                    #[cfg(not(target_os = "macos"))]
-                    Ok(ks) => SharedSecrets::new(Arc::new(ks)),
-                    #[cfg(target_os = "macos")]
-                    Ok(ks) => {
-                        let keys =
-                            crate::keychain::StartupKeys::new(ks, interactive, worker_denied);
-                        startup = Some(keys.clone());
-                        keys.shared()
-                    }
-                    Err(err) => {
-                        log::error!("Failed to open OS KeyStore: {err}");
-                        let _ = worker_upd.send(DesktopUpdate::Notice(Some(format!(
-                            "Boki can’t open this computer’s keychain: {err}"
-                        ))));
-                        return;
-                    }
-                }
-            } else {
-                match FileSecrets::open(&root.join("secrets")) {
-                    Ok(fs) => SharedSecrets::new(Arc::new(fs)),
-                    Err(err) => {
-                        log::error!("Failed to open test FileSecrets: {err}");
-                        let _ = worker_upd.send(DesktopUpdate::Notice(Some(format!(
-                            "Boki can’t open this computer’s keychain: {err}"
-                        ))));
-                        return;
-                    }
-                }
-            };
-            let (sign_key, host_keys) = match desktop_identity(&shared_secrets, &root) {
-                Ok(pair) => pair,
-                Err(err) => {
-                    log::error!("Failed to load or generate host keys: {err}");
-                    let _ = worker_upd.send(DesktopUpdate::Notice(Some(format!(
-                        "Boki couldn’t start: {err}"
-                    ))));
+            let root = place.root.clone();
+            let Running {
+                bridge,
+                secrets: shared_secrets,
+                kept_version,
+            } = match start_host(&place, ask).await {
+                Ok(running) => running,
+                Err(why) => {
+                    let _ = worker_upd.send(DesktopUpdate::Stopped(why));
                     return;
                 }
             };
-            let tenant = match TenantId::new("tenant-boki") {
-                Ok(t) => t,
-                Err(err) => {
-                    let _ = worker_upd.send(DesktopUpdate::Notice(Some(err.to_string())));
-                    return;
-                }
-            };
-            let _ = std::fs::create_dir_all(&root);
-            let mut config = PersonalHostConfig::new(root.clone(), "boki-desktop", tenant);
-            match crate::bridge::discover_worker_descriptors(&config.runtime_source, &root).await {
-                Ok(descriptors) if !descriptors.is_empty() => {
-                    config = config.with_account_descriptors(descriptors);
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    log::warn!("Skipping initial account descriptor discovery: {err}");
-                }
-            }
-            let bridge = match PersonalHostBridge::open(
-                config,
-                host_keys,
-                sign_key,
-                Box::new(shared_secrets.clone()),
-            ) {
-                Ok(b) => Arc::new(b),
-                Err(err) => {
-                    log::error!("Failed to open Personal Host: {err}");
-                    let _ = worker_upd.send(DesktopUpdate::Notice(Some(format!(
-                        "Boki couldn’t start: {err}"
-                    ))));
-                    return;
-                }
-            };
-            if let Err(err) = bridge.bootstrap_host().await {
-                log::error!("Failed to bootstrap Personal Host: {err}");
-                let _ = worker_upd.send(DesktopUpdate::Notice(Some(format!(
-                    "Boki couldn’t start: {err}"
-                ))));
-                return;
-            }
+            let data = root.parent().map(Path::to_path_buf).unwrap_or_default();
             let mut connectors = crate::connectors::Service::start(
                 bridge.clone(),
                 shared_secrets.clone(),
@@ -934,21 +1023,25 @@ pub(crate) fn attach_backend(
                     let _ = worker_upd.send(DesktopUpdate::Snapshot(Box::new(snap)));
                 }
                 Err(err) => {
-                    let _ = worker_upd.send(DesktopUpdate::Notice(Some(format!(
-                        "Boki couldn’t start: {err}"
-                    ))));
+                    let _ = worker_upd.send(DesktopUpdate::Stopped(stopped(
+                        format!("Boki couldn’t start: {err}"),
+                        StartHelp::TryAgain,
+                    )));
                     bridge.shutdown().await;
                     return;
                 }
             }
-
-            #[cfg(target_os = "macos")]
-            if let Some(keys) = startup {
-                keys.finish();
+            if kept_version {
+                let message = crate::updates::NOT_UPDATED.into();
+                let _ = worker_upd.send(DesktopUpdate::Maintenance(
+                    crate::store::MaintenanceLockState::Failed { message },
+                ));
             }
             let mut wechat = crate::wechat::Service::start(shared_secrets, root.clone());
             let mut wechat_open = true;
             let mut prepared = None::<crate::updates::Prepared>;
+            // The search and the download of an update, beside all other work.
+            let mut checking = tokio::task::JoinSet::new();
             let mut maintenance = None;
             let mut ws_rx = bridge.remote_handler().workspace_events();
             let mut stream_rx = bridge.remote_handler().progress_events();
@@ -1006,45 +1099,40 @@ pub(crate) fn attach_backend(
                                 }
                             }
                             DesktopCmd::CheckUpdate=>{
-                                let guard=bridge.pause_for_update().await;
-                                match crate::updates::check(&data).await{
-                                    Ok(Some(stage))=>{
-                                        let version=stage.version().to_string().into();
-                                        prepared=Some(stage);
-                                        maintenance=Some(guard);
-                                        let _=worker_upd.send(DesktopUpdate::Maintenance(Lock::ReadyForHandover{version}));
-                                    }
-                                    result=>{
-                                        let message=result.err().map_or_else(||"Boki is up to date.".to_owned(),|e|e.to_string());
-                                        let _=worker_upd.send(DesktopUpdate::Notice(Some(message)));
-                                        let _=worker_upd.send(DesktopUpdate::Maintenance(Lock::Unlocked));
-                                    }
+                                if checking.is_empty(){
+                                    prepared=None;
+                                    let upd=worker_upd.clone();
+                                    checking.spawn(crate::updates::check(data.clone(),move|version|{
+                                        let _=upd.send(DesktopUpdate::Maintenance(Lock::Downloading{version:version.to_owned().into()}));
+                                    }));
                                 }
+                                continue;
                             }
                             DesktopCmd::Maintenance(Lock::Installing)=>{
-                                let Some(stage)=prepared.take() else{
+                                let Some(update)=prepared.take() else{
                                     let _=worker_upd.send(DesktopUpdate::Maintenance(Lock::Failed{message:"There’s no update to install.".into()}));
-                                    maintenance=None;
                                     continue;
                                 };
-                                let idle=bridge.snapshot().await.is_ok_and(|s|s.pending_approvals.is_empty() && s.threads.iter().all(|t|t.active_turn_id.is_none()));
-                                if !idle || Arc::strong_count(&bridge)!=1{
-                                    maintenance=None;
-                                    let _=worker_upd.send(DesktopUpdate::Maintenance(Lock::Failed{message:"Let the running work finish first.".into()}));
-                                    continue
+                                let guard=tokio::time::timeout(Duration::from_secs(10),bridge.pause_for_update()).await;
+                                let idle=guard.is_ok() && bridge.snapshot().await.is_ok_and(|s|s.pending_approvals.is_empty() && s.threads.iter().all(|t|t.active_turn_id.is_none()));
+                                if !idle{
+                                    // The update stays ready for the next press.
+                                    let version=update.version().to_owned().into();
+                                    prepared=Some(update);
+                                    let _=worker_upd.send(DesktopUpdate::Maintenance(Lock::ReadyForHandover{version}));
+                                    let _=worker_upd.send(DesktopUpdate::Notice(Some("Let the running work finish first.".into())));
+                                    continue;
                                 }
                                 nsh_core::restart::remember_program();
-                                let stopped=tokio::time::timeout(std::time::Duration::from_secs(10),bridge.shutdown()).await;
-                                drop(bridge);
-                                let outcome=if stopped.is_ok(){stage.finish(&root)}else{Err(std::io::Error::other("Boki took too long to stop."))};
-                                match outcome{
-                                    Ok(crate::updates::Outcome::Installed)=>{let _=worker_upd.send(DesktopUpdate::Restart);}
+                                let next=match hand_over(bridge,connectors,wechat,update,&root).await{
+                                    Ok(crate::updates::Outcome::Installed)=>DesktopUpdate::Restart,
                                     Ok(crate::updates::Outcome::Restored(reason))=>{
-                                        log::warn!("Upgrade rolled back: {reason}");
-                                        let _=worker_upd.send(DesktopUpdate::Restart);
+                                        log::warn!("The update was given up: {reason}");
+                                        DesktopUpdate::Restart
                                     }
-                                    Err(e)=>{let _=worker_upd.send(DesktopUpdate::Fatal(format!("The update stopped. Quit and open Boki again: {e}")));}
-                                }
+                                    Err(e)=>DesktopUpdate::Stopped(stopped(e.to_string(),StartHelp::Quit)),
+                                };
+                                let _=worker_upd.send(next);
                                 break;
                             }
                             DesktopCmd::Maintenance(state)=>{
@@ -1499,6 +1587,25 @@ pub(crate) fn attach_backend(
                             let _ = worker_upd.send(DesktopUpdate::Snapshot(Box::new(snap)));
                         }
                     }
+                    Some(found)=checking.join_next(),if !checking.is_empty()=>{
+                        use crate::store::MaintenanceLockState as Lock;
+                        let next=match found.unwrap_or_else(|e|Err(std::io::Error::other(e))){
+                            Ok(Some(update))=>{
+                                let version=update.version().to_owned().into();
+                                prepared=Some(update);
+                                Lock::ReadyForHandover{version}
+                            }
+                            Ok(None)=>{
+                                let _=worker_upd.send(DesktopUpdate::Notice(Some("Boki is up to date.".into())));
+                                Lock::Unlocked
+                            }
+                            Err(e)=>{
+                                let _=worker_upd.send(DesktopUpdate::Notice(Some(e.to_string())));
+                                Lock::Unlocked
+                            }
+                        };
+                        let _=worker_upd.send(DesktopUpdate::Maintenance(next));
+                    }
                     Some((provider,state,saved))=connectors.rx.recv()=>{
                         let _=worker_upd.send(DesktopUpdate::Connection(provider,state,saved));
                     }
@@ -1576,21 +1683,15 @@ pub(crate) fn attach_backend(
             })
             .await;
             let Ok((next_rx, Some(update))) = received else {
-                #[cfg(target_os = "macos")]
-                if denied.load(Ordering::Acquire) && !store.read_untracked(|s| s.tray_ready) {
-                    recovery.available.set(true);
-                }
                 break;
             };
             upd_rx = next_rx;
             match update {
-                DesktopUpdate::Fatal(message) => store.update(|s| {
+                DesktopUpdate::Stopped(why) => store.update(|s| {
                     s.tray_ready = false;
                     s.board_busy = false;
-                    s.last_notice = Some(message.clone().into());
-                    s.maintenance_lock = crate::store::MaintenanceLockState::Failed {
-                        message: message.into(),
-                    };
+                    s.maintenance_lock = crate::store::MaintenanceLockState::Unlocked;
+                    s.host_stopped = Some(why);
                 }),
                 DesktopUpdate::Maintenance(next) => store.update(|s| s.maintenance_lock = next),
                 DesktopUpdate::Restart => {
@@ -1660,4 +1761,182 @@ fn refusal(raw: &str) -> String {
         .find_map(|kind| raw.strip_prefix(kind))
         .unwrap_or(raw)
         .to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bridge::MemorySecrets;
+    use nsh_core::platform::Os;
+    use nsh_engine::{EngineConfig, Environment, Points, Root, Size};
+    use nsh_testing::Headless;
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicUsize},
+    };
+
+    /// A key store that keeps existing keys back until the person always allows Boki.
+    #[derive(Default)]
+    struct Vault {
+        keys: MemorySecrets,
+        closed: AtomicBool,
+        person_allows: AtomicBool,
+        asked: AtomicUsize,
+        writes: AtomicUsize,
+    }
+    struct Door(Arc<Vault>);
+    impl Secrets for Door {
+        fn read(&self, name: &str) -> Result<Option<Vec<u8>>, KeyStoreError> {
+            if self.0.closed.load(Ordering::SeqCst) {
+                return Err(KeyStoreError::NeedsUser);
+            }
+            self.0.keys.read(name)
+        }
+        fn write(&self, name: &str, secret: &[u8]) -> Result<(), KeyStoreError> {
+            self.0.writes.fetch_add(1, Ordering::SeqCst);
+            self.0.keys.write(name, secret)
+        }
+        fn delete(&self, name: &str) -> Result<(), KeyStoreError> {
+            self.0.writes.fetch_add(1, Ordering::SeqCst);
+            self.0.keys.delete(name)
+        }
+    }
+
+    #[derive(Clone)]
+    pub(super) struct Fixture {
+        root: PathBuf,
+        vault: Arc<Vault>,
+    }
+    impl Fixture {
+        pub(super) fn place(self) -> Place {
+            let (opened, asked) = (self.vault.clone(), self.vault);
+            Place {
+                root: self.root,
+                keys: Box::new(move || Ok(Box::new(Door(opened.clone())))),
+                ask: Arc::new(move |_| {
+                    asked.asked.fetch_add(1, Ordering::SeqCst);
+                    if !asked.person_allows.load(Ordering::SeqCst) {
+                        return Err(KeyStoreError::NeedsUser);
+                    }
+                    asked.closed.store(false, Ordering::SeqCst);
+                    Ok(())
+                }),
+                installed: false,
+                _temp: None,
+            }
+        }
+    }
+
+    static WINDOW: Mutex<Option<Fixture>> = Mutex::new(None);
+
+    #[component]
+    fn BokiWindow() -> impl IntoElement {
+        crate::ui::ensure_boki_theme();
+        let fixture = WINDOW.lock().unwrap().clone().expect("a fixture");
+        provide_context(fixture);
+        let store = BokiStore::new_with_state(BokiState::new_desktop_initializing());
+        provide_context(store);
+        attach_desktop_backend(store);
+        nsh_core::element::desktop::window()
+            .id("main")
+            .content(crate::desktop::desktop_shell)
+    }
+
+    #[test]
+    fn a_refused_key_stops_boki_until_the_person_lets_it_back_to_the_same_identity()
+    -> Result<(), String> {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap().join("personal-host");
+        std::fs::create_dir(&root).unwrap();
+        let vault = Arc::new(Vault::default());
+        let id = |vault: &Arc<Vault>| {
+            let (_, keys) = desktop_identity(&Door(vault.clone()), &root).unwrap();
+            keys.identity().id().to_string()
+        };
+        let original = id(&vault);
+        let writes = vault.writes.load(Ordering::SeqCst);
+        vault.closed.store(true, Ordering::SeqCst);
+        *WINDOW.lock().unwrap() = Some(Fixture {
+            root: root.clone(),
+            vault: vault.clone(),
+        });
+
+        let mut app = Headless::start(EngineConfig {
+            viewport: Size::new(Points(1200.), Points(780.)),
+            environment: Environment {
+                os: Os::MacOs,
+                ..Environment::default()
+            },
+            ..EngineConfig::new(Root::of::<BokiWindow>())
+        })
+        .map_err(|e| e.to_string())?;
+        app.wait_for("id:host-startup-error")?;
+        assert!(!app.screen().shows("id:desktop-sidebar"), "no idle window");
+        assert_eq!(vault.asked.load(Ordering::SeqCst), 0, "nobody was asked");
+
+        // The person says no: still stopped, and nothing takes the key's place.
+        app.press("id:host-start-again")?;
+        while vault.asked.load(Ordering::SeqCst) == 0 {
+            app.wait(Duration::from_millis(20))?;
+        }
+        app.wait(Duration::from_millis(300))?;
+        app.wait_for("id:host-startup-error")?;
+        assert_eq!(vault.writes.load(Ordering::SeqCst), writes);
+
+        vault.person_allows.store(true, Ordering::SeqCst);
+        app.press("id:host-start-again")?;
+        app.wait_for("id:desktop-sidebar")?;
+        // The Host is open, and no phone can reach it.
+        app.wait_for("id:desktop-tray-badge >> text:Ready")?;
+        app.wait_for("id:desktop-composer-input")?;
+        drop(app);
+        assert_eq!(id(&vault), original);
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_running_host_hands_over_to_an_update() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().canonicalize().unwrap();
+        let root = parent.join("personal-host");
+        std::fs::create_dir(&root).unwrap();
+        let place = Fixture {
+            root: root.clone(),
+            vault: Arc::default(),
+        }
+        .place();
+        let Ok(running) = start_host(&place, false).await else {
+            panic!("the Host did not start");
+        };
+        let connectors = crate::connectors::Service::start(
+            running.bridge.clone(),
+            running.secrets.clone(),
+            root.clone(),
+        );
+        let wechat = crate::wechat::Service::start(running.secrets, root.clone());
+        let held = Arc::strong_count(&running.bridge);
+        assert!(
+            held > 1,
+            "the services keep the Host until they are stopped"
+        );
+        let _guard = running.bridge.pause_for_update().await;
+        let update = crate::updates::tests::small_update(&parent);
+        let outcome = hand_over(running.bridge, connectors, wechat, update, &root).await;
+        assert!(
+            matches!(outcome, Ok(crate::updates::Outcome::Installed)),
+            "{outcome:?}"
+        );
+        let saved = std::fs::read_dir(parent.join("updates"))
+            .unwrap()
+            .flatten()
+            .find(|entry| entry.file_name().to_string_lossy().starts_with("snapshot-"))
+            .unwrap();
+        assert!(
+            saved
+                .path()
+                .join("personal-host/host/byok.sqlite")
+                .is_file()
+        );
+    }
 }
