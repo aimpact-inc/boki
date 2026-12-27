@@ -234,7 +234,11 @@ if [[ "$sign_id" != "-" ]]; then
 fi
 codesign "${sign_flags[@]}" --sign "$sign_id" "${macos_dir}/pi-runtime"
 codesign "${sign_flags[@]}" --sign "$sign_id" "${macos_dir}/boki-worker"
-codesign "${sign_flags[@]}" --sign "$sign_id" "$app_bundle"
+plist="$app_bundle/Contents/Info.plist"
+plutil -replace NSMicrophoneUsageDescription -string 'Boki listens while you dictate a message draft.' "$plist"
+plutil -replace NSSpeechRecognitionUsageDescription -string 'Boki uses system dictation to transcribe your draft.' "$plist"
+codesign "${sign_flags[@]}" --entitlements "$repo_root/scripts/desktop.entitlements" --sign "$sign_id" "$app_bundle"
+codesign -d --entitlements :- "$app_bundle" 2>/dev/null | plutil -convert json -o - - | jq -e '. == {"com.apple.security.device.audio-input": true}' >/dev/null
 
 codesign --verify --strict --verbose=2 "${macos_dir}/pi-runtime"
 codesign --verify --strict --verbose=2 "${macos_dir}/boki-worker"

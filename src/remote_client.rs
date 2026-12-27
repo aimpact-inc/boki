@@ -313,7 +313,7 @@ pub fn apply_remote_snapshot_to_state(
 
     state.threads = threads;
     state.active_thread_id = next_active;
-    state.messages = messages;
+    state.messages = messages.into();
     state.pending_approvals = pending_approvals;
     state.approval_in_flight = None;
     state.mobile_connection = MobileConnectionState::Ready;

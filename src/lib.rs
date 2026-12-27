@@ -69,7 +69,17 @@ fn install_desktop_lifecycle(store: BokiStore) {
     let close = window.clone();
     // AppKit can classify a menu close with no current input event as System.
     // Actual logout and shutdown arrive through the application quit request.
-    window.on_close_press(move |_| close.hide());
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    let voice = stored(None::<desktop::voice::Voice>);
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    provide_context(voice);
+    window.on_close_press(move |_| {
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        if let Some(active) = voice.get() {
+            active.hide();
+        }
+        close.hide()
+    });
     set_quit_request_options(QuitRequestOptions::default().system(true));
     let reopen = window.clone();
     on_reopen(move || reopen.focus());

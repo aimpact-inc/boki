@@ -30,6 +30,7 @@ pub(super) struct Nav {
     pub group: Signal<Option<String>>,
     pub topic: Signal<Option<String>>,
     pub inspect: Signal<bool>,
+    pub browser: Signal<bool>,
     pub editor: Signal<Option<Editor>>,
     pub sidebar: Signal<bool>,
     pub draft: Signal<SharedString>,
@@ -75,6 +76,7 @@ pub fn shell(store: BokiStore, quick: Signal<bool>) -> impl IntoElement {
         group: signal(None),
         topic: signal(None),
         inspect: signal(false),
+        browser: signal(false),
         editor: signal(None),
         sidebar: signal(true),
         draft: signal(SharedString::default()),
@@ -84,6 +86,11 @@ pub fn shell(store: BokiStore, quick: Signal<bool>) -> impl IntoElement {
     };
     let tab = computed(move || store.read(|s| s.desktop_tab));
     let settings = computed(move || !matches!(tab.get(), DesktopTab::Chat | DesktopTab::Team));
+    effect(move || {
+        if tab.get() != DesktopTab::Chat {
+            nav.browser.set(false)
+        }
+    });
     let receipt = computed(move || store.read(|s| s.board_reply.clone()));
     effect(move || {
         let Some(result) = receipt.get() else { return };
@@ -128,6 +135,7 @@ pub fn shell(store: BokiStore, quick: Signal<bool>) -> impl IntoElement {
                     .flex_1()
                     .child(toolbar(nav))
                     .child(super::actions::onboarding(store))
+                    .child(chief_reports(nav))
                     .child(chat::chat_view(store))
                     .into_element(),
                 DesktopTab::Remote => remote::remote_panel(store).into_element(),
@@ -166,7 +174,7 @@ pub fn shell(store: BokiStore, quick: Signal<bool>) -> impl IntoElement {
                                 .bg(move || theme().sidebar)
                                 .child(dynamic(move || {
                                     if settings.get() {
-                                        settings_rail(nav).into_element()
+                                        scroll().flex_1().child(settings_rail(nav)).into_element()
                                     } else {
                                         bots(nav, quick).into_element()
                                     }
@@ -186,8 +194,8 @@ pub fn shell(store: BokiStore, quick: Signal<bool>) -> impl IntoElement {
                         .size(px(360.))
                         .min_size(px(320.))
                         .max_size(px(960.))
-                        .visible(move || nav.inspect.get() && !settings.get())
-                        .child(inspector(nav)),
+                        .visible(move || (nav.inspect.get() || nav.browser.get()) && !settings.get())
+                        .child(dynamic(move|| if nav.browser.get() && tab.get()==DesktopTab::Chat {super::browser::pane(nav).into_element()}else{inspector(nav).into_element()})),
                 ),
         ))
         .child(super::quick_switcher_dialog(nav,quick))
@@ -200,7 +208,6 @@ pub fn shell(store: BokiStore, quick: Signal<bool>) -> impl IntoElement {
 fn settings_rail(nav: Nav) -> impl IntoElement {
     let store = nav.store;
     view()
-        .flex_1()
         .p_3()
         .gap_2()
         .child(action_button(
@@ -255,7 +262,7 @@ fn footer(nav: Nav) -> impl IntoElement {
                     "settings",
                     "Settings",
                     false,
-                    move || store.set_desktop_tab(DesktopTab::Accounts),
+                    move || store.set_desktop_tab(DesktopTab::General),
                 ))
                 .child(view().flex_1().child(caption_text(move || {
                     store.read(|s| {
@@ -542,6 +549,79 @@ pub(super) fn show_inspector(nav: Nav) -> impl IntoElement {
         move || nav.inspect.set(!nav.inspect.get_untracked()),
     )
 }
+// A slow or interrupted Chief turn must not hide a report already published by the Lead.
+fn chief_reports(nav: Nav) -> impl IntoElement {
+    let active = computed(move || nav.store.read(|s| s.active_thread_id.clone()));
+    dynamic(move || {
+        let board = nav.board.get();
+        let main = active.get();
+        let Some(bot) = board.agents.iter().find(|a| a.main == main.as_ref()) else {
+            return view().into_element();
+        };
+        let reports = board
+            .topics
+            .iter()
+            .filter(|topic| {
+                !topic.archived
+                    && board.chiefs.iter().any(|assignment| {
+                        assignment
+                            .bot_id
+                            .as_ref()
+                            .is_some_and(|id| id.as_str() == bot.id)
+                            && match &assignment.scope {
+                                BoardScope::Global => true,
+                                BoardScope::Group { group_id } => group_id == &topic.group_id,
+                            }
+                    })
+            })
+            .filter_map(|topic| {
+                board
+                    .posts
+                    .iter()
+                    .filter(|p| {
+                        p.topic_id == topic.id
+                            && p.delivered
+                            && p.kind == crate::board::TopicPostKind::Synthesis
+                    })
+                    .max_by_key(|p| p.seq)
+                    .map(|p| (topic, p))
+            });
+        let Some((topic, post)) = reports.max_by_key(|(_, p)| p.at) else {
+            return view().into_element();
+        };
+        let group = topic.group_id.clone();
+        let id = topic.id.clone();
+        let author = board
+            .agents
+            .iter()
+            .find(|a| a.id == post.author)
+            .map_or(post.author.as_str(), |a| a.name.as_str());
+        view()
+            .px_4()
+            .py_2()
+            .gap_1()
+            .test_id("chief-latest-report")
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(caption_text(format!("BBS · Latest delivery from {author}")))
+                    .child(action_button(
+                        "chief-report-source",
+                        "View topic",
+                        ButtonVariant::Ghost,
+                        ButtonSize::Sm,
+                        Some("arrow-right"),
+                        false,
+                        move || nav.open_group(Some(group.clone()), Some(id.clone())),
+                    )),
+            )
+            .child(text(post.text.clone()).number_of_lines(2))
+            .into_element()
+    })
+}
+
 fn toolbar(nav: Nav) -> impl IntoElement {
     view()
         .test_id("conv-header")
@@ -585,6 +665,13 @@ fn toolbar(nav: Nav) -> impl IntoElement {
                 )),
         )
         .child(super::actions::conversation(nav))
+        .child(icon_action(
+            "browser-open",
+            "globe",
+            "Browser",
+            false,
+            move || nav.browser.set(!nav.browser.get_untracked()),
+        ))
         .child(icon_action(
             "thread-new-start",
             "square-pen",

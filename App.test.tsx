@@ -157,6 +157,8 @@ test("desktop creates an independent bot and posts to a group from the board", a
   await app.type("id:bot-name", "Research");
   await app.type("id:bot-instructions", "Collect evidence");
   await app.press("id:bot-save");
+  // The name field can already match "Research" while the save is still pending.
+  await app.waitUntil(() => !app.shows("id:bot-dialog-backdrop"));
   await app.waitFor("Research");
   await app.type("id:desktop-composer-input", "Research draft");
   await app.press("id:inspector-toggle");
@@ -166,6 +168,7 @@ test("desktop creates an independent bot and posts to a group from the board", a
   await app.type("id:group-dialog-name", "Research desk");
   await app.type("id:group-dialog-announcement", "Review quarterly results");
   await app.press("id:group-dialog-save");
+  await app.waitUntil(() => !app.shows("id:group-dialog-backdrop"));
   await app.waitFor("id:group-screen");
   await app.waitFor("Review quarterly results");
   await app.type("id:group-composer-input", "Check quarterly results @Research");

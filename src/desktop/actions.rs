@@ -87,29 +87,12 @@ fn clock(time: Field, zone: Field) -> Result<Nightly, String> {
 }
 
 pub fn automation(store: BokiStore) -> impl IntoElement {
-    let selected = signal(None::<String>);
     let zone = signal(SharedString::from("UTC"));
     let time = signal(SharedString::from("09:00"));
     let prompt = signal(SharedString::default());
-    let agent = computed(move || {
-        store.read(|s| {
-            let mut active = s
-                .board
-                .agents
-                .iter()
-                .filter(|a| a.standing == Standing::Active);
-            if let Some(id) = selected.get() {
-                active.find(|a| a.id == id).cloned()
-            } else {
-                active
-                    .clone()
-                    .find(|a| s.board.thread_bots.get(s.active_thread_id.as_ref()) == Some(&a.id))
-                    .or_else(|| active.next())
-                    .cloned()
-            }
-        })
-    });
     let pending = signal(None::<String>);
+    let (agent, menu) = bot_picker("schedule-bot", store, move || pending.set(None));
+
     let schedule_data = computed(move || store.read(|s| s.board.automation.clone()));
     effect(move || {
         let submitted = pending.get();
@@ -136,32 +119,7 @@ pub fn automation(store: BokiStore) -> impl IntoElement {
         .test_id("automation-panel")
         .gap_3()
         .child(section_heading("Routines", 1))
-        .child(dynamic(move || {
-            let mut menu = dropdown_menu().trigger(
-                button()
-                    .test_id("schedule-bot")
-                    .size(ButtonSize::Sm)
-                    .variant(ButtonVariant::Outline)
-                    .child(
-                        agent
-                            .get()
-                            .map(|a| a.name)
-                            .unwrap_or_else(|| "Choose a bot".into()),
-                    )
-                    .child(icon().name("chevron-down").size(14.)),
-            );
-            for a in store
-                .read(|s| s.board.agents.clone())
-                .into_iter()
-                .filter(|a| a.standing == Standing::Active)
-            {
-                menu = menu.child(dropdown_menu_item().label(a.name).on_select(move |_: &()| {
-                    selected.set(Some(a.id.clone()));
-                    pending.set(None)
-                }))
-            }
-            menu
-        }))
+        .child(menu)
         .child(
             view()
                 .flex_row()
@@ -631,4 +589,130 @@ pub fn upcoming(nav: Nav) -> impl IntoElement {
         }
         content
     })
+}
+
+fn bot_picker(
+    id: &'static str,
+    store: BokiStore,
+    changed: impl Fn() + Copy + 'static,
+) -> (Memo<Option<crate::board::Agent>>, impl IntoElement) {
+    let selected = signal(None::<String>);
+    let agent = computed(move || {
+        store.read(|s| {
+            let mut active = s
+                .board
+                .agents
+                .iter()
+                .filter(|a| a.standing == Standing::Active);
+            if let Some(id) = selected.get() {
+                active.find(|a| a.id == id).cloned()
+            } else {
+                active
+                    .clone()
+                    .find(|a| s.board.thread_bots.get(s.active_thread_id.as_ref()) == Some(&a.id))
+                    .or_else(|| active.next())
+                    .cloned()
+            }
+        })
+    });
+    (
+        agent,
+        dynamic(move || {
+            let mut menu = dropdown_menu().trigger(
+                button()
+                    .test_id(id)
+                    .size(ButtonSize::Sm)
+                    .variant(ButtonVariant::Outline)
+                    .child(
+                        agent
+                            .get()
+                            .map(|a| a.name)
+                            .unwrap_or_else(|| "Choose a bot".into()),
+                    )
+                    .child(icon().name("chevron-down").size(14.)),
+            );
+            for a in store
+                .read(|s| s.board.agents.clone())
+                .into_iter()
+                .filter(|a| a.standing == Standing::Active)
+            {
+                menu = menu.child(dropdown_menu_item().label(a.name).on_select(move |_: &()| {
+                    selected.set(Some(a.id.clone()));
+                    changed()
+                }))
+            }
+            menu
+        }),
+    )
+}
+
+pub fn channels(store: BokiStore) -> impl IntoElement {
+    use crate::board::channel::{Robot, Service};
+    let target = signal(SharedString::default());
+    let account = signal(SharedString::default());
+    let password = signal(SharedString::default());
+    let selected = signal(None::<Service>);
+    let clear = move || {
+        for field in [target, account, password] {
+            field.set(SharedString::default())
+        }
+    };
+    let (agent, menu) = bot_picker("channel-bot", store, clear);
+    let data = computed(move || store.read(|s| s.board.automation.clone()));
+    view().test_id("settings-page-channels").gap_3()
+      .child(section_heading("Channels",1))
+      .child(body_text("Forward final answers from one bot. Incoming commands, tool requests and approvals stay off."))
+      .child(menu)
+      .child(dynamic(move||{
+          let Some(a)=agent.get() else{return caption_text("Create an active bot first.").into_element()};
+          let current=data.get();
+          let mut panel=view().gap_3();
+          if let Some(route)=current.routes.get(&a.id){
+              panel=panel.child(body_text(format!("{} → {}",a.name,crate::board::channel::label(route))))
+               .child(manage(store,"channel-disable","Stop forwarding",Control::Feishu{bot:a.id.clone(),recipient:None}));
+          } else {
+              let id=a.id.clone();
+              let service=selected.get();
+              let mut types=dropdown_menu().trigger(button().test_id("channel-service").variant(ButtonVariant::Outline)
+                .child(service.map_or("Feishu",Service::name)).child(icon().name("chevron-down").size(14.)));
+              for choice in [None,Some(Service::DingTalk),Some(Service::WeCom)]{
+                  types=types.child(dropdown_menu_item().label(choice.map_or("Feishu",Service::name)).on_select(move|_:&()|{clear();selected.set(choice)}));
+              }
+              panel=panel.child(types);
+              let (recipient,hint)=match service{
+                None=>("Open ID","Configure lark-cli as a bot on this device."),
+                Some(Service::WeCom)=>("Chat ID","Use a registered WeCom robot for a direct chat."),
+                Some(Service::DingTalk)=>("Staff ID","Use an approved DingTalk enterprise robot with direct messaging enabled."),
+              };
+              panel=panel.child(caption_text(hint));
+              if let Some(platform)=service{
+                  let title=match platform{Service::DingTalk=>"App key",Service::WeCom=>"Bot ID"};
+                  panel=panel.child(field("channel-account",title,title,account))
+                    .child(super::workbench::secret_field_input("channel-secret","Secret","Robot secret",password));
+              }
+              panel=panel.child(field("channel-address",recipient,recipient,target))
+                .child(action_button("channel-enable","Enable forwarding",ButtonVariant::Default,ButtonSize::Sm,None,
+                    move||target.get().trim().is_empty()||(service.is_some()&&(account.get().trim().is_empty()||password.get().is_empty()))||store.read(|s|s.board_busy||s.maintenance_lock.blocks_mutations()),
+                    move||{
+                        let recipient=target.get_untracked().trim().to_owned();
+                        let action=if let Some(service)=service{
+                            let secret=zeroize::Zeroizing::new(password.get_untracked().to_string());
+                            password.set(SharedString::default());
+                            Control::Robot{bot:id.clone(),config:Robot{service,account:account.get_untracked().trim().to_owned(),recipient,secret}}
+                        }else{Control::Feishu{bot:id.clone(),recipient:Some(recipient)}};
+                        send(store,action);
+                    }));
+          }
+          panel=panel.child(section_heading("Recent deliveries",2));
+          if let Some(rows)=current.deliveries.get(&a.id){
+              for d in rows{
+                  let mut row=view().flex_row().gap_2().child(caption_text(format!("{} · {} · {}",d.channel,d.id,d.state)));
+                  if d.resend && current.routes.contains_key(&a.id){
+                      row=row.child(manage(store,"channel-resend","Send again",Control::Resend(d.id.clone())))
+                  }
+                  panel=panel.child(row)
+              }
+          } else {panel=panel.child(caption_text("No deliveries yet."))}
+          panel.into_element()
+      }))
 }

@@ -21,6 +21,7 @@ use crate::ui::{
 
 /// Active thread chat screen on desktop.
 pub fn chat_view(store: BokiStore) -> impl IntoElement {
+    let voice = super::voice::Voice::new(store);
     let draft = computed(move || {
         store.read(|s| {
             s.drafts
@@ -71,16 +72,7 @@ pub fn chat_view(store: BokiStore) -> impl IntoElement {
             None => SharedString::from("No thread selected"),
         })
     });
-    let thread_messages = computed(move || {
-        store.read(|s| {
-            s.messages
-                .iter()
-                .enumerate()
-                .filter(|(_, m)| m.thread_id == s.active_thread_id)
-                .map(|(index, m)| (index, m.key.0.clone()))
-                .collect::<Vec<_>>()
-        })
-    });
+    let thread_messages = computed(move || store.read(|s| s.messages.index(&s.active_thread_id)));
     let active_approval =
         computed(move || store.read(|s| s.pending_approvals.get(&s.active_thread_id).cloned()));
     let cancellable_turn = computed(move || {
@@ -260,7 +252,7 @@ pub fn chat_view(store: BokiStore) -> impl IntoElement {
         // Keep the key index small on progress updates. Only mounted rows need message bodies.
         .child(
             list(
-                move || thread_messages.with(Vec::len),
+                move || thread_messages.with(|rows| rows.len()),
                 move |at| {
                     let msg = computed(move || {
                         thread_messages.with(|list| {
@@ -350,6 +342,7 @@ pub fn chat_view(store: BokiStore) -> impl IntoElement {
                         .value(move || Some(draft.get()))
                         .disabled(lock_blocks)
                         .on_change(move |s: &SharedString| {
+                            voice.release(false);
                             store.update(|state| {
                                 state
                                     .drafts
@@ -380,6 +373,7 @@ pub fn chat_view(store: BokiStore) -> impl IntoElement {
                                     }
                                 })
                             }))
+                            .child(voice.controls(lock_blocks))
                             .child(action_button(
                                 "desktop-send-btn",
                                 "Send",
@@ -388,6 +382,7 @@ pub fn chat_view(store: BokiStore) -> impl IntoElement {
                                 Some("arrow-up"),
                                 move || lock_blocks.get() || draft.with(|s| s.trim().is_empty()),
                                 move || {
+                                    voice.release(false);
                                     let id = store.read_untracked(|s| s.active_thread_id.clone());
                                     match store.send_owner_message(
                                         &id,

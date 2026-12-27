@@ -15,7 +15,7 @@ use zeroize::Zeroizing;
 
 use crate::bridge::{
     FileSecrets, HostAccountLoginSnapshot, HostUiSnapshot, PersonalHostBridge, PersonalHostConfig,
-    SharedSecrets, load_or_generate_host_keys,
+    SharedSecrets, desktop_identity,
 };
 use crate::store::{
     AccountLoginUiState, AccountRecord, ApprovalChoice, ApprovalTier, BokiState, BokiStore,
@@ -123,6 +123,7 @@ enum DesktopCmd {
 }
 
 enum DesktopUpdate {
+    Progress(crate::bridge::HostProgress),
     Fatal(String),
     Maintenance(crate::store::MaintenanceLockState),
     Restart,
@@ -149,6 +150,39 @@ fn allocate_storage_root() -> (PathBuf, Option<TempRootGuard>, bool) {
     (canonical.clone(), Some(TempRootGuard(canonical)), false)
 }
 
+fn apply_progress(state: &mut BokiState, progress: crate::bridge::HostProgress) {
+    let live_steps = progress
+        .steps
+        .into_iter()
+        .map(|s| LiveStep {
+            seq: s.seq,
+            turn_id: TurnId::new(s.turn_id),
+            summary: SharedString::from(s.summary),
+            detail: s.detail.map(SharedString::from),
+        })
+        .collect();
+
+    let todos_by_turn = progress
+        .todos
+        .into_iter()
+        .map(|(k, items)| {
+            (
+                TurnId::new(k),
+                items
+                    .into_iter()
+                    .map(|i| TodoItem {
+                        id: SharedString::from(i.id),
+                        label: SharedString::from(i.label),
+                        done: i.done,
+                    })
+                    .collect(),
+            )
+        })
+        .collect();
+
+    state.live_steps = live_steps;
+    state.todos_by_turn = todos_by_turn;
+}
 fn apply_host_snapshot_to_state(state: &mut BokiState, snap: HostUiSnapshot) {
     state.board = snap.board;
     let threads: Vec<ThreadSummary> = snap
@@ -268,35 +302,6 @@ fn apply_host_snapshot_to_state(state: &mut BokiState, snap: HostUiSnapshot) {
         );
     }
 
-    let live_steps = snap
-        .live_steps
-        .into_iter()
-        .map(|s| LiveStep {
-            seq: s.seq,
-            turn_id: TurnId::new(s.turn_id),
-            summary: SharedString::from(s.summary),
-            detail: s.detail.map(SharedString::from),
-        })
-        .collect();
-
-    let todos_by_turn = snap
-        .todos_by_turn
-        .into_iter()
-        .map(|(k, items)| {
-            (
-                TurnId::new(k),
-                items
-                    .into_iter()
-                    .map(|i| TodoItem {
-                        id: SharedString::from(i.id),
-                        label: SharedString::from(i.label),
-                        done: i.done,
-                    })
-                    .collect(),
-            )
-        })
-        .collect();
-
     let prev_active = state.active_thread_id.clone();
     let next_active = if !prev_active.is_empty() && threads.iter().any(|t| t.id == prev_active) {
         prev_active
@@ -306,10 +311,15 @@ fn apply_host_snapshot_to_state(state: &mut BokiState, snap: HostUiSnapshot) {
 
     state.threads = threads;
     state.active_thread_id = next_active;
-    state.messages = messages;
+    state.messages = messages.into();
     state.pending_approvals = pending_approvals;
-    state.live_steps = live_steps;
-    state.todos_by_turn = todos_by_turn;
+    apply_progress(
+        state,
+        crate::bridge::HostProgress {
+            steps: snap.live_steps,
+            todos: snap.todos_by_turn,
+        },
+    );
     state.tray_ready = true;
     state.host_port_count = snap.pairing.host_port_count;
     state.pairing.listener_enabled = snap.pairing.listener_enabled;
@@ -809,7 +819,7 @@ pub fn attach_desktop_backend(store: BokiStore) {
                     }
                 }
             };
-            let (sign_key, host_keys) = match load_or_generate_host_keys(&shared_secrets) {
+            let (sign_key, host_keys) = match desktop_identity(&shared_secrets, &root) {
                 Ok(pair) => pair,
                 Err(err) => {
                     log::error!("Failed to load or generate host keys: {err}");
@@ -874,7 +884,8 @@ pub fn attach_desktop_backend(store: BokiStore) {
 
             let mut prepared = None::<crate::updates::Prepared>;
             let mut maintenance = None;
-            let mut ws_rx = bridge.remote_handler().subscribe_changes();
+            let mut ws_rx = bridge.remote_handler().workspace_events();
+            let mut stream_rx = bridge.remote_handler().progress_events();
             let mut remote_rx = bridge.remote_service().subscribe_changes();
             let mut relay_rx = bridge.subscribe_relay_state();
             let mut desktop_rx = bridge.subscribe_desktop_changes();
@@ -1405,6 +1416,10 @@ pub fn attach_desktop_backend(store: BokiStore) {
                             let _ = worker_upd.send(DesktopUpdate::Snapshot(Box::new(snap)));
                         }
                     }
+                    changed=stream_rx.changed()=>{
+                        if changed.is_err(){break}
+                        let _=worker_upd.send(DesktopUpdate::Progress(bridge.remote_handler().progress()));
+                    }
                     changed = ws_rx.changed() => {
                         if changed.is_err() {
                             continue;
@@ -1494,6 +1509,7 @@ pub fn attach_desktop_backend(store: BokiStore) {
                         s.memory_view = Some(v)
                     }
                 }),
+                DesktopUpdate::Progress(progress) => store.update(|s| apply_progress(s, progress)),
                 DesktopUpdate::Snapshot(snap) => {
                     store.update(|s| apply_host_snapshot_to_state(s, *snap));
                 }

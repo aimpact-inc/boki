@@ -1001,7 +1001,19 @@ fn nsh_json_enforces_adr_0001_zero_network_and_no_ota_capabilities() {
     let caps = cfg["capabilities"]
         .as_object()
         .expect("capabilities must be explicitly declared");
-    for forbidden in ["network", "process", "fs", "host", "webview"] {
+    assert_eq!(caps["speech"], true);
+    assert_eq!(
+        caps["webview"],
+        serde_json::json!({"hosts":[],"runtimeOrigin":true})
+    );
+    for forbidden in [
+        "network",
+        "process",
+        "fs",
+        "host",
+        "openUrl",
+        "notifications",
+    ] {
         assert!(
             !caps.contains_key(forbidden),
             "ADR-0001 forbids capability `{forbidden}` in nsh.json"
@@ -1431,8 +1443,18 @@ fn desktop_workbench_device_panels_end_to_end() -> Result<(), String> {
     app.wait_for("id:desktop-shell")?;
     app.wait_for("Remote listeners · 0")?;
 
-    // Accounts: real default Personal Host entry shown.
     app.press("id:open-settings")?;
+    app.wait_for("id:settings-page-general")?;
+    app.press("id:theme-dark")?;
+    app.press("id:theme-system")?;
+    app.press("id:nav-tab-channels")?;
+    app.wait_for("id:channel-address")?;
+    app.type_text("id:channel-address", "ou_isolated")?;
+    app.press("id:channel-enable")?;
+    app.wait_for("id:channel-disable")?;
+    app.press("id:channel-disable")?;
+    app.wait_for("id:channel-address")?;
+    // Accounts: real default Personal Host entry shown.
     app.press("id:nav-tab-accounts")?;
     app.wait_for("id:desktop-accounts-panel")?;
     app.wait_for("Personal Host")?;
@@ -1739,5 +1761,82 @@ fn desktop_accounts_interactive_login_and_quota_ui_flow() -> Result<(), String> 
         vec![("demo-rt".to_owned(), Some("acct-1".to_owned()))]
     );
     assert!(recorded.cancels >= 2);
+    Ok(())
+}
+
+#[test]
+fn desktop_voice_edits_only_current_draft() -> Result<(), String> {
+    use nsh_extra::speech::{self, SpeechBackend, SpeechControl, SpeechRequest, SpeechSink};
+    #[derive(Default)]
+    struct Dictation(std::sync::Mutex<Option<SpeechSink>>);
+    struct Listening(SpeechSink);
+    impl SpeechControl for Listening {
+        fn stop(&mut self) {
+            self.0.result("two words", true);
+            self.0.end(None);
+        }
+        fn abort(&mut self) {}
+    }
+    impl SpeechBackend for Dictation {
+        fn start(&self, _: SpeechRequest, sink: SpeechSink) -> Box<dyn SpeechControl> {
+            self.0.lock().unwrap().replace(sink.clone());
+            sink.start();
+            sink.result("one", false);
+            Box::new(Listening(sink))
+        }
+    }
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            speech::set_backend(None)
+        }
+    }
+    let _restore = Restore;
+    let backend = std::sync::Arc::new(Dictation::default());
+    speech::set_backend(Some(backend.clone()));
+    let mut app = desktop_engine(ColorScheme::Light, true);
+    app.wait_for("Remote listeners · 0")?;
+    app.wait_for("id:conv-voice-start")?;
+    app.type_text("id:desktop-composer-input", "Draft")?;
+    app.press("id:conv-voice-start")?;
+    app.wait_for("id:conv-voice-done")?;
+    app.run_for(Duration::from_millis(50))?;
+    assert_eq!(
+        app.screen().input_text("id:desktop-composer-input")?,
+        Some("Draft one")
+    );
+    app.press("id:conv-voice-cancel")?;
+    assert_eq!(
+        app.screen().input_text("id:desktop-composer-input")?,
+        Some("Draft")
+    );
+    app.press("id:conv-voice-start")?;
+    app.wait_for("id:conv-voice-done")?;
+    app.press("id:conv-voice-done")?;
+    app.wait_for("id:conv-voice-start")?;
+    assert_eq!(
+        app.screen().input_text("id:desktop-composer-input")?,
+        Some("Draft two words")
+    );
+    app.press("id:conv-voice-start")?;
+    app.wait_for("id:conv-voice-done")?;
+    app.run_for(Duration::from_millis(50))?;
+    app.press_window_close("main")?;
+    assert!(
+        !backend
+            .0
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .result("late", true)
+    );
+    app.reopen()?;
+    app.wait_for("id:conv-voice-start")?;
+    assert_eq!(
+        app.screen().input_text("id:desktop-composer-input")?,
+        Some("Draft two words one")
+    );
+    assert!(app.screen().enabled("id:desktop-send-btn")?);
     Ok(())
 }
