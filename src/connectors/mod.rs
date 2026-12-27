@@ -7,6 +7,7 @@ mod notion;
 use byok_device::identity::Secrets;
 pub(crate) mod outlook;
 use crate::bridge::{PersonalHostBridge, SharedSecrets};
+use crate::desktop::browser::host::Browsers;
 use byok_device::gateway::{
     OAuthAuthorizationRequest, OAuthLoginOptions, OAuthOpener, RemoteAuth, RemoteSecretChange,
     RemoteSpec,
@@ -271,6 +272,7 @@ struct Desktop {
     host: Arc<PersonalHostBridge>,
     keys: SharedSecrets,
     root: PathBuf,
+    browsers: Browsers,
 }
 impl Desktop {
     async fn run(
@@ -358,7 +360,12 @@ impl Service {
             true
         });
     }
-    pub fn start(host: Arc<PersonalHostBridge>, keys: SharedSecrets, root: PathBuf) -> Self {
+    pub fn start(
+        host: Arc<PersonalHostBridge>,
+        keys: SharedSecrets,
+        root: PathBuf,
+        browsers: Browsers,
+    ) -> Self {
         let (tx, mut requests) = mpsc::channel::<(Provider, Action)>(8);
         // Resume only installations that have saved document links. Check never
         // initiates an interactive login or installs an external command.
@@ -370,7 +377,12 @@ impl Service {
         let (out, rx) = mpsc::unbounded_channel();
         let (reports, mut changes) = watch::channel(documents::Batch::default());
         let task = tokio::spawn(async move {
-            let desktop = Desktop { host, keys, root };
+            let desktop = Desktop {
+                host,
+                keys,
+                root,
+                browsers,
+            };
             let mut states = std::collections::BTreeMap::<Provider, State>::new();
             let mut pending = std::collections::VecDeque::new();
             let mut tried = std::collections::BTreeMap::new();
@@ -398,7 +410,7 @@ impl Service {
                         let (identity,revision)=source.identity();
                         let key=(p,identity);
                         if tried.get(&key)==Some(&revision){continue}
-                        let result=source.prepare(&desktop.root,p,state).await;
+                        let result=source.prepare(&desktop.root,p,state,&desktop.browsers).await;
                         // Rendering a PDF can span an edit or a revocation. Drain the new
                         // snapshot before permitting a write with the previous selection.
                         if changes.has_changed().unwrap_or(true){continue}
@@ -448,6 +460,7 @@ impl Service {
                         &report,
                         format,
                         false,
+                        &desktop.browsers,
                     )
                     .await
                     .and_then(|opt| opt.ok_or(Problem::Changed));

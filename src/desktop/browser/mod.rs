@@ -35,7 +35,8 @@ fn destination(value: &str) -> Option<String> {
 #[derive(Clone)]
 struct Page {
     id: SharedString,
-    tab: host::Tab,
+    /// None while no Host is attached.
+    tab: Option<host::Tab>,
     address: String,
 }
 impl PartialEq for Page {
@@ -44,10 +45,10 @@ impl PartialEq for Page {
     }
 }
 impl Page {
-    fn new(browser: &host::Browser, id: usize) -> Self {
+    fn new(browser: &Option<host::Browser>, id: usize) -> Self {
         Self {
             id: id.to_string().into(),
-            tab: browser.tab(),
+            tab: browser.as_ref().map(host::Browser::tab),
             address: String::new(),
         }
     }
@@ -60,7 +61,7 @@ impl Page {
 }
 
 pub fn pane(nav: Nav) -> impl IntoElement {
-    let browser = stored(host::Browser::default());
+    let browser = stored(use_context::<host::Browsers>().map(|all| all.browser()));
     let pages = signal(vec![Page::new(&browser.get(), 1)]);
     let active = signal(SharedString::from("1"));
     let next = stored(2usize);
@@ -182,7 +183,11 @@ fn page(tab: Page, pages: Signal<Vec<Page>>) -> impl IntoElement {
             failed.set(Some(NO_VIEWER));
             return;
         }
-        match background(tab.tab.open()).await {
+        let Some(tab) = tab.tab else {
+            failed.set(Some("browser.gone"));
+            return;
+        };
+        match background(tab.open()).await {
             Ok(Ok(mut page)) => {
                 sender.replace(Some(page.tx));
                 viewer.set(Some((page.origin, page.url)));

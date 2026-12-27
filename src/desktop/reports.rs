@@ -19,6 +19,7 @@ use nsh_design::{
 };
 use serde_json::json;
 
+use super::browser::host::Browsers;
 use super::nav::Nav;
 use super::settings::clear;
 use crate::board::BoardAction;
@@ -1136,6 +1137,7 @@ fn local(r: Arc<Report>, ext: &'static str) {
         .filter(FileFilter::new(ext, [ext]))
         .save_file();
     let owner = use_context::<Desk>().unwrap().owner;
+    let browsers = use_context::<Browsers>();
     owner.run(|| {
         spawn(async move {
             let Ok(Some(path)) = answer.await else { return };
@@ -1150,7 +1152,7 @@ fn local(r: Arc<Report>, ext: &'static str) {
                 let data = match ext {
                     "csv" => r.draft.data.as_ref()?.csv().ok()?,
                     "html" => r.draft.html().into_bytes(),
-                    "pdf" => super::browser::host::print_report(&r.draft.html())
+                    "pdf" => super::browser::host::print_report(&browsers?, &r.draft.html())
                         .await
                         .ok()?,
                     _ => r.draft.render().into_bytes(),
