@@ -93,6 +93,7 @@
 
 | 界面 / 状态变化 | 使用工具与 Token | 方向 / 细节 | Reduced Motion 行为 |
 | --- | --- | --- | --- |
+| 话题负责人模型与推理强度 | NSH DropdownMenuSub 与 DropdownMenuItem | 在现有模型菜单里选择模型，切换仅对之后匹配的汇总任务生效 | 使用现有菜单的减少动态效果设置 |
 | 聊天行复用与协作模型 | NSH List、DropdownMenu、CopyButton | 消息滚动时复用稳定结构，复制反馈跟随原消息。切换协作模型只在随后匹配的任务生效 | 不增加转场 |
 | 动态报告的布局、分块编辑、筛选与重试 | gen-ui-nsh Surface、NSH DropdownMenu 与 RichEditor | 切换布局和刷新数据时原位替换内容，读者选择保留在当前报告中 | 不对容器大小或数据变化做动画 |
 | 报告详情、编辑和数据预览 | NSH ResizablePanel、Tabs、RichEditor 与 Dialog | 报告卡片在当前对话右侧打开，切换页签保留草稿和筛选。保存状态就地更新，文件关联与冲突使用确认弹窗 | 遵循系统减少动态效果，不对重排和同步进度做动画 |

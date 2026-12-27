@@ -4,7 +4,7 @@
 
 ## P1　同进程执行和恢复
 
-1. 本版本的 [SDK 集成提交](https://github.com/aimpact-inc/byok-rust/commit/c0951f2affeab7369928d4fde8d01fc9e606a150) 包含 Windows 监听断言和进度定时器修复。在该提交运行 `cargo test --locked -p byok-host --test in_process`。Windows 的监听检查依赖 PowerShell 和 Get-NetTCPConnection，macOS 依赖 lsof，Linux 从 /proc 读取套接字。记录平台与测试数。
+1. 本版本的 [SDK 集成提交](https://github.com/aimpact-inc/byok-rust/commit/90f257fa7175fa3a1cd2f5c1ce8629d679dfc21f) 包含 Windows 监听断言和进度定时器修复。在该提交运行 `cargo test --locked -p byok-host --test in_process`。Windows 的监听检查依赖 PowerShell 和 Get-NetTCPConnection，macOS 依赖 lsof，Linux 从 /proc 读取套接字。记录平台与测试数。
 2. 在 Boki 运行下列命令。Pi 路径来自本机对应平台的 [固定清单](../../scripts/pi-runtime-manifest.json)，必须包含原始可执行文件。按版本和平台核对压缩包及可执行文件 SHA-256。Unix 安装 lsof，Windows 使用系统 PowerShell。缺少工具时监听验收不能通过。
 3. 用同一进程的系统监听记录核对默认关闭、显式打开远程和关闭远程，数量依次为 0、1、0。不要把测试用的模型服务监听算作 Host。隔离运行涉及端口和进程清点的测试，避免与另一个进程复用相同的 Worker 路径。
 
@@ -51,6 +51,12 @@ cargo test --locked -p boki-app --test e2e_bridge -- bbs_ killed_personal real_b
 | 可用性 | 实测明暗主题、缩放、键盘焦点、长会话列表和流式更新。记录硬件、帧耗和峰值内存 |
 
 外部隧道、真机和 Relay 属于另外的验收阶段。macOS 测试生成的临时签名 bundle 用于检验自动发现 sidecar，不能替代真实 NSH 安装包启动。
+
+### 话题汇总与插件表格
+
+模型菜单里的“话题负责人模型”只作用于该 Bot 仍持有的汇总任务，已显式指定模型的线程继续使用其选择。“低推理强度”要求所选后端支持对应参数。专家任务与黑板汇报单独选择。复验时让三个独立 Host 同时运行 `local_model_team`，共享同一个只有两个推理槽的本地模型服务。分别检查专家原始证据、Lead 发布与 Chief 答复，端到端时限为 210 秒。保留超时和审批阻塞的原始记录。
+
+插件建档与重放均使用 SDK 的结构化调用结果。若存在 `structuredContent`，只在该对象中求 JSON Pointer，即使文本也能解析为有效表格。只有缺少结构化结果时才解析工具文本。按执行尝试查找成功调用，索引不完整或已结束时不可绑定。使用 `report_plugin_replays_the_pinned_mcp_request_after_restart` 验证混合返回、结构化路径错误、错误标记、重启和撤销授权。
 
 ## 本地隔离的整包验签
 

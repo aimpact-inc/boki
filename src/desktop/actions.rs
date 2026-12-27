@@ -427,6 +427,24 @@ pub fn conversation(nav: Nav) -> impl IntoElement {
                 .disabled(p.key_state==ProviderKeyState::Missing)
                 .on_select(move|_:&()|send(store,Control::Model{bot:bot.clone(),provider:Some(p.name.to_string())})));
         }
+        let assigned=board.automation.lead_models.get(&id);
+        let mut leads=nsh_design::dropdown_menu_sub().label(crate::ui::locale::l("Topic Lead model")).trigger_test_id("lead-model");
+        let bot=id.clone();
+        leads=leads.child(dropdown_menu_item().test_id("lead-default")
+            .label(crate::ui::locale::l("Use bot model"))
+            .on_select(move|_:&()|send(store,Control::LeadModel{bot:bot.clone(),choice:None})));
+        for p in store.read(|s|s.providers.clone()){
+            for low_effort in [false,true]{
+                let choice=crate::board::LeadModel{provider:p.name.to_string(),low_effort};
+                let mark=if assigned==Some(&choice){"✓ "}else{""};
+                let effort=crate::ui::locale::l(if low_effort{"Low reasoning effort"}else{"Provider default"});
+                let bot=id.clone();
+                leads=leads.child(dropdown_menu_item().label(format!("{mark}{} · {}",p.name,p.model)).description(effort)
+                    .disabled(p.key_state==ProviderKeyState::Missing)
+                    .on_select(move|_:&()|send(store,Control::LeadModel{bot:bot.clone(),choice:Some(choice.clone())})));
+            }
+        }
+        models=models.child(leads);
         for chief in [false,true]{
             if chief && !board.chiefs.iter().any(|a|a.bot_id.as_ref().is_some_and(|bot|bot.as_str()==id)){continue}
             let selected=if chief{&board.automation.chief_models}else{&board.automation.specialist_models}.get(&id);

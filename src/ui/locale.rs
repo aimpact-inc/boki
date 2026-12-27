@@ -30,6 +30,10 @@ pub(crate) fn l(key: &'static str) -> &'static str {
         return key;
     }
     let pair = match key {
+        "Topic Lead model" => ["话题负责人模型", "話題負責人模型"],
+        "Use bot model" => ["跟随机器人模型", "跟隨機器人模型"],
+        "Low reasoning effort" => ["简短汇总 · 低推理强度", "簡短彙總 · 低推理強度"],
+        "Provider default" => ["供应商默认设置", "供應商預設設定"],
         "Specialist calls · Use bot model" => {
             ["专家任务 · 跟随机器人模型", "專家任務 · 跟隨機器人模型"]
         }
