@@ -54,8 +54,8 @@
 | 侧栏、列表行、空状态的骨架 | `sidebar*` `item*` `empty*` | `nsh-design` |
 | 设置页 | `page` → `section` → `rows` → `row` | `surface.rs` |
 | 一行的图标、名称和状态 | `icon_tile` `row_text` | `surface.rs` |
-| 空列表和它的下一步 | `empty` | `surface.rs` |
-| 内容区顶栏：标题在左，动作在右 | `bar` `bar_title` | `surface.rs` |
+| 空列表和它的下一步 | `empty`；整个面板都空时用 `empty_pane`，放在正中 | `surface.rs` |
+| 内容区顶栏：标题在左，动作在右。高度固定，左右两栏的线对齐 | `bar` `bar_title` | `surface.rs` |
 | 对话、话题、报告、首页的正文宽度 | `column` | `surface.rs` |
 | 标签 | `badge_text` | `surface.rs` |
 | 自成一件的东西（登录、配对码） | `panel` | `surface.rs` |

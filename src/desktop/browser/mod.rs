@@ -7,7 +7,7 @@ use nsh_core::prelude::*;
 use nsh_design::{TabsValue, input, spinner, tabs, tabs_list, tabs_trigger, toast_error};
 
 use super::nav::Nav;
-use crate::ui::{bar, empty, icon_btn, tr};
+use crate::ui::{bar, empty_pane, icon_btn, tr};
 
 /// Where the words in the address box lead: a page, or a search for them.
 fn destination(value: &str) -> Option<String> {
@@ -263,10 +263,8 @@ fn page(tab: Page, pages: Signal<Vec<Page>>) -> impl IntoElement {
         )
         .child(dynamic(move || {
             if let Some(reason) = failed.get() {
-                return view()
+                return empty_pane("globe", reason)
                     .test_id("browser-page-failed")
-                    .app_class("flex-1 justify-center p-4")
-                    .child(empty("globe", reason, view()))
                     .into_element();
             }
             if let Some((origin, url)) = viewer.get() {
