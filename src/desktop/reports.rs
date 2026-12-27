@@ -3,7 +3,7 @@ use super::team::Nav;
 use crate::{
     board::{
         BoardAction,
-        reports::{Change, Data, Draft, MAX_BYTES, Report},
+        reports::{Change, Data, Draft, Report},
     },
     connectors::{
         Provider, State,
@@ -43,6 +43,9 @@ pub(super) struct Desk {
     chips: Memo<Chips>,
     tab: Signal<bool>,
     query: Signal<SharedString>,
+    reader: Stored<gen_ui_nsh::ReaderStateHandle>,
+    block: Signal<Option<String>>,
+    table: Signal<String>,
     work: Stored<Option<Report>>,
     session: Stored<Option<EditorSession>>,
     title: Signal<SharedString>,
@@ -78,6 +81,9 @@ impl Desk {
             }),
             tab: signal(false),
             query: signal(SharedString::default()),
+            reader: stored(gen_ui_nsh::ReaderStateHandle::new()),
+            block: signal(None),
+            table: signal(String::new()),
             work: stored(None),
             session: stored(None),
             title: signal(SharedString::default()),
@@ -103,6 +109,7 @@ impl Desk {
         self.screen.set(Some(Screen::Library))
     }
     fn show(self, id: String) {
+        self.table.set(String::new());
         self.tab.set(false);
         self.query.set(SharedString::default());
         self.screen.set(Some(Screen::Reader(id)))
@@ -127,6 +134,9 @@ impl Desk {
         }
     }
     fn edit(self, report: Report) {
+        self.open_editor(report, None)
+    }
+    fn open_editor(self, mut report: Report, block: Option<String>) {
         if self.reopen.get_untracked() {
             if self
                 .work
@@ -136,6 +146,21 @@ impl Desk {
             }
             toast_info(l("Finish the open report draft first."));
             return;
+        }
+        if let Some(id) = &block {
+            let Some(e) = report.layout.as_ref().and_then(|s| s.spec.element(id)) else {
+                return;
+            };
+            let (title, body) = match e.kind.as_str() {
+                "section" => ("heading", "description"),
+                "report_root" => ("title", "subtitle"),
+                _ => ("title", e.prose().unwrap_or_default()),
+            };
+            report.draft = Draft {
+                title: e.get(title).to_string(),
+                markdown: e.get(body).to_string(),
+                ..Default::default()
+            };
         }
         let schema = starter::schema();
         let mut plugins = markdown(Default::default());
@@ -151,6 +176,7 @@ impl Desk {
             return;
         };
         let session = EditorSession::new(state, NodeViews::new());
+        self.block.set(block);
         self.title.set(report.draft.title.clone().into());
         self.date.set(report.draft.as_of.clone().into());
         self.data.set(report.draft.data.clone().map(Arc::new));
@@ -168,6 +194,7 @@ impl Desk {
             .store
             .read_untracked(|s| s.active_thread_id.to_string());
         self.edit(Report {
+            layout: None,
             id,
             bot: String::new(),
             thread,
@@ -208,6 +235,16 @@ impl Desk {
             data: self.data.get_untracked().as_deref().cloned(),
         };
         self.waiting.set(Some(r.id.clone()));
+        if let Some(element) = self.block.get_untracked() {
+            self.send(Change::EditBlock {
+                id: r.id,
+                element,
+                base: r.rev,
+                heading: draft.title,
+                body: draft.markdown,
+            });
+            return;
+        }
         self.send(Change::Save {
             thread: r.thread,
             id: r.id,
@@ -245,19 +282,7 @@ impl Desk {
         self.owner.run(|| {
             spawn(async move {
                 let Ok(Some(path)) = prompt.await else { return };
-                let parsed = blocking(move || {
-                    use std::io::Read;
-                    let mut bytes = vec![];
-                    let name = path.file_name()?.to_str()?.to_owned();
-                    let dir = byok_platform::directory::Directory::open(path.parent()?).ok()?;
-                    dir.open_file(std::path::Path::new(&name))
-                        .ok()?
-                        .take((MAX_BYTES + 1) as u64)
-                        .read_to_end(&mut bytes)
-                        .ok()?;
-                    Data::parse(name, &bytes).ok()
-                })
-                .await;
+                let parsed = blocking(move || Data::read_csv(&path).ok()).await;
                 if !self.work.with(|r| r.as_ref().is_some_and(|v| v.id == id)) {
                     return;
                 }
@@ -479,13 +504,28 @@ fn editor(nav: Nav) -> AnyElement {
         }));
     }
     let saving = move || nav.busy() || desk.waiting.with(Option::is_some);
-    view()
-        .test_id("report-editor")
-        .flex_1()
-        .gap_2()
-        .child(field("report-title", l("Report title"), desk.title))
-        .child(field("report-date", l("Data as of"), desk.date))
-        .child(controls.child(view().flex_1()).child(action_button(
+    let block = desk.block.get_untracked();
+    let needs_title = desk.work.with(|r| {
+        block
+            .as_ref()
+            .and_then(|id| r.as_ref()?.layout.as_ref()?.spec.element(id))
+            .is_none_or(|e| e.kind != "narrative")
+    });
+    let mut form = view().test_id("report-editor").flex_1().gap_2();
+    if needs_title {
+        form = form.child(field(
+            "report-title",
+            l(if block.is_some() {
+                "Block title"
+            } else {
+                "Report title"
+            }),
+            desk.title,
+        ));
+    }
+    if block.is_none() {
+        form = form.child(field("report-date", l("Data as of"), desk.date));
+        controls = controls.child(view().flex_1()).child(action_button(
             "report-import",
             l("Import CSV"),
             ButtonVariant::Outline,
@@ -493,7 +533,9 @@ fn editor(nav: Nav) -> AnyElement {
             Some("grid-2x2"),
             false,
             move || desk.import(),
-        )))
+        ));
+    }
+    form.child(controls)
         .child(dynamic(move || {
             let Some(data) = desk.data.get() else {
                 return view().into_element();
@@ -555,7 +597,7 @@ fn editor(nav: Nav) -> AnyElement {
                     ButtonVariant::Default,
                     ButtonSize::Sm,
                     None,
-                    move || saving() || desk.title.get().trim().is_empty(),
+                    move || saving() || needs_title && desk.title.get().trim().is_empty(),
                     move || desk.commit(),
                 )),
         )
@@ -603,47 +645,61 @@ fn reader(nav: Nav, id: &str) -> AnyElement {
         .is_some_and(|ids| ids.contains(&report.id));
     let target = report.id.clone();
     let edit = report.clone();
-    let mut panel = view()
-        .gap_2()
-        .flex_1()
-        .child(section_heading(report.draft.title.clone(), 2))
-        .child(caption_text(facts(&report)))
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .flex_wrap()
-                .gap_1()
-                .child(action_button(
-                    "report-pin",
-                    l(if pinned { "Unpin report" } else { "Pin report" }),
-                    if pinned {
-                        ButtonVariant::Secondary
-                    } else {
-                        ButtonVariant::Outline
-                    },
-                    ButtonSize::Sm,
-                    Some("star"),
-                    move || nav.busy(),
-                    move || {
-                        desk.send(Change::Pin {
-                            id: target.clone(),
-                            pinned: !pinned,
-                        })
-                    },
-                ))
-                .child(action_button(
-                    "report-edit",
-                    l("Edit"),
-                    ButtonVariant::Outline,
-                    ButtonSize::Sm,
-                    Some("pencil"),
-                    move || nav.busy(),
-                    move || desk.edit((*edit).clone()),
-                ))
-                .child(export(desk, report.clone())),
-        );
-    if report.draft.data.is_some() {
+    let mut panel = view().gap_2().flex_1();
+    if report.layout.is_none() {
+        panel = panel.child(section_heading(report.draft.title.clone(), 2));
+    }
+    panel = panel.child(caption_text(facts(&report))).child(
+        view()
+            .flex_row()
+            .items_center()
+            .flex_wrap()
+            .gap_1()
+            .child(action_button(
+                "report-pin",
+                l(if pinned { "Unpin report" } else { "Pin report" }),
+                if pinned {
+                    ButtonVariant::Secondary
+                } else {
+                    ButtonVariant::Outline
+                },
+                ButtonSize::Sm,
+                Some("star"),
+                move || nav.busy(),
+                move || {
+                    desk.send(Change::Pin {
+                        id: target.clone(),
+                        pinned: !pinned,
+                    })
+                },
+            ))
+            .child(edit_menu(nav, edit))
+            .child(export(desk, report.clone())),
+    );
+    if report.draft.data.is_some() && report.layout.is_none() {
+        let id = report.id.clone();
+        let base = report.rev;
+        panel = panel.child(action_button(
+            "report-dashboard",
+            l("Tabbed dashboard"),
+            ButtonVariant::Outline,
+            ButtonSize::Sm,
+            Some("grid-2x2"),
+            move || nav.busy(),
+            move || {
+                desk.send(Change::Dashboard {
+                    id: id.clone(),
+                    base,
+                })
+            },
+        ));
+    }
+    if report.draft.data.is_some()
+        || report
+            .layout
+            .as_ref()
+            .is_some_and(|s| !s.sources.is_empty())
+    {
         panel = panel
             .child(
                 tabs()
@@ -677,10 +733,18 @@ fn reader(nav: Nav, id: &str) -> AnyElement {
                     .on_change(move |s: &SharedString| desk.query.set(s.clone())),
             );
     }
-    let page = signal(0usize);
+    let page = linked_signal(move || {
+        let _ = desk.query.get();
+        let _ = desk.table.get();
+        0usize
+    });
     panel
         .child(scroll().flex_1().child(dynamic(move || {
-            let filtered = filtered(&report, desk.query.get().as_ref());
+            let q = desk.query.get();
+            if report.layout.is_some() && !desk.tab.get() {
+                return view().gap_2().child(dashboard(desk, report.clone(), &q));
+            }
+            let filtered = filtered(desk, &report, q.as_ref());
             let count = filtered.draft.data.as_ref().map_or(0, |d| d.rows.len());
             const PAGE: usize = 50;
             let pages = count.div_ceil(PAGE);
@@ -694,7 +758,13 @@ fn reader(nav: Nav, id: &str) -> AnyElement {
                     .drain(at * PAGE..((at + 1) * PAGE).min(count))
                     .collect();
             }
-            let mut rows = view().gap_2().child(content(&slice, desk.tab.get()));
+            let mut rows = view().gap_2();
+            if desk.tab.get() {
+                rows = rows.child(sources(nav, &report));
+            }
+            if !desk.tab.get() || slice.draft.data.is_some() {
+                rows = rows.child(content(&slice, desk.tab.get()));
+            }
             if pages > 1 {
                 rows = rows.child(
                     view()
@@ -724,7 +794,26 @@ fn reader(nav: Nav, id: &str) -> AnyElement {
         })))
         .into_element()
 }
-fn filtered(report: &Arc<Report>, query: &str) -> Arc<Report> {
+fn filtered(desk: Desk, report: &Arc<Report>, query: &str) -> Arc<Report> {
+    if let Some(surface) = &report.layout {
+        let selection = selection(desk, report, surface);
+        let mut out = (**report).clone();
+        if desk.tab.get_untracked() {
+            let table = desk.table.get();
+            let selected = surface
+                .tables(&selection, query)
+                .into_iter()
+                .find(|(id, _)| table.is_empty() || table == *id);
+            out.draft.data = selected.map(|(id, d)| {
+                out.id = format!("{}#{}", report.id, id);
+                d
+            });
+            out.draft.markdown.clear();
+        } else {
+            out.draft = surface.project(&selection, query);
+        }
+        return Arc::new(out);
+    }
     if query.is_empty() {
         return report.clone();
     }
@@ -751,7 +840,7 @@ fn export(desk: Desk, r: Arc<Report>) -> impl IntoElement {
                 .label(if data { "CSV" } else { "Markdown" })
                 .on_select(move |_: &()| {
                     local(
-                        filtered(&report, &desk.query.get_untracked()),
+                        filtered(desk, &report, &desk.query.get_untracked()),
                         if data { "csv" } else { "md" },
                     )
                 }),
@@ -760,7 +849,7 @@ fn export(desk: Desk, r: Arc<Report>) -> impl IntoElement {
             for (label, ext) in [("PDF", "pdf"), ("HTML", "html")] {
                 let report = r.clone();
                 menu = menu.child(dropdown_menu_item().label(label).on_select(move |_: &()| {
-                    local(filtered(&report, &desk.query.get_untracked()), ext)
+                    local(filtered(desk, &report, &desk.query.get_untracked()), ext)
                 }));
             }
         }
@@ -779,7 +868,7 @@ fn export(desk: Desk, r: Arc<Report>) -> impl IntoElement {
                     .on_select(move |_: &()| {
                         super::connections::save_report(
                             p,
-                            filtered(&report, &desk.query.get_untracked()),
+                            filtered(desk, &report, &desk.query.get_untracked()),
                             if data { Format::Csv } else { Format::Report },
                         )
                     }),
@@ -830,4 +919,180 @@ fn local(r: Arc<Report>, ext: &'static str) {
             }
         })
     });
+}
+
+use crate::board::reports::surface::Surface;
+fn selection(desk: Desk, r: &Report, s: &Surface) -> gen_ui_core::visibility::FilterSelection {
+    let id = desk.reader.with(|h| h.id());
+    s.reader_selection(&id, &r.bot, &r.id)
+}
+fn edit_menu(nav: Nav, r: Arc<Report>) -> AnyElement {
+    let desk = nav.reports;
+    let Some(s) = &r.layout else {
+        return action_button(
+            "report-edit",
+            l("Edit"),
+            ButtonVariant::Outline,
+            ButtonSize::Sm,
+            Some("pencil"),
+            move || nav.busy(),
+            move || desk.edit((*r).clone()),
+        )
+        .into_element();
+    };
+    let mut menu = dropdown_menu().trigger(
+        button()
+            .test_id("report-edit")
+            .size(ButtonSize::Sm)
+            .variant(ButtonVariant::Outline)
+            .child(l("Edit block"))
+            .child(icon().name("chevron-down").size(14.)),
+    );
+    for e in &s.spec.elements {
+        let preview = match e.kind.as_str() {
+            "report_root" | "callout" => e.get("title"),
+            "section" => e.get("heading"),
+            "narrative" => e.get("markdown"),
+            _ => continue,
+        };
+        let id = e.id.clone();
+        let report = r.clone();
+        let label = preview
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .take(32)
+            .collect::<String>();
+        menu = menu.child(
+            dropdown_menu_item()
+                .label(label)
+                .on_select(move |_: &()| desk.open_editor((*report).clone(), Some(id.clone()))),
+        );
+    }
+    menu.into_element()
+}
+fn dashboard(desk: Desk, r: Arc<Report>, q: &str) -> impl IntoElement + use<> {
+    let s = r.layout.as_ref().unwrap();
+    let model = s.model(&r.id, q);
+    gen_ui_surface()
+        .bot_id(SharedString::from(r.bot.clone()))
+        .item_key(SharedString::from(r.id.clone()))
+        .reader_state_id(Some(desk.reader.with(|v| v.id())))
+        .surface(Some(model))
+        .projection(Some(SurfaceProjection {
+            rev: r.rev,
+            accepted_actions: vec![],
+        }))
+        .strings(Some(gen_ui_nsh::StandardStrings {
+            ai_interpretation: l("Summary").into(),
+            no_value: l("No data").into(),
+            block_failed: l("Source unavailable").into(),
+            block_degraded: l("Retry limit reached").into(),
+            retry: l("Retry").into(),
+            ..Default::default()
+        }))
+        .actions_enabled(false)
+        .on_retry(move |ev: &gen_ui_nsh::SurfaceRetryEvent| {
+            if ev.item_key.as_ref() != r.id
+                || ev.bot_id.as_ref() != r.bot
+                || ev.surface_id.as_ref() != r.id
+            {
+                return;
+            }
+            let s = r.layout.as_ref().unwrap();
+            if let Some(e) = s
+                .spec
+                .elements
+                .iter()
+                .find(|e| s.mapped(&e.id) == ev.component_id.as_ref())
+                && s.retryable(&e.id).is_some()
+            {
+                desk.send(Change::Refresh {
+                    id: r.id.clone(),
+                    element: e.id.clone(),
+                    base: r.rev,
+                })
+            }
+        })
+}
+fn sources(nav: Nav, r: &Report) -> impl IntoElement + use<> {
+    let desk = nav.reports;
+    let mut rows = view().gap_1();
+    let add = |element: String, d: &Data, attempts: u8, failed: bool, selected: bool| {
+        let mut line = view().flex_row().gap_1().items_center();
+        if r.layout.is_some() {
+            let choice = element.clone();
+            line = line.child(
+                button()
+                    .size(ButtonSize::Sm)
+                    .variant(if selected {
+                        ButtonVariant::Secondary
+                    } else {
+                        ButtonVariant::Outline
+                    })
+                    .child(d.name.clone())
+                    .on_press(move || desk.table.set(choice.clone())),
+            );
+        }
+        if d.refreshable() {
+            let id = r.id.clone();
+            let base = r.rev;
+            if attempts > 0 {
+                line = line.child(caption_text(format!("{attempts} / 4")));
+            }
+            if failed {
+                line = line.child(caption_text(l("Source unavailable")));
+            }
+            line = line.child(
+                button()
+                    .test_id(&format!("report-refresh-{element}"))
+                    .size(ButtonSize::Sm)
+                    .variant(ButtonVariant::Outline)
+                    .disabled(move || nav.busy() || attempts >= 4)
+                    .child(l(if attempts >= 4 {
+                        "Retry limit reached"
+                    } else if failed {
+                        "Retry"
+                    } else {
+                        "Refresh data"
+                    }))
+                    .on_press(move || {
+                        desk.send(Change::Refresh {
+                            id: id.clone(),
+                            base,
+                            element: element.clone(),
+                        })
+                    }),
+            );
+        }
+        line
+    };
+    if let Some(s) = &r.layout {
+        let visible = s.spec.visible(&selection(desk, r, s));
+        let mut first = true;
+        for e in s
+            .spec
+            .elements
+            .iter()
+            .filter(|e| e.data() && visible.contains(&e.id))
+        {
+            let slot = &s.sources[e.get("sourceId")];
+            let chosen = desk.table.get();
+            let failed = slot.status != gen_ui_host::upgrade::BlockStatus::Ready;
+            rows = rows.child(add(
+                e.id.clone(),
+                &slot.data,
+                slot.attempts,
+                failed,
+                chosen == e.id || chosen.is_empty() && first && !failed,
+            ));
+            if !failed {
+                first = false
+            }
+        }
+    } else if let Some(d) = r.draft.data.as_ref() {
+        rows = rows.child(add("table".into(), d, 0, false, true));
+    }
+    rows
 }

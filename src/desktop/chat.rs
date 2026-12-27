@@ -24,6 +24,12 @@ use crate::board::split_reply;
 /// Active thread chat screen on desktop.
 pub fn chat_view(store: BokiStore) -> impl IntoElement {
     let voice = super::voice::Voice::new(store);
+    let parsed = stored(PlainRows::default());
+    let active_id = computed(move || store.read(|s| s.active_thread_id.clone()));
+    effect(move || {
+        let _ = active_id.get();
+        parsed.replace(PlainRows::default());
+    });
     let draft = computed(move || {
         store.read(|s| {
             s.drafts
@@ -378,18 +384,19 @@ pub fn chat_view(store: BokiStore) -> impl IntoElement {
                                             view().into_element()
                                         }),
                                 )
-                                .child(
-                                    view().pl_1().child(markdown(
+                                .child(view().pl_1().child(render_message(
+                                    || {
                                         serde_json::json!([
                                             "thread",
                                             m.thread_id.as_ref(),
                                             m.key.as_str()
                                         ])
-                                        .to_string(),
-                                        None,
-                                        displayed,
-                                    )),
-                                );
+                                        .to_string()
+                                    },
+                                    None,
+                                    displayed,
+                                    Some(parsed),
+                                )));
                             if is_answer && let Some(cards) = super::reports::chip(&key) {
                                 line = line.child(cards);
                             }
@@ -598,37 +605,74 @@ pub(super) fn markdown(
     revision: Option<u64>,
     value: SharedString,
 ) -> impl IntoElement {
-    let copy = value.clone();
-    let save = super::connections::export(source, revision, copy.clone());
-    // Keep the native Markdown parser authoritative. A plain paragraph
-    // doesn't need a second block layout, a Markdown selection tree or links.
-    use nsh_base::text_view::{Block, Inline, Parser};
-    let doc = Parser::new().markdown(&value);
-    let content = match doc.blocks.as_slice() {
-        [Block::Paragraph { content, .. }]
-            if matches!(content.as_slice(), [Inline::Text { .. }]) && doc.footnotes.is_empty() =>
+    render_message(|| source, revision, value, None)
+}
+
+// Rows recycled by the virtual list can re-enter within a few frames.
+// Remember only short, unformatted paragraphs, scoped to the current thread.
+#[derive(Default)]
+struct PlainRows {
+    lines: std::collections::HashMap<SharedString, SharedString>,
+    order: std::collections::VecDeque<SharedString>,
+}
+impl PlainRows {
+    fn remember(&mut self, source: SharedString, line: SharedString) {
+        if self.lines.len() >= 192
+            && let Some(old) = self.order.pop_front()
         {
-            let Inline::Text { text: raw } = &content[0] else {
-                unreachable!()
-            };
-            text(raw.clone()).text_sm().selectable(true).into_element()
+            self.lines.remove(&old);
         }
-        _ => nsh_base::text_view()
-            .document(Some(doc))
-            .selectable(true)
-            .gap_2()
-            .text_sm()
-            .into_element(),
-    };
-    view().gap_1().child(content).child(
-        view()
-            .flex_row()
-            .child(
-                nsh_design::copy_button()
-                    .compact(true)
-                    .value(copy)
-                    .label(crate::ui::locale::l("Copy message")),
-            )
-            .child(save),
-    )
+        self.order.push_back(source.clone());
+        self.lines.insert(source, line);
+    }
+}
+fn paragraph(value: SharedString, cache: Option<Stored<PlainRows>>) -> AnyElement {
+    use nsh_base::text_view::{Block, Inline, Parser};
+    let simple = |line: SharedString| text(line).text_sm().selectable(true).into_element();
+    let cache = cache.filter(|_| value.len() <= 2048);
+    if let Some(line) = cache.and_then(|rows| rows.with(|v| v.lines.get(&value).cloned())) {
+        return simple(line);
+    }
+    let doc = Parser::new().markdown(&value);
+    if let [Block::Paragraph { content, .. }] = doc.blocks.as_slice()
+        && let [Inline::Text { text: raw }] = content.as_slice()
+        && doc.footnotes.is_empty()
+    {
+        let line = if raw == value.as_ref() {
+            value.clone()
+        } else {
+            raw.clone().into()
+        };
+        if let Some(rows) = cache {
+            rows.with(|v| v.remember(value, line.clone()));
+        }
+        return simple(line);
+    }
+    nsh_base::text_view()
+        .document(Some(doc))
+        .selectable(true)
+        .gap_2()
+        .text_sm()
+        .into_element()
+}
+fn render_message(
+    source: impl FnOnce() -> String,
+    revision: Option<u64>,
+    value: SharedString,
+    cache: Option<Stored<PlainRows>>,
+) -> AnyElement {
+    let mut controls = view().flex_row().child(
+        nsh_design::copy_button()
+            .compact(true)
+            .value(value.clone())
+            .label(crate::ui::locale::l("Copy message")),
+    );
+    if let Some(menu) = super::connections::export(source, revision, &value) {
+        controls = controls.child(menu);
+    }
+    view()
+        .gap_1()
+        .child(paragraph(value, cache))
+        .child(controls)
+        .into_element()
 }

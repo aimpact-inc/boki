@@ -16,6 +16,8 @@ tokio = { version = "1", features = ["macros", "sync", "time"] }
 
 [target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
 gen-ui-nsh = "=0.8.0"
+gen-ui-host = "=0.8.0"
+gen-ui-core = "=0.8.0"
 csv = "1.4"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }

@@ -374,6 +374,8 @@ dependencies = [
  "csv",
  "ed25519-dalek",
  "futures-util",
+ "gen-ui-core",
+ "gen-ui-host",
  "gen-ui-nsh",
  "getrandom 0.4.4",
  "http",
@@ -1586,6 +1588,17 @@ dependencies = [
  "serde",
  "serde_json",
  "unicode-ident",
+]
+
+[[package]]
+name = "gen-ui-host"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1091675d708be36de39716f309f534bcadf93bf0ca913b47528ddd309e5b6f35"
+dependencies = [
+ "gen-ui-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

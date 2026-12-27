@@ -30,9 +30,18 @@ pub(crate) fn l(key: &'static str) -> &'static str {
         return key;
     }
     let pair = match key {
+        "BBS briefing · Use bot model" => {
+            ["黑板汇报 · 跟随机器人模型", "黑板彙報 · 跟隨機器人模型"]
+        }
         "Next page" => ["下一页", "下一頁"],
         "Previous page" => ["上一页", "上一頁"],
         "No data" => ["暂无数据", "暫無資料"],
+        "Source unavailable" => ["数据源不可用", "資料來源無法使用"],
+        "Refresh data" => ["刷新数据", "重新整理資料"],
+        "Tabbed dashboard" => ["分栏看板", "分頁儀表板"],
+        "Edit block" => ["编辑区块", "編輯區塊"],
+        "Block title" => ["区块标题", "區塊標題"],
+        "Retry limit reached" => ["已达到重试上限", "已達重試上限"],
         "Summary" => ["摘要", "摘要"],
         "Reports" => ["报告", "報告"],
         "Report" => ["报告", "報告"],

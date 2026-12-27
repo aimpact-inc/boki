@@ -1183,7 +1183,14 @@ impl TurnProduct for BokiSeat {
         let ready = self.ready_profiles()?;
         let (preferred, mut basis) = self
             .board
-            .model_and_basis(thread.bot())
+            .model_and_basis(
+                thread.bot(),
+                if thread.is_main() {
+                    thread.next().map(|q| &q.turn)
+                } else {
+                    None
+                },
+            )
             .await
             .map_err(|e| StoreError::Backend(e.into()))?;
         if let Some(selected) = self
@@ -4818,10 +4825,16 @@ impl PersonalHostBridge {
         {
             return Err(board::GroupError::NotFound);
         }
-        if let BoardAction::Manage(board::Control::Model {
-            provider: Some(value),
-            ..
-        }) = &action
+        if let BoardAction::Manage(
+            board::Control::ChiefModel {
+                provider: Some(value),
+                ..
+            }
+            | board::Control::Model {
+                provider: Some(value),
+                ..
+            },
+        ) = &action
             && !self
                 .seat
                 .ready_profiles()?
@@ -4834,7 +4847,11 @@ impl PersonalHostBridge {
         }
         let retry = matches!(
             action,
-            BoardAction::Manage(board::Control::Model { .. } | board::Control::Tool { .. })
+            BoardAction::Manage(
+                board::Control::ChiefModel { .. }
+                    | board::Control::Model { .. }
+                    | board::Control::Tool { .. }
+            )
         );
         let id = Coordinator {
             board: &self.seat.board,
