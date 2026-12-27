@@ -2025,6 +2025,7 @@ impl HostRemoteHandler {
         message_key: Option<&str>,
         text: &str,
         now_ms: u64,
+        suggest: bool,
     ) -> Result<String, BridgeError> {
         let trimmed = text.trim();
         if trimmed.is_empty() {
@@ -2052,11 +2053,14 @@ impl HostRemoteHandler {
             .views
             .thread(&self.tenant, &self.owner_id, &thread)
             .await?;
-        let delta = self
+        let mut delta = self
             .board
             .prepare_chief_delta(tv.thread.bot(), tv.thread.is_main(), &new, now_ms)
             .await
             .map_err(|e| BridgeError::Bootstrap(e.to_string()))?;
+        if suggest {
+            delta.quoted.push("Desktop composer preference: only if there is an obvious next message the owner might type, put it on the final line as <!-- next: message --> in their language, under 60 characters. Omit it when uncertain, when waiting for their answer, or when finished.".into());
+        }
         let message = BotMessage {
             id: msg_id,
             text: text.to_owned(),
@@ -2469,7 +2473,9 @@ impl RemoteBridgeHandler for HostRemoteHandler {
                         .unwrap_or_else(|| self.alloc_id("phone", now_ms));
                     let msg_key = params.get("messageKey").and_then(Value::as_str);
                     let turn_id = self
-                        .submit_owner_message_inner(thread_id, &req_key, msg_key, text, now_ms)
+                        .submit_owner_message_inner(
+                            thread_id, &req_key, msg_key, text, now_ms, false,
+                        )
                         .await
                         .map_err(|err| match err {
                             BridgeError::InvalidInput(_) => RemoteRpcError::new("invalid_params"),
@@ -4413,13 +4419,25 @@ impl PersonalHostBridge {
         text: &str,
         now_ms: u64,
     ) -> Result<String, BridgeError> {
+        self.submit_desktop_message(thread_id, request_key, message_key, text, now_ms, false)
+            .await
+    }
+    pub(crate) async fn submit_desktop_message(
+        &self,
+        thread_id: &str,
+        request_key: &str,
+        message_key: Option<&str>,
+        text: &str,
+        now_ms: u64,
+        suggest: bool,
+    ) -> Result<String, BridgeError> {
         let _permit = self
             .remote_handler
             .admission
             .try_read()
             .map_err(|_| BridgeError::Bootstrap("Maintenance in progress".into()))?;
         self.remote_handler
-            .submit_owner_message_inner(thread_id, request_key, message_key, text, now_ms)
+            .submit_owner_message_inner(thread_id, request_key, message_key, text, now_ms, suggest)
             .await
     }
 
@@ -5544,6 +5562,22 @@ mod profile_identity {
         if let Some(path) = std::env::var_os("BOKI_TEST_IDENTITY_DIRECTORY") {
             let root = PathBuf::from(path);
             let store = KeyStore::open_keychain(&root.join("test.keychain-db")).unwrap();
+            if std::env::var_os("BOKI_TEST_RESIGNED").is_some() {
+                match desktop_identity(&store, &root) {
+                    Err(BridgeError::KeyStore(KeyStoreError::NeedsUser)) => {
+                        println!("resigned keychain requires system approval")
+                    }
+                    Ok((_, keys)) => {
+                        println!("Resigned actor opened the original identity.");
+                        assert_eq!(
+                            keys.identity().id().to_string(),
+                            std::env::var("BOKI_TEST_EXPECTED_PUBLIC_ID").unwrap()
+                        );
+                    }
+                    _ => panic!("Unexpected Keychain result"),
+                }
+                return;
+            }
             let id = desktop_identity(&store, &root).unwrap().1.identity().id();
             assert_eq!(
                 id.to_string(),
@@ -5569,17 +5603,45 @@ mod profile_identity {
             .1
             .identity()
             .id();
-        for _ in 0..2 {
-            let result = Command::new(std::env::current_exe().unwrap())
+        let alternate = root.join("BokiNext");
+        std::fs::copy(std::env::current_exe().unwrap(), &alternate).unwrap();
+        assert!(
+            Command::new("/usr/bin/codesign")
+                .args([
+                    "--force",
+                    "--sign",
+                    "-",
+                    "--identifier",
+                    "com.aimpact.boki.test.next"
+                ])
+                .arg(&alternate)
+                .status()
+                .unwrap()
+                .success()
+        );
+        for resigned in [false, true, false] {
+            let mut actor = Command::new(if resigned {
+                alternate.clone()
+            } else {
+                std::env::current_exe().unwrap()
+            });
+            if resigned {
+                actor.env("BOKI_TEST_RESIGNED", "1");
+            }
+            let result = actor
                 .env("HOME", &root)
                 .env("BOKI_TEST_IDENTITY_DIRECTORY", &root)
                 .env("BOKI_TEST_EXPECTED_PUBLIC_ID", public.to_string())
                 .args([
                     "bridge::profile_identity::existing_keychain_reopens_in_fresh_process",
                     "--exact",
+                    "--nocapture",
                 ])
                 .output()
                 .unwrap();
+            if resigned {
+                println!("{}", String::from_utf8_lossy(&result.stdout));
+            }
             assert!(
                 result.status.success()
                     && String::from_utf8_lossy(&result.stdout).contains("1 passed"),

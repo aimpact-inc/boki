@@ -6,17 +6,139 @@ use nsh_core::prelude::*;
 use nsh_design::{input, toast_error};
 
 fn destination(value: &str) -> Option<String> {
-    let url = url::Url::parse(value.trim()).ok()?;
-    (url.scheme() == "https"
+    let raw = value.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let url = if raw.contains("://") {
+        url::Url::parse(raw).ok()?
+    } else if !raw.contains(char::is_whitespace) && raw.contains('.') {
+        url::Url::parse(&format!("https://{raw}")).ok()?
+    } else {
+        if raw.contains(':') {
+            return None;
+        }
+        url::Url::parse_with_params("https://www.google.com/search", &[("q", raw)]).ok()?
+    };
+    (matches!(url.scheme(), "https" | "http")
         && url.has_host()
         && url.username().is_empty()
         && url.password().is_none())
     .then(|| url.into())
 }
 
-pub(super) fn pane(nav: Nav) -> impl IntoElement {
-    let address = signal(SharedString::default());
+#[derive(Clone)]
+struct Page {
+    id: SharedString,
+    tab: host::Tab,
+    address: String,
+}
+impl PartialEq for Page {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id && self.address == other.address
+    }
+}
+impl Page {
+    fn new(browser: &host::Browser, id: usize) -> Self {
+        Self {
+            id: id.to_string().into(),
+            tab: browser.tab(),
+            address: String::new(),
+        }
+    }
+    fn title(&self) -> String {
+        url::Url::parse(&self.address)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_string))
+            .unwrap_or_else(|| "New tab".into())
+    }
+}
 
+pub(super) fn pane(nav: Nav) -> impl IntoElement {
+    use nsh_design::{TabsValue, tabs, tabs_list, tabs_trigger};
+    let browser = stored(host::Browser::default());
+    let pages = signal(vec![Page::new(&browser.get(), 1)]);
+    let active = signal(SharedString::from("1"));
+    let next = stored(2usize);
+    let add = move || {
+        let n = next.with(|v| {
+            let n = *v;
+            *v += 1;
+            n
+        });
+        let page = Page::new(&browser.get(), n);
+        let id = page.id.clone();
+        pages.update(|v| v.push(page));
+        active.set(id)
+    };
+    let close = move || {
+        let id = active.get_untracked();
+        let mut tabs = pages.get_untracked();
+        let Some(at) = tabs.iter().position(|p| p.id == id) else {
+            return;
+        };
+        tabs.remove(at);
+        let selection = tabs.get(at).or_else(|| tabs.last()).map(|p| p.id.clone());
+        pages.set(tabs);
+        if let Some(next) = selection {
+            active.set(next)
+        } else {
+            add()
+        }
+    };
+    view()
+        .test_id("browser-pane")
+        .flex_1()
+        .gap_2()
+        .p_2()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(section_heading("Browser", 2))
+                .child(icon_action("browser-add", "plus", "New tab", false, add))
+                .child(icon_action(
+                    "browser-more-close",
+                    "x",
+                    "Close tab",
+                    false,
+                    close,
+                ))
+                .child(icon_action(
+                    "browser-close-pane",
+                    "panel-right",
+                    "Close browser",
+                    false,
+                    move || nav.browser.set(false),
+                )),
+        )
+        .child(scroll().horizontal().h(px(42.)).child(dynamic(move || {
+            let mut row = tabs_list().accessibility_label("Browser tabs");
+            for page in pages.get() {
+                row = row.child(
+                    tabs_trigger()
+                        .test_id(&format!("browser-tab-{}", page.id))
+                        .value(page.id.clone())
+                        .child(text(format!("{} · {}", page.id, page.title())).number_of_lines(1)),
+                )
+            }
+            tabs()
+                .value(move || TabsValue::Controlled(Some(active.get())))
+                .on_value_change(move |v: &SharedString| active.set(v.clone()))
+                .child(row)
+        })))
+        .child(dynamic(move || {
+            let id = active.get();
+            let Some(tab) = pages.with_untracked(|v| v.iter().find(|p| p.id == id).cloned()) else {
+                return view().into_element();
+            };
+            page(tab, pages).into_element()
+        }))
+}
+fn page(tab: Page, pages: Signal<Vec<Page>>) -> impl IntoElement {
+    let address = signal(SharedString::from(tab.address));
+    let key = tab.id;
     let error = signal(None::<SharedString>);
     let viewer = signal(None::<(String, String)>);
     let sender = stored(None::<tokio::sync::mpsc::Sender<Action>>);
@@ -28,7 +150,7 @@ pub(super) fn pane(nav: Nav) -> impl IntoElement {
     let go = move || match destination(&address.get_untracked()) {
         Some(url) => send(Action::Open(url)),
         None => {
-            toast_error("Enter an HTTPS address without credentials.");
+            toast_error("Enter a web address or search terms.");
         }
     };
     let task = spawn(async move {
@@ -44,12 +166,15 @@ pub(super) fn pane(nav: Nav) -> impl IntoElement {
             ));
             return;
         }
-        match background(host::open()).await{
+        match background(tab.tab.open()).await{
             Ok(Ok(mut page))=>{
                 sender.replace(Some(page.tx));
                 viewer.set(Some((page.origin,page.url)));
                 while let Some(url)=page.location.recv().await {
-                    if url!="about:blank" {address.set(url.into());}
+                    if url!="about:blank"{
+                        address.set(url.clone().into());
+                        pages.update(|v|if let Some(p)=v.iter_mut().find(|p|p.id==key){p.address=url;});
+                    }
                 }
                 sender.replace(None);
                 error.set(Some("Browser disconnected. Close the pane and reopen it to retry.".into()));
@@ -59,24 +184,8 @@ pub(super) fn pane(nav: Nav) -> impl IntoElement {
     });
     cleanup(move || task.cancel());
     view()
-        .test_id("browser-pane")
         .flex_1()
         .gap_2()
-        .p_2()
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(section_heading("Browser", 2))
-                .child(icon_action(
-                    "browser-more-close",
-                    "x",
-                    "Close private tab",
-                    false,
-                    move || nav.browser.set(false),
-                )),
-        )
         .child(
             view()
                 .flex_row()
@@ -103,13 +212,20 @@ pub(super) fn pane(nav: Nav) -> impl IntoElement {
                     move || send(Action::Reload),
                 ))
                 .child(
-                    view().flex_1().child(
-                        input()
-                            .test_id("browser-address-input")
-                            .placeholder("https://")
-                            .value(move || Some(address.get()))
-                            .on_change(move |s: &SharedString| address.set(s.clone())),
-                    ),
+                    view()
+                        .flex_1()
+                        .on_key_down(move |e: &KeyEvent| {
+                            if e.key == "Enter" && viewer.get_untracked().is_some() {
+                                go()
+                            }
+                        })
+                        .child(
+                            input()
+                                .test_id("browser-address-input")
+                                .placeholder("Search or enter address")
+                                .value(move || Some(address.get()))
+                                .on_change(move |s: &SharedString| address.set(s.clone())),
+                        ),
                 )
                 .child(icon_action(
                     "browser-go",

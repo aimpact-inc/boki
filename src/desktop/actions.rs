@@ -65,7 +65,13 @@ pub fn device(store: BokiStore) -> impl IntoElement {
         for (tab,name) in [(DesktopTab::Providers,"Manage providers"),(DesktopTab::Accounts,"Manage accounts"),(DesktopTab::Remote,"Mobile Remote")]{
             panel=panel.child(action_button("device-navigate",name,ButtonVariant::Outline,ButtonSize::Sm,Some(tab.icon()),false,move||store.set_desktop_tab(tab)));
         }
-        panel=panel.child(section_heading("Standing rules",2));
+        let report=serde_json::json!({"version":env!("CARGO_PKG_VERSION"),"os":std::env::consts::OS,"arch":std::env::consts::ARCH,
+            "running":s.tray_ready,"threads":s.threads.len(),"agents":s.board.agents.len(),"providers":s.providers.len(),
+            "plugins":s.plugins.len(),"skills":s.skills.len(),"mcp":s.mcp_servers.len(),"pending_approvals":s.pending_approvals.len()});
+        panel=panel.child(view().flex_row().gap_2()
+         .child(nsh_design::copy_button().test_id("device-copy-report").value(report.to_string()))
+         .child(caption_text("Copy diagnostics · version, system and counts only")))
+         .child(section_heading("Standing rules",2));
         if s.board.automation.rules.is_empty(){panel=panel.child(caption_text("No standing rules."))}
         for rule in &s.board.automation.rules{
             panel=panel.child(view().flex_row().gap_2().items_center().child(body_text(format!("{:?} · {} · {:?}",rule.scope(),rule.action(),rule.target())))
@@ -247,6 +253,35 @@ pub fn automation(store: BokiStore) -> impl IntoElement {
         .child(dreaming(store, agent, schedule_data, busy, time, zone))
 }
 
+pub(super) fn dream_settings(store: BokiStore) -> impl IntoElement {
+    let time = signal(SharedString::from("22:00"));
+    let zone = signal(SharedString::from("UTC"));
+    let (agent, menu) = bot_picker("dream-bot", store, || {});
+    let data = computed(move || store.read(|s| s.board.automation.clone()));
+    let busy = computed(move || {
+        agent.get().is_none()
+            || store.read(|s| s.board_busy || s.maintenance_lock.blocks_mutations())
+    });
+    view()
+        .gap_2()
+        .child(menu)
+        .child(
+            view()
+                .flex_row()
+                .gap_2()
+                .child(
+                    view()
+                        .flex_1()
+                        .child(field("dream-time", "Daily at", "22:00", time)),
+                )
+                .child(
+                    view()
+                        .flex_1()
+                        .child(field("dream-zone", "Time zone", "UTC", zone)),
+                ),
+        )
+        .child(dreaming(store, agent, data, busy, time, zone))
+}
 fn dreaming(
     store: BokiStore,
     agent: Memo<Option<crate::board::Agent>>,
@@ -661,6 +696,7 @@ pub fn channels(store: BokiStore) -> impl IntoElement {
     let data = computed(move || store.read(|s| s.board.automation.clone()));
     view().test_id("settings-page-channels").gap_3()
       .child(section_heading("Channels",1))
+      .child(personal_wechat(store))
       .child(body_text("Forward final answers from one bot. Incoming commands, tool requests and approvals stay off."))
       .child(menu)
       .child(dynamic(move||{
@@ -715,4 +751,177 @@ pub fn channels(store: BokiStore) -> impl IntoElement {
           } else {panel=panel.child(caption_text("No deliveries yet."))}
           panel.into_element()
       }))
+}
+
+fn personal_wechat(store: BokiStore) -> impl IntoElement {
+    use crate::wechat::{Command, State};
+    let draft = signal(SharedString::default());
+    let state = computed(move || store.read(|s| s.wechat.clone()));
+    cleanup(move || {
+        if store.read_untracked(|s| {
+            matches!(
+                s.wechat,
+                State::Starting | State::Challenge(_) | State::Scanned
+            )
+        }) {
+            store.wechat(Command::Cancel)
+        }
+    });
+    let busy = computed(move || store.read(|s| s.maintenance_lock.blocks_mutations()));
+    let control = move |id: &'static str, label: &'static str, cmd: fn() -> Command| {
+        action_button(
+            id,
+            label,
+            ButtonVariant::Outline,
+            ButtonSize::Sm,
+            None,
+            busy,
+            move || store.wechat(cmd()),
+        )
+    };
+    view().gap_2().test_id("wechat-section")
+     .child(section_heading("Personal WeChat",2))
+     .child(caption_text("Scan with WeChat to send messages to yourself. Messages from WeChat cannot start tasks."))
+     .child(dynamic(move||{
+        let status=state.get();
+        let mut panel=view().gap_2();
+        match &status{
+            State::Off|State::Expired=>{
+                panel=panel.child(control("wechat-connect",if status==State::Off{"Connect WeChat"}else{"Reconnect WeChat"},||Command::Connect));
+            }
+            State::Starting|State::Challenge(_)|State::Scanned=>{
+                let auth=match &status{
+                    State::Challenge(value)=>super::qr("wechat-signin-qr","Scan with WeChat",value,3),
+                    State::Scanned=>body_text("Confirm on your phone.").into_element(),
+                    _=>loading_spinner("wechat-loading","Preparing QR code").into_element(),
+                };
+                panel=panel.test_id("wechat-signin").child(auth).child(control("wechat-signin-cancel","Cancel",||Command::Cancel));
+            }
+            State::WaitingHello=>panel=panel.child(body_text("Send a message to the bot in WeChat to complete the connection.")),
+            State::Locked|State::Removing=>{
+                panel=panel.child(body_text(if status==State::Removing{"WeChat disconnected. Unlock the key store to finish cleanup."}else{"Unlock the key store to restore WeChat."}))
+                  .child(control("wechat-unlock-retry","Retry",||Command::Retry));
+                #[cfg(target_os="macos")]
+                {panel=panel.child(control("wechat-authorize","Request WeChat Keychain access",||Command::Authorize));}
+            }
+            State::Problem(reason)=>panel=panel.child(body_text(*reason)).child(control("wechat-retry","Try again",||Command::Retry)),
+            State::Connected|State::Sent|State::Sending=>{
+                panel=panel.child(caption_text(if status==State::Sent{"Sent to your WeChat."}else{"Connected"}))
+                 .child(field("wechat-message","Message to myself","Write a message",draft))
+                 .child(action_button("wechat-send","Send to myself",ButtonVariant::Outline,ButtonSize::Sm,None,
+                  move||busy.get()||state.get()==State::Sending||draft.get().trim().is_empty(),
+                  move||store.wechat(Command::Send(draft.get_untracked().trim().to_owned()))));
+            }
+        }
+        if matches!(status,State::WaitingHello|State::Problem(_)|State::Connected|State::Sent){
+            panel=panel.child(action_button("wechat-disconnect","Disconnect",ButtonVariant::Ghost,ButtonSize::Sm,None,busy,move||{
+                draft.set(SharedString::default());store.wechat(Command::Disconnect)
+            }));
+        }
+        panel
+     }))
+}
+
+pub fn abilities(store: BokiStore) -> impl IntoElement {
+    let (agent, menu) = bot_picker("abilities-bot", store, || {});
+    let rules = computed(move || store.read(|s| s.board.automation.rules.clone()));
+    let servers = computed(move || store.read(|s| s.mcp_servers.clone()));
+    let busy =
+        computed(move || store.read(|s| s.board_busy || s.maintenance_lock.blocks_mutations()));
+    view()
+        .test_id("abilities-page")
+        .gap_3()
+        .child(section_heading(
+            || super::settings::tr("settings.page.abilities"),
+            1,
+        ))
+        .child(menu)
+        .child(dynamic(move || {
+            let Some(a) = agent.get() else {
+                return caption_text("No active bots.").into_element();
+            };
+            view()
+                .gap_2()
+                .child(body_text(format!("{} · autonomous work", a.name)))
+                .child(setting_switch(
+                    "bot-auto",
+                    "Allow autonomous work",
+                    a.mode == Mode::Auto,
+                    busy,
+                    move |v| {
+                        send(
+                            store,
+                            Control::Mode {
+                                bot: a.id.clone(),
+                                mode: if *v { Mode::Auto } else { Mode::Observe },
+                            },
+                        )
+                    },
+                ))
+                .child(caption_text(
+                    "Tool approvals and standing rules still apply.",
+                ))
+                .into_element()
+        }))
+        .child(section_heading("Tool access by bot", 2))
+        .child(dynamic(move || {
+            let mut panel = view().gap_2();
+            let enabled = servers
+                .get()
+                .into_iter()
+                .filter(|m| m.enabled)
+                .collect::<Vec<_>>();
+            if enabled.is_empty() {
+                panel = panel.child(caption_text("No enabled MCP servers."))
+            }
+            for m in enabled {
+                panel = panel.child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(body_text(m.name))
+                        .child(tool_menu(store, m.id, m.url)),
+                );
+            }
+            panel
+        }))
+        .child(disconnected_tools(store))
+        .child(action_button(
+            "abilities-manage",
+            "Manage MCP servers",
+            ButtonVariant::Outline,
+            ButtonSize::Sm,
+            Some("plug"),
+            busy,
+            move || store.set_desktop_tab(DesktopTab::Mcp),
+        ))
+        .child(section_heading("Standing rules · all bots", 2))
+        .child(dynamic(move || {
+            let mut panel = view().gap_2();
+            if rules.get().is_empty() {
+                panel = panel.child(caption_text("No standing rules."))
+            }
+            for rule in rules.get() {
+                panel = panel.child(
+                    view()
+                        .flex_row()
+                        .gap_2()
+                        .items_center()
+                        .child(body_text(format!(
+                            "{:?} · {} · {:?}",
+                            rule.scope(),
+                            rule.action(),
+                            rule.target()
+                        )))
+                        .child(manage(
+                            store,
+                            "abilities-revoke",
+                            "Revoke",
+                            Control::Revoke(rule),
+                        )),
+                )
+            }
+            panel
+        }))
 }

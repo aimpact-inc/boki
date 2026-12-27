@@ -380,6 +380,8 @@ impl MobileConnectionState {
 /// Primary desktop workbench navigation sections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DesktopTab {
+    Abilities,
+    Connections,
     General,
     Channels,
     Automation,
@@ -396,10 +398,12 @@ pub enum DesktopTab {
 }
 
 impl DesktopTab {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 15] = [
         Self::Chat,
         Self::Team,
         Self::General,
+        Self::Abilities,
+        Self::Connections,
         Self::Channels,
         Self::Device,
         Self::Automation,
@@ -414,6 +418,8 @@ impl DesktopTab {
 
     pub const fn id(self) -> &'static str {
         match self {
+            Self::Abilities => "abilities",
+            Self::Connections => "connections",
             Self::General => "general",
             Self::Channels => "channels",
             Self::Chat => "chat",
@@ -432,6 +438,8 @@ impl DesktopTab {
 
     pub const fn label(self) -> &'static str {
         match self {
+            Self::Abilities => "Abilities",
+            Self::Connections => "Connections",
             Self::General => "General",
             Self::Channels => "Channels",
             Self::Chat => "Chat",
@@ -450,6 +458,8 @@ impl DesktopTab {
 
     pub const fn icon(self) -> &'static str {
         match self {
+            Self::Abilities => "sliders-horizontal",
+            Self::Connections => "link-2",
             Self::General => "settings",
             Self::Channels => "send",
             Self::Chat => "message-square",

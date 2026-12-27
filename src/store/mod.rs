@@ -72,6 +72,8 @@ pub use types::{
 /// WebSocket transport.
 pub trait StoreBackend: 'static {
     fn maintenance(&self, _next: MaintenanceLockState) {}
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    fn wechat(&self, _command: crate::wechat::Command) {}
     fn check_update(&self) {}
     fn read_memory(&self, _bot: String, _query: String) {}
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -185,6 +187,8 @@ pub struct BokiState {
     pub board_reply: Option<Result<String, String>>,
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     pub board_busy: bool,
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    pub wechat: crate::wechat::State,
     pub drafts: HashMap<SharedString, SharedString>,
     pub memory_view: Option<MemoryView>,
     pub remote_speakers: HashMap<SharedString, SharedString>,
@@ -194,8 +198,6 @@ pub struct BokiState {
     pub threads: Vec<ThreadSummary>,
     pub messages: Transcript,
     pub pending_requests: Vec<PendingRequest>,
-    pub live_steps: Vec<LiveStep>,
-    pub todos_by_turn: HashMap<TurnId, Vec<TodoItem>>,
     pub pending_approvals: HashMap<SharedString, PendingApproval>,
     pub approval_in_flight: Option<SharedString>,
     pub maintenance_lock: MaintenanceLockState,
@@ -234,6 +236,8 @@ impl Default for BokiState {
             board_reply: None,
             #[cfg(not(any(target_os = "ios", target_os = "android")))]
             board_busy: false,
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            wechat: Default::default(),
             drafts: HashMap::new(),
             memory_view: None,
             remote_speakers: HashMap::new(),
@@ -243,8 +247,6 @@ impl Default for BokiState {
             threads: Vec::new(),
             messages: Transcript::default(),
             pending_requests: Vec::new(),
-            live_steps: Vec::new(),
-            todos_by_turn: HashMap::new(),
             pending_approvals: HashMap::new(),
             approval_in_flight: None,
             maintenance_lock: MaintenanceLockState::Unlocked,
@@ -576,10 +578,19 @@ impl BokiState {
     }
 }
 
+/// Progress ticks have a different cadence from workspace snapshots. Keep history and
+/// navigation out of the dependency graph of a streaming step.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Progress {
+    pub live_steps: Vec<LiveStep>,
+    pub todos_by_turn: HashMap<TurnId, Vec<TodoItem>>,
+}
+
 /// Reactive `Copy` store handle backed by private signals.
 #[derive(Clone, Copy)]
 pub struct BokiStore {
     state: Signal<BokiState>,
+    pub progress: Signal<Progress>,
     backend: Stored<Option<Rc<dyn StoreBackend>>>,
 }
 
@@ -597,6 +608,7 @@ impl BokiStore {
     pub fn new_with_state(initial: BokiState) -> Self {
         Self {
             state: signal(initial),
+            progress: signal(Progress::default()),
             backend: stored(None),
         }
     }
@@ -740,6 +752,15 @@ impl BokiStore {
             b.maintenance(next.clone())
         }
         self.state.update(|s| s.maintenance_lock = next);
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    pub fn wechat(&self, cmd: crate::wechat::Command) {
+        if self.read_untracked(|s| s.maintenance_lock.blocks_mutations()) {
+            return;
+        }
+        if let Some(b) = self.backend.with(|b| b.clone()) {
+            b.wechat(cmd)
+        }
     }
     pub fn check_update(&self) {
         if let Some(b) = self.backend.with(|b| b.clone()) {

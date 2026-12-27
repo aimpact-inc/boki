@@ -72,7 +72,32 @@ async fn request(ws: &mut Chrome, id: u64, method: &str, params: Value) -> Resul
     Err("Browser closed.".into())
 }
 
-async fn connect(dir: &std::path::Path) -> Result<(Chrome, String)> {
+use std::sync::Arc;
+use tokio::sync::{OnceCell, oneshot};
+struct Process {
+    endpoint: String,
+    _lifetime: oneshot::Sender<()>,
+}
+#[derive(Clone, Default)]
+pub struct Browser(Arc<OnceCell<Process>>);
+#[derive(Clone)]
+pub struct Tab {
+    browser: Browser,
+    target: Arc<OnceCell<Target>>,
+}
+struct Target {
+    id: String,
+    _lifetime: oneshot::Sender<()>,
+}
+impl Browser {
+    pub fn tab(&self) -> Tab {
+        Tab {
+            browser: self.clone(),
+            target: Arc::default(),
+        }
+    }
+}
+async fn endpoint(dir: &std::path::Path) -> Result<String> {
     let file = dir.join("DevToolsActivePort");
     let content = loop {
         if let Ok(text) = std::fs::read_to_string(&file)
@@ -88,38 +113,9 @@ async fn connect(dir: &std::path::Path) -> Result<(Chrome, String)> {
         .next()
         .filter(|s| s.starts_with("/devtools/browser/"))
         .ok_or("No browser target")?;
-    let (mut ws, _) = connect_async(format!("ws://127.0.0.1:{port}{path}")).await?;
-    request(
-        &mut ws,
-        1,
-        "Browser.setDownloadBehavior",
-        json!({"behavior":"deny"}),
-    )
-    .await?;
-    let target = request(
-        &mut ws,
-        2,
-        "Target.createTarget",
-        json!({"url":"about:blank"}),
-    )
-    .await?;
-    let attached = request(
-        &mut ws,
-        3,
-        "Target.attachToTarget",
-        json!({"targetId":target["targetId"],"flatten":true}),
-    )
-    .await?;
-    Ok((
-        ws,
-        attached["sessionId"]
-            .as_str()
-            .ok_or("No browser session")?
-            .to_owned(),
-    ))
+    Ok(format!("ws://127.0.0.1:{port}{path}"))
 }
-
-pub async fn open() -> Result<Viewer> {
+async fn launch() -> Result<Process> {
     let dir = tempfile::tempdir()?;
     let mut child = chrome()?
         .args([
@@ -139,35 +135,116 @@ pub async fn open() -> Result<Viewer> {
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()?;
-    let (ws, session) = timeout(Duration::from_secs(10), connect(dir.path())).await??;
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
-    let addr = listener.local_addr()?.to_string();
-    let origin = format!("http://{addr}");
-    let mut random = [0; 32];
-    getrandom::fill(&mut random).map_err(|_| "Cannot start a private viewer.")?;
-    let token = crate::board::sha256_hex(&random);
-    let url = format!("{origin}/view?{token}");
-    let (tx, mut rx) = mpsc::channel(16);
-    let (send, location) = mpsc::unbounded_channel();
+    let endpoint = tokio::select! {
+        status=child.wait()=>return Err(format!("Browser exited during startup ({})",status?).into()),
+        result=timeout(Duration::from_secs(10),endpoint(dir.path()))=>result.map_err(|_|"Browser did not publish its private endpoint in 10 seconds")??,
+    };
+    let (mut ws, _) = connect_async(&endpoint).await?;
+    request(
+        &mut ws,
+        1,
+        "Browser.setDownloadBehavior",
+        json!({"behavior":"deny"}),
+    )
+    .await?;
+    let (keep, closed) = oneshot::channel();
     tokio::spawn(async move {
-        let run = async {
-            let socket =
-                timeout(Duration::from_secs(20), accept(&listener, &addr, &token)).await??;
-            drop(listener);
-            stream(ws, session, socket, &mut rx, &send).await
-        };
-        tokio::select! {_=send.closed()=>{},_=child.wait()=>{},result=run=>if result.is_err(){log::warn!("Browser viewer disconnected")}}
+        tokio::select! {_=closed=>{},_=child.wait()=>{}}
         let _ = child.kill().await;
         drop(dir);
     });
-    Ok(Viewer {
-        origin,
-        url,
-        tx,
-        location,
+    Ok(Process {
+        endpoint,
+        _lifetime: keep,
     })
 }
+impl Tab {
+    async fn attach(&self) -> Result<(Chrome, String)> {
+        let process = self.browser.0.get_or_try_init(launch).await?;
+        let target = self
+            .target
+            .get_or_try_init(|| async {
+                let (mut ws, _) = connect_async(&process.endpoint).await?;
+                let target = request(
+                    &mut ws,
+                    2,
+                    "Target.createTarget",
+                    json!({"url":"about:blank"}),
+                )
+                .await?;
+                let id = target["targetId"]
+                    .as_str()
+                    .ok_or("Missing target")?
+                    .to_owned();
+                let closing = id.clone();
+                let (keep, closed) = oneshot::channel();
+                tokio::spawn(async move {
+                    let _ = closed.await;
+                    let _ = timeout(
+                        Duration::from_secs(2),
+                        request(
+                            &mut ws,
+                            4,
+                            "Target.closeTarget",
+                            json!({"targetId":closing}),
+                        ),
+                    )
+                    .await;
+                });
+                Result::Ok(Target {
+                    id,
+                    _lifetime: keep,
+                })
+            })
+            .await?;
+        let (mut ws, _) = connect_async(&process.endpoint).await?;
+        let attached = request(
+            &mut ws,
+            3,
+            "Target.attachToTarget",
+            json!({"targetId":target.id,"flatten":true}),
+        )
+        .await?;
+        Ok((
+            ws,
+            attached["sessionId"]
+                .as_str()
+                .ok_or("No browser session")?
+                .to_owned(),
+        ))
+    }
 
+    pub async fn open(self) -> Result<Viewer> {
+        let (ws, session) = timeout(Duration::from_secs(15), self.attach())
+            .await
+            .map_err(|_| "Could not attach the private tab")??;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let addr = listener.local_addr()?.to_string();
+        let origin = format!("http://{addr}");
+        let mut random = [0; 32];
+        getrandom::fill(&mut random).map_err(|_| "Cannot start a private viewer.")?;
+        let token = crate::board::sha256_hex(&random);
+        let url = format!("{origin}/view?{token}");
+        let (tx, mut rx) = mpsc::channel(16);
+        let (send, location) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let run = async {
+                let socket =
+                    timeout(Duration::from_secs(20), accept(&listener, &addr, &token)).await??;
+                drop(listener);
+                stream(ws, session, socket, &mut rx, &send).await
+            };
+            tokio::select! {_=send.closed()=>{},result=run=>if result.is_err(){log::warn!("Browser viewer disconnected")}}
+            drop(self);
+        });
+        Ok(Viewer {
+            origin,
+            url,
+            tx,
+            location,
+        })
+    }
+}
 async fn accept(
     listener: &TcpListener,
     addr: &str,
@@ -272,6 +349,9 @@ async fn stream(
         }}
     }
     cmd!("Page.enable", json!({}));
+    cmd!("Page.bringToFront", json!({}));
+    cmd!("Page.getFrameTree", json!({}));
+    let initial = seq;
     loop {
         tokio::select! {
             action=rx.recv()=>match action {
@@ -289,6 +369,9 @@ async fn stream(
                 if !message.is_text(){continue}
                 let v:Value=serde_json::from_str(message.to_text()?)?;
                 if v["sessionId"]!=session{continue}
+                if v["id"]==initial && let Some(url)=v["result"]["frameTree"]["frame"]["url"].as_str(){
+                    location.send(url.to_owned())?;
+                }
                 let p=&v["params"];
                 if let Some((id,delta))=history && v["id"]==id{
                     history=None;
@@ -353,7 +436,38 @@ mod tests {
     #[tokio::test]
     #[ignore = "Requires a local Chrome, Chromium or Edge installation"]
     async fn private_tab_renders_and_closes() -> Result<()> {
-        let page = open().await?;
+        let browser = Browser::default();
+        let first = browser.tab();
+        let second = browser.tab();
+        let (mut first_ws, first_session) = first.attach().await?;
+        let marker = json!({"id":20,"sessionId":first_session,"method":"Page.navigate","params":{"url":"about:blank#one"}});
+        first_ws.send(Message::text(marker.to_string())).await?;
+        while let Some(m) = first_ws.next().await {
+            let reply: Value = serde_json::from_str(m?.to_text()?)?;
+            if reply["id"] == 20 {
+                assert!(reply["error"].is_null());
+                break;
+            }
+        }
+        drop(first_ws);
+        let _ = second.attach().await?;
+        let (mut resumed, session) = first.attach().await?;
+        let history =
+            json!({"id":21,"sessionId":session,"method":"Page.getNavigationHistory","params":{}});
+        resumed.send(Message::text(history.to_string())).await?;
+        let response = resumed.next().await.ok_or("No history")??;
+        let v: Value = serde_json::from_str(response.to_text()?)?;
+        let h = &v["result"];
+        assert_eq!(
+            h["entries"][h["currentIndex"].as_u64().unwrap() as usize]["url"],
+            "about:blank#one"
+        );
+        drop(resumed);
+        assert_ne!(
+            first.target.get().unwrap().id,
+            second.target.get().unwrap().id
+        );
+        let page = first.clone().open().await?;
         let mut url = url::Url::parse(&page.url)?;
         let mut stream = TcpStream::connect(("127.0.0.1", url.port().unwrap())).await?;
         stream
@@ -378,13 +492,18 @@ mod tests {
             json!({"type":"watch","width":640,"height":480}).to_string(),
         ))
         .await?;
-        let frame = timeout(Duration::from_secs(8), ws.next()).await?.unwrap()?;
+        let frame = timeout(Duration::from_secs(8), ws.next())
+            .await
+            .map_err(|_| "No browser frame within 8 seconds")?
+            .ok_or("Viewer closed")??;
         let data: Value = serde_json::from_str(frame.to_text()?)?;
         assert_eq!(data["type"], "frame");
         assert!(data["data"].as_str().unwrap().len() > 64);
         let tx = page.tx.clone();
         drop(page);
-        timeout(Duration::from_secs(5), tx.closed()).await?;
+        timeout(Duration::from_secs(5), tx.closed())
+            .await
+            .map_err(|_| "Viewer did not release the tab")?;
         Ok(())
     }
 }

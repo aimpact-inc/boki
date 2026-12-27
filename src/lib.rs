@@ -8,6 +8,8 @@ pub mod corgi;
 pub mod desktop;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod desktop_runtime;
+#[cfg(target_os = "macos")]
+mod keychain;
 pub mod mobile;
 pub mod remote_client;
 pub mod shell;
@@ -15,6 +17,8 @@ pub mod store;
 pub mod ui;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod updates;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub mod wechat;
 
 use nsh_base::theme;
 use nsh_core::{

@@ -6,7 +6,7 @@ mod chat;
 mod groups;
 mod inbox;
 mod remote;
-mod settings;
+pub(crate) mod settings;
 mod team;
 pub(crate) mod voice;
 mod workbench;
@@ -94,6 +94,8 @@ fn quick_switcher_dialog(nav: team::Nav, open: Signal<bool>) -> impl IntoElement
 
 fn tab_test_id(tab: DesktopTab) -> &'static str {
     match tab {
+        DesktopTab::Abilities => "nav-tab-abilities",
+        DesktopTab::Connections => "nav-tab-connections",
         DesktopTab::Channels => "nav-tab-channels",
         DesktopTab::General => "nav-tab-general",
         DesktopTab::Chat => "nav-tab-chat",
@@ -108,4 +110,23 @@ fn tab_test_id(tab: DesktopTab) -> &'static str {
         DesktopTab::Remote => "nav-tab-remote",
         DesktopTab::Updates => "nav-tab-updates",
     }
+}
+
+fn qr(id: &'static str, label: &'static str, value: &str, scale: u32) -> AnyElement {
+    let Ok(code) = qrcode::QrCode::new(value.as_bytes()) else {
+        return crate::ui::caption_text("The QR code is too large.").into_element();
+    };
+    let edge = px((code.width() as u32 + 8) as f32 * scale as f32);
+    let xml = code
+        .render::<qrcode::render::svg::Color>()
+        .quiet_zone(true)
+        .module_dimensions(scale, scale)
+        .build();
+    svg(nsh_core::element::ImageSrc::svg_markup(&xml))
+        .test_id(id)
+        .accessible(true)
+        .label(label)
+        .w(edge)
+        .h(edge)
+        .into_element()
 }

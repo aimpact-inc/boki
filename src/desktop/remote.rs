@@ -211,6 +211,10 @@ pub fn remote_panel(store: BokiStore) -> impl IntoElement {
                                     .gap_1()
                                     .accessible(true)
                                     .label("Pairing QR payload")
+                                    .child(dynamic(move||match store.read(|s|s.pairing.pairing_uri.clone()){
+                                        Some(uri)=>super::qr("desktop-pairing-qr","Scan to pair a phone",&uri,2),
+                                        None=>view().into_element(),
+                                    }))
                                     .child(body_text(move || {
                                         if store.read(|s| s.pairing.pairing_uri.is_some()) {
                                             SharedString::from("QR Pairing Ready")

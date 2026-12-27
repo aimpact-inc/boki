@@ -40,6 +40,8 @@ pub fn workbench_view(store: BokiStore, tab: DesktopTab) -> impl IntoElement {
                 ))
                 .child(match tab {
                     DesktopTab::General => super::settings::general(store).into_element(),
+                    DesktopTab::Abilities => super::actions::abilities(store).into_element(),
+                    DesktopTab::Connections => super::settings::connections(store).into_element(),
                     DesktopTab::Channels => super::actions::channels(store).into_element(),
                     DesktopTab::Device => super::actions::device(store).into_element(),
                     DesktopTab::Automation => super::actions::automation(store).into_element(),
