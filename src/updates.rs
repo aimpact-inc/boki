@@ -558,11 +558,13 @@ pub(crate) mod tests {
     #[test]
     fn an_update_that_ended_makes_way_though_its_lock_file_is_still_open() {
         let tmp = tempfile::tempdir().unwrap();
-        let held = lock(tmp.path(), tmp.path()).unwrap();
+        // The temporary folder of macOS is behind a link, which `lock` refuses.
+        let updates = tmp.path().canonicalize().unwrap();
+        let held = lock(&updates, &updates).unwrap();
         let _inherited = held.0.try_clone().unwrap();
-        assert!(lock(tmp.path(), tmp.path()).is_err());
+        assert!(lock(&updates, &updates).is_err());
         drop(held);
-        lock(tmp.path(), tmp.path()).unwrap();
+        lock(&updates, &updates).unwrap();
     }
 
     #[cfg(unix)]
