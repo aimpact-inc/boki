@@ -570,7 +570,7 @@ fn post_view(nav: Nav, post: TopicPostRecord) -> AnyElement {
             .board
             .with(|b| names(b, post.targets.iter().map(|id| id.as_str())));
         return owner_bubble(
-            post.text.into(),
+            SharedString::from(post.text),
             computed(move || (!to.is_empty()).then(|| trf!("topics.to", names = to.clone()))),
         )
         .into_element();

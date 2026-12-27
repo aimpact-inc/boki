@@ -1,10 +1,12 @@
 //! What a bot writes: Markdown, set at the size messages are read at.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
-use nsh_base::text_view::{Block, Inline, Parser, TextViewClasses};
+use nsh_base::text_view::{Block, Document, Inline, Parser, TextViewClasses};
 use nsh_core::prelude::*;
 
+use super::surface::memo;
 use super::typography::READING;
 
 /// Short, unformatted lines already read. Rows a virtual list recycles come back within a few
@@ -30,11 +32,43 @@ impl PlainLines {
     }
 }
 
-/// `source` as headings, lists, tables and code. A plain sentence stays one text.
-pub fn prose(source: SharedString, seen: Option<Stored<PlainLines>>) -> AnyElement {
+#[derive(Clone, PartialEq)]
+enum Body {
+    Line(SharedString),
+    Rich(Arc<Document>),
+}
+
+/// `source` as headings, lists, tables and code. A plain sentence stays one text, which a recycled
+/// row only gives new words.
+pub fn prose(
+    source: impl IntoReactive<SharedString>,
+    seen: Option<Stored<PlainLines>>,
+) -> impl IntoElement {
+    let source = memo(source);
+    let body = computed(move || read(source.get(), seen));
+    when(
+        move || body.with(|b| matches!(b, Body::Line(_))),
+        move || {
+            text(move || match body.get() {
+                Body::Line(line) => line,
+                Body::Rich(_) => SharedString::default(),
+            })
+            .selectable(true)
+            .app_class(format!("text-foreground {READING}"))
+        },
+    )
+    .otherwise(move || {
+        dynamic(move || match body.get() {
+            Body::Rich(document) => rich(document),
+            Body::Line(_) => view().into_element(),
+        })
+    })
+}
+
+fn read(source: SharedString, seen: Option<Stored<PlainLines>>) -> Body {
     let seen = seen.filter(|_| source.len() <= PlainLines::LONGEST);
     if let Some(line) = seen.and_then(|s| s.with(|s| s.lines.get(&source).cloned())) {
-        return plain(line);
+        return Body::Line(line);
     }
     let document = Parser::new().markdown(&source);
     if let [Block::Paragraph { content, .. }] = document.blocks.as_slice()
@@ -45,11 +79,15 @@ pub fn prose(source: SharedString, seen: Option<Stored<PlainLines>>) -> AnyEleme
         if let Some(seen) = seen {
             seen.with(|s| s.remember(source, line.clone()));
         }
-        return plain(line);
+        return Body::Line(line);
     }
+    Body::Rich(document.into())
+}
+
+fn rich(document: Arc<Document>) -> AnyElement {
     let class = |value: &str| Some(SharedString::from(value.to_owned()));
     nsh_base::text_view()
-        .document(Some(document))
+        .document(Some(Arc::unwrap_or_clone(document)))
         .selectable(true)
         .classes(TextViewClasses {
             root: class(&format!("gap-3 text-foreground {READING}")),
@@ -63,12 +101,5 @@ pub fn prose(source: SharedString, seen: Option<Stored<PlainLines>>) -> AnyEleme
             link: class("text-link"),
             ..TextViewClasses::default()
         })
-        .into_element()
-}
-
-fn plain(line: SharedString) -> AnyElement {
-    text(line)
-        .selectable(true)
-        .app_class(format!("text-foreground {READING}"))
         .into_element()
 }

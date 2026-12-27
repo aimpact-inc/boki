@@ -15,6 +15,8 @@ pub struct Data {
     pub rows: Vec<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) file: Option<std::path::PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plugin: Option<Box<plugin::Binding>>,
 }
 impl Data {
     fn markdown(&self) -> String {
@@ -32,7 +34,13 @@ impl Data {
             )
         };
 
-        result.push_str(&line(&self.columns));
+        result.push_str(&line(
+            &self
+                .columns
+                .iter()
+                .map(|key| self.header(key))
+                .collect::<Vec<_>>(),
+        ));
         result.push_str(&line(&vec!["---".to_string(); self.columns.len()]));
         for row in &self.rows {
             result.push_str(&line(row))
@@ -53,6 +61,7 @@ impl Data {
         let result = Self {
             name,
             file: None,
+            plugin: None,
             columns,
             rows,
         };
@@ -61,10 +70,11 @@ impl Data {
     }
     fn validate(&self) -> Result<(), ChannelError> {
         if self.columns.is_empty()
-            || self.columns.len() > 16
+            || self.file.is_some() && self.plugin.is_some()
+            || self.columns.len() > if self.plugin.is_some() { 32 } else { 16 }
             || self.columns.iter().any(|v| v.trim().is_empty())
             || self.columns.iter().collect::<BTreeSet<_>>().len() != self.columns.len()
-            || self.rows.is_empty()
+            || self.rows.is_empty() && self.plugin.is_none()
             || self.rows.iter().any(|row| row.len() != self.columns.len())
         {
             return Err(invalid());
@@ -161,6 +171,7 @@ impl Report {
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Library {
+    pub plugin_tools: Vec<plugin::Target>,
     pub items: Vec<Arc<Report>>,
     pub subscriptions: BTreeMap<String, BTreeSet<String>>,
     pub pins: BTreeMap<String, Vec<String>>,
@@ -173,6 +184,11 @@ pub enum Change {
         origin: Option<String>,
         base: u64,
         draft: Draft,
+    },
+    AttachPlugin {
+        id: String,
+        base: u64,
+        request: plugin::Request,
     },
     Dashboard {
         id: String,
@@ -232,6 +248,9 @@ impl ChannelsStore {
     }
     pub(super) async fn library(&self, agents: &[Agent]) -> Result<Library, ChannelError> {
         let mut lib = Library::default();
+        if let Some(plugins) = &self.report_plugins {
+            lib.plugin_tools = plugin::targets(plugins)?;
+        }
         for a in agents.iter().filter(|a| a.standing != Standing::Archived) {
             if let Some(row) =
                 load_json::<BTreeSet<String>>(&*self.store, &self.tenant, "boki.report.sync", &a.id)
@@ -367,6 +386,26 @@ impl Coordinator<'_> {
                 )
                 .await
             }
+            Change::AttachPlugin { id, base, request } => {
+                let _guard = b.retries.lock(&id).await?;
+                let mut r = b.report(&id).await?.ok_or(ChannelError::NotFound)?.value;
+                self.active(&BotId::new(&r.bot).map_err(|_| invalid())?)
+                    .await?;
+                if r.rev != base
+                    || r.layout.as_ref().is_some_and(|s| !s.simple())
+                    || r.draft.data.is_some()
+                {
+                    return Err(conflict());
+                }
+                let data = b.fetch_table(&r.bot, &request).await?;
+                r.layout = None;
+                r.draft.data = Some(data);
+                let layout = r.as_surface("owner")?;
+                r.draft = layout.project(&layout.defaults(), "");
+                r.layout = Some(layout);
+                r.rev += 1;
+                b.commit_report(r, self.now, vec![]).await
+            }
             Change::Dashboard { id, base } => {
                 let mut r = b.report(&id).await?.ok_or(ChannelError::NotFound)?.value;
                 self.active(&BotId::new(&r.bot).map_err(|_| invalid())?)
@@ -495,5 +534,6 @@ impl Coordinator<'_> {
     }
 }
 pub mod layout;
+pub mod plugin;
 pub mod surface;
 pub(crate) mod tools;

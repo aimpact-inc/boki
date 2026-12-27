@@ -1186,7 +1186,7 @@ impl TurnProduct for BokiSeat {
             .model_and_basis(
                 thread.bot(),
                 if thread.is_main() {
-                    thread.next().map(|q| &q.turn)
+                    thread.next().map(|q| (&q.turn, &q.root))
                 } else {
                     None
                 },
@@ -2848,7 +2848,8 @@ impl PersonalHostBridge {
             .map_err(|e| BridgeError::Bootstrap(e.to_string()))?;
 
         let store = Arc::new(SqliteStore::open(&host_dir.join("byok.sqlite"))?);
-        let board = ChannelsStore::new(store.clone(), config.tenant_id.clone());
+        let mut board = ChannelsStore::new(store.clone(), config.tenant_id.clone());
+        board.report_plugins = Some(plugins.clone());
         let mut registry = ExtensionRegistry::default();
         registry
             .add_action(byok_bot_collaboration::messaging::send_action(
@@ -3498,19 +3499,23 @@ impl PersonalHostBridge {
                 handler.wake_tx.notify_one();
                 let now_ms = handler.app.environment.now();
                 if let Ok((_, threads)) = handler.load_bot_and_threads(now_ms).await {
-                    let active: Vec<(RunId, String)> = threads
+                    let active: Vec<_> = threads
                         .iter()
                         .filter_map(|tv| {
-                            tv.thread
-                                .running()
-                                .map(|r| (r.run.clone(), r.turn.as_str().to_owned()))
+                            tv.thread.running().map(|r| {
+                                (
+                                    r.run.clone(),
+                                    r.turn.as_str().to_owned(),
+                                    tv.thread.bot().clone(),
+                                )
+                            })
                         })
                         .collect();
                     // Reap completed watchers before spawning new ones.
                     if let Ok(mut map) = watched_runs.lock() {
                         map.retain(|_, handle| !handle.is_finished());
                     }
-                    for (run_id, turn_id) in active {
+                    for (run_id, turn_id, bot) in active {
                         let already = watched_runs
                             .lock()
                             .ok()
@@ -3520,7 +3525,11 @@ impl PersonalHostBridge {
                         }
                         if let Ok(Some(watch)) = handler.app.watch(&tenant, &run_id).await {
                             let h = Arc::clone(&handler);
-                            let task = tokio::spawn(run_live_watch(h, watch, turn_id));
+                            let run = run_id.as_str().to_owned();
+                            let task = tokio::spawn(async move {
+                                let observer = h.board.observe_tables(run, &bot).await;
+                                run_live_watch(h, watch, turn_id, observer).await;
+                            });
                             if let Ok(mut map) = watched_runs.lock() {
                                 map.insert(run_id, task);
                             } else {
@@ -4808,7 +4817,11 @@ impl PersonalHostBridge {
             return Err(board::ChannelError::NotFound);
         }
         if let BoardAction::Manage(
-            board::Control::ChiefModel {
+            board::Control::SpecialistModel {
+                provider: Some(value),
+                ..
+            }
+            | board::Control::ChiefModel {
                 provider: Some(value),
                 ..
             }
@@ -4830,7 +4843,8 @@ impl PersonalHostBridge {
         let retry = matches!(
             action,
             BoardAction::Manage(
-                board::Control::ChiefModel { .. }
+                board::Control::SpecialistModel { .. }
+                    | board::Control::ChiefModel { .. }
                     | board::Control::Model { .. }
                     | board::Control::Tool { .. }
             )
@@ -5480,7 +5494,12 @@ fn resolve_runtime_bin(
     )
 }
 
-async fn run_live_watch(handler: Arc<HostRemoteHandler>, mut watch: Watch, turn_id: String) {
+async fn run_live_watch(
+    handler: Arc<HostRemoteHandler>,
+    mut watch: Watch,
+    turn_id: String,
+    mut observer: Option<board::reports::plugin::Watcher>,
+) {
     let mut pending_todos: HashMap<String, AgentEvent> = HashMap::new();
     let mut last_unnamed_todo: HashMap<String, AgentEvent> = HashMap::new();
     loop {
@@ -5491,6 +5510,9 @@ async fn run_live_watch(handler: Arc<HostRemoteHandler>, mut watch: Watch, turn_
                         let ReceivedEvent::Known(event) = ev else {
                             continue;
                         };
+                        if let Some(o) = &observer {
+                            o.observe(step.attempt.as_str(), event);
+                        }
                         match event.as_ref() {
                             AgentEvent::Progress { text, .. } => {
                                 handler.record_live_step(&turn_id, text.clone(), None);
@@ -5545,7 +5567,9 @@ async fn run_live_watch(handler: Arc<HostRemoteHandler>, mut watch: Watch, turn_
             Ok(Some(Seen::Run(_))) => {
                 handler.bump_and_notify();
             }
-            Ok(Some(Seen::Missed(_))) => {}
+            Ok(Some(Seen::Missed(_))) => {
+                observer = None;
+            }
             Ok(None) | Err(_) => break,
         }
     }

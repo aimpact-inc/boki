@@ -2019,6 +2019,48 @@ fn serve_mock_openai_chat(
         buf
     };
 
+    if path == "/report-plugin" && expected_key == "local-plugin" {
+        if !request_line.starts_with("POST ") {
+            return write!(
+                stream,
+                "HTTP/1.1 405 Method Not Allowed\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            );
+        }
+        let q: Value = serde_json::from_slice(&raw_body).unwrap();
+        if q.get("id").is_none() {
+            return write!(
+                stream,
+                "HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            );
+        }
+        let answer = match q["method"].as_str().unwrap() {
+            "initialize" => {
+                json!({"protocolVersion":q["params"]["protocolVersion"],"capabilities":{"tools":{}},"serverInfo":{"name":"fixture","version":"1"}})
+            }
+            "tools/list" => {
+                json!({"tools":[{"name":"totals","description":"Regional totals","inputSchema":{"type":"object","properties":{"desk":{"type":"object"}}}}]})
+            }
+            "tools/call" => {
+                let mut calls = requests.lock().unwrap();
+                calls.push(q["params"].clone());
+                let n = calls.len();
+                let data = json!({"asOf":"2026-12-27","title":"Totals","source":{"label":"Desk"},"columns":[{"key":"amount","label":"Amount","type":"number"}],"rows":[{"amount":n * 73}]});
+                match n {
+                    2 => json!({"isError":true,"content":[{"type":"text","text":"fixture busy"}]}),
+                    3 => json!({"content":[],"structuredContent":{"wrong":"path"}}),
+                    _ => json!({"content":[],"structuredContent":{"pages":[{"net/value~":data}]}}),
+                }
+            }
+            other => panic!("unexpected method {other}"),
+        };
+        let body = json!({"jsonrpc":"2.0","id":q["id"],"result":answer}).to_string();
+        return write!(
+            stream,
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        );
+    }
+
     if path != "/v1/chat/completions" {
         let body = json!({ "error": { "message": format!("unexpected path {path}") } }).to_string();
         return write!(
@@ -2143,6 +2185,43 @@ fn serve_mock_openai_chat(
             let inspect = tools.iter().find(|s| s.ends_with("bbs_inspect"));
             let calls = turn_messages.iter().filter(|m| m["role"] == "tool").count();
             let (name, args) = match (answer, calls, search, inspect) {
+                _ if prompt.contains("Bind the plugin table") => {
+                    let input = json!({"desk":{"regions":["HK","TW"],"net":true,"round":null,"range":[1,9]}});
+                    if calls == 0 {
+                        (
+                            tools
+                                .iter()
+                                .find(|s| s.ends_with("__totals"))
+                                .unwrap()
+                                .clone(),
+                            input,
+                        )
+                    } else if calls == 1 {
+                        (
+                            tools
+                                .iter()
+                                .find(|s| s.ends_with("read_report"))
+                                .unwrap()
+                                .clone(),
+                            json!({"snapshotRef":{"server":"tables","tool":"totals","input":input,"pointer":"/pages/0/net~1value~0"}}),
+                        )
+                    } else {
+                        let raw = turn_messages.last().unwrap()["content"]
+                            .as_str()
+                            .unwrap_or_default();
+                        let widget = serde_json::from_str::<Value>(raw)
+                            .ok()
+                            .and_then(|v| v["widgetId"].as_str().map(str::to_owned));
+                        if let Some(widget) = widget {
+                            (
+                                submit_name,
+                                json!({"confirmable_action":[{"action":"compose_report","summary":"Use plugin table","draft":{"schemaVersion":"dynamic_report.v2","root":"root","elements":[{"type":"report_root","id":"root","props":{"layout":"report","title":"Plugin totals"},"children":["t"]},{"id":"t","type":"data_block","props":{"sourceId":"s_amount","emphasis":"primary"}}],"sources":[{"sourceId":"s_amount","kind":"data_table","binding":{"widgetId":widget}}]}}]}),
+                            )
+                        } else {
+                            (submit_name, json!({"status_note":"No matching widget"}))
+                        }
+                    }
+                }
                 _ if turn_messages[0]["content"]
                     .to_string()
                     .contains("Prepare a local report") =>
@@ -3830,6 +3909,28 @@ async fn bbs_independent_bot_delivery_and_chief() {
     })
     .await
     .unwrap();
+    host.save_provider(
+        "fact-local",
+        "openai-chat",
+        &format!("http://127.0.0.1:{}/v1", mock.port),
+        "gpt-4o-mini",
+        "bbs-local",
+    )
+    .unwrap();
+    for id in ["sales", "cost", "new"] {
+        host.board_action(Manage(boki_app::board::Control::Model {
+            bot: id.into(),
+            provider: Some("local-openai".into()),
+        }))
+        .await
+        .unwrap();
+        host.board_action(Manage(boki_app::board::Control::SpecialistModel {
+            bot: id.into(),
+            provider: Some("fact-local".into()),
+        }))
+        .await
+        .unwrap();
+    }
     let action = Post {
         channel: "team".into(),
         topic: None,
@@ -4009,6 +4110,17 @@ async fn bbs_independent_bot_delivery_and_chief() {
             let system = last["messages"][0]["content"].as_str().unwrap();
             assert_eq!(last["model"], "gpt-4.1");
             assert_eq!(lead["model"], "gpt-4.1-mini");
+            for name in ["Sales desk", "Cost desk"] {
+                let request = requests
+                    .iter()
+                    .find(|r| {
+                        r["messages"][0]["content"]
+                            .as_str()
+                            .is_some_and(|s| s.contains(name))
+                    })
+                    .unwrap();
+                assert_eq!(request["model"], "gpt-4o-mini");
+            }
             assert!(system.contains("[Boki Chief]") && !system.contains("Margin is 28."));
             assert!(
                 !last["messages"]
@@ -4183,6 +4295,16 @@ async fn local_model_team() {
         }))
         .await
         .unwrap();
+        if std::env::var_os("BOKI_SPECIALIST_FAST").is_some() {
+            for bot in &members {
+                host.board_action(Manage(Control::SpecialistModel {
+                    bot: bot.clone(),
+                    provider: Some("brief-local".into()),
+                }))
+                .await
+                .unwrap();
+            }
+        }
         let config = host.snapshot().await.unwrap().board.automation;
         assert_eq!(config.models["boki"], "local-openai");
         assert_eq!(config.chief_models["boki"], "brief-local");
@@ -4932,4 +5054,219 @@ fn dashboard_filters_and_atomic_patch_set() {
     let output = updated.project(&updated.defaults(), "").render();
     assert!(output.contains("Amount 31") && !output.contains("17"));
     assert!(Surface::admit(base.spec.clone(), Some(&updated), &sources).is_err());
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn report_plugin_replays_the_pinned_mcp_request_after_restart() {
+    use boki_app::board::{
+        BoardAction as Act, Control,
+        reports::{Change, Draft, plugin::Request},
+    };
+    use byok_device::plugins::{MCP_SCHEMA_1_1_0, PLUGIN_SCHEMA_1_1_0};
+    let _guard = lock_tcp_port_test().await;
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let cfg = real_host_config(&root).await;
+    let host = open_real_host(cfg.clone());
+    host.bootstrap_host().await.unwrap();
+    let mock = MockOpenAiServer::start("local-plugin");
+    let url = format!("http://127.0.0.1:{}/report-plugin", mock.port);
+    let dir = root.join("table-plugin");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("plugin.json"),json!({"$schema":PLUGIN_SCHEMA_1_1_0,"name":"local-tables","version":"1.0.0","description":"Local table source"}).to_string()).unwrap();
+    std::fs::write(dir.join("mcp.json"),json!({"$schema":MCP_SCHEMA_1_1_0,"mcpServers":{"tables":{"type":"streamable-http","url":url}}}).to_string()).unwrap();
+    let diagnostics = host.install_plugin(&dir).unwrap();
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    host.board_action(Act::Manage(Control::Tool {
+        bot: "boki".into(),
+        id: "tables".into(),
+        url: url.clone(),
+        attach: true,
+    }))
+    .await
+    .unwrap();
+    assert!(
+        host.snapshot()
+            .await
+            .unwrap()
+            .board
+            .reports
+            .plugin_tools
+            .is_empty()
+    );
+    host.allow_mcp_tool(&url, "totals").unwrap();
+    let tools = host.snapshot().await.unwrap().board.reports.plugin_tools;
+    let request = Request {
+        target: tools[0].clone(),
+        input: serde_json::from_value(
+            json!({"desk":{"regions":["HK","TW"],"net":true,"round":null,"range":[1,9]}}),
+        )
+        .unwrap(),
+        pointer: Some("/pages/0/net~1value~0".into()),
+    };
+    let id = String::from("bound");
+    let action = |c| Act::Report(Box::new(c));
+    let refresh = |base| {
+        action(Change::Refresh {
+            id: id.clone(),
+            base,
+            element: "table".into(),
+        })
+    };
+    host.board_action(action(Change::Save {
+        thread: "thread-main".into(),
+        id: id.clone(),
+        origin: None,
+        base: 0,
+        draft: Draft {
+            title: "Portfolio".into(),
+            markdown: "Recent results".into(),
+            ..Default::default()
+        },
+    }))
+    .await
+    .unwrap();
+    host.board_action(action(Change::AttachPlugin {
+        id: id.clone(),
+        base: 1,
+        request: request.clone(),
+    }))
+    .await
+    .unwrap();
+    let before = host.snapshot().await.unwrap().board.reports.items[0].clone();
+    assert!(before.draft.render().contains("73"));
+    host.shutdown().await;
+    drop(host);
+    let host = open_real_host(cfg);
+    host.bootstrap_host().await.unwrap();
+    host.board_action(refresh(2)).await.unwrap();
+    let failed = host.snapshot().await.unwrap().board.reports.items[0].clone();
+    assert_eq!(failed.layout.as_ref().unwrap().status()["table"], "failed");
+    assert!(host.board_action(refresh(2)).await.is_err());
+    assert!(host.board_action(refresh(3)).await.is_err());
+    assert_eq!(host.snapshot().await.unwrap().board.reports.items[0].rev, 3);
+    host.board_action(refresh(3)).await.unwrap();
+    let restored = host.snapshot().await.unwrap().board.reports.items[0].clone();
+    assert!(restored.draft.render().contains("292"));
+    assert_eq!(restored.rev, 4);
+    let model = MockOpenAiServer::start("bbs-local");
+    host.save_provider(
+        "plugin-model",
+        "openai-chat",
+        &format!("http://127.0.0.1:{}/v1", model.port),
+        "gpt-4.1-mini",
+        "bbs-local",
+    )
+    .unwrap();
+    let thread = host
+        .board_action(Act::OpenThread {
+            bot: "boki".into(),
+            title: "Plugin snapshot".into(),
+            request: "run-data".into(),
+        })
+        .await
+        .unwrap();
+    host.submit_owner_message(
+        &thread,
+        "tools-bound",
+        None,
+        "Bind the plugin table",
+        boki_remote::now_unix_ms(),
+    )
+    .await
+    .unwrap();
+    let end = tokio::time::Instant::now() + Duration::from_secs(35);
+    let mut approved = false;
+    loop {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let s = host.snapshot().await.unwrap();
+        if let Some(c) = s.pending_approvals.iter().find(|c| c.thread_id == thread) {
+            host.decide_thread_approval(&thread, &c.approval_id, true, "Approve once")
+                .await
+                .unwrap();
+        }
+        if !approved
+            && let Some(card) = s
+                .board
+                .cards
+                .iter()
+                .find(|c| c.about.thread.as_str() == thread)
+        {
+            host.board_action(Act::Decide {
+                card: card.id.clone(),
+                shown: card.digest.clone(),
+                approve: true,
+            })
+            .await
+            .unwrap();
+            approved = true;
+        }
+        if let Some(doc) = s.board.reports.items.iter().find(|r| r.thread == thread) {
+            assert!(approved);
+            assert_eq!(doc.draft.title, "Plugin totals");
+            assert!(doc.draft.render().contains("365"));
+            assert_eq!(mock.requests.lock().unwrap().len(), 5);
+            let captured = doc.id.clone();
+            host.board_action(action(Change::Refresh {
+                id: doc.id.clone(),
+                base: 1,
+                element: "t".into(),
+            }))
+            .await
+            .unwrap();
+            let s = host.snapshot().await.unwrap();
+            let fresh = s
+                .board
+                .reports
+                .items
+                .iter()
+                .find(|r| r.id == captured)
+                .unwrap();
+            assert_eq!(fresh.rev, 2);
+            assert!(fresh.draft.render().contains("438"));
+            break;
+        }
+        let t = s.threads.iter().find(|t| t.id == thread).unwrap();
+        if tokio::time::Instant::now() > end || t.status_slug == "blocked" {
+            let log = model.requests.lock().unwrap();
+            let tools = log.last().map(|r| {
+                r["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|m| m["role"] == "tool")
+                    .map(|m| m["content"].clone())
+                    .collect::<Vec<_>>()
+            });
+            panic!(
+                "plugin capture failed, status {}, calls {}, tools {:?}",
+                t.subtitle,
+                log.len(),
+                tools
+            );
+        }
+    }
+    host.revoke_mcp_tool(&url, "totals").unwrap();
+    assert!(host.board_action(refresh(4)).await.is_err());
+    host.remove_plugin("local-tables").unwrap();
+    assert!(host.board_action(refresh(4)).await.is_err());
+    assert_eq!(
+        host.snapshot()
+            .await
+            .unwrap()
+            .board
+            .reports
+            .items
+            .iter()
+            .find(|d| d.id == id)
+            .unwrap()
+            .rev,
+        4
+    );
+    let calls = mock.requests.lock().unwrap().clone();
+    assert_eq!(calls.len(), 6);
+    for call in calls {
+        assert_eq!(call["name"], "totals");
+        assert_eq!(call["arguments"], json!(request.input));
+    }
+    host.shutdown().await;
 }

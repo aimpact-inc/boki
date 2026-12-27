@@ -74,6 +74,9 @@ fn text(s: &str, max: usize) -> bool {
 fn key(s: &str) -> bool {
     ID.is_match(s) && s.len() <= 32
 }
+pub(super) fn column_key(key: &str) -> bool {
+    COLUMN.is_match(key)
+}
 impl Element {
     pub fn get(&self, name: &str) -> &str {
         self.props
@@ -156,7 +159,7 @@ impl Element {
             "table" => {
                 let mut keys = BTreeSet::new();
                 for k in self.values("columns") {
-                    if !COLUMN.is_match(k) || !keys.insert(k) {
+                    if !column_key(k) || !keys.insert(k) {
                         return Err(bad("duplicate_or_invalid_column"));
                     }
                 }

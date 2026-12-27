@@ -19,7 +19,7 @@ use crate::ui::{
 };
 
 /// What a layout puts under a bot's message, given the message and its words.
-pub type MessageFoot = Rc<dyn Fn(&MessageItem, SharedString) -> AnyElement>;
+pub type MessageFoot = Rc<dyn Fn(Memo<Option<MessageItem>>, Memo<SharedString>) -> AnyElement>;
 
 /// The name of a conversation: the bot's for its main one, what the owner called it otherwise.
 pub fn thread_name(state: &BokiState, thread: &ThreadSummary) -> SharedString {
@@ -226,13 +226,7 @@ impl Conversation {
                 });
                 view()
                     .app_class("w-full max-w-3xl self-center px-6")
-                    .child(dynamic(move || match message.get() {
-                        Some(message) => {
-                            let foot = foot.clone();
-                            untracked(move || self.message(message, foot, seen))
-                        }
-                        None => view().into_element(),
-                    }))
+                    .child(self.message(message, foot, seen))
             },
         )
         .test_id(self.ids.messages)
@@ -245,43 +239,58 @@ impl Conversation {
         .flex_1()
     }
 
+    /// A row the list recycles takes the next message's words in place; it is built anew only for
+    /// another author.
     fn message(
         self,
-        message: MessageItem,
+        message: Memo<Option<MessageItem>>,
         foot: Option<MessageFoot>,
         seen: Stored<PlainLines>,
-    ) -> AnyElement {
-        match message.author {
-            MessageAuthor::Owner => {
-                let store = self.store;
-                let key = message.key;
-                let note = computed(move || {
-                    store.read(|s| {
-                        s.pending_requests
-                            .iter()
-                            .find(|r| r.message_key == key)
-                            .and_then(|r| match r.status {
-                                PendingRequestStatus::InFlight => Some(tr("chat.sending")),
-                                PendingRequestStatus::Retrying => Some(tr("chat.retrying")),
-                                PendingRequestStatus::Rejected { .. } => Some(tr("chat.notSent")),
-                                PendingRequestStatus::Settled(_) => None,
-                            })
-                    })
-                });
-                owner_bubble(message.text, note).into_element()
-            }
-            MessageAuthor::System => remark(say(&message.text)).into_element(),
-            MessageAuthor::Assistant => {
-                let words = spoken(&message.text);
-                let mut answer = view()
-                    .app_class("gap-1.5")
-                    .child(prose(words.clone(), Some(seen)));
-                if let Some(foot) = foot {
-                    answer = answer.child(foot(&message, words));
+    ) -> impl IntoElement {
+        let author = computed(move || message.with(|m| m.as_ref().map(|m| m.author)));
+        let words = computed(move || {
+            message.with(|m| match m {
+                Some(m) if m.author == MessageAuthor::Assistant => spoken(&m.text),
+                Some(m) if m.author == MessageAuthor::System => say(&m.text),
+                Some(m) => m.text.clone(),
+                None => SharedString::default(),
+            })
+        });
+        dynamic(move || {
+            let foot = foot.clone();
+            match author.get() {
+                None => view().into_element(),
+                Some(MessageAuthor::Owner) => {
+                    owner_bubble(move || words.get(), self.delivery(message)).into_element()
                 }
-                answer.into_element()
+                Some(MessageAuthor::System) => remark(move || words.get()).into_element(),
+                Some(MessageAuthor::Assistant) => view()
+                    .app_class("gap-1.5")
+                    .child(prose(move || words.get(), Some(seen)))
+                    .child(foot.map(|foot| foot(message, words)))
+                    .into_element(),
             }
-        }
+        })
+    }
+
+    /// What the owner must know about a message of theirs: it is still going, or did not go.
+    fn delivery(self, message: Memo<Option<MessageItem>>) -> Memo<Option<SharedString>> {
+        let store = self.store;
+        let key = computed(move || message.with(|m| m.as_ref().map(|m| m.key.clone())));
+        computed(move || {
+            let key = key.get()?;
+            store.read(|s| {
+                s.pending_requests
+                    .iter()
+                    .find(|r| r.message_key == key)
+                    .and_then(|r| match r.status {
+                        PendingRequestStatus::InFlight => Some(tr("chat.sending")),
+                        PendingRequestStatus::Retrying => Some(tr("chat.retrying")),
+                        PendingRequestStatus::Rejected { .. } => Some(tr("chat.notSent")),
+                        PendingRequestStatus::Settled(_) => None,
+                    })
+            })
+        })
     }
 
     /// What stands over the message box: the running turn's steps, or its question.

@@ -65,7 +65,7 @@
 | 收起、打开左右两栏 | `sidebar_btn` 在顶栏最左，`panel_btn` 在最右，主页、频道、话题、对话都有 | `nav.rs` |
 | 顶栏里打开某一种内容（报告、浏览器） | `pane_btn` | `action.rs` |
 | 复制 | `copy_btn` `copy_icon` | `action.rs` |
-| 从几个里选一个 | `pick_btn`（即选即用）`choice_input`（在表单里） | `action.rs` `form.rs` |
+| 从几个里选一个 | `pick_btn`（即选即用，另一项选择用 `Pick::More` 放进子菜单）`choice_input`（在表单里） | `action.rs` `form.rs` |
 | 一行的其他动作 | `row_menu`，删除类排最后、标红 | `action.rs` |
 | 不能撤销的事 | `confirm`，系统原生对话框 | `action.rs` |
 | 即开即关 | `toggle` | `action.rs` |
@@ -78,7 +78,7 @@
 | 机器人、频道的头像 | `face`，取名字的第一个字 | `nav.rs` |
 | 手机底栏 | `tab_bar` | `nav.rs` |
 | 对话 | `owner_bubble` `remark` `composer` `turn_progress` `chat_empty` | `chat.rs` |
-| 机器人写的正文 | `prose` | `prose.rs` |
+| 机器人写的正文 | `prose`，滚动时复用同一行，只换文字 | `prose.rs` |
 | 后端传来的话 | `say`，`said.*` 里有译文；时刻换成当地时间 | `i18n.rs` |
 | 等用户决定 | `approval_card` | `chat.rs` |
 | 配对码 | `qr_code` | `qr.rs` |

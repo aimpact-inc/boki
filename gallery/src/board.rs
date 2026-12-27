@@ -275,6 +275,15 @@ pub fn full() -> Board {
         ),
     ]));
     board.reports.items = reports.into_iter().map(Arc::new).collect();
+    let sheets = "https://sheets.example/mcp";
+    board.reports.plugin_tools = read(json!([
+        {"plugin": "Sheets", "digest": "1", "server": "sheets", "url": sheets, "tool": "prices"},
+        {"plugin": "Sheets", "digest": "1", "server": "sheets", "url": sheets, "tool": "sales"},
+    ]));
+    board.automation.tools.insert(
+        "bot-research".into(),
+        [("sheets".to_owned(), sheets.to_owned())].into(),
+    );
     board
         .reports
         .pins

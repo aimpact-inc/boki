@@ -15,7 +15,10 @@ use super::typography::{READING, caption};
 
 /// What the owner wrote, at the right in the brand's tint. `note` says only what the owner must
 /// know: it is still going, or it did not go.
-pub fn owner_bubble(body: SharedString, note: Memo<Option<SharedString>>) -> impl IntoElement {
+pub fn owner_bubble(
+    body: impl IntoReactive<SharedString>,
+    note: Memo<Option<SharedString>>,
+) -> impl IntoElement {
     view()
         .app_class("items-end gap-1 pl-10")
         .child(text(body).selectable(true).app_class(format!(
@@ -28,7 +31,7 @@ pub fn owner_bubble(body: SharedString, note: Memo<Option<SharedString>>) -> imp
 }
 
 /// The app's own remark in a conversation: a centered line.
-pub fn remark(body: SharedString) -> impl IntoElement {
+pub fn remark(body: impl IntoReactive<SharedString>) -> impl IntoElement {
     view().app_class("items-center px-6 py-1").child(
         text(body)
             .selectable(true)

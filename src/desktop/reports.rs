@@ -20,7 +20,9 @@ use nsh_design::{
 use serde_json::json;
 
 use super::nav::Nav;
+use super::settings::clear;
 use crate::board::BoardAction;
+use crate::board::reports::plugin::{Request, Target};
 use crate::board::reports::surface::Surface;
 use crate::board::reports::{Change, Data, Draft, Report};
 use crate::connectors::documents::{self, Format};
@@ -28,8 +30,9 @@ use crate::connectors::{Provider, State};
 use crate::store::{BokiStore, ThreadStatus};
 use crate::trf;
 use crate::ui::{
-    Line, bar, bar_title, btn, caption, empty, icon_btn, icon_tile, line_row, notice, page_title,
-    primary_btn, quiet_btn, row_text, say, text_input, thread_look, tr,
+    Line, bar, bar_title, btn, caption, empty, form_dialog, form_field, icon_btn, icon_tile, label,
+    line_row, notice, page_title, primary_btn, quiet_btn, row_text, say, text_area, text_input,
+    thread_look, tr,
 };
 
 #[derive(Clone, PartialEq)]
@@ -315,11 +318,11 @@ impl Desk {
 }
 
 /// The reports made from this answer.
-pub fn chips(key: &str) -> impl IntoElement {
+pub fn chips(key: Memo<String>) -> impl IntoElement {
     let desk = use_context::<Desk>().expect("desktop report scope");
-    let key = key.to_owned();
+    let made = computed(move || key.with(|key| desk.chips.with(|chips| chips.get(key).cloned())));
     dynamic(move || {
-        let made = desk.chips.with(|chips| chips.get(&key).cloned());
+        let made = made.get();
         view().app_class("flex-row flex-wrap gap-1.5").children(
             made.unwrap_or_default().into_iter().map(|r| {
                 let id = r.id.clone();
@@ -337,14 +340,14 @@ pub fn chips(key: &str) -> impl IntoElement {
 }
 
 /// Makes a report from an answer.
-pub fn create_btn(key: String, words: SharedString) -> impl IntoElement {
+pub fn create_btn(key: Memo<String>, words: Memo<SharedString>) -> impl IntoElement {
     let desk = use_context::<Desk>().expect("desktop report scope");
     icon_btn(
         "report-from-reply",
         "file-plus-2",
         "reports.fromReply",
         false,
-        move || desk.create(Some(key.clone()), words.to_string()),
+        move || desk.create(Some(key.get_untracked()), words.get_untracked().to_string()),
     )
 }
 
@@ -676,6 +679,8 @@ fn report_view(nav: Nav, report: Arc<Report>, pinned: bool) -> impl IntoElement 
         )
         .into_element()
     });
+    let attach = (!has_table && report.layout.as_ref().is_none_or(Surface::simple))
+        .then(|| plugin_data(nav, &report).into_element());
     let titled = report.layout.is_none();
     let title = SharedString::from(report.draft.title.clone());
     let facts = facts(&report);
@@ -715,10 +720,162 @@ fn report_view(nav: Nav, report: Arc<Report>, pinned: bool) -> impl IntoElement 
         .child(
             scroll().app_class("flex-1").child(
                 view()
-                    .app_class("px-5 py-4")
-                    .child(report_body(nav, report)),
+                    .app_class("gap-4 px-5 py-4")
+                    .child(report_body(nav, report))
+                    .child(attach),
             ),
         )
+}
+
+/// Puts a table from one of the bot's plugins in a report that has none yet.
+fn plugin_data(nav: Nav, report: &Report) -> impl IntoElement {
+    let bot = report.bot.clone();
+    let (id, base) = (report.id.clone(), report.rev);
+    let choices = computed(move || {
+        nav.board.with(|board| {
+            let allowed = board.automation.tools.get(&bot);
+            board
+                .reports
+                .plugin_tools
+                .iter()
+                .filter(|t| allowed.and_then(|tools| tools.get(&t.server)) == Some(&t.url))
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+    });
+    let open = signal(false);
+    let options = signal(false);
+    let target = signal(None::<Target>);
+    let ask = signal(SharedString::default());
+    let place = signal(SharedString::default());
+    let pick = move |choice: &Target| {
+        // What was typed stays for another try with the same tool.
+        if target.with_untracked(|t| t.as_ref() != Some(choice)) {
+            clear(&[ask, place]);
+            options.set(false);
+            target.set(Some(choice.clone()));
+        }
+        open.set(true);
+    };
+    // What the fields ask for, or what is wrong with them.
+    let request = computed(move || {
+        let typed = ask.get();
+        let input = if typed.trim().is_empty() {
+            serde_json::Map::new()
+        } else {
+            serde_json::from_str(&typed).map_err(|_| tr("reports.badAsk"))?
+        };
+        let place = place.get();
+        let place = place.trim();
+        let request = Request {
+            target: target.get().ok_or_else(SharedString::default)?,
+            input,
+            pointer: (!place.is_empty()).then(|| place.to_owned()),
+        };
+        request.validate().map_err(|err| say(&err.to_string()))?;
+        Ok::<_, SharedString>(request)
+    });
+    let add = move || {
+        if let Ok(request) = request.get_untracked() {
+            nav.reports.send(Change::AttachPlugin {
+                id: id.clone(),
+                base,
+                request,
+            });
+        }
+    };
+    when(
+        move || choices.with(|c| !c.is_empty()),
+        move || {
+            view()
+                .app_class("flex-row")
+                .child(dynamic(move || {
+                    let mut menu = dropdown_menu().trigger(
+                        button()
+                            .test_id("report-add-source")
+                            .variant(ButtonVariant::Outline)
+                            .size(ButtonSize::Sm)
+                            .disabled(move || nav.busy())
+                            .child(icon().name("plus").size(14.0))
+                            .child(text(move || tr("reports.addData"))),
+                    );
+                    for choice in choices.get() {
+                        menu = menu.child(
+                            dropdown_menu_item()
+                                .label(format!("{} · {}", choice.plugin, choice.tool))
+                                .on_select(move |_: &()| pick(&choice)),
+                        );
+                    }
+                    menu
+                }))
+                .child(form_dialog(
+                    "report-source-dialog",
+                    "reports.addDataTitle",
+                    open,
+                    ("report-source-run", "reports.addDataDo"),
+                    move || nav.busy() || request.with(Result::is_err),
+                    add.clone(),
+                    view()
+                        .app_class("gap-4")
+                        .child(label(move || {
+                            SharedString::from(target.with(|t| {
+                                t.as_ref()
+                                    .map(|t| format!("{} · {}", t.plugin, t.tool))
+                                    .unwrap_or_default()
+                            }))
+                        }))
+                        .child(
+                            when(
+                                move || options.get(),
+                                move || {
+                                    view()
+                                        .app_class("gap-4")
+                                        .child(form_field(
+                                            "reports.ask",
+                                            text_area(
+                                                "report-plugin-arguments",
+                                                "reports.ask",
+                                                "{}",
+                                                ask,
+                                            ),
+                                        ))
+                                        .child(form_field(
+                                            "reports.place",
+                                            text_input(
+                                                "report-plugin-pointer",
+                                                "reports.place",
+                                                "/tables/0",
+                                                true,
+                                                place,
+                                            ),
+                                        ))
+                                        .child(when(
+                                            move || request.with(Result::is_err),
+                                            move || {
+                                                caption(move || {
+                                                    request.with(|r| {
+                                                        r.as_ref()
+                                                            .err()
+                                                            .cloned()
+                                                            .unwrap_or_default()
+                                                    })
+                                                })
+                                            },
+                                        ))
+                                },
+                            )
+                            .otherwise(move || {
+                                view().app_class("flex-row").child(quiet_btn(
+                                    "report-source-options",
+                                    move || tr("reports.askMore"),
+                                    false,
+                                    move || options.set(true),
+                                ))
+                            }),
+                        ),
+                ))
+        },
+    )
 }
 
 /// The report or the numbers behind it, and a search over them.
@@ -826,7 +983,7 @@ fn content(r: &Report, only_data: bool) -> impl IntoElement + use<> {
     if let Some(data) = &r.draft.data {
         ids.push("table");
         items.push(json!({"id":"table","component":"Table","title":data.name,
-          "columns":data.columns.iter().map(|s|json!({"label":s})).collect::<Vec<_>>(),
+          "columns":data.columns.iter().map(|s|json!({"label":data.header(s)})).collect::<Vec<_>>(),
           "rows":data.rows.iter().map(|row|row.iter().map(|s|json!({"valueText":s})).collect::<Vec<_>>()).collect::<Vec<_>>() }));
     }
     items.insert(0, json!({"id":"root","component":"Column","children":ids}));
@@ -1073,7 +1230,7 @@ fn sources(nav: Nav, r: &Report) -> impl IntoElement + use<> {
                         ButtonVariant::Ghost
                     })
                     .on_press(move |_: &()| desk.table.set(choice.clone()))
-                    .child(text(d.name.clone())),
+                    .child(text(d.caption()).app_class("min-w-0 shrink line-clamp-1")),
             );
         }
         if d.refreshable() {

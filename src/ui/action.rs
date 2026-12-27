@@ -9,7 +9,7 @@ use nsh_core::prelude::*;
 use nsh_design::{
     ButtonSize, ButtonVariant, IconButtonElement, MenuItemVariant, SwitchSize, alert_dialog,
     button, dropdown_menu, dropdown_menu_checkbox_item, dropdown_menu_item, dropdown_menu_label,
-    dropdown_menu_separator, icon, icon_button, show_alert_dialog, switch,
+    dropdown_menu_separator, dropdown_menu_sub, icon, icon_button, show_alert_dialog, switch,
 };
 
 use super::i18n::tr;
@@ -288,6 +288,12 @@ pub fn row_menu(
 pub enum Pick {
     /// The name of the choices below it.
     Title(SharedString),
+    /// Another choice, in a menu of its own.
+    More {
+        id: &'static str,
+        label: SharedString,
+        picks: Vec<Pick>,
+    },
     Choice {
         label: SharedString,
         checked: bool,
@@ -322,6 +328,29 @@ impl Pick {
     pub fn link(label: &'static str, on_select: impl Fn() + 'static) -> Self {
         Self::Link(label, Box::new(on_select))
     }
+
+    fn into_item(self) -> AnyElement {
+        match self {
+            Self::Choice {
+                label,
+                checked,
+                disabled,
+                on_select,
+            } => dropdown_menu_checkbox_item()
+                .label(label)
+                .checked(checked)
+                .disabled(disabled)
+                .on_select(move |_: &()| on_select())
+                .into_element(),
+            Self::Link(key, on_select) => dropdown_menu_item()
+                .label(move || tr(key))
+                .on_select(move |_: &()| on_select())
+                .into_element(),
+            Self::Title(title) => dropdown_menu_label().child(text(title)).into_element(),
+            // Menus go one level deep.
+            Self::More { .. } => view().into_element(),
+        }
+    }
 }
 
 /// A choice in place: it shows what is chosen, and opens on the rest.
@@ -344,26 +373,25 @@ pub fn pick_btn(
             .child(text(label).app_class("min-w-0 shrink line-clamp-1"))
             .child(icon().name("chevron-down").size(14.0)),
     );
+    let mut apart = false;
     for pick in picks {
         menu = match pick {
             Pick::Title(title) => menu.child(dropdown_menu_label().child(text(title))),
-            Pick::Choice {
-                label,
-                checked,
-                disabled,
-                on_select,
-            } => menu.child(
-                dropdown_menu_checkbox_item()
-                    .label(label)
-                    .checked(checked)
-                    .disabled(disabled)
-                    .on_select(move |_: &()| on_select()),
-            ),
-            Pick::Link(key, on_select) => menu.child(dropdown_menu_separator()).child(
-                dropdown_menu_item()
-                    .label(move || tr(key))
-                    .on_select(move |_: &()| on_select()),
-            ),
+            Pick::More { id, label, picks } => {
+                let mut more = dropdown_menu_sub().trigger_test_id(id).label(label);
+                for pick in picks {
+                    more = more.child(pick.into_item());
+                }
+                // The menus of their own stand together, apart from the choices.
+                if !std::mem::replace(&mut apart, true) {
+                    menu = menu.child(dropdown_menu_separator());
+                }
+                menu.child(more)
+            }
+            Pick::Link(..) => menu
+                .child(dropdown_menu_separator())
+                .child(pick.into_item()),
+            Pick::Choice { .. } => menu.child(pick.into_item()),
         };
     }
     menu

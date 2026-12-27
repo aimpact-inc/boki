@@ -98,7 +98,7 @@ pub fn row_text(
         ))
 }
 
-fn memo(value: impl IntoReactive<SharedString>) -> Memo<SharedString> {
+pub(super) fn memo(value: impl IntoReactive<SharedString>) -> Memo<SharedString> {
     match value.into_reactive() {
         Reactive::Static(value) => computed(move || value.clone()),
         Reactive::Bound(read) => computed(move || read()),

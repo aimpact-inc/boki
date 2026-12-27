@@ -79,7 +79,7 @@ fn blank(value: Signal<SharedString>) -> bool {
     value.with(|v| v.trim().is_empty())
 }
 
-fn clear(values: &[Signal<SharedString>]) {
+pub(super) fn clear(values: &[Signal<SharedString>]) {
     for value in values {
         value.set(SharedString::default());
     }

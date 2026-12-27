@@ -2,6 +2,8 @@ use super::*;
 /// Product-namespace SQLite persistence over `byok-store` `extension_rows` (`Format::version = 8`).
 #[derive(Clone)]
 pub struct ChannelsStore {
+    pub(crate) captures: Arc<reports::plugin::Captures>,
+    pub(crate) report_plugins: Option<byok_device::plugins::Plugins>,
     pub(super) retries: Arc<reports::surface::Retries>,
     pub(crate) profile_lock: Arc<tokio::sync::Mutex<()>>,
     pub(crate) suggest: Arc<std::sync::atomic::AtomicBool>,
@@ -15,6 +17,8 @@ impl ChannelsStore {
             store,
             tenant,
             suggest: Arc::default(),
+            captures: Arc::default(),
+            report_plugins: None,
             retries: Arc::default(),
             profile_lock: Arc::default(),
         }

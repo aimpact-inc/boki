@@ -2102,10 +2102,29 @@ fn desktop_accepts_model_suggestion_after_receipt() -> Result<(), String> {
             coalesced: false,
         });
         initial.messages = items.into();
-        provide_context(BokiStore::new_with_state(initial));
+        let store = BokiStore::new_with_state(initial);
+        provide_context(store);
         nsh_core::element::desktop::window()
             .id("main")
-            .content(boki_app::desktop::desktop_shell)
+            .content(move || {
+                view()
+                    .flex_1()
+                    .child(boki_app::desktop::desktop_shell())
+                    .child(
+                        nsh_base::button()
+                            .test_id("replace-reply")
+                            .child(text("Replace"))
+                            .on_press(move || {
+                                store.update(|s| {
+                                    let mut rows = s.messages.to_vec();
+                                    let item = rows.last_mut().unwrap();
+                                    item.key = MessageKey::new("replacement");
+                                    item.text = "Latest reply.".into();
+                                    s.messages = rows.into();
+                                })
+                            }),
+                    )
+            })
     }
     let mut app = Headless::start(EngineConfig {
         viewport: Size::new(Points(1280.), Points(820.)),
@@ -2123,5 +2142,140 @@ fn desktop_accepts_model_suggestion_after_receipt() -> Result<(), String> {
         Some("Check the totals")
     );
     assert!(app.screen().enabled("id:desktop-send-btn")?);
+    app.press("id:message-copy")?;
+    assert_eq!(app.screen().clipboard(), Some("Ready."));
+    app.press("id:replace-reply")?;
+    app.wait_for("text:Latest reply.")?;
+    app.press("id:message-copy")?;
+    assert_eq!(app.screen().clipboard(), Some("Latest reply."));
+    app.press("id:report-from-reply")?;
+    app.wait_for("id:report-editor")?;
+    assert!(!app.shows("Ready."));
+    Ok(())
+}
+
+/// What the window asked for. The app under test runs on a thread of its own.
+static ASKED: std::sync::Mutex<Vec<boki_app::board::BoardAction>> =
+    std::sync::Mutex::new(Vec::new());
+struct BoardActions;
+impl boki_app::store::StoreBackend for BoardActions {
+    fn board_action(&self, action: boki_app::board::BoardAction) {
+        ASKED.lock().unwrap().push(action);
+    }
+}
+
+/// One bot with a plugin it may use, and a report of its own without a table.
+fn bot_with_a_plugin() -> BokiState {
+    use boki_app::board::{Agent, Board};
+    let mut state = chat_state();
+    state.pending_approvals.clear();
+    state.providers = vec![boki_app::store::ProviderRecord {
+        id: "Fast".into(),
+        name: "Fast".into(),
+        protocol: "openai-chat".into(),
+        base_url: "https://models.example/v1".into(),
+        model: "small".into(),
+        key_state: boki_app::store::ProviderKeyState::Stored,
+        enabled: true,
+        model_hint: SharedString::default(),
+    }];
+    let url = "https://tables.example/mcp".to_owned();
+    let mut board = Board {
+        agents: vec![Agent {
+            id: "boki".into(),
+            name: "Boki".into(),
+            main: "thread-main".into(),
+            standing: byok_bot_collaboration::rules::Standing::Active,
+            mode: byok_bot_collaboration::rules::Mode::Auto,
+            instructions: String::new(),
+        }],
+        ..Board::default()
+    };
+    board.automation.tools.insert(
+        "boki".into(),
+        [("tables".to_owned(), url.clone())].into_iter().collect(),
+    );
+    board.reports.plugin_tools = vec![boki_app::board::reports::plugin::Target {
+        plugin: "Sheets".into(),
+        digest: "d".into(),
+        server: "tables".into(),
+        url,
+        tool: "totals".into(),
+    }];
+    board.reports.items = vec![std::sync::Arc::new(boki_app::board::reports::Report {
+        layout: None,
+        id: "plan".into(),
+        bot: "boki".into(),
+        thread: "thread-main".into(),
+        origin: None,
+        rev: 1,
+        draft: boki_app::board::reports::Draft {
+            title: "Plan".into(),
+            markdown: "What we know so far.".into(),
+            ..Default::default()
+        },
+    })];
+    state.board = board;
+    state
+}
+
+#[test]
+fn a_bot_has_a_model_for_topic_tasks_and_reports_take_plugin_data() -> Result<(), String> {
+    use boki_app::board::reports::Change;
+    use boki_app::board::{BoardAction, Control};
+    #[component]
+    fn PluginHarness() -> impl IntoElement {
+        ensure_boki_theme();
+        let store = BokiStore::new_with_state(bot_with_a_plugin());
+        store.attach_backend(std::rc::Rc::new(BoardActions));
+        provide_context(store);
+        harness_window(move || {
+            view()
+                .flex_1()
+                .child(boki_app::desktop::desktop_shell())
+                .child(
+                    nsh_base::button()
+                        .test_id("answered")
+                        .child(text("answered"))
+                        .on_press(move || store.update(|s| s.board_busy = false)),
+                )
+                .into_element()
+        })
+    }
+    let mut app = start_harness::<PluginHarness>(desktop_os(), 1280.0);
+    app.wait_for("id:bot-model")?;
+    app.press("id:bot-model")?;
+    app.press("id:bot-model-tasks")?;
+    app.wait_for("text:Same model")?;
+    app.press("text:Fast · small >> nth=1")?;
+    assert_eq!(
+        ASKED.lock().unwrap().pop(),
+        Some(BoardAction::Manage(Control::SpecialistModel {
+            bot: "boki".into(),
+            provider: Some("Fast".into()),
+        }))
+    );
+    app.press("id:answered")?;
+
+    app.press("id:report-library")?;
+    app.press("id:report-item")?;
+    app.press("id:report-add-source")?;
+    app.press("text:Sheets · totals")?;
+    app.press("id:report-source-options")?;
+    app.type_text("id:report-plugin-arguments", "{\"year\": 2026")?;
+    app.wait_for("text:Boki can’t read what to ask for. Check the quotes and brackets.")?;
+    assert!(!app.screen().enabled("id:report-source-run")?);
+    app.type_text("id:report-plugin-arguments", "}")?;
+    app.type_text("id:report-plugin-pointer", "/tables/0")?;
+    app.press("id:report-source-run")?;
+    let Some(BoardAction::Report(change)) = ASKED.lock().unwrap().pop() else {
+        return Err("the report asked for no data".into());
+    };
+    let Change::AttachPlugin { id, base, request } = *change else {
+        return Err("not a request for plugin data".into());
+    };
+    assert_eq!((id.as_str(), base), ("plan", 1));
+    assert_eq!(request.input["year"], 2026);
+    assert_eq!(request.pointer.as_deref(), Some("/tables/0"));
     Ok(())
 }

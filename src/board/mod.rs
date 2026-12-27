@@ -91,6 +91,8 @@ impl BoardScope {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ChannelError {
+    #[error("{}", "This plugin didn’t answer. Try again.")]
+    PluginExecution,
     #[error("{}", "This data can’t be loaded right now.")]
     SourceUnavailable,
     #[error("invalid_params: {0}")]
@@ -108,6 +110,9 @@ pub enum ChannelError {
 impl From<ChannelError> for ToolError {
     fn from(error: ChannelError) -> Self {
         match error {
+            ChannelError::PluginExecution => {
+                Self::Refused("This plugin didn’t answer. Try again.".into())
+            }
             ChannelError::SourceUnavailable => {
                 Self::Refused("This data can’t be loaded right now.".into())
             }

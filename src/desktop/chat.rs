@@ -128,20 +128,35 @@ fn toolbar(nav: Nav, chat: Conversation) -> impl IntoElement {
 }
 
 /// Under an answer: copy it, keep it as a report or a document, and the reports made from it.
-fn message_foot(message: &MessageItem, words: SharedString) -> AnyElement {
-    let key = message.key.as_str().to_owned();
-    let identity =
-        serde_json::json!(["thread", message.thread_id.as_ref(), message.key.as_str()]).to_string();
-    let copied = words.clone();
+fn message_foot(message: Memo<Option<MessageItem>>, words: Memo<SharedString>) -> AnyElement {
+    let key = computed(move || {
+        message.with(|m| {
+            m.as_ref()
+                .map(|m| m.key.as_str().to_owned())
+                .unwrap_or_default()
+        })
+    });
     view()
         .app_class("gap-2")
-        .child(reports::chips(&key))
+        .child(reports::chips(key))
         .child(
             view()
                 .app_class("-ml-2 flex-row items-center")
-                .child(copy_icon("message-copy", copied))
-                .child(reports::create_btn(key, words.clone()))
-                .child(apps::save_menu(identity, None, words)),
+                // These hold a state of their own, such as an open menu: it goes with the message.
+                .child(dynamic(move || copy_icon("message-copy", words.get())))
+                .child(reports::create_btn(key, words))
+                .child(dynamic(move || {
+                    let identity = message.with(|m| {
+                        m.as_ref().map(|m| {
+                            serde_json::json!(["thread", m.thread_id.as_ref(), m.key.as_str()])
+                                .to_string()
+                        })
+                    });
+                    identity.map_or_else(
+                        || view().into_element(),
+                        |identity| apps::save_menu(identity, None, words.get()).into_element(),
+                    )
+                })),
         )
         .into_element()
 }

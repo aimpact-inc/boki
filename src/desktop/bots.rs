@@ -80,7 +80,7 @@ pub fn bot_row(nav: Nav, bot: Memo<Option<Agent>>) -> impl IntoElement {
     )
 }
 
-/// Which model answers for the bot of this chat, and which one sums up its channels for it.
+/// Which model answers for the bot of this chat, and which ones do its other work.
 pub fn model_pick(nav: Nav) -> impl IntoElement {
     let store = nav.store;
     dynamic(move || {
@@ -88,13 +88,14 @@ pub fn model_pick(nav: Nav) -> impl IntoElement {
             return view().into_element();
         };
         let providers = store.read(|s| s.providers.clone());
-        let (model, chief) = nav.board.with(|b| {
+        let (model, tasks, chief) = nav.board.with(|b| {
             let leads = b
                 .chiefs
                 .iter()
                 .any(|c| c.bot_id.as_ref().is_some_and(|id| id.as_str() == bot.id));
             (
                 b.automation.models.get(&bot.id).cloned(),
+                b.automation.specialist_models.get(&bot.id).cloned(),
                 leads.then(|| b.automation.chief_models.get(&bot.id).cloned()),
             )
         });
@@ -125,18 +126,24 @@ pub fn model_pick(nav: Nav) -> impl IntoElement {
             }));
             picks
         };
-        let mut picks = Vec::new();
-        if chief.is_some() {
-            picks.push(Pick::Title(tr("bots.modelAnswers")));
-        }
-        picks.extend(choices(model, tr("bots.defaultModel"), |bot, provider| {
+        let mut picks = choices(model, tr("bots.defaultModel"), |bot, provider| {
             Control::Model { bot, provider }
-        }));
+        });
+        picks.push(Pick::More {
+            id: "bot-model-tasks",
+            label: tr("bots.modelTasks"),
+            picks: choices(tasks, tr("bots.sameModel"), |bot, provider| {
+                Control::SpecialistModel { bot, provider }
+            }),
+        });
         if let Some(now) = chief {
-            picks.push(Pick::Title(tr("bots.modelUpdates")));
-            picks.extend(choices(now, tr("bots.sameModel"), |bot, provider| {
-                Control::ChiefModel { bot, provider }
-            }));
+            picks.push(Pick::More {
+                id: "bot-model-updates",
+                label: tr("bots.modelUpdates"),
+                picks: choices(now, tr("bots.sameModel"), |bot, provider| {
+                    Control::ChiefModel { bot, provider }
+                }),
+            });
         }
         picks.push(Pick::link("bots.models", move || {
             store.set_desktop_tab(DesktopTab::Providers);
