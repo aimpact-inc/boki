@@ -328,12 +328,16 @@ async fn the_sdk_gets_only_listed_calls_and_filtered_answers() {
     let answer = send.run.await.0;
     assert_eq!(answer["ok"], false);
     assert_eq!(answer["message"], "Request failed");
+    assert_eq!(answer["code"], "method_failed");
 
     assert!(
         phones
             .event(&json!({ "event": "watch.auth", "url": "https://x" }))
             .is_none()
     );
-    let changed = json!({ "kind": "changed", "seq": 42 });
-    assert_eq!(phones.event(&changed).unwrap().0, changed);
+    let changed = json!({ "kind": "changed", "seq": 42, "secretField": "x" });
+    assert_eq!(
+        phones.event(&changed).unwrap().0,
+        json!({ "kind": "changed", "seq": 42 })
+    );
 }

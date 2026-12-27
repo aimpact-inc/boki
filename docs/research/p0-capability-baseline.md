@@ -78,7 +78,7 @@ SDK `a82c541a` 已导出下列接口。升级依赖时直接核对新提交的 `
 | P2 | `Accounts::open`、`Providers`、`Workers` | 账号探测测试与真实用户登录、跨平台打包分别记录。 |
 | P3 | `Settings::live_snapshot_bytes`、`App::watch`、`Runs::pending_approval`、`Runs::decide_approval` | 进程内重连和持久化审批分别验证。Host 重启不恢复内存进度。 |
 | P4 | `byok_remote`、`byok_wire::direct_channel` | [手机合约](../../crates/boki-remote/src/contract.rs)、[响应过滤](../../crates/boki-remote/src/sanitize.rs)、[接到 SDK 的边界](../../crates/boki-remote/src/bridge.rs)。撤销和监听由 [SDK 测试](https://github.com/aimpact-inc/byok-rust/blob/eb1ca74df177c1f36374f7cfbcf6d4e078a8f568/crates/byok-remote/tests/host.rs) 验收。外部隧道测试未配置时会直接返回，必须另留真机证据。 |
-| P5 | `byok_remote` 的中继连接和直连、`byok_relay_wire`。中继服务端仍在本仓 | [Rust 服务测试](../../crates/boki-relay/tests/relay_server.rs)、[调度与切换](../../crates/boki-remote/tests/p5_relay_and_direct.rs)、[Workers 测试](../../workers/boki-relay/test/relay.spec.ts)。桌面当前需要手填地址，官方入口与实际推送另验。本地测试不证明公网部署或推送到达。 |
+| P5 | `byok_remote` 的中继连接和直连、`byok_relay_wire`。中继服务端仍在本仓 | [Rust 服务测试](../../crates/boki-relay/tests/relay_server.rs)、[经过真实中继的连接](../../crates/boki-remote/tests/p5_relay_and_direct.rs)、[切换与撤销](../../tests/e2e_bridge.rs)、[SDK 的调度](https://github.com/aimpact-inc/byok-rust/blob/eb1ca74df177c1f36374f7cfbcf6d4e078a8f568/crates/byok-remote/src/scheduler.rs)、[Workers 测试](../../workers/boki-relay/test/relay.spec.ts)。桌面当前需要手填地址，官方入口与实际推送另验。本地测试不证明公网部署或推送到达。 |
 
 ## 5. Boki 柯基 4 态任务映射（`brand/boki`）
 

@@ -25,13 +25,11 @@ unwrap_used = "warn"
 wildcard_enum_match_arm = "warn"
 
 [target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dev-dependencies]
-async-trait = "0.1"
 boki-relay = { path = "../boki-relay" }
 byok-relay-wire = { git = "https://github.com/aimpact-inc/byok-rust", rev = "eb1ca74df177c1f36374f7cfbcf6d4e078a8f568" }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 getrandom = "0.4"
 p256 = { version = "0.14", default-features = false, features = ["ecdh"] }
-serde_json = "1"
 tempfile = "3"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "handshake"] }

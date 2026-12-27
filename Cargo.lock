@@ -437,7 +437,6 @@ dependencies = [
 name = "boki-remote"
 version = "0.1.0"
 dependencies = [
- "async-trait",
  "boki-relay",
  "byok-relay-wire",
  "byok-remote",
