@@ -1,6 +1,10 @@
 //! User-initiated desktop connections. Only display labels, challenge URLs and state reach NSH.
 use crate::{
-    connectors::{Action, Problem, Provider, State},
+    connectors::{
+        Action, Problem, Provider, State,
+        documents::{Preview, Source, valid_title},
+        outlook,
+    },
     store::BokiStore,
     ui::{locale::l, *},
 };
@@ -20,6 +24,11 @@ fn problem(p: Problem) -> &'static str {
         Problem::Timeout => "The request expired. Try again.",
         Problem::Conflict => "Another MCP server already uses the name notion.",
         Problem::Auth => "Authorization failed. Check the account and try again.",
+        Problem::Attachment => "Choose a valid supported file up to 64 MiB.",
+        Problem::Older => "A newer report has already been synced.",
+        Problem::Unconfirmed => {
+            "An earlier upload is unconfirmed. Check the destination before creating another copy."
+        }
         Problem::Save => "Save unconfirmed. Check the destination before retrying.",
         Problem::Invalid => "The service returned an invalid response.",
         Problem::Cli | Problem::Setup => "The connector could not complete the request.",
@@ -36,7 +45,9 @@ fn hint(p: Provider) -> &'static str {
         }
         Provider::Google => "Only files created or opened with this app.",
         Provider::OneDrive => "Access only the Boki folder in OneDrive.",
-        Provider::Outlook => "Read and edit mail, and read calendars. No mail sending.",
+        Provider::Outlook => {
+            "Create email drafts with approval and read calendar events. No mail sending."
+        }
     })
 }
 fn control(
@@ -116,7 +127,14 @@ pub fn services(store: BokiStore) -> impl IntoElement {
                                     Action::Cancel
                                 }));
                         }
-                        State::Connected { account, .. } => {
+                        State::Connected { account, profile } => {
+                            if p == Provider::Outlook {
+                                row = row.child(super::actions::tool_menu(
+                                    store,
+                                    outlook::ID.into(),
+                                    outlook::binding(&profile).into(),
+                                ));
+                            }
                             row = row
                                 .child(body_text(format!("{} · {}", l("Connected"), account)))
                                 .child(control(
@@ -199,9 +217,65 @@ pub fn services(store: BokiStore) -> impl IntoElement {
         }))
 }
 
-pub fn export(store: BokiStore, body: SharedString) -> impl IntoElement {
-    let destination = signal(None::<Provider>);
-    let name = signal(SharedString::default());
+#[derive(Clone, Copy)]
+struct SaveDialog {
+    source: Signal<Option<Source>>,
+    follow: Signal<bool>,
+    owner: Owner,
+    store: BokiStore,
+    destination: Signal<Option<Provider>>,
+    name: Signal<SharedString>,
+    review: Signal<Option<Result<Preview, Problem>>>,
+    generation: Signal<u64>,
+}
+impl SaveDialog {
+    fn close(self) {
+        self.destination.set(None);
+        self.source.set(None);
+        self.generation.update(|v| *v += 1);
+        self.review.set(None);
+        self.name.set(SharedString::default());
+    }
+    fn open(self, p: Provider, source: Source) {
+        self.generation.update(|v| *v += 1);
+        let generation = self.generation.get_untracked();
+        self.review.set(None);
+        self.name.set(SharedString::default());
+        self.source.set(Some(source.clone()));
+        if self.destination.get_untracked() != Some(p) {
+            self.destination.set(Some(p));
+        }
+        let (result, rx) = tokio::sync::oneshot::channel();
+        self.store.connection(p, Action::Review { source, result });
+        self.owner.run(|| {
+            spawn(async move {
+                let result = rx.await.unwrap_or(Err(Problem::Storage));
+                if self.generation.get_untracked() != generation {
+                    return;
+                }
+                if let Ok(file) = &result {
+                    self.follow.set(file.follow);
+                    let default = file
+                        .filename
+                        .as_deref()
+                        .and_then(|n| n.rsplit_once('.'))
+                        .map(|v| v.0)
+                        .unwrap_or_default();
+                    self.name
+                        .set(file.title().unwrap_or(default).to_owned().into());
+                }
+                self.review.set(Some(result));
+            })
+        });
+    }
+}
+pub fn export(
+    store: BokiStore,
+    identity: String,
+    revision: Option<u64>,
+    body: SharedString,
+) -> impl IntoElement {
+    let form = use_context::<SaveDialog>().expect("desktop save dialog");
     let choices = computed(move || {
         store.read(|s| {
             s.connections
@@ -211,91 +285,222 @@ pub fn export(store: BokiStore, body: SharedString) -> impl IntoElement {
                 .collect::<Vec<_>>()
         })
     });
-    view()
-        .child(dynamic(move || {
-            if choices.with(Vec::is_empty) {
-                return view().into_element();
-            }
-            let mut menu = dropdown_menu().trigger(
-                button()
-                    .variant(ButtonVariant::Ghost)
-                    .size(ButtonSize::Sm)
-                    .child(l("Save to…")),
-            );
-            for p in choices.get() {
-                menu = menu.child(
-                    dropdown_menu_item()
-                        .label(l(p.title()))
-                        .on_select(move |_: &()| destination.set(Some(p))),
-                );
-            }
-            menu.into_element()
-        }))
-        .child(dynamic(move || {
-            let Some(p) = destination.get() else {
-                return view().into_element();
-            };
-            let body = body.clone();
-            dialog()
-                .open(true)
-                .dialog_test_id("save-document-dialog")
-                .on_open_change(move |visible: &bool| {
-                    if !visible {
-                        destination.set(None)
-                    }
-                })
-                .child(dialog_header().child(dialog_title().child(format!(
-                    "{} · {}",
-                    l("Save reply"),
-                    l(p.title())
-                ))))
-                .child(dialog_body().child(field_group_input(
-                    "export-title",
-                    l("Title"),
-                    l("Document title"),
-                    None,
-                    true,
-                    move || Some(name.get()),
-                    false,
-                    move |v: &SharedString| name.set(v.clone()),
-                )))
-                .child(
-                    dialog_footer()
-                        .child(action_button(
-                            "export-cancel",
-                            l("Cancel"),
-                            ButtonVariant::Outline,
-                            ButtonSize::Sm,
-                            None,
-                            false,
-                            move || destination.set(None),
-                        ))
-                        .child(action_button(
-                            "export-save",
-                            l("Create document"),
-                            ButtonVariant::Default,
-                            ButtonSize::Sm,
-                            None,
-                            move || {
-                                name.get().trim().is_empty()
-                                    || store.read(|s| {
-                                        s.maintenance_lock.blocks_mutations()
-                                            || s.connections.values().any(State::busy)
-                                    })
+    let source = identity.clone();
+    let reply = body.clone();
+    view().child(dynamic(move || {
+        if choices.with(Vec::is_empty) {
+            return view().into_element();
+        }
+        let mut menu = dropdown_menu().trigger(
+            button()
+                .variant(ButtonVariant::Ghost)
+                .size(ButtonSize::Sm)
+                .child(l("Save to…")),
+        );
+        for p in choices.get() {
+            let id = source.clone();
+            let content = reply.clone();
+            menu = menu.child(
+                dropdown_menu_item()
+                    .label(l(p.title()))
+                    .on_select(move |_: &()| {
+                        form.open(
+                            p,
+                            Source {
+                                identity: id.clone(),
+                                revision,
+                                text: content.to_string(),
+                                attachment: None,
                             },
-                            move || {
+                        )
+                    }),
+            );
+        }
+        menu.into_element()
+    }))
+}
+
+// A virtualized message may leave the tree while the provider or native file
+// picker responds. Keep a single modal and its immutable source at shell scope.
+pub(super) fn save_dialog(store: BokiStore) -> impl IntoElement {
+    let form = SaveDialog {
+        source: signal(None),
+        follow: signal(false),
+        owner: Owner::current(),
+        store,
+        destination: signal(None),
+        name: signal(SharedString::default()),
+        review: signal(None),
+        generation: signal(0),
+    };
+    let destination = form.destination;
+    let name = form.name;
+    provide_context(form);
+    dynamic(move || {
+        let Some(p) = destination.get() else {
+            return view().into_element();
+        };
+        let picking = action_button(
+            "export-file",
+            l("Choose attachment"),
+            ButtonVariant::Outline,
+            ButtonSize::Sm,
+            Some("paperclip"),
+            move || form.review.with(Option::is_none),
+            move || {
+                let extensions = p.extensions().iter().copied();
+                let dialog = file_dialog()
+                    .filter(FileFilter::new(l("Report attachments"), extensions))
+                    .open_file();
+
+                let generation = form.generation.get_untracked();
+                form.owner.run(|| {
+                    spawn(async move {
+                        let answer = dialog.await;
+                        if form.generation.get_untracked() != generation {
+                            return;
+                        }
+                        match answer {
+                            Ok(Some(path)) => {
+                                if let Some(mut source) = form.source.get_untracked() {
+                                    source.attachment = Some(path);
+                                    form.open(p, source)
+                                }
+                            }
+                            Ok(None) => (),
+                            Err(_) => form.review.set(Some(Err(Problem::Attachment))),
+                        }
+                    })
+                });
+            },
+        );
+        dialog()
+            .open(true)
+            .dialog_test_id("save-document-dialog")
+            .on_open_change(move |visible: &bool| {
+                if !visible {
+                    form.close()
+                }
+            })
+            .child(dialog_header().child(dialog_title().child(format!(
+                "{} · {}",
+                l("Save reply"),
+                l(p.title())
+            ))))
+            .child(
+                dialog_body().child(
+                    view()
+                        .gap_2()
+                        .child(dynamic(move || {
+                            let review = form.review.get();
+                            let mut fields = view().gap_2();
+
+                            match review {
+                                None => {
+                                    fields = fields
+                                        .child(loading_spinner("document-review", l("Working")))
+                                }
+                                Some(Err(e)) => fields = fields.child(body_text(problem(e))),
+                                Some(Ok(doc)) => {
+                                    if let Some(file) = &doc.filename {
+                                        fields = fields.child(body_text(file.clone()));
+                                    }
+                                    if let Some(t) = doc.title() {
+                                        fields = fields.child(body_text(t.to_owned()));
+                                        if !doc.unchanged() {
+                                            fields = fields.child(caption_text(l(
+                                                "This replaces the linked file in this account.",
+                                            )));
+                                        }
+                                    } else {
+                                        fields = fields.child(field_group_input(
+                                            "export-title",
+                                            l("Title"),
+                                            l("Document title"),
+                                            None,
+                                            true,
+                                            move || Some(name.get()),
+                                            false,
+                                            move |v: &SharedString| name.set(v.clone()),
+                                        ));
+                                    }
+                                    if doc.revision.is_some() {
+                                        let label = l("Sync future reports from this Lead");
+                                        fields = fields.child(
+                                            view()
+                                                .flex_row()
+                                                .gap_2()
+                                                .items_center()
+                                                .child(body_text(label))
+                                                .child(labelled_switch(
+                                                    "follow-topic",
+                                                    label,
+                                                    form.follow,
+                                                    false,
+                                                    move |v| form.follow.set(*v),
+                                                )),
+                                        );
+                                    }
+                                }
+                            }
+                            fields
+                        }))
+                        .child(view().flex_row().child(picking)),
+                ),
+            )
+            .child(dialog_footer().child(dynamic(move || {
+                let ready = form.review.get().and_then(Result::ok);
+                let (action, disabled) = match &ready {
+                    Some(doc) if doc.unchanged() && doc.follow != form.follow.get() => {
+                        (l("Save sync setting"), false)
+                    }
+                    Some(doc) if doc.unchanged() => (l("Already synced"), true),
+                    Some(doc) if doc.title().is_some() => (l("Overwrite existing file"), false),
+                    Some(doc) if doc.filename.is_some() => (l("Upload attachment"), false),
+                    _ => (l("Create document"), ready.is_none()),
+                };
+                view()
+                    .flex_row()
+                    .gap_2()
+                    .child(action_button(
+                        "export-cancel",
+                        l("Cancel"),
+                        ButtonVariant::Outline,
+                        ButtonSize::Sm,
+                        None,
+                        false,
+                        move || form.close(),
+                    ))
+                    .child(action_button(
+                        "export-save",
+                        action,
+                        ButtonVariant::Default,
+                        ButtonSize::Sm,
+                        None,
+                        move || {
+                            disabled
+                                || !valid_title(name.get().trim())
+                                || store.read(|s| {
+                                    s.maintenance_lock.blocks_mutations()
+                                        || s.connections.values().any(State::busy)
+                                })
+                        },
+                        move || {
+                            if let Some(doc) = &ready {
+                                let mut doc = doc.clone();
+                                doc.follow = doc.revision.is_some() && form.follow.get_untracked();
                                 store.connection(
                                     p,
                                     Action::Save {
                                         title: name.get_untracked().trim().to_owned(),
-                                        body: body.to_string(),
+                                        preview: Box::new(doc),
                                     },
                                 );
-                                destination.set(None);
-                                name.set(SharedString::default());
-                            },
-                        )),
-                )
-                .into_element()
-        }))
+                                form.close()
+                            }
+                        },
+                    ))
+            })))
+            .into_element()
+    })
 }

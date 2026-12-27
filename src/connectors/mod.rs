@@ -1,6 +1,11 @@
 //! Desktop-only account flows. Only the current operation can publish a challenge.
 pub(crate) mod cli;
 mod cloud;
+pub(crate) mod documents;
+mod drive;
+mod notion;
+use byok_device::identity::Secrets;
+pub(crate) mod outlook;
 use crate::bridge::{PersonalHostBridge, SharedSecrets};
 use byok_device::gateway::{
     OAuthAuthorizationRequest, OAuthLoginOptions, OAuthOpener, RemoteAuth, RemoteSecretChange,
@@ -59,10 +64,18 @@ impl Provider {
             Self::Notion => "Notion",
         }
     }
+    pub(crate) fn extensions(self) -> &'static [&'static str] {
+        match self {
+            Self::Google | Self::OneDrive => &["pdf", "html", "csv"],
+            Self::Notion => &["html"],
+            Self::Feishu | Self::DingTalk => &["pdf", "html"],
+            Self::Outlook => &[],
+        }
+    }
     pub fn documents(self) -> bool {
         matches!(
             self,
-            Self::Feishu | Self::DingTalk | Self::Google | Self::OneDrive
+            Self::Feishu | Self::DingTalk | Self::Google | Self::OneDrive | Self::Notion
         )
     }
     pub fn device_code(self) -> bool {
@@ -75,7 +88,14 @@ pub enum Action {
     Login,
     Logout,
     Cancel,
-    Save { title: String, body: String },
+    Review {
+        source: documents::Source,
+        result: tokio::sync::oneshot::Sender<Result<documents::Preview>>,
+    },
+    Save {
+        title: String,
+        preview: Box<documents::Preview>,
+    },
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Problem {
@@ -90,6 +110,9 @@ pub enum Problem {
     Setup,
     Changed,
     Conflict,
+    Older,
+    Attachment,
+    Unconfirmed,
     Save,
 }
 #[derive(Clone, PartialEq, Eq, Default)]
@@ -143,7 +166,8 @@ impl OAuthOpener for NotionOpener {
             .map_err(|_| "Invalid authorization URL".into())
     }
 }
-fn notion_state(host: &PersonalHostBridge) -> Result<State> {
+const NOTION_GRANT: &str = "boki.notion.grant.v1";
+fn notion_state(host: &PersonalHostBridge, keys: &SharedSecrets) -> Result<State> {
     let Some(r) = host
         .remote_mcp()
         .get_server(NOTION)
@@ -155,19 +179,27 @@ fn notion_state(host: &PersonalHostBridge) -> Result<State> {
         return Err(Problem::Conflict);
     }
     Ok(if r.has_secret {
+        // The SDK does not expose a workspace identifier. Keep links inside a
+        // single OAuth grant, even when a new grant uses the same service URL.
+        let Some(grant) = keys.read(NOTION_GRANT).map_err(|_| Problem::Storage)? else {
+            return Ok(State::Expired);
+        };
         State::Connected {
             account: "Notion".into(),
-            profile: NOTION.into(),
+            profile: crate::board::sha256_hex(&grant),
         }
     } else {
         State::Expired
     })
 }
-async fn notion(host: &PersonalHostBridge, op: Action, updates: &Updates) -> Result<State> {
-    let state = notion_state(host)?;
+async fn notion(desktop: &Desktop, op: Action, updates: &Updates, before: &State) -> Result<State> {
+    let host = &desktop.host;
+    let keys = &desktop.keys;
+    let state = notion_state(host, keys)?;
     match op {
         Action::Check => Ok(state),
         Action::Logout => {
+            keys.delete(NOTION_GRANT).map_err(|_| Problem::Storage)?;
             host.remove_remote_mcp(NOTION)
                 .map_err(|_| Problem::Storage)?;
             Ok(State::Off)
@@ -194,13 +226,33 @@ async fn notion(host: &PersonalHostBridge, op: Action, updates: &Updates) -> Res
                 client_name: "Boki".into(),
                 ..Default::default()
             };
+            keys.delete(NOTION_GRANT).map_err(|_| Problem::Storage)?;
             host.remote_mcp()
                 .login_oauth(NOTION, options, &NotionOpener(updates.clone()))
                 .await
                 .map_err(|_| Problem::Auth)?;
+            let mut grant = [0u8; 16];
+            getrandom::fill(&mut grant).map_err(|_| Problem::Storage)?;
+            keys.write(NOTION_GRANT, &grant)
+                .map_err(|_| Problem::Storage)?;
             host.announce_tools(Some((NOTION, true)))
                 .map_err(|_| Problem::Storage)?;
-            notion_state(host)
+            notion_state(host, keys)
+        }
+        Action::Save { title, preview } => {
+            if before != &state {
+                return Err(Problem::Changed);
+            }
+            documents::save(
+                &desktop.root,
+                Provider::Notion,
+                &state,
+                &title,
+                &preview,
+                async || notion::upload(host.remote_mcp(), &title, &preview).await,
+            )
+            .await?;
+            Ok(state)
         }
         _ => Err(Problem::Invalid),
     }
@@ -219,10 +271,10 @@ impl Desktop {
         events: &Updates,
     ) -> Result<State> {
         if provider == Provider::Notion {
-            return notion(&self.host, action, events).await;
+            return notion(self, action, events, before).await;
         }
         if provider.cloud() {
-            return cloud::run(provider, action, before, &self.keys, events).await;
+            return cloud::run(provider, action, before, &self.keys, events, &self.root).await;
         }
         let _guard = if provider == Provider::Feishu {
             let lock = FEISHU.lock().await;
@@ -242,13 +294,30 @@ impl Desktop {
             Action::Install => cli.install().await,
             Action::Login => cli.login(events).await,
             Action::Logout => cli.logout().await,
-            Action::Save { title, body } => cli.document(before, &title, &body).await,
+            Action::Save { title, preview } => {
+                let actual = cli.status().await?;
+                if &actual != before {
+                    return Err(Problem::Changed);
+                }
+                documents::save(
+                    &self.root,
+                    provider,
+                    &actual,
+                    &title,
+                    &preview,
+                    async || cli.document(&actual, &title, &preview).await,
+                )
+                .await?;
+                Ok(actual)
+            }
+            Action::Review { .. } => Err(Problem::Invalid),
             Action::Cancel => Err(Problem::Invalid),
         }
     }
 }
 
 pub(crate) struct Service {
+    reports: watch::Sender<Vec<documents::Source>>,
     pub tx: mpsc::Sender<(Provider, Action)>,
     pub rx: mpsc::UnboundedReceiver<(Provider, State, bool)>,
     task: tokio::task::JoinHandle<()>,
@@ -259,17 +328,74 @@ impl Drop for Service {
     }
 }
 impl Service {
+    pub fn observe(&self, board: &crate::board::Board) {
+        let latest = documents::reports(board);
+        self.reports.send_if_modified(|old| {
+            if *old == latest {
+                return false;
+            }
+            *old = latest;
+            true
+        });
+    }
     pub fn start(host: Arc<PersonalHostBridge>, keys: SharedSecrets, root: PathBuf) -> Self {
         let (tx, mut requests) = mpsc::channel::<(Provider, Action)>(8);
+        // Resume only installations that have saved document links. Check never
+        // initiates an interactive login or installs an external command.
+        if root.join("host/document-links").is_dir() {
+            for provider in Provider::all().filter(|p| p.documents()) {
+                let _ = tx.try_send((provider, Action::Check));
+            }
+        }
         let (out, rx) = mpsc::unbounded_channel();
+        let (reports, mut changes) = watch::channel(Vec::<documents::Source>::new());
         let task = tokio::spawn(async move {
             let desktop = Desktop { host, keys, root };
-            let mut states = std::collections::BTreeMap::new();
-            while let Some((provider, action)) = requests.recv().await {
+            let mut states = std::collections::BTreeMap::<Provider, State>::new();
+            let mut pending = std::collections::VecDeque::new();
+            let mut tried = std::collections::BTreeMap::new();
+            loop {
+                let mut automatic = false;
+                let (provider, action) = tokio::select! {
+                    biased;
+                    request=requests.recv()=>{let Some(r)=request else{break};r}
+                    changed=changes.changed()=>{
+                        if changed.is_err(){break}
+                        pending.clear();
+                        for (p,state) in &states{
+                            if p.documents() && matches!(state,State::Connected{..}){
+                                pending.extend(changes.borrow_and_update().iter().cloned().map(|s|(*p,s)));
+                            }
+                        }
+                        continue;
+                    }
+                    _=std::future::ready(()),if !pending.is_empty()=>{
+                        let (p,source)=pending.pop_front().unwrap();
+                        let Some(state@State::Connected{..})=states.get(&p) else{continue};
+                        let key=(p,source.identity.clone());
+                        if tried.get(&key)==Some(&source.revision){continue}
+                        tried.insert(key,source.revision);
+                        match documents::next_update(&desktop.root,p,state,source){
+                            Ok(Some(op))=>{automatic=true;(p,op)},
+                            Ok(None)|Err(Problem::Older)=>continue,
+                            Err(e)=>{let _=out.send((p,State::Failed(e),false));continue;}
+                        }
+                    }
+                };
                 if matches!(action, Action::Cancel) {
                     continue;
                 }
                 let before = states.get(&provider).cloned().unwrap_or_default();
+                if let Action::Review { source, result } = action {
+                    let root = desktop.root.clone();
+                    let preview = tokio::task::spawn_blocking(move || {
+                        documents::inspect(&root, provider, &before, source)
+                    })
+                    .await
+                    .unwrap_or(Err(Problem::Storage));
+                    let _ = result.send(preview);
+                    continue;
+                }
                 let can_cancel = matches!(action, Action::Login);
                 let save = matches!(action, Action::Save { .. });
                 let (events, mut updates) = watch::channel(State::Busy);
@@ -285,7 +411,7 @@ impl Service {
                 let operation = tokio::time::timeout(
                     Duration::from_secs(if can_cancel {
                         600
-                    } else if matches!(action, Action::Install) {
+                    } else if save || matches!(action, Action::Install) {
                         180
                     } else {
                         45
@@ -304,14 +430,33 @@ impl Service {
                         Ok(())=updates.changed()=>{let _=out.send((provider,updates.borrow_and_update().clone(),false));}
                         request=requests.recv(),if can_cancel=>{
                             let Some((p,command))=request else{return};
-                            if p==provider&&matches!(command,Action::Cancel){let state=if p==Provider::Notion{notion_state(&desktop.host).unwrap_or_else(State::Failed)}else{before.clone()};break (state,false)}
+                            if p==provider&&matches!(command,Action::Cancel){let state=if p==Provider::Notion{notion_state(&desktop.host,&desktop.keys).unwrap_or_else(State::Failed)}else{before.clone()};break (state,false)}
                         }
                     }
                 };
-                states.insert(provider, after.clone());
+                if provider.documents()
+                    && matches!(after, State::Connected { .. })
+                    && after != before
+                {
+                    pending.extend(changes.borrow().iter().cloned().map(|s| (provider, s)));
+                }
+                if after != before && !matches!(after, State::Failed(_)) {
+                    tried.retain(|(p, _), _| *p != provider);
+                }
+                if !automatic || !matches!(after, State::Failed(_)) {
+                    states.insert(provider, after.clone());
+                }
                 let _ = out.send((provider, after, saved));
             }
         });
-        Self { tx, rx, task }
+        Self {
+            tx,
+            rx,
+            task,
+            reports,
+        }
     }
 }
+
+#[cfg(test)]
+mod fixture;

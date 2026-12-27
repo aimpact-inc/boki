@@ -364,13 +364,22 @@ pub fn chat_view(store: BokiStore) -> impl IntoElement {
                                             text(name).text_sm().font_weight(FontWeight::MEDIUM),
                                         ),
                                 )
-                                .child(view().pl_1().child(markdown(
-                                    if m.author == MessageAuthor::Assistant {
-                                        SharedString::from(split_reply(&m.text).0.to_owned())
-                                    } else {
-                                        m.text
-                                    },
-                                )));
+                                .child(
+                                    view().pl_1().child(markdown(
+                                        serde_json::json!([
+                                            "thread",
+                                            m.thread_id.as_ref(),
+                                            m.key.as_str()
+                                        ])
+                                        .to_string(),
+                                        None,
+                                        if m.author == MessageAuthor::Assistant {
+                                            SharedString::from(split_reply(&m.text).0.to_owned())
+                                        } else {
+                                            m.text
+                                        },
+                                    )),
+                                );
                         }
                         line.into_element()
                     })
@@ -574,9 +583,14 @@ fn desktop_approval_bar(
     )
 }
 
-pub(super) fn markdown(value: SharedString) -> impl IntoElement {
+pub(super) fn markdown(
+    source: String,
+    revision: Option<u64>,
+    value: SharedString,
+) -> impl IntoElement {
     let copy = value.clone();
-    let save = super::connections::export(crate::store::boki_store(), copy.clone());
+    let save =
+        super::connections::export(crate::store::boki_store(), source, revision, copy.clone());
     view()
         .gap_1()
         .child(

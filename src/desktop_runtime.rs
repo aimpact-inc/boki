@@ -957,8 +957,14 @@ pub(crate) fn attach_backend(
                 )));
                 return;
             }
+            let mut connectors = crate::connectors::Service::start(
+                bridge.clone(),
+                shared_secrets.clone(),
+                root.clone(),
+            );
             match bridge.snapshot().await {
                 Ok(snap) => {
+                    connectors.observe(&snap.board);
                     let _ = worker_upd.send(DesktopUpdate::Snapshot(Box::new(snap)));
                 }
                 Err(err) => {
@@ -978,11 +984,6 @@ pub(crate) fn attach_backend(
             if let Some(keys) = startup {
                 keys.finish();
             }
-            let mut connectors = crate::connectors::Service::start(
-                bridge.clone(),
-                shared_secrets.clone(),
-                root.clone(),
-            );
             let mut wechat = crate::wechat::Service::start(shared_secrets, root.clone());
             let mut wechat_open = true;
             let mut prepared = None::<crate::updates::Prepared>;
@@ -1030,6 +1031,7 @@ pub(crate) fn attach_backend(
                         match cmd {
                             DesktopCmd::Connection(p,op)=>{
                                 if connectors.tx.try_send((p,op)).is_err(){let _=worker_upd.send(DesktopUpdate::Connection(p,crate::connectors::State::Failed(crate::connectors::Problem::Cli),false));}
+                                continue;
                             }
                             DesktopCmd::Wechat(cmd)=>{
                                 if wechat.tx.try_send(cmd).is_err(){
@@ -1528,6 +1530,7 @@ pub(crate) fn attach_backend(
                             }
                         }
                         if let Ok(snap) = bridge.snapshot().await {
+                            connectors.observe(&snap.board);
                             let _ = worker_upd.send(DesktopUpdate::Snapshot(Box::new(snap)));
                         }
                     }
@@ -1547,6 +1550,7 @@ pub(crate) fn attach_backend(
                             continue;
                         }
                         if let Ok(snap) = bridge.snapshot().await {
+                            connectors.observe(&snap.board);
                             let _ = worker_upd.send(DesktopUpdate::Snapshot(Box::new(snap)));
                         }
                     }
@@ -1555,6 +1559,7 @@ pub(crate) fn attach_backend(
                             continue;
                         }
                         if let Ok(snap) = bridge.snapshot().await {
+                            connectors.observe(&snap.board);
                             let _ = worker_upd.send(DesktopUpdate::Snapshot(Box::new(snap)));
                         }
                     }
@@ -1564,6 +1569,7 @@ pub(crate) fn attach_backend(
                             continue;
                         }
                         if let Ok(snap) = bridge.snapshot().await {
+                            connectors.observe(&snap.board);
                             let _ = worker_upd.send(DesktopUpdate::Snapshot(Box::new(snap)));
                         }
                     }
@@ -1590,6 +1596,7 @@ pub(crate) fn attach_backend(
                             }
                         }
                         if let Ok(snap) = bridge.snapshot().await {
+                            connectors.observe(&snap.board);
                             let _ = worker_upd.send(DesktopUpdate::Snapshot(Box::new(snap)));
                         }
                     }

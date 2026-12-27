@@ -1,7 +1,9 @@
 //! One private Chrome profile, one target and a loopback-only viewer per open pane.
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use std::{process::Stdio, time::Duration};
+#[cfg(not(target_os = "linux"))]
+use std::process::Stdio;
+use std::time::Duration;
 use subtle::ConstantTimeEq;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -119,9 +121,67 @@ async fn endpoint(dir: &std::path::Path) -> Result<String> {
         .ok_or("No browser target")?;
     Ok(format!("ws://127.0.0.1:{port}{path}"))
 }
+// The Linux Host is a subreaper. Chromium forks helpers that outlive the
+// browser, so waiting on the immediate child alone leaves adopted zombies.
+#[cfg(target_os = "linux")]
+struct BrowserTree(byok_platform::process_tree::OwnedTree);
+
+#[cfg(target_os = "linux")]
+impl BrowserTree {
+    fn start(cmd: &tokio::process::Command, dir: &std::path::Path) -> Result<Self> {
+        use byok_platform::process_tree::{ProcessTrees, Root};
+        let records = dir.join("processes");
+        std::fs::create_dir(&records)?;
+        let trees = ProcessTrees::open(&records)?;
+        let cmd = cmd.as_std();
+        let root = Root {
+            program: cmd.get_program().into(),
+            args: cmd.get_args().map(Into::into).collect(),
+            env: [
+                "PATH",
+                "HOME",
+                "LANG",
+                "LC_ALL",
+                "DISPLAY",
+                "WAYLAND_DISPLAY",
+                "XDG_RUNTIME_DIR",
+                "XDG_DATA_DIRS",
+                "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME",
+                "XDG_CACHE_HOME",
+                "DBUS_SESSION_BUS_ADDRESS",
+                "FONTCONFIG_PATH",
+                "TMPDIR",
+            ]
+            .into_iter()
+            .filter_map(|k| std::env::var_os(k).map(|v| (k.into(), v)))
+            .collect(),
+            cwd: dir.to_owned(),
+        };
+        let (tree, mut output) = trees.spawn_without_input(root)?;
+        tokio::task::spawn_blocking(move || {
+            while !output.has_ended() && output.read(Duration::from_secs(1), |_, _| {}).is_ok() {}
+        });
+        Ok(Self(tree))
+    }
+    async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        loop {
+            if let Some(exit) = self.0.try_wait()? {
+                return Ok(exit);
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+    async fn kill(mut self) -> Result<()> {
+        tokio::task::spawn_blocking(move || self.0.end(Duration::from_secs(3))).await??;
+        Ok(())
+    }
+}
+
 async fn launch() -> Result<Process> {
     let dir = tempfile::tempdir()?;
-    let mut child = chrome()?
+    let mut command = chrome()?;
+    command
         .args([
             "--headless",
             "--remote-debugging-port=0",
@@ -133,7 +193,11 @@ async fn launch() -> Result<Process> {
             "--disable-component-update",
         ])
         .arg(format!("--user-data-dir={}", dir.path().display()))
-        .arg("about:blank")
+        .arg("about:blank");
+    #[cfg(target_os = "linux")]
+    let mut child = BrowserTree::start(&command, dir.path())?;
+    #[cfg(not(target_os = "linux"))]
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

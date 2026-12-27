@@ -18,6 +18,7 @@ use nsh_design::{CommandItem, command_dialog};
 pub fn desktop_shell() -> impl IntoElement {
     let store = boki_store();
     settings::init();
+    let save_dialog = connections::save_dialog(store);
     effect(crate::ui::locale::sync_language);
     let quick = signal(false);
     on_key("mod+k", move |_| quick.set(!quick.get_untracked()));
@@ -27,6 +28,7 @@ pub fn desktop_shell() -> impl IntoElement {
         .test_id("desktop-shell")
         .flex_1()
         .child(team::shell(store, quick))
+        .child(save_dialog)
 }
 
 fn quick_switcher_dialog(nav: team::Nav, open: Signal<bool>) -> impl IntoElement {

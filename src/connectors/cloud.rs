@@ -123,12 +123,79 @@ pub(super) async fn run(
     expected: &State,
     keys: &SharedSecrets,
     updates: &Updates,
+    root: &std::path::Path,
 ) -> Result<State> {
+    let _guard = if p == Provider::Outlook {
+        Some(super::outlook::LOCK.lock().await)
+    } else {
+        None
+    };
+    let (http, account) = match access(p, &action, keys, updates).await? {
+        Access::Ready(http, account) => (http, account),
+        Access::Inactive(state) => return Ok(state),
+    };
+    if let Action::Save { title, preview } = action {
+        if expected != &account.view() {
+            return Err(Problem::Changed);
+        }
+        super::documents::save(root, p, expected, &title, &preview, async || {
+            super::drive::upload(
+                &http,
+                account.token.access_token().secret(),
+                p,
+                &preview,
+                &title,
+            )
+            .await
+        })
+        .await?;
+    }
+    Ok(account.view())
+}
+
+enum Access {
+    Inactive(State),
+    Ready(reqwest::Client, Box<Account>),
+}
+
+pub(super) async fn outlook(
+    keys: &SharedSecrets,
+    binding: &str,
+) -> Result<(reqwest::Client, Zeroizing<String>)> {
+    let (events, _) = tokio::sync::watch::channel(State::Busy);
+    let Access::Ready(http, a) = access(Provider::Outlook, &Action::Check, keys, &events).await?
+    else {
+        return Err(Problem::Auth);
+    };
+    if super::outlook::binding(&a.subject) != binding {
+        return Err(Problem::Changed);
+    }
+    Ok((
+        http,
+        Zeroizing::new(a.token.access_token().secret().to_owned()),
+    ))
+}
+
+pub(super) fn outlook_label(keys: &SharedSecrets, binding: &str) -> Option<String> {
+    let id = Provider::Outlook.client_id()?;
+    let raw = keys.read(&slot(Provider::Outlook)).ok()??;
+    let a = serde_json::from_slice::<Account>(&Zeroizing::new(raw)).ok()?;
+    (a.client == id && super::outlook::binding(&a.subject) == binding).then_some(a.email)
+}
+fn slot(p: Provider) -> String {
+    format!("boki.oauth.{p:?}.v1")
+}
+async fn access(
+    p: Provider,
+    action: &Action,
+    keys: &SharedSecrets,
+    updates: &Updates,
+) -> Result<Access> {
     let id = p.client_id().ok_or(Problem::Missing)?;
-    let slot = format!("boki.oauth.{p:?}.v1");
+    let slot = slot(p);
     if matches!(action, Action::Logout) {
         keys.delete(&slot).map_err(|_| Problem::Storage)?;
-        return Ok(State::Off);
+        return Ok(Access::Inactive(State::Off));
     }
     let google = p == Provider::Google;
     let (auth, token, identity) = if google {
@@ -228,7 +295,7 @@ pub(super) async fn run(
         account
     } else {
         let Some(bytes) = keys.read(&slot).map_err(|_| Problem::Storage)? else {
-            return Ok(State::Off);
+            return Ok(Access::Inactive(State::Off));
         };
         let a: Account =
             serde_json::from_slice(&Zeroizing::new(bytes)).map_err(|_| Problem::Storage)?;
@@ -239,7 +306,7 @@ pub(super) async fn run(
     };
     if account.expires <= now()?.saturating_add(60) {
         let Some(refresh) = account.token.refresh_token().cloned() else {
-            return Ok(State::Expired);
+            return Ok(Access::Inactive(State::Expired));
         };
         let mut token = client
             .exchange_refresh_token(&refresh)
@@ -254,52 +321,7 @@ pub(super) async fn run(
         account.token = token;
         account.write(keys, &slot)?;
     }
-    if let Action::Save { body, title } = action {
-        if expected != &account.view() {
-            return Err(Problem::Changed);
-        }
-        let filename = format!("{title}.md");
-        let request = match p {
-            Provider::Google => {
-                let mut r = [0; 16];
-                getrandom::fill(&mut r).map_err(|_| Problem::Save)?;
-                let boundary = uuid::Builder::from_random_bytes(r).into_uuid();
-                let meta = serde_json::json!({"name":filename});
-                let multipart = format!(
-                    "--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{meta}\r\n--{boundary}\r\nContent-Type: text/markdown\r\n\r\n{body}\r\n--{boundary}--\r\n"
-                );
-                http.post("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart")
-                    .header(
-                        "Content-Type",
-                        format!("multipart/related; boundary={boundary}"),
-                    )
-                    .body(multipart)
-            }
-            Provider::OneDrive => {
-                let mut url =
-                    url::Url::parse("https://graph.microsoft.com/v1.0/me/drive/special/approot:")
-                        .map_err(|_| Problem::Invalid)?;
-                url.path_segments_mut()
-                    .map_err(|_| Problem::Invalid)?
-                    .push(&format!("{filename}:"))
-                    .push("content");
-                url.query_pairs_mut()
-                    .append_pair("@microsoft.graph.conflictBehavior", "rename");
-                http.put(url)
-                    .header("Content-Type", "text/markdown")
-                    .body(body)
-            }
-            _ => return Err(Problem::Invalid),
-        };
-        let result = request
-            .bearer_auth(account.token.access_token().secret())
-            .send()
-            .await
-            .and_then(reqwest::Response::error_for_status)
-            .map_err(|_| Problem::Save)?;
-        required(&result.json().await.map_err(|_| Problem::Save)?, "id")?;
-    }
-    Ok(account.view())
+    Ok(Access::Ready(http, Box::new(account)))
 }
 
 #[cfg(test)]

@@ -17,6 +17,9 @@ tokio = { version = "1", features = ["macros", "sync", "time"] }
 [target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+markdown = "1"
+regex = "1"
 qrcode = {version="0.14.1",default-features=false,features=["svg"]}
 oauth2 = { version = "5", default-features = false, features = ["reqwest","rustls-tls"] }
 uuid = "1"
@@ -59,6 +62,7 @@ p256 = { version = "0.14", default-features = false, features = ["ecdh", "ecdsa"
 tempfile = "3"
 
 [target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dev-dependencies]
+axum = { version="0.8",default-features=false,features=["http1","tokio"] }
 boki-relay = { path = "crates/boki-relay" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
