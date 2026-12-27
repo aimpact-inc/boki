@@ -199,7 +199,10 @@ test("desktop model setup, memory, routines and device diagnostics use the live 
   const app = await open(".", { width: 1280, height: 900, colorScheme: "light", platform: "macos" });
   await app.waitFor("id:onboarding");
   await app.press("id:onboarding-model");
+  await app.press("id:desktop-provider-add-btn");
   await app.waitFor("id:desktop-provider-model-input");
+  await app.keyboard.press("escape");
+  await app.waitFor("id:desktop-provider-model-input", { state: "gone" });
   await app.press("id:nav-tab-chat");
   await app.press("id:thread-menu");
   await app.press("id:bot-memory");
