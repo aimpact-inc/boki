@@ -331,78 +331,7 @@ pub fn chat_view(store: BokiStore) -> impl IntoElement {
                             })
                         })
                     });
-                    dynamic(move || {
-                        let Some(m) = msg.get() else {
-                            return view().into_element();
-                        };
-                        let mut line = view().app_class("gap-1 py-1");
-                        if m.author == MessageAuthor::Owner {
-                            line = line.child(
-                                view()
-                                    .app_class("self-end max-w-xl rounded-xl px-4 py-3")
-                                    .bg(move || {
-                                        theme().color("bubble-user").unwrap_or(theme().secondary)
-                                    })
-                                    .child(body_text(m.text)),
-                            );
-                            if m.turn_id.is_none()
-                                && let Some(note) = m.delivery_note
-                            {
-                                line = line.child(caption_text(note))
-                            }
-                        } else {
-                            let name = if m.author == MessageAuthor::Assistant {
-                                speaker.get()
-                            } else {
-                                crate::ui::locale::l("System").into()
-                            };
-                            let is_answer = m.author == MessageAuthor::Assistant;
-                            let key = m.key.as_str().to_owned();
-                            let displayed =
-                                if is_answer && let (clean, Some(_)) = split_reply(&m.text) {
-                                    SharedString::from(clean.to_owned())
-                                } else {
-                                    m.text
-                                };
-                            let text_for_report = is_answer.then(|| displayed.clone());
-                            line = line
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            nsh_design::avatar()
-                                                .size(nsh_design::AvatarSize::Xs)
-                                                .name(name.clone()),
-                                        )
-                                        .child(text(name).text_sm().font_weight(FontWeight::MEDIUM))
-                                        .child(if let Some(text) = text_for_report {
-                                            super::reports::create_button(key.clone(), text)
-                                                .into_element()
-                                        } else {
-                                            view().into_element()
-                                        }),
-                                )
-                                .child(view().pl_1().child(render_message(
-                                    || {
-                                        serde_json::json!([
-                                            "thread",
-                                            m.thread_id.as_ref(),
-                                            m.key.as_str()
-                                        ])
-                                        .to_string()
-                                    },
-                                    None,
-                                    displayed,
-                                    Some(parsed),
-                                )));
-                            if is_answer && let Some(cards) = super::reports::chip(&key) {
-                                line = line.child(cards);
-                            }
-                        }
-                        line.into_element()
-                    })
+                    message_cell(msg, speaker, parsed)
                 },
             )
             .test_id("desktop-message-list")
@@ -605,7 +534,14 @@ pub(super) fn markdown(
     revision: Option<u64>,
     value: SharedString,
 ) -> impl IntoElement {
-    render_message(|| source, revision, value, None)
+    let mut controls = view().flex_row().child(copy(value.clone()));
+    if let Some(menu) = super::connections::export(|| source, revision, &value) {
+        controls = controls.child(menu);
+    }
+    view()
+        .gap_1()
+        .child(parse_body(value, None).render())
+        .child(controls)
 }
 
 // Rows recycled by the virtual list can re-enter within a few frames.
@@ -626,12 +562,29 @@ impl PlainRows {
         self.lines.insert(source, line);
     }
 }
-fn paragraph(value: SharedString, cache: Option<Stored<PlainRows>>) -> AnyElement {
+#[derive(Clone, PartialEq)]
+enum Body {
+    Line(SharedString),
+    Rich(std::sync::Arc<nsh_base::text_view::Document>),
+}
+impl Body {
+    fn render(self) -> AnyElement {
+        match self {
+            Self::Line(s) => text(s).text_sm().selectable(true).into_element(),
+            Self::Rich(doc) => nsh_base::text_view()
+                .document(Some(std::sync::Arc::unwrap_or_clone(doc)))
+                .selectable(true)
+                .gap_2()
+                .text_sm()
+                .into_element(),
+        }
+    }
+}
+fn parse_body(value: SharedString, cache: Option<Stored<PlainRows>>) -> Body {
     use nsh_base::text_view::{Block, Inline, Parser};
-    let simple = |line: SharedString| text(line).text_sm().selectable(true).into_element();
     let cache = cache.filter(|_| value.len() <= 2048);
     if let Some(line) = cache.and_then(|rows| rows.with(|v| v.lines.get(&value).cloned())) {
-        return simple(line);
+        return Body::Line(line);
     }
     let doc = Parser::new().markdown(&value);
     if let [Block::Paragraph { content, .. }] = doc.blocks.as_slice()
@@ -646,33 +599,123 @@ fn paragraph(value: SharedString, cache: Option<Stored<PlainRows>>) -> AnyElemen
         if let Some(rows) = cache {
             rows.with(|v| v.remember(value, line.clone()));
         }
-        return simple(line);
+        return Body::Line(line);
     }
-    nsh_base::text_view()
-        .document(Some(doc))
-        .selectable(true)
-        .gap_2()
-        .text_sm()
-        .into_element()
+    Body::Rich(doc.into())
 }
-fn render_message(
-    source: impl FnOnce() -> String,
-    revision: Option<u64>,
-    value: SharedString,
-    cache: Option<Stored<PlainRows>>,
-) -> AnyElement {
-    let mut controls = view().flex_row().child(
-        nsh_design::copy_button()
-            .compact(true)
-            .value(value.clone())
-            .label(crate::ui::locale::l("Copy message")),
-    );
-    if let Some(menu) = super::connections::export(source, revision, &value) {
-        controls = controls.child(menu);
-    }
-    view()
-        .gap_1()
-        .child(paragraph(value, cache))
-        .child(controls)
-        .into_element()
+fn copy(value: SharedString) -> impl IntoElement {
+    nsh_design::copy_button()
+        .compact(true)
+        .value(value)
+        .label(crate::ui::locale::l("Copy message"))
+}
+
+// A recycled NSH cell keeps its view until the author or paragraph kind changes.
+// Stateful controls still follow message identity, including their open menus.
+fn message_cell(
+    msg: Memo<Option<crate::store::MessageItem>>,
+    speaker: Memo<SharedString>,
+    cache: Stored<PlainRows>,
+) -> impl IntoElement {
+    let author = computed(move || msg.with(|m| m.as_ref().map(|m| m.author)));
+    let value = computed(move || {
+        msg.with(|m| {
+            let Some(m) = m else {
+                return SharedString::default();
+            };
+            if m.author == MessageAuthor::Assistant
+                && let (clean, Some(_)) = split_reply(&m.text)
+            {
+                return SharedString::from(clean.to_owned());
+            }
+            m.text.clone()
+        })
+    });
+    dynamic(move || {
+        let Some(role) = author.get() else {
+            return view().into_element();
+        };
+        let mut line = view().app_class("gap-1 py-1");
+        if role == MessageAuthor::Owner {
+            let note = computed(move || {
+                msg.with(|m| {
+                    m.as_ref()
+                        .filter(|m| m.turn_id.is_none())
+                        .and_then(|m| m.delivery_note.clone())
+                })
+            });
+            return line
+                .child(
+                    view()
+                        .app_class("self-end max-w-xl rounded-xl px-4 py-3")
+                        .bg(move || theme().color("bubble-user").unwrap_or(theme().secondary))
+                        .child(body_text(move || value.get())),
+                )
+                .child(when(
+                    move || note.with(Option::is_some),
+                    move || caption_text(move || note.get().unwrap_or_default()),
+                ))
+                .into_element();
+        }
+        let answer = role == MessageAuthor::Assistant;
+        let name = move || {
+            if answer {
+                speaker.get()
+            } else {
+                crate::ui::locale::l("System").into()
+            }
+        };
+        let body = computed(move || parse_body(value.get(), Some(cache)));
+        let mut header = view()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .child(
+                nsh_design::avatar()
+                    .size(nsh_design::AvatarSize::Xs)
+                    .name(name),
+            )
+            .child(text(name).text_sm().font_weight(FontWeight::MEDIUM));
+        if answer {
+            header = header.child(super::reports::create_button(move || {
+                let m = msg.get_untracked()?;
+                (m.author == MessageAuthor::Assistant)
+                    .then(|| (m.key.as_str().to_owned(), value.get_untracked()))
+            }));
+        }
+        let content = when(
+            move || body.with(|v| matches!(v, Body::Line(_))),
+            move || {
+                text(move || match body.get() {
+                    Body::Line(line) => line,
+                    _ => SharedString::default(),
+                })
+                .text_sm()
+                .selectable(true)
+            },
+        )
+        .otherwise(move || dynamic(move || body.get().render()));
+        let controls = dynamic(move || {
+            let Some(m) = msg.get() else { return view() };
+            let reply = value.get();
+            let mut controls = view().flex_row().child(copy(reply.clone()));
+            if let Some(menu) = super::connections::export(
+                || serde_json::json!(["thread", m.thread_id.as_ref(), m.key.as_str()]).to_string(),
+                None,
+                &reply,
+            ) {
+                controls = controls.child(menu);
+            }
+            controls
+        });
+        line = line.child(header).child(
+            view()
+                .pl_1()
+                .child(view().gap_1().child(content).child(controls)),
+        );
+        if answer {
+            line = line.child(super::reports::message_chips(msg))
+        }
+        line.into_element()
+    })
 }

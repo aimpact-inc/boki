@@ -87,6 +87,8 @@ impl BoardScope {
 
 #[derive(Debug, thiserror::Error)]
 pub enum GroupError {
+    #[error("{}", crate::ui::locale::l("Plugin call failed"))]
+    PluginExecution,
     #[error("{}", crate::ui::locale::l("Source unavailable"))]
     SourceUnavailable,
     #[error("invalid_params: {0}")]
@@ -104,6 +106,9 @@ pub enum GroupError {
 impl From<GroupError> for ToolError {
     fn from(error: GroupError) -> Self {
         match error {
+            GroupError::PluginExecution => {
+                Self::Refused(crate::ui::locale::l("Plugin call failed").into())
+            }
             GroupError::SourceUnavailable => {
                 Self::Refused(crate::ui::locale::l("Source unavailable").into())
             }

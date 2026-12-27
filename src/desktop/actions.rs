@@ -427,16 +427,19 @@ pub fn conversation(nav: Nav) -> impl IntoElement {
                 .disabled(p.key_state==ProviderKeyState::Missing)
                 .on_select(move|_:&()|send(store,Control::Model{bot:bot.clone(),provider:Some(p.name.to_string())})));
         }
-        if board.chiefs.iter().any(|a|a.bot_id.as_ref().is_some_and(|bot|bot.as_str()==id)){
-            let selected=board.automation.chief_models.get(&id);
+        for chief in [false,true]{
+            if chief && !board.chiefs.iter().any(|a|a.bot_id.as_ref().is_some_and(|bot|bot.as_str()==id)){continue}
+            let selected=if chief{&board.automation.chief_models}else{&board.automation.specialist_models}.get(&id);
+            let select=move|bot,provider|if chief{Control::ChiefModel{bot,provider}}else{Control::SpecialistModel{bot,provider}};
             let bot=id.clone();
-            models=models.child(dropdown_menu_item().test_id("brief-default").label(crate::ui::locale::l("BBS briefing · Use bot model"))
-                .on_select(move|_:&()|send(store,Control::ChiefModel{bot:bot.clone(),provider:None})));
+            models=models.child(dropdown_menu_item().test_id(if chief{"brief-default"}else{"specialist-default"})
+                .label(crate::ui::locale::l(if chief{"BBS briefing · Use bot model"}else{"Specialist calls · Use bot model"}))
+                .on_select(move|_:&()|send(store,select(bot.clone(),None))));
             for p in store.read(|s|s.providers.clone()){
-                let bot=id.clone();let label=crate::ui::locale::local_format!("BBS briefing · {}","黑板汇报 · {}","黑板彙報 · {}",p.name);
+                let bot=id.clone();let label=if chief{crate::ui::locale::local_format!("BBS briefing · {}","黑板汇报 · {}","黑板彙報 · {}",p.name)}else{crate::ui::locale::local_format!("Specialist calls · {}","专家任务 · {}","專家任務 · {}",p.name)};
                 let mark=if selected.is_some_and(|id|id==p.name.as_ref()){"✓ "}else{""};
                 models=models.child(dropdown_menu_item().label(format!("{mark}{label}")).disabled(p.key_state==ProviderKeyState::Missing)
-                    .on_select(move|_:&()|send(store,Control::ChiefModel{bot:bot.clone(),provider:Some(p.name.to_string())})));
+                    .on_select(move|_:&()|send(store,select(bot.clone(),Some(p.name.to_string())))));
             }
         }
         models=models.child(dropdown_menu_item().label(crate::ui::locale::l("Manage providers…")).on_select(move|_:&()|store.set_desktop_tab(DesktopTab::Providers)));

@@ -1877,10 +1877,29 @@ fn desktop_accepts_model_suggestion_after_receipt() -> Result<(), String> {
             coalesced: false,
         });
         initial.messages = items.into();
-        provide_context(BokiStore::new_with_state(initial));
+        let store = BokiStore::new_with_state(initial);
+        provide_context(store);
         nsh_core::element::desktop::window()
             .id("main")
-            .content(boki_app::desktop::desktop_shell)
+            .content(move || {
+                view()
+                    .flex_1()
+                    .child(boki_app::desktop::desktop_shell())
+                    .child(
+                        nsh_base::button()
+                            .test_id("replace-reply")
+                            .child(text("Replace"))
+                            .on_press(move || {
+                                store.update(|s| {
+                                    let mut rows = s.messages.to_vec();
+                                    let item = rows.last_mut().unwrap();
+                                    item.key = MessageKey::new("replacement");
+                                    item.text = "Latest reply.".into();
+                                    s.messages = rows.into();
+                                })
+                            }),
+                    )
+            })
     }
     let mut app = Headless::start(EngineConfig {
         viewport: Size::new(Points(1280.), Points(820.)),
@@ -1898,5 +1917,14 @@ fn desktop_accepts_model_suggestion_after_receipt() -> Result<(), String> {
         Some("Check the totals")
     );
     assert!(app.screen().enabled("id:desktop-send-btn")?);
+    app.press("label:Copy message")?;
+    assert_eq!(app.screen().clipboard(), Some("Ready."));
+    app.press("id:replace-reply")?;
+    app.wait_for("text:Latest reply.")?;
+    app.press("label:Copy message")?;
+    assert_eq!(app.screen().clipboard(), Some("Latest reply."));
+    app.press("id:report-from-reply")?;
+    app.wait_for("id:report-editor")?;
+    assert!(!app.shows("Ready."));
     Ok(())
 }

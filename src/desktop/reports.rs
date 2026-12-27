@@ -320,7 +320,14 @@ pub(super) fn entry(nav: Nav) -> impl IntoElement {
         },
     )
 }
-pub(super) fn chip(key: &str) -> Option<AnyElement> {
+pub(super) fn message_chips(msg: Memo<Option<crate::store::MessageItem>>) -> impl IntoElement {
+    let desk = use_context::<Desk>().expect("desktop report scope");
+    when(
+        move || desk.chips.with(|c| !c.is_empty()),
+        move || dynamic(move || msg.with(|m| m.as_ref().and_then(|m| chip(m.key.as_str())))),
+    )
+}
+fn chip(key: &str) -> Option<AnyElement> {
     let desk = use_context::<Desk>().expect("desktop report scope");
     desk.chips.with(|chips| {
         let rows = chips.get(key)?;
@@ -351,14 +358,20 @@ fn facts(r: &Report) -> String {
     }
     facts
 }
-pub(super) fn create_button(key: String, text: SharedString) -> impl IntoElement {
+pub(super) fn create_button(
+    current: impl Fn() -> Option<(String, SharedString)> + 'static,
+) -> impl IntoElement {
     let desk = use_context::<Desk>().expect("desktop report scope");
     icon_action(
         "report-from-reply",
         "file-plus-2",
         l("Create report from reply"),
         false,
-        move || desk.create(Some(key.clone()), text.to_string()),
+        move || {
+            if let Some((key, text)) = current() {
+                desk.create(Some(key), text.to_string())
+            }
+        },
     )
 }
 pub(super) fn panel(nav: Nav) -> impl IntoElement {
@@ -613,7 +626,7 @@ fn content(r: &Report, only_data: bool) -> impl IntoElement + use<> {
     if let Some(data) = &r.draft.data {
         ids.push("table");
         items.push(json!({"id":"table","component":"Table","title":data.name,
-          "columns":data.columns.iter().map(|s|json!({"label":s})).collect::<Vec<_>>(),
+          "columns":data.columns.iter().map(|s|json!({"label":data.header(s)})).collect::<Vec<_>>(),
           "rows":data.rows.iter().map(|row|row.iter().map(|s|json!({"valueText":s})).collect::<Vec<_>>()).collect::<Vec<_>>() }));
     }
     items.insert(0, json!({"id":"root","component":"Column","children":ids}));
@@ -676,6 +689,26 @@ fn reader(nav: Nav, id: &str) -> AnyElement {
             .child(edit_menu(nav, edit))
             .child(export(desk, report.clone())),
     );
+    if report.draft.data.is_none() && report.layout.as_ref().is_none_or(|s| s.simple()) {
+        let choices = nav.board.with(|board| {
+            library
+                .plugin_tools
+                .iter()
+                .filter(|t| {
+                    board
+                        .automation
+                        .tools
+                        .get(&report.bot)
+                        .and_then(|tools| tools.get(&t.server))
+                        == Some(&t.url)
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        });
+        if !choices.is_empty() {
+            panel = panel.child(plugin_picker(nav, report.clone(), choices));
+        }
+    }
     if report.draft.data.is_some() && report.layout.is_none() {
         let id = report.id.clone();
         let base = report.rev;
@@ -1020,7 +1053,7 @@ fn sources(nav: Nav, r: &Report) -> impl IntoElement + use<> {
     let desk = nav.reports;
     let mut rows = view().gap_1();
     let add = |element: String, d: &Data, attempts: u8, failed: bool, selected: bool| {
-        let mut line = view().flex_row().gap_1().items_center();
+        let mut line = view().flex_row().flex_wrap().gap_1().items_center();
         if r.layout.is_some() {
             let choice = element.clone();
             line = line.child(
@@ -1031,7 +1064,7 @@ fn sources(nav: Nav, r: &Report) -> impl IntoElement + use<> {
                     } else {
                         ButtonVariant::Outline
                     })
-                    .child(d.name.clone())
+                    .child(d.caption())
                     .on_press(move || desk.table.set(choice.clone())),
             );
         }
@@ -1054,6 +1087,8 @@ fn sources(nav: Nav, r: &Report) -> impl IntoElement + use<> {
                         "Retry limit reached"
                     } else if failed {
                         "Retry"
+                    } else if d.plugin_target().is_some() {
+                        "Replay request"
                     } else {
                         "Refresh data"
                     }))
@@ -1095,4 +1130,110 @@ fn sources(nav: Nav, r: &Report) -> impl IntoElement + use<> {
         rows = rows.child(add("table".into(), d, 0, false, true));
     }
     rows
+}
+
+fn plugin_picker(
+    nav: Nav,
+    report: Arc<Report>,
+    choices: Vec<crate::board::reports::plugin::Target>,
+) -> impl IntoElement {
+    use crate::board::reports::plugin::{Request, Target};
+    let selected = signal(None::<Target>);
+    let input = signal(SharedString::from("{}"));
+    let pointer = signal(SharedString::default());
+    let mut menu = dropdown_menu().trigger(
+        button()
+            .test_id("report-add-source")
+            .variant(ButtonVariant::Outline)
+            .size(ButtonSize::Sm)
+            .child(l("Plugin data"))
+            .child(icon().name("chevron-down").size(14.)),
+    );
+    for target in choices {
+        menu = menu.child(
+            dropdown_menu_item()
+                .label(format!(
+                    "{} · {} · {}",
+                    target.plugin, target.server, target.tool
+                ))
+                .on_select(move |_: &()| {
+                    input.set("{}".into());
+                    pointer.set(SharedString::default());
+                    selected.set(Some(target.clone()));
+                }),
+        );
+    }
+    view().gap_1().child(menu).child(dynamic(move || {
+        let Some(target) = selected.get() else {
+            return view().into_element();
+        };
+        let doc = report.clone();
+        view()
+            .gap_1()
+            .child(caption_text(format!(
+                "{} · {} · {}",
+                target.plugin, target.server, target.tool
+            )))
+            .child(caption_text(target.url.clone()))
+            .child(field_group_textarea(
+                "report-plugin-arguments",
+                l("Arguments (JSON object)"),
+                "{}",
+                move || Some(input.get()),
+                move || nav.busy(),
+                move |v: &SharedString| input.set(v.clone()),
+            ))
+            .child(field(
+                "report-plugin-pointer",
+                l("JSON pointer (optional)"),
+                pointer,
+            ))
+            .child(caption_text(l(
+                "The request is saved with this report. Keep credentials in the connector.",
+            )))
+            .child(
+                view()
+                    .flex_row()
+                    .gap_1()
+                    .child(action_button(
+                        "report-source-cancel",
+                        l("Cancel"),
+                        ButtonVariant::Ghost,
+                        ButtonSize::Sm,
+                        None,
+                        move || nav.busy(),
+                        move || selected.set(None),
+                    ))
+                    .child(action_button(
+                        "report-source-run",
+                        l("Run and attach"),
+                        ButtonVariant::Default,
+                        ButtonSize::Sm,
+                        None,
+                        move || nav.busy(),
+                        move || {
+                            let Ok(input) = serde_json::from_str(&input.get_untracked()) else {
+                                toast_error(l("Use a JSON object for arguments."));
+                                return;
+                            };
+                            let ptr = pointer.get_untracked();
+                            let request = Request {
+                                target: target.clone(),
+                                input,
+                                pointer: (!ptr.is_empty()).then(|| ptr.to_string()),
+                            };
+                            if let Err(err) = request.validate() {
+                                toast_error(err.to_string());
+                                return;
+                            }
+                            nav.reports.send(Change::AttachPlugin {
+                                id: doc.id.clone(),
+                                base: doc.rev,
+                                request,
+                            })
+                        },
+                    )),
+            )
+            .into_element()
+    }))
 }

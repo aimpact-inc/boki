@@ -10,6 +10,7 @@ use byok_bot_collaboration::{
 };
 use byok_host::schedule::{Fields, Schedule};
 pub(crate) const TOOLS: &str = "boki.tools";
+const SPECIALIST: &str = "boki.specialist_provider";
 const BRIEFING: &str = "boki.chief_provider";
 const MODEL: &str = "boki.preferred_provider";
 
@@ -29,6 +30,10 @@ pub enum Control {
         id: String,
         url: String,
         attach: bool,
+    },
+    SpecialistModel {
+        bot: String,
+        provider: Option<String>,
     },
     ChiefModel {
         bot: String,
@@ -81,6 +86,7 @@ pub struct Automation {
     pub routines: Vec<Routine>,
     pub dreams: BTreeMap<BotId, Dream>,
     pub rules: Vec<Rule>,
+    pub specialist_models: BTreeMap<String, String>,
     pub chief_models: BTreeMap<String, String>,
     pub models: BTreeMap<String, String>,
 }
@@ -116,17 +122,23 @@ impl GroupsStore {
     ) -> Result<Option<Versioned<Option<String>>>, GroupError> {
         load_json(&*self.store, &self.tenant, MODEL, id.as_str()).await
     }
+    async fn specialist(
+        &self,
+        id: &BotId,
+    ) -> Result<Option<Versioned<Option<String>>>, GroupError> {
+        load_json(&*self.store, &self.tenant, SPECIALIST, id.as_str()).await
+    }
     async fn briefing(&self, id: &BotId) -> Result<Option<Versioned<Option<String>>>, GroupError> {
         load_json(&*self.store, &self.tenant, BRIEFING, id.as_str()).await
     }
     pub async fn model_and_basis(
         &self,
         id: &BotId,
-        next: Option<&TurnId>,
+        next: Option<(&TurnId, &TurnId)>,
     ) -> Result<(Option<String>, Vec<RowCheck>), GroupError> {
         // Only the exact main turn to which this assignment bound a BBS page
         // can use the briefing profile. Other conversations keep their selection.
-        if let Some(turn) = next
+        if let Some((turn, _)) = next
             && let Some(selected) = self.briefing(id).await?
             && selected.value.is_some()
         {
@@ -160,6 +172,24 @@ impl GroupsStore {
                     ));
                 }
             }
+        }
+        // Use the Host assignment, never a user-provided role name or message.
+        if let Some((_, root)) = next
+            && let Some(selected) = self.specialist(id).await?
+            && selected.value.is_some()
+            && let Some(job) = self.specialist_job(id, root).await?
+        {
+            return Ok((
+                selected.value,
+                vec![
+                    job,
+                    RowCheck {
+                        area: SPECIALIST.into(),
+                        key: id.to_string(),
+                        revision: selected.revision,
+                    },
+                ],
+            ));
         }
         Ok(match self.preferred(id).await? {
             None => (None, vec![]),
@@ -266,6 +296,9 @@ impl Coordinator<'_> {
             if let Some(v) = self.board.preferred(&id).await?.and_then(|row| row.value) {
                 out.models.insert(a.id.clone(), v);
             }
+            if let Some(v) = self.board.specialist(&id).await?.and_then(|r| r.value) {
+                out.specialist_models.insert(a.id.clone(), v);
+            }
             if let Some(v) = self.board.briefing(&id).await?.and_then(|row| row.value) {
                 out.chief_models.insert(a.id.clone(), v);
             }
@@ -355,8 +388,11 @@ impl Coordinator<'_> {
                 write_rows(&*self.board.store, t, vec![], vec![change]).await?;
                 return Ok(bot.to_string());
             }
-            op @ (Control::Model { .. } | Control::ChiefModel { .. }) => {
+            op @ (Control::Model { .. }
+            | Control::ChiefModel { .. }
+            | Control::SpecialistModel { .. }) => {
                 let (area, bot, provider) = match op {
+                    Control::SpecialistModel { bot, provider } => (SPECIALIST, bot, provider),
                     Control::ChiefModel { bot, provider } => (BRIEFING, bot, provider),
                     Control::Model { bot, provider } => (MODEL, bot, provider),
                     _ => unreachable!(),

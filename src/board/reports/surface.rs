@@ -24,7 +24,7 @@ pub struct Surface {
 }
 impl Data {
     pub fn refreshable(&self) -> bool {
-        self.file.is_some()
+        self.file.is_some() || self.plugin.is_some()
     }
     pub fn read_csv(path: &std::path::Path) -> Result<Self, GroupError> {
         use std::io::Read;
@@ -90,6 +90,7 @@ impl Data {
             columns,
             rows,
             file: None,
+            plugin: self.plugin.clone(),
         })
     }
     fn evidence(&self) -> impl Iterator<Item = EvidenceNumber> + '_ {
@@ -137,7 +138,7 @@ impl GroupsStore {
         thread: &str,
         turn: &str,
     ) -> Result<BTreeMap<String, Data>, GroupError> {
-        let mut out = BTreeMap::new();
+        let mut out = self.captures.widgets(bot, thread, turn)?;
         let mut last = None;
         loop {
             let page = self
@@ -373,17 +374,18 @@ impl Surface {
                 }
                 _ => match self.table(e, query) {
                     Some(d) => {
+                        let caption = d.caption();
                         let title = e
                             .props
                             .get("title")
                             .and_then(Value::as_str)
-                            .unwrap_or(&d.name);
+                            .unwrap_or(&caption);
                         let label = if d.rows.len() > 50 {
                             format!("{} · 50 / {} {}", title, d.rows.len(), l("rows"))
                         } else {
                             title.to_owned()
                         };
-                        json!({"component":"Table","title":label,"columns":d.columns.iter().map(|key|json!({"label":key})).collect::<Vec<_>>(),"rows":d.rows.iter().take(50).map(|row|row.iter().map(|v|json!({"valueText":v})).collect::<Vec<_>>()).collect::<Vec<_>>()})
+                        json!({"component":"Table","title":label,"columns":d.columns.iter().map(|key|json!({"label":d.header(key)})).collect::<Vec<_>>(),"rows":d.rows.iter().take(50).map(|row|row.iter().map(|v|json!({"valueText":v})).collect::<Vec<_>>()).collect::<Vec<_>>()})
                     }
                     None => {
                         json!({"component":"Text","text":self.sources[e.get("sourceId")].data.name})
@@ -443,7 +445,7 @@ impl Surface {
                             e.props
                                 .get("title")
                                 .and_then(Value::as_str)
-                                .unwrap_or(&d.name),
+                                .unwrap_or(&d.caption()),
                             d.markdown()
                         ))
                     } else {
@@ -469,7 +471,7 @@ impl Surface {
         let el = self.spec.element(id)?;
         self.sources
             .get(el.get("sourceId"))
-            .filter(|s| s.attempts < 4 && s.data.file.is_some())
+            .filter(|s| s.attempts < 4 && s.data.refreshable())
     }
     pub(super) fn refreshed(
         &self,
@@ -484,10 +486,14 @@ impl Surface {
         let slot = candidate.sources.get_mut(key).unwrap();
         slot.attempts += 1;
         if let Ok(data) = new
-            && data.file == old.data.file
+            && data.same_binding(&old.data)
         {
             slot.data = data;
             slot.status = BlockStatus::Ready;
+            if old.data.plugin.is_some() {
+                candidate.check()?;
+                return Ok(candidate);
+            }
             if candidate.check().is_ok() {
                 return Ok(candidate);
             }
@@ -500,7 +506,7 @@ impl Surface {
 }
 
 impl Surface {
-    pub(super) fn simple(&self) -> bool {
+    pub(crate) fn simple(&self) -> bool {
         self.spec.elements.len() == 2
             && self.spec.sources.is_empty()
             && self.spec.root == "root"
@@ -517,9 +523,28 @@ impl Surface {
 
 type SharedAttempt = tokio::sync::OnceCell<std::result::Result<String, String>>;
 #[derive(Default)]
-pub(crate) struct Retries(
-    std::sync::Mutex<BTreeMap<(String, u64, String), std::sync::Weak<SharedAttempt>>>,
-);
+pub(crate) struct Retries {
+    pending: std::sync::Mutex<BTreeMap<(String, u64, String), std::sync::Weak<SharedAttempt>>>,
+    reports: std::sync::Mutex<BTreeMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+}
+impl Retries {
+    pub(super) async fn lock(
+        &self,
+        id: &str,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>, GroupError> {
+        let lock = {
+            let mut map = self.reports.lock().map_err(|_| invalid())?;
+            map.retain(|_, entry| entry.strong_count() > 0);
+            let slot = map.entry(id.into()).or_default();
+            slot.upgrade().unwrap_or_else(|| {
+                let lock = Arc::new(tokio::sync::Mutex::new(()));
+                *slot = Arc::downgrade(&lock);
+                lock
+            })
+        };
+        Ok(lock.lock_owned().await)
+    }
+}
 impl GroupsStore {
     pub(super) async fn refresh_report(
         &self,
@@ -529,7 +554,7 @@ impl GroupsStore {
     ) -> Result<String, GroupError> {
         let key = (r.id.clone(), r.rev, element.clone());
         let cell = {
-            let mut entries = self.retries.0.lock().map_err(|_| invalid())?;
+            let mut entries = self.retries.pending.lock().map_err(|_| invalid())?;
             entries.retain(|_, v| v.strong_count() > 0);
             let slot = entries.entry(key).or_default();
             slot.upgrade().unwrap_or_else(|| {
@@ -548,20 +573,43 @@ impl GroupsStore {
         .map_err(GroupError::InvalidParams)
     }
     async fn reload(&self, mut report: Report, id: String, now: u64) -> Result<String, GroupError> {
-        let path = if let Some(surface) = &report.layout {
-            surface.retryable(&id).and_then(|s| s.data.file.clone())
+        let _guard = self.retries.lock(&report.id).await?;
+        if self
+            .report(&report.id)
+            .await?
+            .is_none_or(|r| r.value.rev != report.rev)
+        {
+            return Err(conflict());
+        }
+        let source = if let Some(surface) = &report.layout {
+            surface.retryable(&id).map(|s| &s.data)
         } else if id == "table" {
-            report.draft.data.as_ref().and_then(|d| d.file.clone())
+            report.draft.data.as_ref()
         } else {
             None
         }
         .ok_or_else(|| bad("retry unavailable or limit reached"))?;
-        let result = tokio::task::spawn_blocking(move || Data::read_csv(&path))
-            .await
-            .map_err(|_| bad("source unavailable"))?;
-        if matches!(result, Err(GroupError::SourceUnavailable)) {
-            return Err(GroupError::SourceUnavailable);
-        }
+        let result = if let Some(plugin) = &source.plugin {
+            match self.fetch_table(&report.bot, &plugin.request).await {
+                Ok(data) if source.same_binding(&data) => Ok(data),
+                Ok(_) => {
+                    return Err(GroupError::InvalidParams(
+                        l("Plugin columns changed").into(),
+                    ));
+                }
+                Err(GroupError::PluginExecution) => Err(GroupError::PluginExecution),
+                Err(other) => return Err(other),
+            }
+        } else {
+            let path = source.file.clone().ok_or(GroupError::SourceUnavailable)?;
+            let result = tokio::task::spawn_blocking(move || Data::read_csv(&path))
+                .await
+                .map_err(|_| GroupError::SourceUnavailable)?;
+            if matches!(result, Err(GroupError::SourceUnavailable)) {
+                return Err(GroupError::SourceUnavailable);
+            }
+            result
+        };
         if let Some(surface) = &report.layout {
             let updated = surface.refreshed(&id, result)?;
             report.draft = updated.project(&updated.defaults(), "");
@@ -591,12 +639,17 @@ impl Report {
         let mut sources = vec![];
         let mut available = BTreeMap::new();
         if let Some(d) = &self.draft.data {
-            let id = widget(turn, self, "csv");
+            let (kind, source) = if d.plugin.is_some() {
+                ("plugin", "s_plugin")
+            } else {
+                ("csv", "s_csv")
+            };
+            let id = widget(turn, self, kind);
             available.insert(id.clone(), d.clone());
             root["children"] = json!(["body", "table"]);
-            elements[0]["props"]["citations"] = json!(["s_csv"]);
-            elements.push(json!({"id":"table","type":"data_block","props":{"sourceId":"s_csv","emphasis":"primary"}}));
-            sources.push(json!({"sourceId":"s_csv","kind":"data_table","binding":{"widgetId":id}}));
+            elements[0]["props"]["citations"] = json!([source]);
+            elements.push(json!({"id":"table","type":"data_block","props":{"sourceId":source,"emphasis":"primary"}}));
+            sources.push(json!({"sourceId":source,"kind":"data_table","binding":{"widgetId":id}}));
         }
         elements.insert(0, root);
         let spec=serde_json::from_value(json!({"schemaVersion":"dynamic_report.v2","root":"root","elements":elements,"sources":sources})).map_err(|_|invalid())?;

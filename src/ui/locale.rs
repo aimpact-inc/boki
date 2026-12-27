@@ -30,12 +30,31 @@ pub(crate) fn l(key: &'static str) -> &'static str {
         return key;
     }
     let pair = match key {
+        "Specialist calls · Use bot model" => {
+            ["专家任务 · 跟随机器人模型", "專家任務 · 跟隨機器人模型"]
+        }
         "BBS briefing · Use bot model" => {
             ["黑板汇报 · 跟随机器人模型", "黑板彙報 · 跟隨機器人模型"]
         }
         "Next page" => ["下一页", "下一頁"],
         "Previous page" => ["上一页", "上一頁"],
         "No data" => ["暂无数据", "暫無資料"],
+        "Plugin data" => ["插件数据", "外掛資料"],
+        "Arguments (JSON object)" => ["参数（JSON 对象）", "參數（JSON 物件）"],
+        "JSON pointer (optional)" => ["JSON 指针（可选）", "JSON 指標（選填）"],
+        "Run and attach" => ["执行并添加", "執行並加入"],
+        "Use a JSON object for arguments." => {
+            ["请使用 JSON 对象填写参数。", "請使用 JSON 物件填寫參數。"]
+        }
+        "The request is saved with this report. Keep credentials in the connector." => [
+            "请求会随报告保存。请将凭据留在连接器中。",
+            "請求會隨報告儲存。請將憑證留在連接器中。",
+        ],
+        "Replay request" => ["重放请求", "重播請求"],
+        "Invalid plugin table" => ["插件返回的表格无效", "外掛回傳的表格無效"],
+        "Plugin columns changed" => ["插件表格的列已更改", "外掛表格的欄位已變更"],
+        "Invalid JSON pointer" => ["JSON 指针无效", "JSON 指標無效"],
+        "Plugin call failed" => ["插件调用失败", "外掛呼叫失敗"],
         "Source unavailable" => ["数据源不可用", "資料來源無法使用"],
         "Refresh data" => ["刷新数据", "重新整理資料"],
         "Tabbed dashboard" => ["分栏看板", "分頁儀表板"],
