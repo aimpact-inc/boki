@@ -499,7 +499,7 @@ checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 [[package]]
 name = "byok-bot-collaboration"
 version = "0.0.0"
-source = "git+https://github.com/aimpact-inc/byok-rust?rev=b4f1abc15fcdbd1f0243d394674bf59ba423eca8#b4f1abc15fcdbd1f0243d394674bf59ba423eca8"
+source = "git+https://github.com/aimpact-inc/byok-rust?rev=3cb24e3807ffa74c256b54c25d60aeefea3d9bda#3cb24e3807ffa74c256b54c25d60aeefea3d9bda"
 dependencies = [
  "async-trait",
  "byok-host",
@@ -516,7 +516,7 @@ dependencies = [
 [[package]]
 name = "byok-device"
 version = "0.0.0"
-source = "git+https://github.com/aimpact-inc/byok-rust?rev=b4f1abc15fcdbd1f0243d394674bf59ba423eca8#b4f1abc15fcdbd1f0243d394674bf59ba423eca8"
+source = "git+https://github.com/aimpact-inc/byok-rust?rev=3cb24e3807ffa74c256b54c25d60aeefea3d9bda#3cb24e3807ffa74c256b54c25d60aeefea3d9bda"
 dependencies = [
  "async-trait",
  "base16ct",
@@ -550,7 +550,7 @@ dependencies = [
 [[package]]
 name = "byok-host"
 version = "0.0.0"
-source = "git+https://github.com/aimpact-inc/byok-rust?rev=b4f1abc15fcdbd1f0243d394674bf59ba423eca8#b4f1abc15fcdbd1f0243d394674bf59ba423eca8"
+source = "git+https://github.com/aimpact-inc/byok-rust?rev=3cb24e3807ffa74c256b54c25d60aeefea3d9bda#3cb24e3807ffa74c256b54c25d60aeefea3d9bda"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -574,7 +574,7 @@ dependencies = [
 [[package]]
 name = "byok-kernel"
 version = "0.0.0"
-source = "git+https://github.com/aimpact-inc/byok-rust?rev=b4f1abc15fcdbd1f0243d394674bf59ba423eca8#b4f1abc15fcdbd1f0243d394674bf59ba423eca8"
+source = "git+https://github.com/aimpact-inc/byok-rust?rev=3cb24e3807ffa74c256b54c25d60aeefea3d9bda#3cb24e3807ffa74c256b54c25d60aeefea3d9bda"
 dependencies = [
  "serde",
  "thiserror 2.0.24",
@@ -583,7 +583,7 @@ dependencies = [
 [[package]]
 name = "byok-platform"
 version = "0.0.0"
-source = "git+https://github.com/aimpact-inc/byok-rust?rev=b4f1abc15fcdbd1f0243d394674bf59ba423eca8#b4f1abc15fcdbd1f0243d394674bf59ba423eca8"
+source = "git+https://github.com/aimpact-inc/byok-rust?rev=3cb24e3807ffa74c256b54c25d60aeefea3d9bda#3cb24e3807ffa74c256b54c25d60aeefea3d9bda"
 dependencies = [
  "libc",
  "parking_lot",
@@ -595,7 +595,7 @@ dependencies = [
 [[package]]
 name = "byok-runtime"
 version = "0.0.0"
-source = "git+https://github.com/aimpact-inc/byok-rust?rev=b4f1abc15fcdbd1f0243d394674bf59ba423eca8#b4f1abc15fcdbd1f0243d394674bf59ba423eca8"
+source = "git+https://github.com/aimpact-inc/byok-rust?rev=3cb24e3807ffa74c256b54c25d60aeefea3d9bda#3cb24e3807ffa74c256b54c25d60aeefea3d9bda"
 dependencies = [
  "async-trait",
  "byok-kernel",
@@ -609,7 +609,7 @@ dependencies = [
 [[package]]
 name = "byok-store"
 version = "0.0.0"
-source = "git+https://github.com/aimpact-inc/byok-rust?rev=b4f1abc15fcdbd1f0243d394674bf59ba423eca8#b4f1abc15fcdbd1f0243d394674bf59ba423eca8"
+source = "git+https://github.com/aimpact-inc/byok-rust?rev=3cb24e3807ffa74c256b54c25d60aeefea3d9bda#3cb24e3807ffa74c256b54c25d60aeefea3d9bda"
 dependencies = [
  "async-trait",
  "base16ct",
@@ -625,7 +625,7 @@ dependencies = [
 [[package]]
 name = "byok-wire"
 version = "0.0.0"
-source = "git+https://github.com/aimpact-inc/byok-rust?rev=b4f1abc15fcdbd1f0243d394674bf59ba423eca8#b4f1abc15fcdbd1f0243d394674bf59ba423eca8"
+source = "git+https://github.com/aimpact-inc/byok-rust?rev=3cb24e3807ffa74c256b54c25d60aeefea3d9bda#3cb24e3807ffa74c256b54c25d60aeefea3d9bda"
 dependencies = [
  "aes-gcm 0.11.1",
  "base16ct",
@@ -651,7 +651,7 @@ dependencies = [
 [[package]]
 name = "byok-worker"
 version = "0.0.0"
-source = "git+https://github.com/aimpact-inc/byok-rust?rev=b4f1abc15fcdbd1f0243d394674bf59ba423eca8#b4f1abc15fcdbd1f0243d394674bf59ba423eca8"
+source = "git+https://github.com/aimpact-inc/byok-rust?rev=3cb24e3807ffa74c256b54c25d60aeefea3d9bda#3cb24e3807ffa74c256b54c25d60aeefea3d9bda"
 dependencies = [
  "async-trait",
  "base16ct",

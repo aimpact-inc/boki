@@ -37,14 +37,14 @@ url = "2"
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.11"
 async-trait = "0.1"
-byok-bot-collaboration = { git = "https://github.com/aimpact-inc/byok-rust", rev = "b4f1abc15fcdbd1f0243d394674bf59ba423eca8" }
-byok-device = { git = "https://github.com/aimpact-inc/byok-rust", rev = "b4f1abc15fcdbd1f0243d394674bf59ba423eca8" }
-byok-host = { git = "https://github.com/aimpact-inc/byok-rust", rev = "b4f1abc15fcdbd1f0243d394674bf59ba423eca8" }
-byok-kernel = { git = "https://github.com/aimpact-inc/byok-rust", rev = "b4f1abc15fcdbd1f0243d394674bf59ba423eca8" }
-byok-platform = { git = "https://github.com/aimpact-inc/byok-rust", rev = "b4f1abc15fcdbd1f0243d394674bf59ba423eca8" }
-byok-runtime = { git = "https://github.com/aimpact-inc/byok-rust", rev = "b4f1abc15fcdbd1f0243d394674bf59ba423eca8" }
-byok-store = { git = "https://github.com/aimpact-inc/byok-rust", rev = "b4f1abc15fcdbd1f0243d394674bf59ba423eca8", features = ["files", "sqlite"] }
-byok-wire = { git = "https://github.com/aimpact-inc/byok-rust", rev = "b4f1abc15fcdbd1f0243d394674bf59ba423eca8" }
+byok-bot-collaboration = { git = "https://github.com/aimpact-inc/byok-rust", rev = "3cb24e3807ffa74c256b54c25d60aeefea3d9bda" }
+byok-device = { git = "https://github.com/aimpact-inc/byok-rust", rev = "3cb24e3807ffa74c256b54c25d60aeefea3d9bda" }
+byok-host = { git = "https://github.com/aimpact-inc/byok-rust", rev = "3cb24e3807ffa74c256b54c25d60aeefea3d9bda" }
+byok-kernel = { git = "https://github.com/aimpact-inc/byok-rust", rev = "3cb24e3807ffa74c256b54c25d60aeefea3d9bda" }
+byok-platform = { git = "https://github.com/aimpact-inc/byok-rust", rev = "3cb24e3807ffa74c256b54c25d60aeefea3d9bda" }
+byok-runtime = { git = "https://github.com/aimpact-inc/byok-rust", rev = "3cb24e3807ffa74c256b54c25d60aeefea3d9bda" }
+byok-store = { git = "https://github.com/aimpact-inc/byok-rust", rev = "3cb24e3807ffa74c256b54c25d60aeefea3d9bda", features = ["files", "sqlite"] }
+byok-wire = { git = "https://github.com/aimpact-inc/byok-rust", rev = "3cb24e3807ffa74c256b54c25d60aeefea3d9bda" }
 bytes = "1"
 http = "1"
 http-body-util = "0.1"

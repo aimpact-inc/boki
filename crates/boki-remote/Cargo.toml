@@ -8,7 +8,7 @@ publish = false
 [dependencies]
 base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 boki-relay = { path = "../boki-relay", default-features = false }
-byok-wire = { git = "https://github.com/aimpact-inc/byok-rust", rev = "b4f1abc15fcdbd1f0243d394674bf59ba423eca8" }
+byok-wire = { git = "https://github.com/aimpact-inc/byok-rust", rev = "3cb24e3807ffa74c256b54c25d60aeefea3d9bda" }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 getrandom = "0.4"
 p256 = { version = "0.14", default-features = false, features = ["ecdh", "ecdsa"] }
@@ -28,7 +28,7 @@ webpki-roots = "1"
 zeroize = "1"
 
 [target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
-byok-platform = { git = "https://github.com/aimpact-inc/byok-rust", rev = "b4f1abc15fcdbd1f0243d394674bf59ba423eca8" }
+byok-platform = { git = "https://github.com/aimpact-inc/byok-rust", rev = "3cb24e3807ffa74c256b54c25d60aeefea3d9bda" }
 if-addrs = "0.16"
 
 [dev-dependencies]
