@@ -31,9 +31,9 @@ use crate::connectors::{Provider, State};
 use crate::store::{BokiStore, ThreadStatus};
 use crate::trf;
 use crate::ui::{
-    Line, bar, bar_title, btn, caption, empty, form_dialog, form_field, icon_btn, icon_tile, label,
-    line_row, notice, page_title, primary_btn, quiet_btn, row_text, say, text_area, text_input,
-    thread_look, tr,
+    Line, bar, bar_title, btn, caption, empty_pane, form_dialog, form_field, icon_btn, icon_tile,
+    label, line_row, notice, page_title, primary_btn, quiet_btn, row_text, say, text_area,
+    text_input, thread_look, tr,
 };
 
 #[derive(Clone, PartialEq)]
@@ -420,11 +420,13 @@ fn library(nav: Nav) -> impl IntoElement {
             list
         })
     });
+    let none = computed(move || reports.with(Vec::is_empty));
     let new = move || desk.create(None, String::new());
     view()
         .app_class("flex-1")
         .child(
             bar()
+                .test_id("reports-bar")
                 .child(bar_title(move || tr("reports.title")))
                 .child(icon_btn(
                     "report-new",
@@ -452,12 +454,12 @@ fn library(nav: Nav) -> impl IntoElement {
                 ))
             },
         ))
-        .child(scroll().app_class("flex-1").child(dynamic(move || {
-            let reports = reports.get();
-            if reports.is_empty() {
-                return untracked(|| empty("files", "reports.empty", view()).into_element());
+        .child(dynamic(move || {
+            if none.get() {
+                return untracked(|| empty_pane("files", "reports.empty").into_element());
             }
-            untracked(move || {
+            let list = move || {
+                let reports = reports.get();
                 view()
                     .app_class("gap-0.5 p-2")
                     .children(reports.into_iter().map(|(r, pinned)| {
@@ -478,9 +480,14 @@ fn library(nav: Nav) -> impl IntoElement {
                             move || desk.show(id.clone()),
                         )
                     }))
+            };
+            untracked(|| {
+                scroll()
+                    .app_class("flex-1")
+                    .child(dynamic(list))
                     .into_element()
             })
-        })))
+        }))
 }
 
 // Writing
@@ -650,7 +657,7 @@ fn reader(nav: Nav, id: String) -> impl IntoElement {
                     .child(bar_title(move || tr("reports.title")))
                     .child(close_btn(desk)),
             )
-            .child(empty("file-text", "reports.cantOpen", view()))
+            .child(empty_pane("file-text", "reports.cantOpen"))
             .into_element(),
     })
 }

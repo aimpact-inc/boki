@@ -33,6 +33,8 @@ pub const CORGI_FPS: u32 = 20;
 pub const CORGI_FRAME_MS: u64 = 50;
 /// Recommended logical display size (48-64 pt per `brand/boki/README.md`).
 pub const CORGI_DISPLAY_PT: f32 = 56.0;
+/// Its size over a conversation, where it has to fit in a [`crate::ui::bar`].
+const CORGI_BAR_PT: f32 = 48.0;
 
 /// Playback mode for a Corgi state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -492,8 +494,8 @@ pub fn CorgiIndicator(props: CorgiIndicatorProps) -> impl IntoElement {
             move || view_state.with(Option::is_some),
             move || {
                 view()
-                    .w(px(CORGI_DISPLAY_PT))
-                    .h(px(CORGI_DISPLAY_PT))
+                    .w(px(CORGI_BAR_PT))
+                    .h(px(CORGI_BAR_PT))
                     .items_center()
                     .justify_center()
                     .accessible(false)
@@ -514,8 +516,8 @@ pub fn CorgiIndicator(props: CorgiIndicatorProps) -> impl IntoElement {
                                 })
                         })
                         .test_id("boki-corgi-image")
-                        .w(px(CORGI_DISPLAY_PT))
-                        .h(px(CORGI_DISPLAY_PT))
+                        .w(px(CORGI_BAR_PT))
+                        .h(px(CORGI_BAR_PT))
                         .accessible(false)
                         .accessibility_elements_hidden(true),
                     )

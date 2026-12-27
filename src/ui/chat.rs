@@ -94,6 +94,8 @@ where
     } else {
         "rounded-xl"
     };
+    // As high as the tallest button at the foot, which not every box has.
+    let foot = if compact { "min-h-11" } else { "min-h-9" };
     view()
         .app_class("rounded-3xl border border-input bg-card pb-2 shadow-sm focus-within:border-muted-foreground")
         .child(
@@ -120,7 +122,7 @@ where
         )
         .child(
             view()
-                .app_class("flex-row items-center gap-1.5 pl-2.5 pr-2")
+                .app_class(format!("{foot} flex-row items-center gap-1.5 pl-2.5 pr-2"))
                 .child(view().app_class("min-w-0 flex-1 flex-row items-center gap-1").child(lead))
                 .child(tools)
                 .child(when(

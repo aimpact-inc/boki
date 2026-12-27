@@ -2298,3 +2298,80 @@ fn a_bot_has_models_for_its_other_work_and_reports_take_plugin_data() -> Result<
     assert_eq!(request.pointer.as_deref(), Some("/tables/0"));
     Ok(())
 }
+
+#[test]
+fn the_lines_over_the_chat_and_the_pane_beside_it_meet() -> Result<(), String> {
+    #[component]
+    fn PanesHarness() -> impl IntoElement {
+        ensure_boki_theme();
+        provide_context(BokiStore::new_with_state(chat_state()));
+        harness_window(|| boki_app::desktop::desktop_shell().into_element())
+    }
+
+    let mut app = start_harness::<PanesHarness>(Os::MacOs, 1280.0);
+    app.wait_for("id:report-library")?;
+    app.press("id:report-library")?;
+    app.wait_for("id:reports-bar")?;
+    let foot = |id: &str| -> Result<Points, String> {
+        let at = app.screen().layout(id)?.ok_or("not laid out")?.bounds;
+        Ok(at.origin.y + at.size.height)
+    };
+    assert_eq!(foot("id:conv-header")?, foot("id:reports-bar")?);
+    Ok(())
+}
+
+#[test]
+fn message_boxes_are_as_high_with_a_microphone_as_without() -> Result<(), String> {
+    use boki_app::ui::{Composer, ComposerIds, composer, icon_btn};
+
+    fn message_box(input: &'static str, tools: AnyElement) -> impl IntoElement {
+        composer(
+            Composer {
+                ids: ComposerIds {
+                    input,
+                    send: "send",
+                    stop: "stop",
+                },
+                placeholder: computed(|| "Message".into()),
+                draft: computed(SharedString::default),
+                disabled: computed(|| false),
+                running: computed(|| false),
+                on_change: |_| {},
+                on_send: || {},
+                on_stop: Box::new(|| {}),
+                on_key: Box::new(|_| {}),
+            },
+            view(),
+            tools,
+        )
+    }
+
+    #[component]
+    fn BoxesHarness() -> impl IntoElement {
+        ensure_boki_theme();
+        harness_window(|| {
+            view()
+                .app_class("flex-1 flex-row items-end")
+                .child(message_box("plain", view().into_element()))
+                .child(message_box(
+                    "spoken",
+                    icon_btn("mic", "mic", "voice.start", false, || {}).into_element(),
+                ))
+                .into_element()
+        })
+    }
+
+    let mut app = start_harness::<BoxesHarness>(Os::MacOs, 1280.0);
+    app.wait_for("id:mic")?;
+    let top = |id: &str| -> Result<Points, String> {
+        Ok(app
+            .screen()
+            .layout(id)?
+            .ok_or("not laid out")?
+            .bounds
+            .origin
+            .y)
+    };
+    assert_eq!(top("id:plain")?, top("id:spoken")?);
+    Ok(())
+}
