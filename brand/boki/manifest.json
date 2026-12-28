@@ -49,5 +49,37 @@
       "columns": 6,
       "rows": 6
     }
+  },
+  "scenes": {
+    "wiggle": {
+      "frames": 40,
+      "mode": "loop",
+      "posterFrame": 4
+    },
+    "welcome": {
+      "frames": 40,
+      "mode": "once-hold",
+      "posterFrame": 39
+    },
+    "search": {
+      "frames": 48,
+      "mode": "loop",
+      "posterFrame": 0
+    },
+    "thinking": {
+      "frames": 60,
+      "mode": "loop",
+      "posterFrame": 35
+    },
+    "love": {
+      "frames": 40,
+      "mode": "once-hold",
+      "posterFrame": 39
+    },
+    "nap": {
+      "frames": 80,
+      "mode": "loop",
+      "posterFrame": 25
+    }
   }
 }

@@ -10,7 +10,7 @@ Boki（波奇）是基于 [byok-rust](https://github.com/aimpact-inc/byok-rust) 
 
 ## 架构与工作区
 
-- **`boki-app`（根目录）**：共享 UI、状态存储、柯基四态动效、`PersonalHostBridge`（桌面端进程内 SQLite Host，默认 `0` TCP 端口）与移动远程客户端。
+- **`boki-app`（根目录）**：共享 UI、状态存储、四种任务动效和六种波奇贴纸、`PersonalHostBridge`（桌面端进程内 SQLite Host，默认 `0` TCP 端口）与移动远程客户端。
 - **`crates/boki-remote`**：13 方法 `PHONE_REMOTE_METHODS` 契约与出站净化（`phone_sanitize`），接到 SDK 的 `PhoneBridge`。配对、监听、吊销、中继连接与 LAN Direct 由 SDK 的 [`byok-remote`](https://github.com/aimpact-inc/byok-rust/blob/cad5e3ccc4a45b931c2409ee554766c313c94826/docs/adr/0026-remote-crates.md) 提供。
 - **`crates/boki-worker`**：独立 Worker 二进制，拉起经 `codeSha256` 校验的 `pi-runtime` `v0.1.4` 及其他 CLI runtime。
 - **`crates/boki-relay` & `workers/boki-relay`**：可选的不存明文加密转发中继（Rust 服务端与 Cloudflare Workers + Durable Objects 版本）。
@@ -19,7 +19,9 @@ Boki（波奇）是基于 [byok-rust](https://github.com/aimpact-inc/byok-rust) 
 
 设计规范见 [DESIGN.md](DESIGN.md)，架构决策记录见 [docs/adr/](docs/adr/)。
 
-## 任务状态动效
+## 波奇动效
+
+打开新对话，点一下正在摇尾的波奇，它会比心。桌面「关于」页也可以摸摸波奇。
 
 [任务状态与播放规则](brand/boki/README.md) · [波奇贴纸动作库](brand/boki/artwork/sticker/motions/README.md)
 

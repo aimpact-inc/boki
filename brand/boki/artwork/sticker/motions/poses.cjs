@@ -1,17 +1,11 @@
 const { pi, place, path, oval, line, pair, defs, face, paw, tail, bib, spark, heart } = require('./puppy.cjs')
 const manifest = require('../../../manifest.json')
-const extras = {
-  wiggle: [40, true, 4],
-  welcome: [40, false, 39],
-  search: [48, true, 0],
-  thinking: [60, true, 35],
-  love: [40, false, 39],
-  nap: [80, true, 25],
-}
 const states = Object.fromEntries(
-  Object.entries(manifest.states).map(([key, s]) => [key, [s.frames, s.mode === 'loop', s.posterFrame]]),
+  Object.entries({ ...manifest.states, ...manifest.scenes }).map(([key, s]) => [
+    key,
+    [s.frames, s.mode === 'loop', s.posterFrame],
+  ]),
 )
-Object.assign(states, extras)
 const { sin, cos, abs, max, min, exp } = Math
 const clamp = (t) => min(1, max(0, t))
 const ease = (t) => clamp(t) ** 2 * (3 - 2 * clamp(t))

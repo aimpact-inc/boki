@@ -452,7 +452,11 @@ fn memory_dialog(store: BokiStore, bot: Signal<Option<String>>) -> impl IntoElem
                             )
                             .child(scroll_area().app_class("max-h-80").child(dynamic(move || {
                                 match found.get() {
-                                    None => caption(move || tr("memory.reading")).into_element(),
+                                    None => view()
+                                        .app_class("flex-row items-center gap-2")
+                                        .child(crate::corgi::Scene::Search.sticker(48.0))
+                                        .child(caption(move || tr("memory.reading")))
+                                        .into_element(),
                                     Some(Err(err)) => label(say(&err)).into_element(),
                                     Some(Ok(notes)) if notes.is_empty() => {
                                         caption(move || tr("memory.none")).into_element()

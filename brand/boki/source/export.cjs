@@ -2,11 +2,18 @@ const sharp = require('sharp')
 const path = require('node:path')
 const fs = require('node:fs/promises')
 const { rasterize } = require('../artwork/sticker/motions/render.cjs')
-const { states, frameMs } = require('../manifest.json')
+const { states, scenes, frameMs } = require('../manifest.json')
 const preview = require('./preview.cjs')
 const root = path.join(__dirname, '..')
 const size = 128
 const raw = { width: size, height: size, channels: 4 }
+
+function webp(pages, file, loop) {
+  const frames = pages.length
+  return sharp(Buffer.concat(pages), { raw: { ...raw, height: size * frames, pageHeight: size } })
+    .webp({ lossless: true, loop: loop ? 0 : 1, delay: Array(frames).fill(frameMs) })
+    .toFile(file)
+}
 
 async function render(key, spec) {
   const { frames, columns, rows, posterFrame, source, sprite, mode } = spec
@@ -28,9 +35,7 @@ async function render(key, spec) {
     }
   }
   if (mode === 'loop') {
-    await sharp(Buffer.concat(pages), { raw: { ...raw, height: size * frames, pageHeight: size } })
-      .webp({ lossless: true, loop: 0, delay: Array(frames).fill(frameMs) })
-      .toFile(path.join(root, source))
+    await webp(pages, path.join(root, source), true)
   }
   const canvas = { width: columns * size, height: rows * size, channels: 4, background: '#00000000' }
   await sharp({ create: canvas }).composite(tiles).png().toFile(path.join(root, sprite))
@@ -42,6 +47,15 @@ async function render(key, spec) {
 async function main() {
   const clips = {}
   for (const [key, spec] of Object.entries(states)) clips[key] = await render(key, spec)
+  const dir = path.join(root, 'product', 'scenes')
+  await fs.mkdir(dir, { recursive: true })
+  for (const [key, spec] of Object.entries(scenes)) {
+    const pages = (await rasterize(key, [size]))[size]
+    await webp(pages, path.join(dir, key + '.webp'), spec.mode === 'loop')
+    await sharp(pages[spec.posterFrame], { raw })
+      .png()
+      .toFile(path.join(dir, key + '.png'))
+  }
   await preview(clips, path.join(root, 'Preview.gif'))
 }
 main().catch((e) => {

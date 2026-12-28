@@ -103,7 +103,7 @@
 ## 6. 动效与两种尺寸
 
 - 悬停变色 100 ms，按下 150 ms 并轻微缩小。弹窗和菜单用 `nsh-design` 自带的进出场。
-- 系统要求减弱动效时全部静止，柯基显示 `static.png`。
+- 系统要求减弱动效时全部静止，任务动效显示 `static.png`，场景贴纸显示同名 PNG。
 
 | | 桌面 | 手机 |
 | --- | --- | --- |
@@ -125,6 +125,12 @@
 | **`working`** | `product/working/loop.webp` | `sprites/working.png`（`4 × 4`） | `20 fps`（`50 ms`/帧），`16` 帧（`000–015`），`800 ms`，**`loop`** | 当前打开任务进入 `working` 且真正开始执行；**明确排除 `waiting`**（排队/等委派不小跑） | `product/working/static.png`（帧 `000`），不起计时器 |
 | **`needs-you`** | `product/needs-you/frames/{000}.png` | `sprites/needs-you.png`（`5 × 5`） | `20 fps`（`50 ms`/帧），`22` 帧（`000–021`），`1100 ms`，**`once-hold`（停在 `021`）** | `needs_you` 且原因仅限 `question` / `card` / `tool_approval`；**歪头只表示需主人决定，绝不默认授权**；`blocked`/`quota`/`failed` 不播放 | `product/needs-you/static.png`（帧 `021`），不起计时器 |
 | **`ready-for-review`** | `product/ready-for-review/frames/{000}.png` | `sprites/ready-for-review.png`（`6 × 6`） | `20 fps`（`50 ms`/帧），`32` 帧（`000–031`），`1600 ms`，**`once-hold`（停在 `031`）** | **仅非 `main` 线程**进入 `ready_for_review` 且有新结果；按 **`(thread_id, review_seq)`** 去重防重渲重播；**播放结束严禁自动已读/验收/关闭任务**；`resolved` 不播放 | `product/ready-for-review/static.png`（帧 `031`），不起计时器 |
+
+### 场景贴纸
+
+空闲的新对话在欢迎语上方显示回头摇尾的波奇，桌面宽 112 pt，手机宽 88 pt。点按后比心两秒，随后恢复摇尾。此时顶栏保留状态文字，隐藏重复的待机图。第一条消息出现时移除互动区。桌面「关于」页在没有更新任务时也能摸摸波奇。
+
+配对、同步、查找记忆和空列表有各自的[场景贴纸](brand/boki/artwork/sticker/motions/README.md)。它们不取代状态文字、任务动效或 Bot 头像。
 
 ## 8. 提交前
 
