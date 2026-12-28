@@ -13,8 +13,8 @@ url = "2"
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
 
 [target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
-byok-remote = { git = "https://github.com/aimpact-inc/byok-rust", rev = "1bab2e03d34ade4f2ec03a27727deb662033457d" }
-byok-wire = { git = "https://github.com/aimpact-inc/byok-rust", rev = "1bab2e03d34ade4f2ec03a27727deb662033457d" }
+byok-remote = { git = "https://github.com/aimpact-inc/byok-rust", rev = "cad5e3ccc4a45b931c2409ee554766c313c94826" }
+byok-wire = { git = "https://github.com/aimpact-inc/byok-rust", rev = "cad5e3ccc4a45b931c2409ee554766c313c94826" }
 
 [lints.rust]
 unsafe_code = "forbid"
@@ -26,7 +26,7 @@ wildcard_enum_match_arm = "warn"
 
 [target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dev-dependencies]
 boki-relay = { path = "../boki-relay" }
-byok-relay-wire = { git = "https://github.com/aimpact-inc/byok-rust", rev = "1bab2e03d34ade4f2ec03a27727deb662033457d" }
+byok-relay-wire = { git = "https://github.com/aimpact-inc/byok-rust", rev = "cad5e3ccc4a45b931c2409ee554766c313c94826" }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 getrandom = "0.4"
 p256 = { version = "0.14", default-features = false, features = ["ecdh"] }
