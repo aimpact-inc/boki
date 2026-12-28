@@ -708,6 +708,21 @@ mod tests {
     use super::*;
     use tokio::io::AsyncBufReadExt;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    async fn current_url(ws: &mut Chrome, session: &str) -> Result<Value> {
+        let ask =
+            json!({"id":21,"sessionId":session,"method":"Page.getNavigationHistory","params":{}});
+        ws.send(Message::text(ask.to_string())).await?;
+        while let Some(m) = ws.next().await {
+            let v: Value = serde_json::from_str(m?.to_text()?)?;
+            if v["id"] == 21 {
+                let h = &v["result"];
+                let at = h["currentIndex"].as_u64();
+                return Ok(at.map_or(Value::Null, |at| h["entries"][at as usize]["url"].clone()));
+            }
+        }
+        Err("Browser closed.".into())
+    }
+
     #[tokio::test]
     #[ignore = "Requires a local Chrome, Chromium or Edge installation"]
     async fn private_tab_renders_and_closes() -> Result<()> {
@@ -727,17 +742,20 @@ mod tests {
                 break;
             }
         }
+        // Chrome answers a navigation before the new page is the current one.
+        timeout(Duration::from_secs(5), async {
+            while current_url(&mut first_ws, &first_session).await? != "about:blank#one" {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Result::Ok(())
+        })
+        .await
+        .map_err(|_| "The page did not open within 5 seconds")??;
         drop(first_ws);
         let _ = second.attach().await?;
         let (mut resumed, session) = first.attach().await?;
-        let history =
-            json!({"id":21,"sessionId":session,"method":"Page.getNavigationHistory","params":{}});
-        resumed.send(Message::text(history.to_string())).await?;
-        let response = resumed.next().await.ok_or("No history")??;
-        let v: Value = serde_json::from_str(response.to_text()?)?;
-        let h = &v["result"];
         assert_eq!(
-            h["entries"][h["currentIndex"].as_u64().unwrap() as usize]["url"],
+            current_url(&mut resumed, &session).await?,
             "about:blank#one"
         );
         drop(resumed);
