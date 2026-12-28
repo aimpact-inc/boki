@@ -170,7 +170,7 @@ fn pair_screen(store: BokiStore) -> impl IntoElement {
                     .child(
                         view()
                             .app_class("items-center gap-3")
-                            .child(corgi_portrait(CORGI_DISPLAY_PT * 1.5))
+                            .child(corgi_portrait(CORGI_DISPLAY_PT * 2.0))
                             .child(page_title(move || tr("mobile.pairTitle")))
                             .child(
                                 text(move || tr("mobile.pairLead"))

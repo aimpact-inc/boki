@@ -1,4 +1,4 @@
-# Boki 波奇 · 柯基动效草稿
+# Boki 波奇 · 柯基动效
 
 先打开 Preview.gif 看四个动作。合览每 4 秒重播一轮，方便对比。产品只让待机与执行循环，另外两个动作播完停住。
 
@@ -20,7 +20,7 @@
 
 ## 接入建议
 
-只需取 product/ 和 manifest.json 中的播放参数。产品文件按 128 × 128 透明画布交付，建议在 48–64 逻辑像素区域显示。20 fps，每帧 50 ms。路径中的 {000} 代表三位十进制帧号，首帧为 000。
+只需取 product/ 和 manifest.json 中的播放参数。产品文件按 288 × 288 透明画布交付。画面是 48 × 48 格的像素画，每格 6 px，所以只在 48 逻辑像素区域显示，手机配对页用两倍的 96。20 fps，每帧 50 ms。路径中的 {000} 代表三位十进制帧号，首帧为 000。
 
 1. 循环动作加载 loop.webp。单次动作加载 frames/ 中的小尺寸 PNG。若客户端无法按时解码，可直接回退至同目录下的 static.png。
 2. 用单调时钟计算 floor(已过毫秒数 / 50)。跳过已过期的帧，达到帧数后切换到 static.png 并停止计时。会话刷新时不要从头播放。
@@ -31,27 +31,23 @@
 
 | 路径 | 内容 |
 | --- | --- |
-| product/ | 128 px 运行素材，两个循环 WebP、两个 PNG 序列、四个静态姿势 |
+| product/ | 288 px 运行素材，两个循环 WebP、两个 PNG 序列、四个静态姿势 |
 | manifest.json | 路径、持续时间、循环方式与静态帧索引 |
-| artwork/ | 角色设定、动作和表情稿，以及绘图提示词 |
-| sprites/ | 128 px 单格的 PNG 精灵图与 JSON 坐标，按行排列，跳过尾部空格 |
-| source/ | 可编辑的动作函数、共享脸部、导出脚本 |
+| artwork/ | 早期矢量风格的角色设定、动作和表情稿，以及绘图提示词。应用图标仍取自这一版 |
+| sprites/ | 144 px 单格的 PNG 精灵图与 JSON 坐标，按行排列，跳过尾部空格 |
+| source/ | `pups.cjs` 是六只狗的像素画与动作，`export.cjs` 导出全部素材 |
 
 ## 调整动作
 
-从仓库根目录使用 Node.js 24 运行以下命令。单帧导出只需前两行。
+`source/pups.cjs` 里一个字符就是一格像素，改字符就是改画。Boki 的四个动作在 `bodies`，头像的三种状态在 `faces`。动作按每秒 10 帧画，应用按 50 ms 计帧，所以每个画面占两帧。钥匙孔在 Boki 自己的右耳，避免镜像。
+
+使用 Node.js 24，在仓库根目录运行以下命令。它会重写这里和 `brand/bots/` 的 `product/`、`Preview.gif`，以及 `sprites/` 和 `manifest.json`。
 
 ```sh
-cd brand/boki/source
-node motion.cjs working 5 > /tmp/boki-working-005.svg
-npm install --no-save --package-lock=false sharp@0.35.5
-node export.cjs
-node preview.cjs
+tools=$(mktemp -d)
+npm install --prefix "$tools" sharp@0.35.6
+NODE_PATH="$tools/node_modules" node brand/boki/source/export.cjs
 ```
-
-导出结果写入 `source/Boki-Motion/`，包含 512 px PNG、SVG 逐帧图、静态海报及 256 px GIF 和 WebP。核对后同步其中的 `product/`、`sprites/`、`manifest.json` 和 `Preview.gif` 至本目录。
-
-`rig.cjs` 控制耳朵、五官、报告与头部姿势。`idle.cjs`、`working.cjs`、`seated.cjs` 负责四种动作。金耳为 Boki 自己的右耳，避免镜像。
 
 ## 核对依据
 

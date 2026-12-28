@@ -274,7 +274,7 @@ fn dream_row(nav: Nav, id: String, name: String, night: Option<(u32, u32)>) -> i
     let title = shown.clone();
     let on = now.is_some();
     row()
-        .child(face(computed(move || shown.clone()), false))
+        .child(face(computed(move || shown.clone())))
         .child(row_text(title, SharedString::default()))
         .child(when(
             move || now.is_some_and(|now| time.get() != now),

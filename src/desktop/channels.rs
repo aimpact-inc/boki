@@ -4,8 +4,8 @@
 use byok_bot_collaboration::rules::Standing;
 use nsh_core::prelude::*;
 use nsh_design::{
-    AvatarSize, ButtonSize, ButtonVariant, avatar, button, dropdown_menu, dropdown_menu_item, icon,
-    sidebar_group, sidebar_group_label, toast_error,
+    ButtonSize, ButtonVariant, button, dropdown_menu, dropdown_menu_item, icon, sidebar_group,
+    sidebar_group_label, toast_error,
 };
 
 use super::apps;
@@ -545,11 +545,11 @@ fn workers(nav: Nav, topic: Memo<Option<TopicRow>>) -> impl IntoElement {
                     .test_id("topic-worker")
                     .variant(ButtonVariant::Outline)
                     .size(ButtonSize::Sm)
-                    .app_class("rounded-full pl-1.5")
+                    .app_class("h-10 rounded-full pl-1.5")
                     .disabled(gone)
                     .accessibility_label(Some(spoken))
                     .on_press(move |_: &()| beside(nav, &main))
-                    .child(avatar().name(name.clone()).size(AvatarSize::Xs))
+                    .child(face(name.clone()))
                     .child(text(name))
                     .child(status_glyph(move || look))
             }))
@@ -616,7 +616,7 @@ fn post_view(nav: Nav, post: TopicPostRecord) -> AnyElement {
         .child(
             view()
                 .app_class("pt-0.5")
-                .child(face(computed(move || who.clone()), false)),
+                .child(face(computed(move || who.clone()))),
         )
         .child(
             view()
@@ -774,7 +774,7 @@ fn mention_btn(nav: Nav, write: impl Fn(SharedString) + Copy + 'static) -> impl 
             menu = menu.child(
                 dropdown_menu_item()
                     .label(name.clone())
-                    .leading(avatar().size(AvatarSize::Xs).name(name.clone()))
+                    .leading(face(SharedString::from(name.clone())))
                     .on_select(move |_: &()| {
                         let draft = nav.draft.get_untracked();
                         let gap = if draft.is_empty() || draft.ends_with(char::is_whitespace) {

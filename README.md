@@ -2,7 +2,7 @@
 
 Boki（波奇）是基于 [byok-rust](https://github.com/aimpact-inc/byok-rust) 的公版个人 AI Agent 客户端，采用纯 Rust **NSH `0.11.1`** 与 **`nsh-design` `0.7.0`**，在同一仓库交付 Desktop（macOS / Windows / Linux）与 Mobile Remote（iOS / Android）。
 
-![Boki 正坐、站立、侧走和趴卧](brand/boki/artwork/Turnaround.png)
+![六只像素小狗：Boki、金毛、哈士奇、斑点狗、腊肠和黑柴](brand/bots/Preview.gif)
 
 从左侧 **+** 创建独立 Bot，在 **Channels** 新建频道，点击 **@** 选择 Lead 与专家。可在 **All bots** 指派 Chief、查看待办。详见[协作与复验](docs/research/bot-collaboration.md)。
 
@@ -23,7 +23,7 @@ Boki（波奇）是基于 [byok-rust](https://github.com/aimpact-inc/byok-rust) 
 
 ![待机、执行、等待决定和结果待查看](brand/boki/Preview.gif)
 
-[动作与播放规则](brand/boki/README.md) · [动作贴图](brand/boki/artwork/Actions.png) · [表情贴图](brand/boki/artwork/Expressions.png)
+[动作与播放规则](brand/boki/README.md) · [Bot 头像](brand/bots/README.md)
 
 ## 开发与验收命令
 

@@ -13,9 +13,9 @@ use crate::board::{Agent, BoardAction, Control, LeadModel, ThreadOp};
 use crate::store::{BokiStore, DesktopTab, ProviderKeyState};
 use crate::trf;
 use crate::ui::{
-    Line, MenuAction, Pick, bar, bar_title, caption, confirm, face, form_dialog, form_field,
-    held_dialog, icon_btn, label, line_row, pick_btn, primary_btn, quiet_btn, row_menu, say,
-    text_area, text_input, thread_line, tr, waiting_count,
+    Line, MenuAction, Pick, bar, bar_title, caption, confirm, form_dialog, form_field, held_dialog,
+    icon_btn, label, line_row, pick_btn, primary_btn, quiet_btn, row_menu, say, text_area,
+    text_input, thread_line, tr, waiting_count,
 };
 
 /// A bot in the sidebar: its face, its name, and what it is doing.
@@ -70,7 +70,7 @@ pub fn bot_row(nav: Nav, bot: Memo<Option<Agent>>) -> impl IntoElement {
         "conv-bot",
         line,
         false,
-        face(name, false),
+        crate::ui::nav::bot_face(name, Some((line.unread, waiting))),
         waiting_count(waiting),
         move || {
             if let Some(main) = bot.with_untracked(|b| b.as_ref().map(|b| b.main.clone())) {

@@ -2,7 +2,7 @@
 
 桌面端与移动端共用这一套。底座是 NSH `0.11.1` 和 [`nsh-design`](https://github.com/aimpact-inc/nsh-design)（`Cargo.toml` 锁定 rev），Boki 自己的部分在 [`src/ui/`](src/ui)。
 
-- 品牌素材：[`brand/boki/`](brand/boki/README.md)，字体：[`brand/fonts/`](brand/fonts)
+- 品牌素材：[`brand/boki/`](brand/boki/README.md)，Bot 头像：[`brand/bots/`](brand/bots/README.md)，字体：[`brand/fonts/`](brand/fonts)
 - 色值：[`theme.json`](theme.json)，文案：[`locales/`](locales)
 - 架构约束：[ADR-0001](docs/adr/0001-pure-rust-nsh-and-shell.md)、[ADR-0002](docs/adr/0002-client-identities-and-testing.md)、[ADR-0003](docs/adr/0003-mobile-remote-security-boundary.md)
 
@@ -75,7 +75,7 @@
 | 选文件夹 | `folder_input` | `form.rs` |
 | 侧栏里的去处和对话 | `nav_row` `nav_item` `search_row` `host_status` | `nav.rs` |
 | 两行的列表：对话、话题、报告 | `line_row` `thread_line` | `nav.rs` |
-| 机器人、频道的头像 | `face`，取名字的第一个字 | `nav.rs` |
+| Bot 头像 | `face` 按显示名分配静态头像，侧栏 `bot_face` 按待办、未读、安静的优先级切换，减少动态效果时保留静态标记。只有 32 pt 一种大小，像素才整齐 | `nav.rs` |
 | 手机底栏 | `tab_bar` | `nav.rs` |
 | 对话 | `owner_bubble` `remark` `composer` `turn_progress` `chat_empty` | `chat.rs` |
 | 机器人写的正文 | `prose`，滚动时复用同一行，只换文字 | `prose.rs` |
@@ -117,7 +117,7 @@
 
 ## 7. 柯基 4 态动效（`20 fps` 单调时钟）
 
-统一规则：仅在 Boki 产品级提示区展示（**`48–64` 逻辑像素**，`128 × 128` 透明画布，straight alpha），**不替换具体 Bot 头像与列表图标**；**金耳为 Boki 自己的右耳，严禁镜像**；装饰性动效对读屏隐藏逐帧变化（`accessibilityElementsHidden`），依赖邻近文字播报状态；单调时钟按 **`floor(elapsed_ms / 50)`** 计算帧号并跳过过期帧；离开界面或切换任务立即停播并释放计时器；**任何解码失败回退同目录 `static.png`**。
+统一规则：仅在 Boki 产品级提示区展示（**`48` 逻辑像素**，手机配对页 `96`，`288 × 288` 透明画布，straight alpha），**不替换具体 Bot 头像与列表图标**；**钥匙孔在 Boki 自己的右耳，严禁镜像**；装饰性动效对读屏隐藏逐帧变化（`accessibilityElementsHidden`），依赖邻近文字播报状态；单调时钟按 **`floor(elapsed_ms / 50)`** 计算帧号并跳过过期帧；离开界面或切换任务立即停播并释放计时器；**任何解码失败回退同目录 `static.png`**。
 
 | 柯基状态 | 素材路径（相对 `brand/boki/`） | 精灵图网格 | 帧率 / 时长 / 模式 | 触发条件与精确约束 | Reduced Motion 回退 |
 | --- | --- | --- | --- | --- | --- |

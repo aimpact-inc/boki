@@ -1,8 +1,8 @@
 {
-  "version": "0.1",
+  "version": "0.2",
   "fps": 20,
   "frameMs": 50,
-  "sourceCanvas": 512,
+  "sourceCanvas": 288,
   "alpha": "straight",
   "states": {
     "idle": {

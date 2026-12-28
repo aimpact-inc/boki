@@ -609,7 +609,7 @@ fn thread_row(
         test_id,
         thread_line(thread, title, selected),
         false,
-        face(bot, false),
+        face(bot),
         unread_dot(computed(move || {
             thread.with(|t| t.as_ref().is_some_and(|t| t.unread))
         })),

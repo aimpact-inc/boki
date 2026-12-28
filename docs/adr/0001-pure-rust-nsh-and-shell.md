@@ -71,7 +71,7 @@ TS 版 `desktop-bot-app` 为复用 JS 包 `@byok-sdk/keys/model-route` 与 `zod`
 
 依据 `brand/boki/README.md:1-59` 与 `brand/boki/manifest.json:1-53`：
 
-- 画布与帧率：`128 × 128` 透明画布（straight alpha），建议展示尺寸 `48–64` 逻辑像素，固定 **`20 fps`（每帧 `50 ms`）**。
+- 画布与帧率：`288 × 288` 透明画布（straight alpha），展示尺寸 `48` 逻辑像素，固定 **`20 fps`（每帧 `50 ms`）**。
 - 单调时钟调度：使用单调时钟按 `floor(elapsed_ms / 50)` 计算目标帧号，自动跳过已过期帧；会话刷新不得把已播放完毕的 `once-hold` 动画重置回第 `000` 帧。
 - 四态播放规则与停止条件：
   - `idle`（`product/idle/loop.webp`，`000–079`，`4000 ms` 循环，静帧 `000`）。
