@@ -1135,6 +1135,41 @@ fn what_is_typed_reaches_the_core_that_listed_the_session() -> Result<(), String
     Ok(())
 }
 
+/// A second core can take the socket file while the first still runs and tells its sessions.
+#[test]
+fn a_terminal_of_another_core_at_the_same_socket_is_not_opened() -> Result<(), String> {
+    let home = Home::new(true);
+    let socket = home
+        .dir
+        .path()
+        .join("home/.local/state/herdr-core/default/default.sock");
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let first = Fake::start(
+        &socket,
+        vec![terminal("t1", Some("claude-code"), "blocked", "OldTalk")],
+    );
+    says(&[("PATH", "")]);
+    let mut app = start();
+    app.wait_for("id:home-page")?;
+    app.press("id:mode-code")?;
+    app.wait_for_within("OldTalk", FIRST_RUN)?;
+
+    std::fs::remove_file(&socket).unwrap();
+    let mut theirs = terminal("t1", Some("claude-code"), "blocked", "NewTalk");
+    theirs["created_ms"] = json!(2);
+    let second = Fake::start(&socket, vec![theirs]);
+    app.press("id:code-inbox-row")?;
+    app.wait_until("a try to open it", FIRST_RUN, |_| {
+        !second.opened().is_empty()
+    })?;
+    app.wait_for("id:code-lost")?;
+    app.type_text("label:OldTalk", "yes")?;
+    app.wait_until("another try", FIRST_RUN, |_| second.opened().len() > 2)?;
+    assert_eq!(second.heard(DATA), b"");
+    assert!(first.opened().is_empty());
+    Ok(())
+}
+
 /// ADR-0008, point 3: whatever is here is found, so that nothing is installed in front of it.
 #[test]
 fn an_hc_is_found_wherever_the_user_keeps_it() {

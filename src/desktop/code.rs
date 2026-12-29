@@ -775,8 +775,7 @@ fn session_terminal(code: CodeStore, session: Memo<Option<Session>>, id: Id) -> 
                 background,
                 again,
             };
-            let at = id.address.clone();
-            let opened = background_attach(socket, at, viewer).await;
+            let opened = background_attach(socket, id.clone(), viewer).await;
             if let (Some(mut stream), Some(api)) = (opened, screen.api::<TerminalApi>()) {
                 if again {
                     api.reset();
@@ -840,10 +839,10 @@ fn session_terminal(code: CodeStore, session: Memo<Option<Session>>, id: Id) -> 
 
 async fn background_attach(
     socket: std::path::PathBuf,
-    address: String,
+    id: Id,
     viewer: Viewer,
 ) -> Option<hc::Stream> {
-    background(async move { hc::attach(&socket, &address, &viewer).await.ok() })
+    background(async move { hc::attach(&socket, &id, &viewer).await.ok() })
         .await
         .ok()
         .flatten()

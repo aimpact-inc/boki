@@ -374,8 +374,8 @@ fn apply(terminals: &mut [Terminal], event: Event) -> Option<bool> {
     Some(true)
 }
 
-/// The connection to one core. A session is only good at the socket that its list came from, so
-/// neither is ever changed.
+/// The way to one core. A session is only good at the socket that its list came from, so neither is
+/// ever changed.
 struct Wire {
     socket: PathBuf,
     state: watch::Receiver<CodeState>,
