@@ -306,6 +306,9 @@ rm -rf -- "$bundled_hc" "$hc_texts"
 mkdir -p "$(dirname "$bundled_hc")" "$hc_texts"
 ditto --norsrc --noextattr --noacl "$hc_app" "$bundled_hc"
 install -m 0644 "$scratch/hc/LICENSE" "$scratch/hc/THIRD-PARTY-NOTICES" "$hc_texts/"
+# Herdr's archive keeps its seals readable by their owner alone, and to another account of the
+# computer the copy would look damaged. A signature does not cover modes.
+chmod -R a+rX "$app_bundle"
 plist="$app_bundle/Contents/Info.plist"
 plutil -replace NSMicrophoneUsageDescription -string 'Boki listens while you dictate a message draft.' "$plist"
 plutil -replace NSSpeechRecognitionUsageDescription -string 'Boki uses system dictation to transcribe your draft.' "$plist"
@@ -331,6 +334,11 @@ done
 verify_hc "$readback/Contents/Helpers/Herdr Core.app"
 diff -r "$hc_app" "$readback/Contents/Helpers/Herdr Core.app"
 test -x "$readback/Contents/Helpers/Herdr Core.app/Contents/MacOS/herdr-core"
+closed="$(find "$readback" \( ! -perm -444 -o -type d ! -perm -555 \) -print)"
+if [[ -n "$closed" ]]; then
+  echo "error: other accounts of the computer cannot read: $closed" >&2
+  exit 1
+fi
 mv "$scratch/Boki.zip" "$out_dir/Boki.zip"
 
 echo "Packaged: ${app_bundle}"
