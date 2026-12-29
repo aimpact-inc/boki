@@ -888,6 +888,9 @@ fn without_a_core_there_is_no_code_mode() -> Result<(), String> {
     Ok(())
 }
 
+/// The system looks at a new program before its first run, which can take seconds.
+const FIRST_RUN: Duration = Duration::from_secs(30);
+
 /// A home without `hc`, and what Boki has in its bundle.
 struct Home {
     dir: tempfile::TempDir,
@@ -949,13 +952,13 @@ fn a_copy_that_herdr_did_not_sign_is_never_run() -> Result<(), String> {
     let damaged = "Boki’s own copy is damaged. Install Boki again.";
     // The first start installs by itself.
     let mut app = home.settings()?;
-    app.wait_for_within(damaged, SOON)?;
+    app.wait_for_within(damaged, FIRST_RUN)?;
     drop(app);
     // The next one leaves it to the user.
     let mut app = home.settings()?;
-    app.wait_for_within("Not installed. Code needs it.", SOON)?;
+    app.wait_for_within("Not installed. Code needs it.", FIRST_RUN)?;
     app.press("id:hc-install")?;
-    app.wait_for_within(damaged, SOON)?;
+    app.wait_for_within(damaged, FIRST_RUN)?;
     assert_eq!(home.asked(), "");
     assert!(!home.dir.path().join("home/.local").exists());
     Ok(())
@@ -968,11 +971,11 @@ fn an_hc_that_is_there_is_only_started() -> Result<(), String> {
     program(&own, "0.0.9");
     let before = std::fs::read(&own).unwrap();
     let mut app = home.settings()?;
-    app.wait_for_within("hc 0.0.9 · Not running", SOON)?;
+    app.wait_for_within("hc 0.0.9 · Not running", FIRST_RUN)?;
     assert_eq!(home.asked(), "");
     app.press("id:hc-start")?;
-    app.wait_until("a start", SOON, |_| home.asked() == "server status\n")?;
-    app.wait_for_within("hc 0.0.9 · Not running", SOON)?;
+    app.wait_until("a start", FIRST_RUN, |_| home.asked() == "server status\n")?;
+    app.wait_for_within("hc 0.0.9 · Not running", FIRST_RUN)?;
     assert_eq!(std::fs::read(&own).unwrap(), before);
     Ok(())
 }
@@ -983,7 +986,7 @@ fn a_build_without_a_copy_says_so_and_code_leads_there() -> Result<(), String> {
     let mut app = start();
     app.wait_for("id:home-page")?;
     app.press("id:mode-code")?;
-    app.wait_for_within("Your coding terminals aren’t installed", SOON)?;
+    app.wait_for_within("Your coding terminals aren’t installed", FIRST_RUN)?;
     app.press("id:code-to-settings")?;
     app.wait_for("Not installed, and this version of Boki can’t install it.")?;
     assert!(app.screen().id("hc-install").is_err());

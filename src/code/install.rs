@@ -23,7 +23,8 @@ const SIGNED_BY_HERDR: &str = "=identifier \"dev.herdr.core\" and anchor apple g
 const MARK: &str = "hc-offered";
 
 const ASK_SHELL: Duration = Duration::from_secs(5);
-const ASK_VERSION: Duration = Duration::from_secs(5);
+/// The system looks at a program before its first run, which can take seconds on a busy computer.
+const ASK_VERSION: Duration = Duration::from_secs(20);
 const VERIFY: Duration = Duration::from_secs(30);
 const INSTALL: Duration = Duration::from_secs(60);
 /// `hc` itself allows its core 15 seconds, after it has read the login shell and asked launchd.
