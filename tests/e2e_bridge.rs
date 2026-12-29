@@ -20,8 +20,8 @@ use boki_app::bridge::{
     MemorySecrets, PersonalHostBridge, PersonalHostConfig, RuntimeSource, decide_send_once,
 };
 use boki_app::store::{
-    BokiState, HostReceipt, MessageAuthor, ReceiptReply, ThreadKind, ThreadStatus, ThreadSummary,
-    TurnId,
+    BokiState, HostReceipt, MessageAuthor, ProviderDraft, ReceiptReply, ThreadKind, ThreadStatus,
+    ThreadSummary, TurnId,
 };
 use byok_bot_collaboration::rules::{
     Coalesce, Command as BotCommand, Decision as BotDecision, Reply as BotReply, Row as BotRow,
@@ -3962,13 +3962,16 @@ async fn bbs_independent_bot_delivery_and_chief() {
     })
     .await
     .unwrap();
-    host.save_provider_limited(
-        "fact-local",
-        "openai-chat",
-        &format!("http://127.0.0.1:{}/v1", mock.port),
-        "gpt-4o-mini",
+    host.save_provider_draft(
+        &ProviderDraft {
+            name: "fact-local".into(),
+            protocol: "openai-chat".into(),
+            base_url: format!("http://127.0.0.1:{}/v1", mock.port),
+            model: "gpt-4o-mini".into(),
+            answer_limit: "1024".into(),
+            ..ProviderDraft::default()
+        },
         "bbs-local",
-        "1024",
     )
     .unwrap();
     for id in ["sales", "cost", "new"] {
@@ -4380,13 +4383,16 @@ async fn local_model_team() {
         } else {
             ("openai-chat", format!("http://127.0.0.1:{port}/v1"))
         };
-        host.save_provider_limited(
-            "brief-local",
-            protocol,
-            &base,
-            &brief,
+        host.save_provider_draft(
+            &ProviderDraft {
+                name: "brief-local".into(),
+                protocol: protocol.into(),
+                base_url: base.clone(),
+                model: brief.clone(),
+                answer_limit: std::env::var("BOKI_ANSWER_LIMIT").unwrap_or_default(),
+                ..ProviderDraft::default()
+            },
             "local-only",
-            &std::env::var("BOKI_ANSWER_LIMIT").unwrap_or_default(),
         )
         .unwrap();
         for bot in members.iter().map(String::as_str).chain(["boki"]) {
@@ -4807,13 +4813,16 @@ async fn an_answer_cut_at_its_limit_fails_the_turn() {
     host.bootstrap_host().await.unwrap();
     let mock = MockOpenAiServer::start("bbs-local");
     let save = |limit: &str| {
-        host.save_provider_limited(
-            "local-openai",
-            "openai-chat",
-            &format!("http://127.0.0.1:{}/v1", mock.port),
-            "gpt-4.1-mini",
+        host.save_provider_draft(
+            &ProviderDraft {
+                name: "local-openai".into(),
+                protocol: "openai-chat".into(),
+                base_url: format!("http://127.0.0.1:{}/v1", mock.port),
+                model: "gpt-4.1-mini".into(),
+                answer_limit: limit.into(),
+                ..ProviderDraft::default()
+            },
             "bbs-local",
-            limit,
         )
     };
     for refused in ["0", "255", "32769", "many"] {
@@ -5731,6 +5740,161 @@ async fn a_real_installed_agent_answers_in_the_main_chat() {
         .expect("submit");
     let reply = until(&host, 120, |snap| replied(snap, 0)).await;
     assert!(reply.to_lowercase().contains("pong"), "{reply}");
+    host.shutdown().await;
+}
+
+/// The runtime owns the catalog: what it calls a service has to come back to it with the model.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_model_is_added_from_the_catalog_of_the_runtime() {
+    use axum::http::{HeaderMap, StatusCode};
+    use boki_app::store::{ProviderAccess, ProviderKeyState};
+
+    let _guard = lock_tcp_port_test().await;
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let host = open_real_host(real_host_config(&root).await);
+    host.bootstrap_host().await.unwrap();
+
+    let presets = host.provider_presets().await.expect("catalog");
+    let find = |vendor: &str, plan: Option<&str>| {
+        let mut presets = presets.iter();
+        let found = presets.find(|p| p.vendor == vendor && p.plan.as_deref() == plan);
+        found.unwrap_or_else(|| panic!("{vendor} {plan:?}")).clone()
+    };
+    let coding = find("zai", Some("coding"));
+    let local = find("vllm", None);
+    assert_eq!(coding.access, ProviderAccess::Api);
+    assert_eq!(local.access, ProviderAccess::Local);
+
+    // Under the names of the catalog a model answers, with a plan and without.
+    let mock = MockOpenAiServer::start("bbs-local");
+    for (at, vendor, plan) in [(0, "vllm", None), (1, "zai", Some("coding"))] {
+        let served = ProviderDraft {
+            name: "served".into(),
+            vendor: Some(vendor.into()),
+            plan: plan.map(str::to_owned),
+            protocol: "openai-chat".into(),
+            base_url: format!("http://127.0.0.1:{}/v1", mock.port),
+            model: "gpt-4.1-mini".into(),
+            ..ProviderDraft::default()
+        };
+        host.save_provider_draft(&served, "bbs-local").unwrap();
+        let (key, now) = (format!("rk-{vendor}"), byok_remote::now_unix_ms());
+        host.submit_owner_message("thread-main", &key, None, "hi", now)
+            .await
+            .unwrap();
+        let reply = until(&host, 50, |snap| {
+            let mut notes = snap.messages.iter().map(|m| m.delivery_note.as_deref());
+            assert!(
+                !notes.any(|n| n == Some("Failed")),
+                "{vendor}: {:?}",
+                snap.messages
+            );
+            replied(snap, at)
+        });
+        assert!(!reply.await.is_empty(), "{vendor}");
+    }
+    assert!(mock.requests.lock().unwrap().len() >= 2);
+    assert!(mock.auth_errors.lock().unwrap().is_empty());
+    host.remove_provider("served").unwrap();
+
+    let route = &coding.routes[0];
+    let paid = ProviderDraft {
+        name: "zai-coding".into(),
+        vendor: Some("zai".into()),
+        plan: Some("coding".into()),
+        protocol: route.protocol.into(),
+        base_url: route.base_url.to_string(),
+        model: "glm-test".into(),
+        ..ProviderDraft::default()
+    };
+    host.save_provider_draft(&paid, "sk-plan").unwrap();
+    // The key was given for the plan, not for the pay-as-you-go service.
+    let other = ProviderDraft {
+        plan: None,
+        ..paid.clone()
+    };
+    host.save_provider_draft(
+        &ProviderDraft {
+            name: "copy".into(),
+            ..paid.clone()
+        },
+        "sk-plan",
+    )
+    .unwrap();
+    host.save_provider_draft(
+        &ProviderDraft {
+            name: "copy".into(),
+            ..other
+        },
+        "",
+    )
+    .unwrap();
+
+    let answer = |headers: HeaderMap| async move {
+        if headers
+            .get("authorization")
+            .is_some_and(|v| v == "Bearer sk-list")
+        {
+            Ok(
+                json!({"object": "list", "data": [{"id": "served-model", "object": "model"}]})
+                    .to_string(),
+            )
+        } else {
+            Err(StatusCode::UNAUTHORIZED)
+        }
+    };
+    let app = axum::Router::new().route("/v1/models", axum::routing::get(answer));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let served = tokio::spawn(async move { axum::serve(listener, app).await });
+    let own = ProviderDraft {
+        name: "own-server".into(),
+        vendor: Some("vllm".into()),
+        protocol: "openai-chat".into(),
+        base_url,
+        model: "served-model".into(),
+        key_optional: true,
+        ..ProviderDraft::default()
+    };
+    let models = host.provider_models(&own, "sk-list").await.expect("models");
+    let ids: Vec<_> = models.iter().map(|m| m.id.as_ref()).collect();
+    assert_eq!(ids, ["served-model"]);
+    let refused = host.provider_models(&own, "sk-wrong").await.unwrap_err();
+    assert!(!refused.to_string().contains("sk-wrong"), "{refused}");
+    served.abort();
+    host.save_provider_draft(&own, "").unwrap();
+    host.shutdown().await;
+    drop(host);
+
+    let host = open_real_host(real_host_config(&root).await);
+    let saved: Vec<_> = host
+        .providers()
+        .list()
+        .unwrap()
+        .into_iter()
+        .flatten()
+        .collect();
+    let service = |name: &str| {
+        let mut saved = saved.iter();
+        let found = saved
+            .find(|p| p.binding.profile_ref.as_str() == name)
+            .unwrap();
+        (
+            found.provider.vendor.as_deref(),
+            found.provider.plan.as_deref(),
+        )
+    };
+    assert_eq!(service("zai-coding"), (Some("zai"), Some("coding")));
+    assert_eq!(service("own-server"), (Some("vllm"), None));
+    let snapshot = host.snapshot().await.unwrap();
+    let key = |name: &str| {
+        let mut rows = snapshot.providers.iter();
+        rows.find(|p| p.name == name).unwrap().key_state
+    };
+    assert_eq!(key("zai-coding"), ProviderKeyState::Stored);
+    assert_eq!(key("copy"), ProviderKeyState::Missing);
+    assert_eq!(key("own-server"), ProviderKeyState::NotNeeded);
     host.shutdown().await;
 }
 
