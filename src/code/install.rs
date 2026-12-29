@@ -432,18 +432,23 @@ impl HcStore {
         let (ask, mut asks) = mpsc::unbounded_channel();
         store.asks.replace(Some(ask));
         spawn(async move {
+            // True the first time. Marked before it is tried: a failure is for the settings page to show.
+            let mark = || {
+                setup.copy.is_some()
+                    && std::fs::create_dir_all(&data).is_ok()
+                    && std::fs::File::create_new(data.join(MARK)).is_ok()
+            };
             store.serve(&setup, code, Ask::Look).await;
-            // Marked before it is tried: a failure is for the settings page to show. Where Boki could
-            // not tell, a later start still has its try.
-            let first = setup.copy.is_some()
-                && store.read_untracked(|s| s.step != Step::Unknown)
-                && std::fs::create_dir_all(&data).is_ok()
-                && std::fs::File::create_new(data.join(MARK)).is_ok();
+            // Where Boki could not tell, a later start still has its try.
+            let first = store.read_untracked(|s| s.step != Step::Unknown) && mark();
             if first && store.read_untracked(|s| s.step == Step::Missing) {
                 store.step(Step::Installing);
                 store.serve(&setup, code, Ask::Install).await;
             }
             while let Some(ask) = asks.recv().await {
+                if matches!(ask, Ask::Install) {
+                    mark();
+                }
                 store.serve(&setup, code, ask).await;
             }
         });

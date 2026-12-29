@@ -1017,6 +1017,19 @@ fn a_shell_that_says_nothing_leaves_the_install_to_the_user_until_it_does() -> R
     says(&[("PATH", "")]);
     let mut app = home.settings()?;
     app.wait_for_within(damaged, FIRST_RUN)?;
+    drop((app, home));
+
+    // Unless the user has pressed the button before.
+    let home = Home::new(true);
+    *SHELL.lock().unwrap() = None;
+    let mut app = home.settings()?;
+    app.wait_for_within("text:/^Boki couldn’t read your shell settings/", FIRST_RUN)?;
+    app.press("id:hc-install")?;
+    app.wait_for_within(damaged, FIRST_RUN)?;
+    drop(app);
+    says(&[("PATH", "")]);
+    let mut app = home.settings()?;
+    app.wait_for_within("Not installed. Code needs it.", FIRST_RUN)?;
     Ok(())
 }
 
