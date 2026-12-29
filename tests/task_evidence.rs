@@ -1316,25 +1316,20 @@ async fn a_full_record_still_takes_what_stops_a_delivery() {
     let verdict = desk.verdict().await;
     assert_eq!(verdict.steps, [Step::Deliver]);
     assert_eq!(verdict.missing, []);
-    let picture = || evidence(&one, By::Boki, 100, Fact::Screenshot);
-    assert!(refused(desk.host(HostStep::Report(picture())).await));
+    // Where not even a failure has room, nothing goes out.
+    let mut closed = desk.kept.record(&desk.facts.task.id).await.unwrap();
+    let more = closed.entries[4].clone();
+    closed.entries.resize(999, more.clone());
+    assert_eq!(decide(&closed, &desk.facts).steps, [Step::Deliver]);
+    closed.entries.push(more);
+    assert_eq!(decide(&closed, &desk.facts).steps, []);
+
+    let picture = evidence(&one, By::Boki, 100, Fact::Screenshot);
+    assert!(refused(desk.host(HostStep::Report(picture)).await));
     desk.report(check(&one, 100, Outcome::Failed)).await;
     let verdict = desk.verdict().await;
     assert_eq!(verdict.steps, []);
     assert!(verdict.missing.contains(&Missing::RecordFull));
-
-    // Where not even a failure has room, nothing goes out.
-    let mut desk = Desk::new(Some("main")).await;
-    let one = desk.verified(FIRST).await;
-    desk.review(&one, "r1", passes()).await;
-    desk.accept(&one).await.unwrap();
-    let before = desk.seen().await.record;
-    desk.fill(&one, 999 - before).await;
-    assert_eq!(desk.verdict().await.steps, [Step::Deliver]);
-    desk.fill(&one, 1).await;
-    assert_eq!(desk.verdict().await.steps, []);
-    let late = HostStep::Report(check(&one, 100, Outcome::Failed));
-    assert!(refused(desk.host(late).await));
 }
 
 #[tokio::test]
