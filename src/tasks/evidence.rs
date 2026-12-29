@@ -10,7 +10,7 @@ use byok_store::{SqliteStore, StoreError};
 use serde::{Deserialize, Serialize};
 
 use super::verdict::{Asks, Facts, Relation, Rounds, Step, decide};
-use super::{ID_MAX, TEXT_MAX, TaskError, text};
+use super::{ID_MAX, TEXT_MAX, Task, TaskError, text};
 use crate::board::sha256_hex;
 use crate::rows::{MAX_CAS_RETRIES, json_change, keys};
 
@@ -405,6 +405,10 @@ impl Opinion {
 }
 
 impl Entry {
+    fn blocks(&self) -> bool {
+        matches!(self, Self::Evidence(evidence) if evidence.blocks())
+    }
+
     fn candidate(&self) -> &str {
         match self {
             Self::Candidate(candidate) => &candidate.id,
@@ -423,13 +427,15 @@ impl Record {
     }
 
     /// For the commit of whoever acts on a verdict about this record, such as a delivery. It fails
-    /// when anything was added since. The record has to be of `task`, and not empty.
-    pub fn check(&self, task: &str) -> RowCheck {
-        RowCheck {
+    /// when anything was added since, or when the user has paused, cancelled or edited the task. The
+    /// record has to be the one of `task`, and not empty.
+    pub fn checks(&self, task: &Task) -> [RowCheck; 2] {
+        let head = RowCheck {
             area: HEADS.into(),
-            key: task.to_owned(),
+            key: task.id.clone(),
             revision: self.revision,
-        }
+        };
+        [head, unchanged(task)]
     }
 
     pub(super) fn room(&self) -> Room {
@@ -574,13 +580,13 @@ fn next(record: &Record, asked: &Asked, facts: &Facts) -> Result<Next, TaskError
         Asked::User(step, seen) => {
             let (UserStep::Accept { candidate } | UserStep::SendBack { candidate, .. }) = step;
             current(candidate)?;
-            // What came in for another version does not change what they saw of this one.
+            // What came in for another version changes nothing here, unless it has to change first.
             let since = usize::try_from(seen.record).unwrap_or(usize::MAX);
             let news = record.entries.get(since..).ok_or(TaskError::Stale)?;
             if seen.task != facts.task.revision
                 || news
                     .iter()
-                    .any(|filed| filed.entry.candidate() == candidate)
+                    .any(|filed| filed.entry.candidate() == candidate || filed.entry.blocks())
             {
                 return Err(TaskError::Stale);
             }
@@ -810,11 +816,7 @@ impl EvidenceStore {
                 if row.ok_or(TaskError::NoTask)?.revision != task.revision {
                     return Err(TaskError::Stale);
                 }
-                checks.push(RowCheck {
-                    area: TASKS.into(),
-                    key: task.id.clone(),
-                    revision: task.revision,
-                });
+                checks.push(unchanged(task));
             }
             let entry = match next(&record, &asked, facts)? {
                 Next::Add(entry) => *entry,
@@ -871,6 +873,14 @@ impl Filed {
             Entry::Candidate(candidate) => &candidate.id,
             _ => &self.request,
         }
+    }
+}
+
+fn unchanged(task: &Task) -> RowCheck {
+    RowCheck {
+        area: TASKS.into(),
+        key: task.id.clone(),
+        revision: task.revision,
     }
 }
 

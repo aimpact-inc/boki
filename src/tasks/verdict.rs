@@ -428,15 +428,19 @@ impl<'a> Rounds<'a> {
         self.number(&evidence.candidate) >= ROUNDS_MAX
     }
 
+    fn rounds(&self, candidate: &str) -> impl Iterator<Item = &'a Round> {
+        let rounds = self.record.rounds();
+        rounds.filter(move |round| round.candidate == candidate)
+    }
+
     /// The seats that have no answer yet.
     pub fn open(&self, candidate: &str) -> Vec<&'a Seat> {
-        let rounds = self.record.rounds().filter(|r| r.candidate == candidate);
         let answered = |seat: &&Seat| {
             self.record
                 .evidence()
                 .any(|(_, e)| matches!(&e.fact, Fact::Review { review, .. } if *review == seat.id))
         };
-        rounds
+        self.rounds(candidate)
             .flat_map(|round| &round.seats)
             .filter(|seat| !answered(seat))
             .collect()
@@ -461,32 +465,20 @@ impl<'a> Rounds<'a> {
         independent.len() >= usize::from(asks.count) && self.open(candidate).is_empty()
     }
 
+    /// Its reviews are over, and found nothing.
     fn passed(&self, candidate: &str) -> bool {
-        let mut findings = self.record.evidence().filter(|(_, e)| e.blocks());
-        let rounds: Vec<_> = self
-            .record
-            .rounds()
-            .filter(|round| round.candidate == candidate)
-            .collect();
-        rounds.last().is_some_and(|last| {
-            self.complete(candidate, Asks::of(last), &rounds)
-                && !findings.any(|(_, evidence)| evidence.candidate == candidate)
-        })
+        let found = |evidence: &Evidence| evidence.candidate == candidate && evidence.blocks();
+        let rounds: Vec<_> = self.rounds(candidate).collect();
+        let last = rounds.last();
+        last.is_some_and(|last| self.complete(candidate, Asks::of(last), &rounds))
+            && !self.record.evidence().any(|(_, evidence)| found(evidence))
     }
 
-    /// All of `candidate` has been read in the way that is asked for, by the first `until` rounds.
-    fn is_read(&self, candidate: &str, asks: Asks, until: usize) -> bool {
-        let rounds = self.record.rounds().take(until).enumerate();
-        let same: Vec<_> = rounds
-            .filter(|(_, round)| round.candidate == candidate && Asks::of(round) == asks)
-            .collect();
-        // Each `since` was there before its round, so this ends.
-        let whole = same.iter().all(|(at, round)| {
-            let since = round.since.as_ref();
-            since.is_none_or(|since| self.is_read(since, asks, *at))
-        });
-        let same: Vec<_> = same.into_iter().map(|(_, round)| round).collect();
-        whole && !same.is_empty() && self.complete(candidate, asks, &same)
+    /// All of `candidate` has been read in the way that is asked for. A round that started from
+    /// another version did so because that one had been read in the same way.
+    fn is_read(&self, candidate: &str, asks: Asks) -> bool {
+        let same = self.rounds(candidate).filter(|r| Asks::of(r) == asks);
+        self.complete(candidate, asks, &same.collect::<Vec<_>>())
     }
 
     /// The version that a review of `candidate` can start from: only what changed since then, and
@@ -497,7 +489,7 @@ impl<'a> Rounds<'a> {
         }
         let mut before = self.numbers.iter().rev().map(|(id, _)| *id);
         before
-            .find(|id| *id != candidate && self.is_read(id, asks, usize::MAX))
+            .find(|id| *id != candidate && self.is_read(id, asks))
             .map(ToOwned::to_owned)
     }
 }

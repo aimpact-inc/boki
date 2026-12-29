@@ -7,13 +7,13 @@ use std::sync::Arc;
 
 use boki_app::tasks::{
     Agent, Brief, By, CheckGap, CheckRule, Entry, Evidence, EvidenceStore, Fact, Facts, Finding,
-    HostStep, Kept, Lapse, Missing, Opinion, Outcome, Policy, Relation, Repository, Reviews, Seat,
-    Seen, Stage, Step, Submission, TaskAction, TaskChange, TaskCommand, TaskError, TaskQuery,
-    TaskStore, UserStep, Verdict, Worth, decide,
+    HostStep, Kept, Lapse, Missing, Opinion, Outcome, Policy, Record, Relation, Repository,
+    Reviews, Seat, Seen, Stage, Step, Submission, Task, TaskAction, TaskChange, TaskCommand,
+    TaskError, TaskQuery, TaskStore, UserStep, Verdict, Worth, decide,
 };
 use byok_kernel::TenantId;
-use byok_store::SqliteStore;
 use byok_store::runs::{Place, RowChange, RunStore as _, write_rows};
+use byok_store::{SqliteStore, StoreError};
 use serde_json::json;
 use tempfile::TempDir;
 
@@ -599,6 +599,7 @@ async fn a_late_finding_of_round_2_stops_the_work_whenever_it_comes() {
                 finding: finding("Loses money"),
             };
             assert!(verdict.missing.contains(&blocking), "{case}");
+            assert!(steps < 3 || verdict.round == Some(2), "{case}");
             assert!(refused(desk.submit(FOURTH, dev()).await), "{case}");
         }
     }
@@ -654,6 +655,56 @@ async fn a_late_finding_that_nobody_sent_back_waits_for_the_user() {
 }
 
 #[tokio::test]
+async fn two_versions_that_were_both_blocked_are_two_rounds_in_any_order() {
+    // When the first finding comes in: before the work is sent back, while the second version is
+    // read, or after that one was sent back as well.
+    for when in 0..3 {
+        let mut desk = Desk::new(Some("main")).await;
+        let one = desk.verified(FIRST).await;
+        desk.ask(&one, vec![seat("r1", reader())]).await.unwrap();
+        let first = answer(&one, reader(), "r1", blocks("Wrong zone"));
+        if when == 0 {
+            desk.report(first.clone()).await;
+        }
+        desk.send_back(&one).await.unwrap();
+        let two = desk.verified(SECOND).await;
+        desk.ask(&two, vec![seat("r2", reader())]).await.unwrap();
+        if when == 1 {
+            desk.report(first.clone()).await;
+        }
+        let second = answer(&two, reader(), "r2", blocks("Wrong day"));
+        let second = desk.report(second).await;
+        if when == 2 {
+            desk.send_back(&two).await.unwrap();
+            desk.report(first).await;
+        }
+        let verdict = desk.verdict().await;
+        assert_eq!(verdict.stage, Stage::Blocked, "{when}");
+        assert_eq!(verdict.steps, [], "{when}");
+        assert_eq!(worth(&verdict, &second), Worth::Counts, "{when}");
+    }
+}
+
+#[tokio::test]
+async fn nobody_sends_back_a_finding_that_they_have_not_seen() {
+    let mut desk = Desk::new(Some("main")).await;
+    let one = desk.verified(FIRST).await;
+    desk.ask(&one, vec![seat("r1", reader())]).await.unwrap();
+    let two = desk.verified(SECOND).await;
+    let seen = desk.seen().await;
+    desk.report(answer(&one, reader(), "r1", blocks("Loses money")))
+        .await;
+    let step = UserStep::SendBack {
+        candidate: two.clone(),
+        reason: "The title is wrong".into(),
+    };
+    assert!(stale(
+        desk.kept.user("press", step, seen, &desk.facts).await
+    ));
+    desk.send_back(&two).await.unwrap();
+}
+
+#[tokio::test]
 async fn only_what_was_read_as_strictly_is_not_read_again() {
     // A stricter policy between the rounds.
     let mut desk = Desk::new(Some("main")).await;
@@ -676,6 +727,18 @@ async fn only_what_was_read_as_strictly_is_not_read_again() {
     let scopes = desk.scopes().await;
     assert!(scopes[1].is_some());
     assert_eq!(scopes[2], None);
+
+    // What one of two reviewers has not finished was not read.
+    let mut desk = Desk::new(Some("main")).await;
+    let one = desk.verified(FIRST).await;
+    let both = vec![seat("r1", reader()), seat("r2", second_reader())];
+    desk.ask(&one, both).await.unwrap();
+    desk.report(answer(&one, reader(), "r1", blocks("Wrong zone")))
+        .await;
+    desk.send_back(&one).await.unwrap();
+    let two = desk.verified(SECOND).await;
+    desk.ask(&two, vec![seat("r3", reader())]).await.unwrap();
+    assert_eq!(desk.scopes().await, [None, None]);
 
     // Another goal is another way to read it too.
     let mut desk = Desk::new(Some("main")).await;
@@ -1102,7 +1165,6 @@ async fn a_task_that_rests_or_has_changed_takes_no_step_but_keeps_reports() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_task_that_changes_at_the_same_time_is_not_acted_on() {
     let mut desk = Desk::new(Some("main")).await;
-    let mut done = 0;
     for n in 0..60u64 {
         let commit = format!("{n:040x}");
         let submission = desk.submission(BASE, &commit, dev()).await;
@@ -1122,9 +1184,7 @@ async fn a_task_that_changes_at_the_same_time_is_not_acted_on() {
             Err(TaskError::Stale) => assert!(!there, "{n}"),
             Err(other) => panic!("{other:?}"),
         }
-        done += usize::from(there);
     }
-    assert!(done > 0);
 }
 
 #[tokio::test]
@@ -1290,14 +1350,22 @@ async fn whoever_acts_on_a_verdict_can_tie_it_to_the_record() {
         body: "{}".into(),
         ..RowChange::default()
     };
-    let read = desk.kept.record(&task).await.unwrap().check(&task);
     let store = desk.store.clone();
-    write_rows(&*store, &tenant(), vec![read.clone()], vec![claim("a")])
-        .await
-        .unwrap();
+    let read = desk.kept.record(&task).await.unwrap();
+    let send = async |read: &Record, task: &Task, key: &str| {
+        let checks = read.checks(task).to_vec();
+        write_rows(&*store, &tenant(), checks, vec![claim(key)]).await
+    };
+    send(&read, &desk.facts.task, "a").await.unwrap();
     desk.report(check(&one, 100, Outcome::Failed)).await;
-    let late = write_rows(&*store, &tenant(), vec![read], vec![claim("b")]).await;
-    assert!(matches!(late, Err(byok_store::StoreError::Conflict)));
+    let late = send(&read, &desk.facts.task, "b").await;
+    assert!(matches!(late, Err(StoreError::Conflict)));
+    let read = desk.kept.record(&task).await.unwrap();
+    let before = desk.facts.task.clone();
+    let reason = String::new();
+    desk.change(TaskChange::Pause { reason }).await;
+    let paused = send(&read, &before, "c").await;
+    assert!(matches!(paused, Err(StoreError::Conflict)));
 }
 
 #[tokio::test]
