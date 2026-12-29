@@ -96,6 +96,9 @@ pub trait StoreBackend: 'static {
     fn keep_files(&self, _thread: String, _files: Vec<PathBuf>, _kept: KeptFiles) {}
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     fn board_action(&self, _action: crate::board::BoardAction) {}
+    /// The owner has these chats in front of them.
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    fn read_chats(&self, _threads: Vec<String>) {}
     fn shutdown(&self) -> Option<tokio::sync::oneshot::Receiver<()>> {
         None
     }
@@ -723,6 +726,14 @@ impl BokiStore {
             backend.board_action(action)
         }
     }
+    /// Not a [`Self::board_action`]: it answers nobody, and holds no button back meanwhile.
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    pub fn read_chats(&self, threads: Vec<String>) {
+        if let Some(backend) = self.backend.with(|b| b.clone()) {
+            backend.read_chats(threads);
+        }
+    }
+
     pub fn read_memory(&self, bot: String, query: String) {
         if let Some(b) = self.backend.with(|b| b.clone()) {
             self.update(|s| {

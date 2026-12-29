@@ -2992,6 +2992,17 @@ async fn real_boki_worker_pi_provider_live_toolgate_and_sqlite_restart_persisten
         "expected ToolGate approval on delegated worker thread, not read-only thread-main"
     );
 
+    // Reading what a bot asks does not answer it.
+    bridge1.read_chat(&task_thread_id).await.unwrap();
+    let waits = bridge1.snapshot().await.unwrap().board.inbox;
+    assert!(
+        waits.iter().any(|item| matches!(
+            item.subject,
+            byok_bot_collaboration::rules::Subject::ToolApproval { .. }
+        )),
+        "{waits:?}"
+    );
+
     bridge1
         .decide_thread_approval(&task_thread_id, &approval_id, true, "Approve once")
         .await
@@ -4873,6 +4884,8 @@ async fn an_answer_cut_at_its_limit_fails_the_turn() {
     ));
     assert_eq!(failed.thread.as_str(), "thread-main");
     assert_eq!(host.inbox_since(inbox).await.unwrap(), (inbox, vec![]));
+    host.read_chat("thread-main").await.unwrap();
+    assert_eq!(host.snapshot().await.unwrap().board.inbox, []);
     host.shutdown().await;
     let requests = mock.requests.lock().unwrap();
     assert!(requests.iter().all(|r| r["max_tokens"] == 512));

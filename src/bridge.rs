@@ -5300,6 +5300,35 @@ impl PersonalHostBridge {
         .map_err(|err| StoreError::Backend(err.into()))?
     }
 
+    /// The owner read this chat: what only tells them something there waits for them no more. What
+    /// asks them something stays until they decide.
+    pub async fn read_chat(&self, thread: &str) -> Result<(), StoreError> {
+        use byok_bot_collaboration::rules::Subject;
+        let Ok(_permit) = self.remote_handler.admission.try_read() else {
+            return Ok(());
+        };
+        let outbox = Outbox::new(self.store.clone());
+        let (tenant, owner) = (&self.config.tenant_id, &self.owner_id);
+        // A page has the oldest entries, so the ones read make room for the next.
+        loop {
+            let mut read = false;
+            for item in outbox.open(tenant, owner, PAGE_MAX).await? {
+                if item.thread.as_str() == thread
+                    && matches!(
+                        item.subject,
+                        Subject::Answer { .. } | Subject::Failed { .. }
+                    )
+                {
+                    let now = self.app.environment.now();
+                    read |= outbox.mark_seen(tenant, owner, &item.subject, now).await?;
+                }
+            }
+            if !read {
+                return Ok(());
+            }
+        }
+    }
+
     pub async fn snapshot(&self) -> Result<HostUiSnapshot, StoreError> {
         let ws = self.remote_handler.project_workspace(true).await?;
         let thread_info = ws
