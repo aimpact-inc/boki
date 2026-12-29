@@ -155,7 +155,7 @@ impl Window {
         if length % DAY_MS == 0 {
             Some(Length::Days(length / DAY_MS))
         } else {
-            (length < DAY_MS && length % HOUR_MS == 0).then(|| Length::Hours(length / HOUR_MS))
+            (length < DAY_MS && length % HOUR_MS == 0).then_some(Length::Hours(length / HOUR_MS))
         }
     }
 

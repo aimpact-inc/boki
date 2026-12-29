@@ -118,8 +118,16 @@ pub fn states() -> Vec<AccountRecord> {
     let limited = usage(now, 100.0, now + HOUR);
     [
         ("default", "", checked(Answer::Told(limited), now)),
-        ("old", "Old", checked(Answer::Told(old.clone()), now - 9 * HOUR)),
-        ("offline", "Offline", failed(CheckFailure::NoAnswer, Some(old))),
+        (
+            "old",
+            "Old",
+            checked(Answer::Told(old.clone()), now - 9 * HOUR),
+        ),
+        (
+            "offline",
+            "Offline",
+            failed(CheckFailure::NoAnswer, Some(old)),
+        ),
         ("partly", "Partly", checked(Answer::Told(partly), now)),
         ("slow", "Slow", failed(CheckFailure::TimedOut, None)),
         ("key", "API key", checked(Answer::NotOffered, now)),
