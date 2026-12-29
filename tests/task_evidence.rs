@@ -645,7 +645,14 @@ async fn of_two_reviews_neither_hides_the_other() {
     desk.facts.policy.as_mut().unwrap().reviews = Some(needed(2));
     let one = desk.verified(FIRST).await;
     desk.review(&one, "r1", passes()).await;
-    let twice = desk.review(&one, "r2", passes()).await;
+    desk.ask(&one, vec![seat("r2", reader())]).await.unwrap();
+    let in_another_run = Agent {
+        run: "another-run".into(),
+        ..reader()
+    };
+    let twice = desk
+        .report(answer(&one, in_another_run, "r2", passes()))
+        .await;
     // Nor does another name for the same run make it a second one.
     let renamed = Agent {
         run: reader().run,
