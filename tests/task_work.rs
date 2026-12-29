@@ -1106,6 +1106,58 @@ async fn only_what_the_user_saw_is_changed_and_a_delivery_notices_it() {
     host.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_version_that_waits_is_made_of_the_files_as_they_are_then() {
+    let shop = Shop::new().await;
+    // Git waits after the commit, so that GitHub can go away before the version is up.
+    let path = |name: &str| shop.root.join(name);
+    let (here, go) = (path("here"), path("go"));
+    std::fs::create_dir(path("bin")).unwrap();
+    let waits = format!(
+        "case \"$*\" in *--stat*) touch {}; until [ -e {} ]; do sleep 0.05; done;; esac\n\
+         exec /usr/bin/git \"$@\"",
+        here.display(),
+        go.display()
+    );
+    program(&path("bin/git"), &waits);
+    let host = shop.open().await;
+    let project = shop.project(&host).await;
+    let calls = [makes("a.txt", "a")];
+    let task = create(&host, &project, "Waits", Some("main"), &calls).await;
+    host.manage(&task.id, task.revision, Action::Start)
+        .await
+        .unwrap();
+    let ask = async |action| host.manage(&task.id, task.revision, action).await.ok()?;
+    until("the commit is made", async || {
+        approve(&host).await;
+        ask(Action::Inspect).await;
+        here.exists().then_some(())
+    })
+    .await;
+    shop.code.state("offline");
+    write(&go, "");
+    let held = until("it waits", async || {
+        ask(Action::Inspect).await.filter(|it| !it.phase.is_open())
+    })
+    .await;
+    assert_eq!(held.phase, Phase::Held, "{held:?}");
+
+    write(&Path::new(&held.checkout).join("a.txt"), "corrected");
+    shop.code.state("ok");
+    until("GitHub is back", async || {
+        host.tasks(TaskQuery::default()).await.ok()
+    })
+    .await;
+    ask(Action::Collect(held.generation)).await.unwrap();
+    let report = end(&host, &task).await;
+    assert_eq!(report.phase, Phase::Ended, "{report:?}");
+    let made = look(&host, &task).await.verdict.candidate.unwrap();
+    let file = format!("{}:a.txt", made.commit);
+    assert_eq!(git(&shop.repo, &["show", &file]), "corrected");
+    assert!(report.diff.contains("+corrected"), "{}", report.diff);
+    host.shutdown().await;
+}
+
 // --- Crashes ---
 
 fn program(path: &Path, lines: &str) {

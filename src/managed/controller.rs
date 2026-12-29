@@ -705,6 +705,8 @@ impl Controller {
         }
         if matches!(action, Action::Collect(_)) && run.report.phase == Phase::Held {
             run.set(Phase::Collecting, "Making a version of the changes");
+            // The user can have corrected the files since.
+            run.made = None;
             self.save(&mut run, None).await?;
         }
         self.reconcile(&mut run).await?;
