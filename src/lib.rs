@@ -27,6 +27,8 @@ pub mod shell;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 mod startup_keys;
 pub mod store;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub mod tasks;
 pub mod ui;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod updates;

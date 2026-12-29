@@ -1,7 +1,8 @@
 //! What the records that Boki keeps as extension rows of `byok-store` have in common.
 
+use byok_kernel::TenantId;
 use byok_store::StoreError;
-use byok_store::runs::{Place, RowChange};
+use byok_store::runs::{Place, RowChange, RunStore};
 use serde::Serialize;
 
 pub(crate) const STORE_PAGE: u32 = 256;
@@ -24,4 +25,27 @@ pub(crate) fn json_change<T: Serialize>(
         places,
         wake: None,
     })
+}
+
+/// The keys of all rows in one group of an index, in order.
+pub(crate) async fn keys(
+    store: &dyn RunStore,
+    tenant: &TenantId,
+    area: &str,
+    index: &str,
+    group: &str,
+) -> Result<Vec<String>, StoreError> {
+    let mut keys = Vec::new();
+    let mut last = None;
+    loop {
+        let page = store
+            .places(tenant, area, index, group, last.as_ref(), STORE_PAGE)
+            .await?;
+        let done = page.len() < STORE_PAGE as usize;
+        last = page.last().cloned();
+        keys.extend(page.into_iter().map(|(_, key)| key));
+        if done {
+            return Ok(keys);
+        }
+    }
 }

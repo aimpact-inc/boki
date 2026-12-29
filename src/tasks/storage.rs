@@ -1,0 +1,564 @@
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use byok_kernel::TenantId;
+use byok_store::runs::{Place, RowChange, RowCheck, RunStore as _, write_rows};
+use byok_store::{SqliteStore, StoreError, Versioned};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+use super::*;
+use crate::board::sha256_hex;
+use crate::git;
+use crate::rows::{MAX_CAS_RETRIES, json_change, keys};
+
+const PROJECTS: &str = "boki.project";
+const TASKS: &str = "boki.task";
+const SOURCES: &str = "boki.task_source";
+const REQUESTS: &str = "boki.task_request";
+
+const ALL: &str = "all";
+const PROJECT: &str = "project";
+
+/// The format of the rows that this build writes, and the newest one that it reads.
+const FORMAT: u32 = 1;
+/// The room between two tasks that begin a millisecond apart.
+const GAP: u64 = 1 << 20;
+const REQUEST_MAX: usize = 128;
+
+#[derive(Deserialize)]
+struct Format {
+    format: u32,
+}
+
+#[derive(Serialize)]
+struct Row<'a, T> {
+    format: u32,
+    #[serde(flatten)]
+    value: &'a T,
+}
+
+/// The task that a source has made.
+#[derive(Serialize, Deserialize)]
+struct Made {
+    task: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Request {
+    /// The digest of the action.
+    input: String,
+    done: TaskDone,
+}
+
+/// What a command comes to, given the rows that it read.
+struct Decision {
+    done: TaskDone,
+    checks: Vec<RowCheck>,
+    rows: Vec<RowChange>,
+}
+
+/// The rows of projects and tasks. Only [`crate::bridge::PersonalHostBridge`] has one.
+pub struct TaskStore {
+    store: Arc<SqliteStore>,
+    tenant: TenantId,
+    /// The order of the newest task that this run has made.
+    last: AtomicU64,
+}
+
+impl TaskStore {
+    pub fn new(store: Arc<SqliteStore>, tenant: TenantId) -> Self {
+        Self {
+            store,
+            tenant,
+            last: AtomicU64::new(0),
+        }
+    }
+
+    pub async fn command(&self, command: TaskCommand, now: u64) -> Result<TaskDone, TaskError> {
+        let TaskCommand { request, action } = command;
+        if request.is_empty()
+            || request.len() > REQUEST_MAX
+            || !request.bytes().all(|b| b.is_ascii_graphic())
+        {
+            return Err(TaskError::Refused("This request has no usable id."));
+        }
+        let input = digest(&action)?;
+        for _ in 0..MAX_CAS_RETRIES {
+            let decided = self.decide(&request, &action, now).await;
+            // Read last: the same request may have been written while this one was decided, and
+            // then its own change is what makes this one look stale.
+            if let Some(known) = self.load::<Request>(REQUESTS, &request).await? {
+                return if known.value.input == input {
+                    Ok(known.value.done)
+                } else {
+                    Err(TaskError::RequestReused)
+                };
+            }
+            let Decision {
+                done,
+                checks,
+                mut rows,
+            } = match decided {
+                Err(TaskError::Store(StoreError::Conflict)) => continue,
+                decided => decided?,
+            };
+            let known = Request {
+                input: input.clone(),
+                done,
+            };
+            rows.push(row(REQUESTS, &request, None, &known, vec![])?);
+            match write_rows(&*self.store, &self.tenant, checks, rows).await {
+                Ok(()) => return Ok(known.done),
+                Err(StoreError::Conflict) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(StoreError::Conflict.into())
+    }
+
+    pub async fn view(&self, query: TaskQuery) -> Result<TaskView, TaskError> {
+        let (index, group) = match &query.project {
+            Some(project) => (PROJECT, project.as_str()),
+            None => (ALL, ""),
+        };
+        let (mut tasks, newer_tasks) = self.tasks(index, group).await?;
+        // After the tasks, so that the project of each one is among them.
+        let (projects, newer_projects) = self.list::<Project>(PROJECTS, ALL, "").await?;
+        let projects: Vec<_> = projects.into_iter().map(project).collect();
+        if let Some(id) = &query.project
+            && !projects.iter().any(|project| &project.id == id)
+            && !newer_projects.contains(id)
+        {
+            return Err(TaskError::NoProject);
+        }
+        let mut totals = TaskTotals::default();
+        for task in &tasks {
+            *match task.state {
+                TaskState::Todo => &mut totals.todo,
+                TaskState::Paused => &mut totals.paused,
+                TaskState::Cancelled => &mut totals.cancelled,
+            } += 1;
+        }
+        tasks.retain(|task| {
+            query.state.is_none_or(|state| state == task.state)
+                && query
+                    .after
+                    .as_ref()
+                    .is_none_or(|after| cursor(task) > *after)
+        });
+        let limit = query.limit.clamp(1, PAGE_MAX);
+        let next = (tasks.len() > limit).then(|| cursor(&tasks[limit - 1]));
+        tasks.truncate(limit);
+        Ok(TaskView {
+            projects,
+            tasks,
+            next,
+            totals,
+            newer_projects,
+            newer_tasks,
+        })
+    }
+
+    async fn decide(
+        &self,
+        request: &str,
+        action: &TaskAction,
+        now: u64,
+    ) -> Result<Decision, TaskError> {
+        match action {
+            TaskAction::Register { folder, target } => {
+                self.register(folder, target.clone(), now).await
+            }
+            TaskAction::Create {
+                project,
+                brief,
+                source,
+                parent,
+            } => {
+                let task = Task {
+                    // The request makes one task, so its id is as good as a random one.
+                    id: format!("task-{}", &sha256_hex(request.as_bytes())[..32]),
+                    project: project.clone(),
+                    brief: brief.clone().checked()?,
+                    source: source.clone(),
+                    parent: parent.clone(),
+                    dependencies: BTreeSet::new(),
+                    order: self.behind_all(now),
+                    state: TaskState::Todo,
+                    pause_reason: String::new(),
+                    created_at: now,
+                    updated_at: now,
+                    revision: 1,
+                };
+                self.create(task).await
+            }
+            TaskAction::Change {
+                task,
+                revision,
+                change,
+            } => self.change(task, *revision, change.clone(), now).await,
+        }
+    }
+
+    async fn register(
+        &self,
+        folder: &str,
+        target: Option<String>,
+        now: u64,
+    ) -> Result<Decision, TaskError> {
+        let target = target.map(git_ref).transpose()?;
+        let folder = folder.to_owned();
+        let found = tokio::task::spawn_blocking(move || repository(&folder)).await;
+        let (root, common_dir) = found
+            .map_err(|error| StoreError::Backend(error.into()))?
+            .ok_or(TaskError::NoRepository)?;
+        let id = format!("project-{}", &sha256_hex(common_dir.as_bytes())[..32]);
+        if let Some(known) = self.load::<Project>(PROJECTS, &id).await? {
+            let known = project(known);
+            if target.is_some() && target != known.target {
+                return Err(TaskError::Refused(
+                    "This project is already in Boki with another branch.",
+                ));
+            }
+            return Ok(Decision::there_already(id, known.revision));
+        }
+        let project = Project {
+            id: id.clone(),
+            root,
+            common_dir,
+            target,
+            created_at: now,
+            revision: 1,
+        };
+        let places = vec![place(ALL, "", now)];
+        Ok(Decision {
+            rows: vec![row(PROJECTS, &id, None, &project, places)?],
+            checks: vec![],
+            done: TaskDone {
+                id,
+                revision: 1,
+                created: true,
+            },
+        })
+    }
+
+    /// The clock gives it, so that nobody has to read all tasks for a new one. Those of the same
+    /// millisecond still come one after the other.
+    fn behind_all(&self, now: u64) -> u64 {
+        let clock = now.saturating_mul(GAP);
+        let next = move |last: u64| clock.max(last + 1);
+        next(self.last.update(Ordering::Relaxed, Ordering::Relaxed, next))
+    }
+
+    async fn create(&self, task: Task) -> Result<Decision, TaskError> {
+        if self
+            .load::<Project>(PROJECTS, &task.project)
+            .await?
+            .is_none()
+        {
+            return Err(TaskError::NoProject);
+        }
+        if let Some(parent) = &task.parent {
+            self.task_in(parent, &task.project).await?;
+        }
+        let mut rows = vec![task_row(&task, None)?];
+        if let Some(source) = &task.source {
+            let key = digest(&(&task.project, source))?;
+            if let Some(made) = self.load::<Made>(SOURCES, &key).await? {
+                let known = self.task(&made.value.task).await?;
+                return Ok(Decision::there_already(known.id, known.revision));
+            }
+            let made = Made {
+                task: task.id.clone(),
+            };
+            rows.push(row(SOURCES, &key, None, &made, vec![])?);
+        }
+        Ok(Decision {
+            done: TaskDone {
+                id: task.id,
+                revision: 1,
+                created: true,
+            },
+            checks: vec![],
+            rows,
+        })
+    }
+
+    async fn change(
+        &self,
+        id: &str,
+        revision: u64,
+        change: TaskChange,
+        now: u64,
+    ) -> Result<Decision, TaskError> {
+        let mut task = self.task(id).await?;
+        if task.revision != revision {
+            return Err(TaskError::Stale);
+        }
+        if task.state == TaskState::Cancelled {
+            return Err(TaskError::Refused("This task was cancelled."));
+        }
+        let (mut checks, mut rows) = (vec![], vec![]);
+        match change {
+            TaskChange::Edit(brief) => task.brief = brief.checked()?,
+            TaskChange::Move { after } => {
+                (task.order, checks, rows) = self.make_room(&task, after.as_deref()).await?;
+            }
+            TaskChange::Pause { reason } => {
+                if task.state == TaskState::Paused {
+                    return Err(TaskError::Refused("This task is already paused."));
+                }
+                task.pause_reason = text(&reason)?;
+                task.state = TaskState::Paused;
+            }
+            TaskChange::Resume => {
+                if task.state != TaskState::Paused {
+                    return Err(TaskError::Refused("This task isn’t paused."));
+                }
+                task.pause_reason.clear();
+                task.state = TaskState::Todo;
+            }
+            TaskChange::Cancel => {
+                task.pause_reason.clear();
+                task.state = TaskState::Cancelled;
+            }
+            TaskChange::Depend { on } => {
+                checks = self.without_circle(&task, &on).await?;
+                task.dependencies = on;
+            }
+        }
+        task.updated_at = task.updated_at.max(now);
+        rows.push(task_row(&task, Some(revision))?);
+        Ok(Decision {
+            done: TaskDone {
+                id: task.id,
+                revision: revision + 1,
+                created: false,
+            },
+            checks,
+            rows,
+        })
+    }
+
+    /// The rows that led to the answer, unless one of them leads back to `task`. Two changes at the
+    /// same time could each close half of a circle, so the commit checks these rows again.
+    async fn without_circle(
+        &self,
+        task: &Task,
+        on: &BTreeSet<String>,
+    ) -> Result<Vec<RowCheck>, TaskError> {
+        let mut seen = BTreeSet::new();
+        let mut checks = vec![];
+        let mut open: Vec<_> = on.iter().cloned().collect();
+        while let Some(id) = open.pop() {
+            if id == task.id {
+                return Err(TaskError::Circle);
+            }
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            let found = self.task_in(&id, &task.project).await?;
+            checks.push(check(&found));
+            open.extend(found.dependencies);
+        }
+        Ok(checks)
+    }
+
+    /// The order of `task` right behind `after`. When no room is left there, those behind it move up
+    /// as far as they have to.
+    async fn make_room(
+        &self,
+        task: &Task,
+        after: Option<&str>,
+    ) -> Result<(u64, Vec<RowCheck>, Vec<RowChange>), TaskError> {
+        if after == Some(task.id.as_str()) {
+            return Err(TaskError::Refused("Choose another place for this task."));
+        }
+        let (mut others, _) = self.tasks(PROJECT, &task.project).await?;
+        others.retain(|other| other.id != task.id);
+        let behind = match after {
+            Some(after) => {
+                let after = self.task_in(after, &task.project).await?.id;
+                let at = others.iter().position(|other| other.id == after);
+                // It was written after the others were read.
+                at.ok_or(StoreError::Conflict)? + 1
+            }
+            None => 0,
+        };
+        let next = others.split_off(behind);
+        let order = match (others.last(), next.first()) {
+            (Some(before), Some(next)) => {
+                before.order + (next.order.saturating_sub(before.order) / 2).max(1)
+            }
+            (Some(before), None) => before.order.saturating_add(GAP),
+            (None, Some(next)) => next.order.saturating_sub(GAP),
+            (None, None) => task.order,
+        };
+        let mut checks: Vec<_> = others.last().map(check).into_iter().collect();
+        let mut rows = vec![];
+        let mut taken = order;
+        for mut next in next {
+            if next.order > taken {
+                if rows.is_empty() {
+                    checks.push(check(&next));
+                }
+                break;
+            }
+            taken += 1;
+            next.order = taken;
+            rows.push(task_row(&next, Some(next.revision))?);
+        }
+        Ok((order, checks, rows))
+    }
+
+    async fn task(&self, id: &str) -> Result<Task, TaskError> {
+        let row = self.load(TASKS, id).await?;
+        row.map(task).ok_or(TaskError::NoTask)
+    }
+
+    async fn task_in(&self, id: &str, project: &str) -> Result<Task, TaskError> {
+        let task = self.task(id).await?;
+        if task.project != project {
+            return Err(TaskError::OtherProject);
+        }
+        Ok(task)
+    }
+
+    /// In order, and the ids of those that need a newer Boki.
+    async fn tasks(&self, index: &str, group: &str) -> Result<(Vec<Task>, Vec<String>), TaskError> {
+        let (rows, newer) = self.list(TASKS, index, group).await?;
+        let mut tasks: Vec<_> = rows.into_iter().map(task).collect();
+        tasks.sort_by_cached_key(cursor);
+        Ok((tasks, newer))
+    }
+
+    async fn list<T: DeserializeOwned>(
+        &self,
+        area: &str,
+        index: &str,
+        group: &str,
+    ) -> Result<(Vec<Versioned<T>>, Vec<String>), TaskError> {
+        let (mut rows, mut newer) = (vec![], vec![]);
+        for key in keys(&*self.store, &self.tenant, area, index, group).await? {
+            match self.load(area, &key).await {
+                Ok(row) => rows.extend(row),
+                Err(TaskError::NeedsNewerBoki) => newer.push(key),
+                Err(error) => return Err(error),
+            }
+        }
+        Ok((rows, newer))
+    }
+
+    async fn load<T: DeserializeOwned>(
+        &self,
+        area: &str,
+        key: &str,
+    ) -> Result<Option<Versioned<T>>, TaskError> {
+        let Some(row) = self.store.load_row(&self.tenant, area, key).await? else {
+            return Ok(None);
+        };
+        let Format { format } = serde_json::from_str(&row.value).map_err(broken)?;
+        if format > FORMAT {
+            return Err(TaskError::NeedsNewerBoki);
+        }
+        Ok(Some(Versioned {
+            revision: row.revision,
+            value: serde_json::from_str(&row.value).map_err(broken)?,
+        }))
+    }
+}
+
+impl Decision {
+    fn there_already(id: String, revision: u64) -> Self {
+        Self {
+            done: TaskDone {
+                id,
+                revision,
+                created: false,
+            },
+            checks: vec![],
+            rows: vec![],
+        }
+    }
+}
+
+/// The main folder and the common Git directory. Unlike the terminals of Code mode, a project needs
+/// a repository that is really there.
+fn repository(folder: &str) -> Option<(String, String)> {
+    let found = git::repository(&fs::canonicalize(folder).ok()?)?;
+    let common = fs::canonicalize(found.common).ok()?;
+    if !common.join("HEAD").is_file() {
+        return None;
+    }
+    let word = |path: &Path| path.to_str().map(ToOwned::to_owned);
+    Some((word(&found.root)?, word(&common)?))
+}
+
+fn project(row: Versioned<Project>) -> Project {
+    Project {
+        revision: row.revision,
+        ..row.value
+    }
+}
+
+fn task(row: Versioned<Task>) -> Task {
+    Task {
+        revision: row.revision,
+        ..row.value
+    }
+}
+
+fn cursor(task: &Task) -> TaskCursor {
+    TaskCursor {
+        order: task.order,
+        id: task.id.clone(),
+    }
+}
+
+fn check(task: &Task) -> RowCheck {
+    RowCheck {
+        area: TASKS.into(),
+        key: task.id.clone(),
+        revision: task.revision,
+    }
+}
+
+/// The indexes hold what never changes, so that whoever reads all pages of one misses no task that
+/// moves meanwhile.
+fn task_row(task: &Task, expected: Option<u64>) -> Result<RowChange, StoreError> {
+    let places = vec![
+        place(ALL, "", task.created_at),
+        place(PROJECT, &task.project, task.created_at),
+    ];
+    row(TASKS, &task.id, expected, task, places)
+}
+
+fn row<T: Serialize>(
+    area: &str,
+    key: &str,
+    expected: Option<u64>,
+    value: &T,
+    places: Vec<Place>,
+) -> Result<RowChange, StoreError> {
+    let format = FORMAT;
+    json_change(area, key.into(), expected, &Row { format, value }, places)
+}
+
+fn place(index: &str, group: &str, at: u64) -> Place {
+    Place {
+        index: index.into(),
+        group: group.into(),
+        at,
+    }
+}
+
+fn digest<T: Serialize>(value: &T) -> Result<String, StoreError> {
+    Ok(sha256_hex(&serde_json::to_vec(value).map_err(broken)?))
+}
+
+fn broken(error: serde_json::Error) -> StoreError {
+    StoreError::Backend(error.into())
+}
