@@ -106,7 +106,7 @@ impl Rules {
 }
 
 /// All stored rows that a verdict about a task comes from.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Basis {
     pub task: Task,
     pub project: Project,

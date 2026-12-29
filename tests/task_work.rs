@@ -669,6 +669,11 @@ async fn checks_run_on_the_version_alone_and_only_their_exit_code_counts() {
         output.metadata().unwrap().permissions().mode() & 0o777,
         0o600
     );
+    let bad = work.basis.record.evidence();
+    let bad = bad.filter(|(_, it)| it.covers.contains("exit 3")).last();
+    let shown = host.check_output(&task.id, bad.unwrap().0).await.unwrap();
+    assert_eq!(shown, "passed");
+    refused(host.check_output(&task.id, "../state/host/byok").await);
     let kept = serde_json::to_string(&work.basis.record.entries).unwrap();
     assert!(!kept.contains("passed\\n"));
 
@@ -936,6 +941,16 @@ fn program(path: &Path, lines: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+/// Also when a test fails.
+struct Killed(std::process::Child);
+
+impl Drop for Killed {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// The other process of the tests below. It is killed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "a part of other tests"]
@@ -986,19 +1001,18 @@ impl Shop {
             task.revision.to_string(),
         ];
         given.extend(candidate.map(|it| it.id.clone()));
-        let mut other = Command::new(std::env::current_exe().unwrap())
+        let other = Command::new(std::env::current_exe().unwrap())
             .args(["--ignored", "--exact", "a_host_to_be_killed"])
             .env("BOKI_TEST_HOST", serde_json::to_string(&given).unwrap())
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
+        let mut other = Killed(other);
         until("the place to crash", async || {
-            assert!(other.try_wait().unwrap().is_none(), "it ended by itself");
+            assert!(other.0.try_wait().unwrap().is_none(), "it ended by itself");
             file.exists().then_some(())
         })
         .await;
-        other.kill().unwrap();
-        other.wait().unwrap();
     }
 }
 

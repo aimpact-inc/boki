@@ -2,11 +2,13 @@
 //!
 //! `nsh run gallery` from the repository root. F2 shows the next scene (Shift+F2 the one before),
 //! F3 turns light to dark and back, F4 goes through the languages. Drag the window narrow for the
-//! phone.
+//! phone. The board of the Code scene has a task in every state.
 
 use std::collections::HashMap;
 
 mod board;
+#[cfg(target_os = "macos")]
+mod tasks;
 
 #[cfg(target_os = "macos")]
 use boki_app::code::{CodeState, CodeStore, Link};
@@ -173,7 +175,10 @@ pub fn Gallery() -> impl IntoElement {
                     store.progress.set(progress());
                     provide_context(store);
                     #[cfg(target_os = "macos")]
-                    provide_context(coding(at + 1 < SCENES.len()));
+                    {
+                        store.attach_backend(std::rc::Rc::new(tasks::Tasks));
+                        provide_context(coding(at + 1 < SCENES.len()));
+                    }
                     shell().into_element()
                 })
             }))

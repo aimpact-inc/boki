@@ -5507,6 +5507,26 @@ impl PersonalHostBridge {
         }
     }
 
+    /// The end of what a check of the task printed. For the window of this computer alone.
+    pub async fn check_output(&self, task: &str, evidence: &str) -> Result<String, TaskError> {
+        #[cfg(target_os = "macos")]
+        return self.managed.output(task, evidence).await;
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (task, evidence);
+            Err(TaskError::Refused("Managed Code needs hc on macOS."))
+        }
+    }
+
+    /// What the user has set for a project. For the window of this computer alone.
+    pub async fn project_rules(
+        &self,
+        project: &str,
+    ) -> Result<Option<crate::tasks::Rules>, TaskError> {
+        self.tasks.dependencies().readable().await?;
+        self.tasks.rules(project).await
+    }
+
     /// For the window of this computer alone.
     pub async fn task_command(&self, command: TaskCommand) -> Result<TaskDone, TaskError> {
         let _permit = self

@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use boki_app::code::CodeStore;
 use boki_app::desktop::desktop_shell;
-use boki_app::managed::{Action, Phase, Report};
+use boki_app::managed::{Action, Checking, Phase, Report, Work, WorkAction};
 use boki_app::store::{
     ApprovalChoice, ApprovalTier, BokiState, BokiStore, DesktopTab, NeedsYouReason,
     PendingApproval, ThreadKind, ThreadStatus, ThreadSummary, TurnId,
@@ -939,8 +939,9 @@ fn github_loss_hides_the_inbox_board_and_search_results() -> Result<(), String> 
 }
 
 use boki_app::tasks::{
-    Answer, GitHubBinding, Project, Task, TaskAction, TaskCommand, TaskDone, TaskQuery, TaskState,
-    TaskTotals, TaskView,
+    Answer, Basis, By, Candidate, Entry, Evidence, Fact, GitHubBinding, Outcome, Project, Record,
+    Repository, Rules, Task, TaskAction, TaskCommand, TaskDone, TaskQuery, TaskState, TaskTotals,
+    TaskView, decide,
 };
 
 #[derive(Default)]
@@ -949,6 +950,38 @@ struct BoardFixture {
     project: std::cell::RefCell<Option<Project>>,
     tasks: std::cell::RefCell<Vec<Task>>,
     active: std::cell::Cell<bool>,
+    record: std::cell::RefCell<Vec<Entry>>,
+    checking: std::cell::Cell<bool>,
+    rules: std::cell::RefCell<Option<Rules>>,
+}
+
+impl BoardFixture {
+    fn look(&self) -> Work {
+        let mut record = Record::default();
+        let kept = self.record.borrow();
+        let entries = kept.iter().zip(0..).map(|(entry, n)| {
+            let filed = json!({"request": format!("e{n}"), "input": "", "at": 5, "entry": entry});
+            serde_json::from_value(filed).unwrap()
+        });
+        record.entries = entries.collect();
+        let basis = Basis {
+            task: self.tasks.borrow()[0].clone(),
+            project: self.project.borrow().clone().unwrap(),
+            rules: self.rules.borrow().clone(),
+            record,
+        };
+        let verdict = decide(&basis.record, &basis.facts(None, 10).unwrap());
+        let checking = self.checking.get().then(|| Checking {
+            candidate: "v1".into(),
+            check: "Tests".into(),
+            since: 1,
+        });
+        Work {
+            basis,
+            verdict,
+            checking,
+        }
+    }
 }
 
 impl boki_app::store::StoreBackend for BoardFixture {
@@ -1046,6 +1079,21 @@ impl boki_app::store::StoreBackend for BoardFixture {
             Action::Retry(generation) => {
                 assert_eq!(generation, 7);
                 assert!(!self.active.get());
+                let mut record = self.record.borrow_mut();
+                if record.is_empty() {
+                    record.push(Entry::Candidate(Candidate {
+                        id: "v1".into(),
+                        repository: Repository {
+                            host: "github.com".into(),
+                            id: 12,
+                        },
+                        base: "ace123".into(),
+                        commit: "beef42".into(),
+                        target: None,
+                        implementers: vec![],
+                        limits: String::new(),
+                    }));
+                }
                 Phase::Ended
             }
         };
@@ -1059,6 +1107,59 @@ impl boki_app::store::StoreBackend for BoardFixture {
             terminal: Some("t23".into()),
             thread: "code-123".into(),
         })));
+    }
+
+    fn work(&self, id: String, action: WorkAction, answer: Answer<Work>) {
+        assert_eq!(id, "task1");
+        match action {
+            WorkAction::Look => {}
+            WorkAction::RunChecks { candidate } => {
+                assert_eq!(candidate, "v1");
+                self.checking.set(true);
+            }
+            WorkAction::StopChecks => {
+                assert!(self.checking.replace(false));
+                let check = self.rules.borrow().as_ref().unwrap().checks[0].clone();
+                let evidence = Entry::Evidence(Evidence {
+                    candidate: "v1".into(),
+                    fact: Fact::Check {
+                        check: check.name.clone(),
+                        definition: check.definition(),
+                        outcome: Outcome::Unfinished,
+                    },
+                    by: By::Boki,
+                    covers: check.command.clone(),
+                    limits: "It was stopped before it was done.".into(),
+                    at: 5,
+                    artifact: "/work/output.log".into(),
+                });
+                self.record.borrow_mut().push(evidence);
+            }
+            WorkAction::SendBack {
+                candidate,
+                reason,
+                seen,
+                ..
+            } => {
+                assert_eq!(seen, self.look().seen());
+                self.record.borrow_mut().push(Entry::SentBack {
+                    candidate,
+                    reason,
+                    by: By::User,
+                });
+            }
+        }
+        let _ = answer.send(Ok(self.look()));
+    }
+
+    fn check_output(&self, task: String, evidence: String, answer: Answer<String>) {
+        assert_eq!((task.as_str(), evidence.as_str()), ("task1", "e1"));
+        let _ = answer.send(Ok("half of the tests".into()));
+    }
+
+    fn project_rules(&self, project: String, answer: Answer<Option<Rules>>) {
+        assert_eq!(project, "test-project");
+        let _ = answer.send(Ok(self.rules.borrow().clone()));
     }
 
     fn preview_project(
@@ -1121,6 +1222,18 @@ impl boki_app::store::StoreBackend for BoardFixture {
                 });
                 id
             }
+            TaskAction::Rules {
+                project,
+                revision,
+                rules,
+            } => {
+                assert_eq!(revision, 0);
+                self.rules.replace(Some(Rules {
+                    revision: 1,
+                    ..rules
+                }));
+                project
+            }
             _ => panic!("the owner did not request this command"),
         };
         let _ = answer.send(Ok(TaskDone {
@@ -1153,7 +1266,7 @@ fn a_session_becomes_a_task_only_after_the_owner_confirms_a_project() -> Result<
     t.app.press("id:task-save")?;
     t.app.wait_for("id:task-open")?;
     t.app
-        .wait_for("1 to do · 0 working · 0 awaiting review · 0 paused · 0 cancelled")?;
+        .wait_for("1 to do · 0 working · 0 awaiting review · 0 done · 0 paused · 0 cancelled")?;
     t.app.press("id:task-open")?;
     t.app.wait_for("id:task-start")?;
     t.app.press("id:task-start")?;
@@ -1173,5 +1286,38 @@ fn a_session_becomes_a_task_only_after_the_owner_confirms_a_project() -> Result<
     t.app.press("id:task-start")?;
     t.app.wait_for("Fixture Ended")?;
     assert!(t.core.heard(DATA).is_empty());
+
+    // There is a version, and nobody has said what the project asks for.
+    t.app.wait_for("Set what this project asks of a change.")?;
+    for step in ["id:task-start", "id:task-checks-run"] {
+        assert!(!t.app.screen().matches(step)?, "{step}");
+    }
+    t.app.press("id:task-rules")?;
+    t.app.wait_for("id:rules-rights")?;
+    t.app.press("id:rules-add")?;
+    t.app.type_text("id:rules-name", "Tests")?;
+    assert!(!t.app.screen().enabled("id:rules-save")?);
+    t.app.type_text("id:rules-command", "make test")?;
+    assert!(t.app.screen().enabled("id:rules-save")?);
+    t.app.press("id:rules-save")?;
+
+    // Back at the task there is something to run. Only the verdict offers a step.
+    t.app.wait_for("Not run yet")?;
+    t.app.wait_for("Say how many reviews the project needs.")?;
+    t.app.press("id:task-checks-run")?;
+    t.app.press("id:task-checks-stop")?;
+    t.app.wait_for("id:check-open")?;
+    t.app.press("id:check-open")?;
+    t.app.wait_for("half of the tests")?;
+    t.app.wait_for("make test")?;
+    t.app.wait_for("It was stopped before it was done.")?;
+    t.app.press("id:task-send-back")?;
+    t.app.type_text("id:send-back-reason", "Finish them")?;
+    t.app.press("id:send-back-confirm")?;
+    t.app.wait_for("id:task-start")?;
+    t.app.wait_for("No version to check yet")?;
+    assert!(!t.app.screen().matches("id:task-send-back")?);
+    // What it had shows on, and says why it doesn't count.
+    t.app.wait_for("No longer counts")?;
     Ok(())
 }

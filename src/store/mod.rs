@@ -121,6 +121,18 @@ pub trait StoreBackend: 'static {
     ) {
     }
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    fn work(
+        &self,
+        _task: String,
+        _action: crate::managed::WorkAction,
+        _answer: Answer<crate::managed::Work>,
+    ) {
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    fn check_output(&self, _task: String, _evidence: String, _answer: Answer<String>) {}
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    fn project_rules(&self, _project: String, _answer: Answer<Option<crate::tasks::Rules>>) {}
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     fn task_command(&self, _command: TaskCommand, _answer: Answer<TaskDone>) {}
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     fn tasks(&self, _query: TaskQuery, _answer: Answer<TaskView>) {}
@@ -795,6 +807,29 @@ impl BokiStore {
     ) {
         if let Some(backend) = self.backend.with(|b| b.clone()) {
             backend.manage(task, revision, action, answer);
+        }
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    pub fn work(
+        &self,
+        task: String,
+        action: crate::managed::WorkAction,
+        answer: Answer<crate::managed::Work>,
+    ) {
+        if let Some(backend) = self.backend.with(|b| b.clone()) {
+            backend.work(task, action, answer);
+        }
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    pub fn check_output(&self, task: String, evidence: String, answer: Answer<String>) {
+        if let Some(backend) = self.backend.with(|b| b.clone()) {
+            backend.check_output(task, evidence, answer);
+        }
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    pub fn project_rules(&self, project: String, answer: Answer<Option<crate::tasks::Rules>>) {
+        if let Some(backend) = self.backend.with(|b| b.clone()) {
+            backend.project_rules(project, answer);
         }
     }
     #[cfg(not(any(target_os = "ios", target_os = "android")))]

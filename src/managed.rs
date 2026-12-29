@@ -78,7 +78,7 @@ pub enum WorkAction {
 }
 
 /// Everything about the work on a task but its run.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Work {
     pub basis: Basis,
     pub verdict: Verdict,

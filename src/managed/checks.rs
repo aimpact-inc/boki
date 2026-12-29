@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::Write as _;
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -41,6 +41,9 @@ const END_WITHIN: Duration = Duration::from_secs(10);
 /// Of the output, from its start and from its end.
 const HEAD_MAX: usize = 4 << 20;
 const TAIL_MAX: usize = 1 << 20;
+/// Of its end, for a person.
+const SHOWN_MAX: u64 = 32 * 1024;
+const OUTPUT: &str = "check-output";
 
 pub(crate) type Environment = BTreeMap<OsString, OsString>;
 
@@ -258,7 +261,7 @@ impl Controller {
             candidate: candidate.to_owned(),
             commit: version.commit.clone(),
             copy: root.join("worktrees").join(&request),
-            output: root.join("check-output").join(format!("{request}.log")),
+            output: root.join(OUTPUT).join(format!("{request}.log")),
             at: now(),
             check,
             request,
@@ -353,6 +356,22 @@ impl Controller {
         Ok(())
     }
 
+    /// The end of what a check of the task printed. It is for the window of this computer alone.
+    pub(crate) async fn output(&self, task: &str, evidence: &str) -> Result<String, TaskError> {
+        self.tasks.dependencies().readable().await?;
+        let gone = TaskError::Refused("The output is no longer here.");
+        let record = self.tasks.evidence().record(task).await?;
+        let mut all = record.evidence();
+        let found = all.find(|(id, it)| *id == evidence && matches!(it.fact, Fact::Check { .. }));
+        // Only a file that Boki wrote for this result.
+        let name = Path::new(&format!("{evidence}.log")).to_owned();
+        if found.is_none_or(|(_, it)| Path::new(&it.artifact).file_name() != name.file_name()) {
+            return Err(gone);
+        }
+        let path = self.root.join(OUTPUT).join(name);
+        blocking(move || end_of(&path).map_err(|_| gone)).await
+    }
+
     /// Ends the check that runs, and waits until that is on record.
     pub(crate) async fn close(&self) {
         self.checks.closed.store(true, Ordering::SeqCst);
@@ -366,6 +385,17 @@ impl Controller {
             tokio::time::sleep(LOOK_EVERY / 2).await;
         }
     }
+}
+
+fn end_of(path: &Path) -> std::io::Result<String> {
+    let mut file = File::open(path)?;
+    let more = file.metadata()?.len().saturating_sub(SHOWN_MAX);
+    file.seek(SeekFrom::Start(more))?;
+    let mut end = vec![];
+    file.take(SHOWN_MAX).read_to_end(&mut end)?;
+    let end = String::from_utf8_lossy(&end);
+    let start = if more > 0 { "[…]\n" } else { "" };
+    Ok(format!("{start}{}", end.trim_end()))
 }
 
 impl Ended {
