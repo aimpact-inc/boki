@@ -7,10 +7,11 @@ use std::time::Duration;
 use nsh_core::element::IntoProp;
 use nsh_core::prelude::*;
 use nsh_design::{
-    ButtonSize, ButtonVariant, IconButtonElement, MENU_DEFAULT_OFFSET, MENU_INDICATOR_CLASS,
-    MenuItemVariant, SwitchSize, alert_dialog, button, dropdown_menu, dropdown_menu_checkbox_item,
-    dropdown_menu_item, dropdown_menu_label, dropdown_menu_separator, dropdown_menu_sub, icon,
-    icon_button, menu_sub_trigger_classes, show_alert_dialog, switch,
+    ButtonSize, ButtonVariant, CollapsibleOpen, IconButtonElement, MENU_DEFAULT_OFFSET,
+    MENU_INDICATOR_CLASS, MenuItemVariant, SwitchSize, alert_dialog, button, collapsible_trigger,
+    dropdown_menu, dropdown_menu_checkbox_item, dropdown_menu_item, dropdown_menu_label,
+    dropdown_menu_separator, dropdown_menu_sub, icon, icon_button, menu_sub_trigger_classes,
+    show_alert_dialog, switch,
 };
 
 use super::i18n::tr;
@@ -93,6 +94,25 @@ pub fn pane_btn(
     icon_btn(test_id, icon_name, label, false, on_press)
         .active(move || shown.get())
         .app_class(move || shown.get().then(|| SharedString::from("bg-accent")))
+}
+
+/// Shows or hides what is in a `row_open`: `label` says how much there is, `name` also what it is.
+pub fn open_btn(
+    test_id: &'static str,
+    label: impl Fn() -> SharedString + 'static,
+    name: impl Fn() -> SharedString + 'static,
+    open: Memo<bool>,
+    on_change: impl Fn(bool) + 'static,
+) -> impl IntoElement {
+    // The button stands at the start of a column where nothing else is said.
+    view().child(
+        collapsible_trigger()
+            .test_id(test_id)
+            .label(move || Some(label()))
+            .accessibility_label(move || Some(name()))
+            .open(move || CollapsibleOpen::Controlled(open.get()))
+            .on_open_change(move |next: &bool| on_change(*next)),
+    )
 }
 
 /// Copies `value`; its own words say that it did.
@@ -185,6 +205,17 @@ pub fn toggle<M1, M2>(
     disabled: impl IntoProp<bool, M2>,
     on_change: impl Fn(bool) + 'static,
 ) -> impl IntoElement {
+    toggle_named(test_id, move || tr(label), checked, disabled, on_change)
+}
+
+/// [`toggle`] where many of one kind stand together: its name says which one it is.
+pub fn toggle_named<M1, M2>(
+    test_id: &'static str,
+    label: impl Fn() -> SharedString + 'static,
+    checked: impl IntoProp<bool, M1>,
+    disabled: impl IntoProp<bool, M2>,
+    on_change: impl Fn(bool) + 'static,
+) -> impl IntoElement {
     switch()
         .test_id(test_id)
         .size(if untracked(is_compact_layout) {
@@ -192,7 +223,7 @@ pub fn toggle<M1, M2>(
         } else {
             SwitchSize::Default
         })
-        .accessibility_label(move || Some(tr(label)))
+        .accessibility_label(move || Some(label()))
         .checked(checked)
         .disabled(disabled)
         .on_change(move |next: &bool| on_change(*next))

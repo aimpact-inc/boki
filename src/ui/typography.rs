@@ -37,6 +37,11 @@ pub fn caption(value: impl IntoReactive<SharedString>) -> impl IntoElement {
     text(value).app_class("text-xs text-muted-foreground")
 }
 
+/// What a thing is for, in its maker's words: no more than two lines of them.
+pub fn summary(value: impl IntoReactive<SharedString>) -> impl IntoElement {
+    text(value).app_class("text-xs text-muted-foreground line-clamp-2")
+}
+
 /// A code or an address the user may have to read aloud or copy.
 pub fn mono(value: impl IntoReactive<SharedString>) -> impl IntoElement {
     text(value).app_class("font-mono text-xs text-muted-foreground")

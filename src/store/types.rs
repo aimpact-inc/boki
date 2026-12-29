@@ -431,12 +431,56 @@ pub struct McpAllowlistEntry {
     pub tool_name: SharedString,
 }
 
+/// Who added an MCP server, and so where it is taken away.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum McpOwner {
+    #[default]
+    User,
+    /// The plugin of this name.
+    Plugin(SharedString),
+    /// A service under Apps.
+    App,
+}
+
+/// A tool as its server describes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpTool {
+    pub name: SharedString,
+    pub about: SharedString,
+}
+
+/// Why a server did not say which tools it has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpProblem {
+    /// It wants a token or a sign-in, or refused the one it got.
+    SignIn,
+    Unreachable,
+    Other,
+}
+
+/// What the last look at a server found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpState {
+    Checking,
+    Ready(Vec<McpTool>),
+    Failed(McpProblem),
+}
+
+/// A look at one server. It counts for the address it was made at only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpLook {
+    pub url: SharedString,
+    pub ticket: u64,
+    pub state: McpState,
+}
+
 /// Desktop MCP server entry carrying desktop-only `RemoteApprover` `AlwaysAllow` policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpServerRecord {
     pub id: SharedString,
     pub name: SharedString,
     pub url: SharedString,
+    pub owner: McpOwner,
     pub auth_summary: SharedString,
     pub has_secret: bool,
     pub enabled: bool,

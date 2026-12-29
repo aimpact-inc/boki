@@ -6,9 +6,10 @@ use nsh_core::prelude::*;
 
 use super::nav::{active_bots, board_busy, bot_name};
 use super::settings::{host_of, list_or_empty};
+use super::tools::problem;
 use crate::board::{BoardAction, Control};
 use crate::connectors::{Provider, State, outlook};
-use crate::store::{BokiState, BokiStore};
+use crate::store::{BokiState, BokiStore, McpAllowlistEntry, McpState};
 use crate::trf;
 use crate::ui::{
     Pick, caption, empty, face, icon_tile, page, pick_btn, quiet_btn, row, row_text, say, section,
@@ -19,6 +20,15 @@ fn manage(store: BokiStore, control: Control) {
     store.board_action(BoardAction::Manage(control));
 }
 
+/// Something that never asks.
+#[derive(Clone, PartialEq)]
+enum Allowed {
+    /// A step, for one bot or for all of them.
+    Step(Rule, Option<SharedString>),
+    /// A tool, for every bot that uses its server, and the server's name.
+    Tool(McpAllowlistEntry, SharedString),
+}
+
 pub fn abilities_page(store: BokiStore) -> impl IntoElement {
     let bots = computed(move || {
         store.read(|s| {
@@ -27,20 +37,21 @@ pub fn abilities_page(store: BokiStore) -> impl IntoElement {
                 .collect::<Vec<_>>()
         })
     });
-    let rules = computed(move || {
+    let allowed = computed(move || {
         store.read(|s| {
-            s.board
-                .automation
-                .rules
-                .iter()
-                .map(|rule| {
-                    let who = match rule.scope() {
-                        Scope::All => None,
-                        Scope::Bot(id) => Some(bot_name(&s.board, id.as_str())),
-                    };
-                    (rule.clone(), who)
-                })
-                .collect::<Vec<_>>()
+            let steps = s.board.automation.rules.iter().map(|rule| {
+                let who = match rule.scope() {
+                    Scope::All => None,
+                    Scope::Bot(id) => Some(bot_name(&s.board, id.as_str())),
+                };
+                Allowed::Step(rule.clone(), who)
+            });
+            let tools = s.mcp_allowlist.iter().map(|entry| {
+                let server = s.mcp_servers.iter().find(|m| m.url == entry.server_url);
+                let server = server.map_or_else(|| host_of(&entry.server_url), |m| m.name.clone());
+                Allowed::Tool(entry.clone(), server)
+            });
+            steps.chain(tools).collect::<Vec<_>>()
         })
     });
     page(
@@ -86,8 +97,13 @@ pub fn abilities_page(store: BokiStore) -> impl IntoElement {
             .child(section(
                 "mcp.allowed",
                 list_or_empty(
-                    rules,
-                    move |(rule, who)| rule_row(store, rule, who),
+                    allowed,
+                    move |allowed| match allowed {
+                        Allowed::Step(rule, who) => rule_row(store, rule, who).into_element(),
+                        Allowed::Tool(entry, server) => {
+                            tool_row(store, entry, server).into_element()
+                        }
+                    },
                     || caption(move || tr("mcp.none")),
                 ),
             )),
@@ -117,6 +133,19 @@ fn rule_row(store: BokiStore, rule: Rule, who: Option<SharedString>) -> impl Int
             move || tr("mcp.revoke"),
             move || board_busy(store),
             move || manage(store, Control::Revoke(rule.clone())),
+        ))
+}
+
+fn tool_row(store: BokiStore, entry: McpAllowlistEntry, server: SharedString) -> impl IntoElement {
+    row()
+        .test_id("desktop-mcp-allowlist-entry")
+        .child(icon_tile("plug"))
+        .child(row_text(entry.tool_name.clone(), server))
+        .child(quiet_btn(
+            "desktop-mcp-revoke-btn",
+            move || tr("mcp.revoke"),
+            false,
+            move || store.revoke_mcp_tool(&entry.server_url, &entry.tool_name),
         ))
 }
 
@@ -196,12 +225,22 @@ pub fn tools_of(s: &BokiState, bot: &str) -> Vec<Tool> {
             id: m.id.to_string(),
             url: m.url.to_string(),
             name: m.name.clone(),
-            about: host_of(&m.url),
+            about: match s.mcp_state(m) {
+                Some(McpState::Failed(p)) => problem(*p),
+                _ => host_of(&m.url),
+            },
             lost: false,
         })
         .collect();
     let mail = say(Provider::Outlook.title());
-    if let Some(State::Connected { account, profile }) = s.connections.get(&Provider::Outlook) {
+    let mailbox = s.connections.get(&Provider::Outlook);
+    // Until Boki has looked, and while a sign-in is due, it is not gone.
+    let away = match mailbox {
+        Some(State::Connected { .. } | State::Off) => None,
+        Some(State::Expired | State::Failed(_)) => Some(tr("accounts.signInNeeded")),
+        _ => Some(SharedString::default()),
+    };
+    if let Some(State::Connected { account, profile }) = mailbox {
         let url = outlook::binding(profile);
         tools.push(Tool {
             on: has(outlook::ID, &url),
@@ -214,6 +253,7 @@ pub fn tools_of(s: &BokiState, bot: &str) -> Vec<Tool> {
     }
     for (id, url) in given.into_iter().flatten() {
         if !tools.iter().any(|t| t.id == *id && t.url == *url) {
+            let away = away.clone().filter(|_| id == outlook::ID);
             tools.push(Tool {
                 name: if id == outlook::ID {
                     mail.clone()
@@ -222,9 +262,9 @@ pub fn tools_of(s: &BokiState, bot: &str) -> Vec<Tool> {
                 },
                 id: id.clone(),
                 url: url.clone(),
-                about: SharedString::default(),
+                lost: away.is_none(),
+                about: away.unwrap_or_default(),
                 on: true,
-                lost: true,
             });
         }
     }
@@ -255,32 +295,38 @@ pub fn lost_tools(store: BokiStore) -> impl IntoElement {
                 .collect::<Vec<_>>()
         })
     });
-    list_or_empty(
-        lost,
-        move |(bot, name, id, url)| {
-            let tool = id.clone();
-            row()
-                .child(icon_tile("triangle-alert"))
-                .child(row_text(SharedString::from(id.clone()), move || {
-                    trf!("abilities.lost", name = &name)
-                }))
-                .child(quiet_btn(
-                    "disconnect-unavailable-tool",
-                    move || tr("action.remove"),
-                    move || board_busy(store),
-                    move || {
-                        manage(
-                            store,
-                            Control::Tool {
-                                bot: bot.clone(),
-                                id: tool.clone(),
-                                url: url.clone(),
-                                attach: false,
-                            },
-                        );
-                    },
-                ))
-        },
-        view,
+    let list = move || {
+        list_or_empty(
+            lost,
+            move |(bot, name, id, url)| {
+                let tool = id.clone();
+                row()
+                    .child(icon_tile("triangle-alert"))
+                    .child(row_text(SharedString::from(id.clone()), move || {
+                        trf!("abilities.lost", name = &name)
+                    }))
+                    .child(quiet_btn(
+                        "disconnect-unavailable-tool",
+                        move || tr("action.remove"),
+                        move || board_busy(store),
+                        move || {
+                            manage(
+                                store,
+                                Control::Tool {
+                                    bot: bot.clone(),
+                                    id: tool.clone(),
+                                    url: url.clone(),
+                                    attach: false,
+                                },
+                            );
+                        },
+                    ))
+            },
+            view,
+        )
+    };
+    when(
+        move || lost.with(|l| !l.is_empty()),
+        move || section("mcp.lost", list()),
     )
 }

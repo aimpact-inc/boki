@@ -1,15 +1,17 @@
-//! Where things stand: pages, sections, rows. Space and ground part areas, hairlines the rows of
-//! a list; a card frames only what is one object of its own (a QR code, a sign-in, a question).
+//! Where things stand: pages, sections, rows. Space parts groups, a card holds the rows of one, and
+//! hairlines part them.
 
 use nsh_base::{TitleBarElement, title_bar};
 use nsh_core::LiveRegion;
 use nsh_core::desktop::{TitleBarOptions, TitleBarStyle};
 use nsh_core::prelude::*;
 use nsh_design::{
-    BadgeVariant, badge, empty_content, empty_header, empty_media, empty_title, icon, item_media,
+    BadgeVariant, CollapsibleOpen, badge, collapsible, empty_content, empty_header, empty_media,
+    empty_title, icon, item_media,
 };
 
 use super::i18n::tr;
+use super::status::{StatusLook, status_glyph};
 use super::typography::{caption, heading, label_strong, page_title};
 
 /// A settings page: one readable column under a serif title.
@@ -109,15 +111,15 @@ pub fn section_with(
         .child(body)
 }
 
-/// The frame of a list of [`row`]s: a hairline above and below.
+/// The card that holds a list of [`row`]s.
 pub fn rows() -> View {
-    view().app_class("border-y border-border")
+    view().app_class("overflow-hidden rounded-xl border border-border bg-card")
 }
 
 /// One thing and what can be done with it. Rows part with a hairline.
 pub fn row() -> View {
     view().app_class(
-        "min-h-14 flex-row flex-wrap items-center gap-3 border-t border-border py-3 first:border-t-0",
+        "min-h-14 flex-row flex-wrap items-center gap-3 border-t border-border px-4 py-3 first:border-t-0",
     )
 }
 
@@ -134,6 +136,57 @@ pub fn row_text(
             move || detail.with(|d| !d.is_empty()),
             move || caption(detail),
         ))
+}
+
+/// [`row_text`] whose second line starts with the glyph of a state. `detail` says the state in
+/// words; a quiet look has no glyph.
+pub fn row_state(
+    title: impl IntoReactive<SharedString>,
+    look: impl Fn() -> StatusLook + Copy + 'static,
+    detail: impl IntoReactive<SharedString>,
+) -> impl IntoElement {
+    let detail = memo(detail);
+    view()
+        .app_class("min-w-0 flex-1 gap-0.5")
+        .child(label_strong(title))
+        .child(when(
+            move || detail.with(|d| !d.is_empty()),
+            move || {
+                view()
+                    .app_class("flex-row items-center gap-1.5")
+                    .child(status_glyph(look))
+                    .child(view().app_class("min-w-0 shrink").child(caption(detail)))
+            },
+        ))
+}
+
+/// A [`row`] that opens on what is in it. `line` is the row with its `open_btn`; `inside` stands under the row's name on a ground of its own.
+pub fn row_open(
+    test_id: &'static str,
+    open: Memo<bool>,
+    line: impl IntoElement,
+    inside: impl IntoElement,
+) -> impl IntoElement {
+    view()
+        .test_id(test_id)
+        .app_class("border-t border-border first:border-t-0")
+        .child(
+            collapsible()
+                .open(move || CollapsibleOpen::Controlled(open.get()))
+                .trigger(line)
+                .child(
+                    view().app_class("pr-4 pb-4 pl-15").child(
+                        view()
+                            .app_class("rounded-lg bg-muted px-4 py-2")
+                            .child(inside),
+                    ),
+                ),
+        )
+}
+
+/// One of the things inside a [`row_open`]: closer together than rows, and without hairlines.
+pub fn inner_row() -> View {
+    view().app_class("flex-row items-center gap-4 py-2")
 }
 
 pub(super) fn memo(value: impl IntoReactive<SharedString>) -> Memo<SharedString> {

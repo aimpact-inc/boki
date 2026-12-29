@@ -20,6 +20,28 @@ pub struct StatusLook {
 }
 
 impl StatusLook {
+    /// Nothing to see.
+    pub const QUIET: Self = Self::of("", "text-status-idle");
+    /// Boki is finding out.
+    pub const BUSY: Self = Self {
+        spins: true,
+        ..Self::of("loader-circle", "text-status-working")
+    };
+    /// It works.
+    pub const GOOD: Self = Self::of("circle-check", "text-status-review");
+    /// The user has to do something.
+    pub const ATTENTION: Self = Self::of("circle-alert", "text-status-attention");
+
+    /// A look whose words come from elsewhere.
+    const fn of(icon: &'static str, tone: &'static str) -> Self {
+        Self {
+            icon,
+            tone,
+            key: "",
+            spins: false,
+        }
+    }
+
     pub fn word(self) -> SharedString {
         tr(self.key)
     }

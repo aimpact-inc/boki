@@ -10,6 +10,7 @@ use nsh_design::{
 
 use super::action::{btn, primary_btn, quiet_btn};
 use super::i18n::{self, tr};
+use super::surface::{row, row_text};
 use super::theme::{MOBILE_TOUCH_MIN_PT, is_compact_layout};
 
 /// A labelled control.
@@ -18,6 +19,18 @@ pub fn form_field(label: &'static str, control: impl IntoElement) -> impl IntoEl
         .app_class("gap-1.5")
         .child(text(move || tr(label)).app_class("text-sm font-medium text-foreground"))
         .child(control)
+}
+
+/// A labelled control on a [`row`] of a settings card: its name and where to find what goes in
+/// it, then the control.
+pub fn field_row(
+    label: &'static str,
+    hint: impl IntoReactive<SharedString>,
+    control: impl IntoElement,
+) -> impl IntoElement {
+    row()
+        .child(row_text(move || tr(label), hint))
+        .child(view().app_class("w-72 max-w-full").child(control))
 }
 
 fn base_input(

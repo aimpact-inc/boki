@@ -10,7 +10,7 @@ use crate::bridge::{PersonalHostBridge, SharedSecrets};
 use crate::desktop::browser::host::Browsers;
 use byok_device::gateway::{
     OAuthAuthorizationRequest, OAuthLoginOptions, OAuthOpener, RemoteAuth, RemoteSecretChange,
-    RemoteSpec,
+    RemoteServerRecord, RemoteSpec,
 };
 use serde_json::Value;
 use std::{path::PathBuf, sync::Arc, time::Duration};
@@ -19,8 +19,8 @@ use tokio::sync::{mpsc, watch};
 type Result<T> = std::result::Result<T, Problem>;
 type Updates = watch::Sender<State>;
 pub(crate) static FEISHU: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-const NOTION: &str = "notion";
-const NOTION_URL: &str = "https://mcp.notion.com/mcp";
+pub(crate) const NOTION: &str = "notion";
+pub(crate) const NOTION_URL: &str = "https://mcp.notion.com/mcp";
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Provider {
@@ -78,6 +78,10 @@ impl Provider {
             self,
             Self::Feishu | Self::DingTalk | Self::Google | Self::OneDrive | Self::Notion
         )
+    }
+    /// Its account has a name that people know, not an ID.
+    pub fn names_account(self) -> bool {
+        self.cloud()
     }
     pub fn device_code(self) -> bool {
         matches!(self, Self::Feishu | Self::DingTalk)
@@ -147,6 +151,9 @@ impl std::fmt::Debug for State {
     }
 }
 impl State {
+    pub fn unchecked(&self) -> bool {
+        matches!(self, State::Unchecked)
+    }
     pub fn busy(&self) -> bool {
         matches!(self, State::Busy | State::SigningIn | State::Challenge(_))
     }
@@ -178,6 +185,13 @@ impl OAuthOpener for NotionOpener {
     }
 }
 const NOTION_GRANT: &str = "boki.notion.grant.v1";
+/// Whether a server is the one that signing in to Notion made. A user may give a server of their
+/// own the same name.
+pub(crate) fn is_notion(server: &RemoteServerRecord) -> bool {
+    server.id == NOTION
+        && server.url == NOTION_URL
+        && matches!(server.auth, RemoteAuth::OAuth { .. })
+}
 fn notion_state(host: &PersonalHostBridge, keys: &SharedSecrets) -> Result<State> {
     let Some(r) = host
         .remote_mcp()
@@ -186,7 +200,7 @@ fn notion_state(host: &PersonalHostBridge, keys: &SharedSecrets) -> Result<State
     else {
         return Ok(State::Off);
     };
-    if r.url != NOTION_URL || !matches!(r.auth, RemoteAuth::OAuth { .. }) {
+    if !is_notion(&r) {
         return Err(Problem::Conflict);
     }
     Ok(if r.has_secret {
@@ -366,7 +380,7 @@ impl Service {
         root: PathBuf,
         browsers: Browsers,
     ) -> Self {
-        let (tx, mut requests) = mpsc::channel::<(Provider, Action)>(8);
+        let (tx, mut requests) = mpsc::channel::<(Provider, Action)>(16);
         // Resume only installations that have saved document links. Check never
         // initiates an interactive login or installs an external command.
         if root.join("host/document-links").is_dir() {

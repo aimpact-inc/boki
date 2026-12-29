@@ -13,13 +13,13 @@ use super::abilities::bots_pick;
 use crate::board::BoardAction;
 use crate::board::reports::{Change, Report};
 use crate::connectors::documents::{self, Format, Preview, Source, Watched, valid_title};
-use crate::connectors::{Action, Problem, Provider, State, outlook};
+use crate::connectors::{Action, NOTION, NOTION_URL, Problem, Provider, State, outlook};
 use crate::store::BokiStore;
 use crate::trf;
 use crate::ui::{
-    MenuAction, Pick, caption, centered_panel, copy_btn, form_field, held_dialog, icon_tile, label,
-    label_strong, may_open, mono, open_link, page, pick_btn, qr_code, quiet_btn, row, row_menu,
-    row_text, rows, say, text_input, toggle, tr,
+    MenuAction, Pick, StatusLook, caption, centered_panel, copy_btn, form_field, held_dialog,
+    icon_tile, label, label_strong, may_open, mono, open_link, page, pick_btn, qr_code, quiet_btn,
+    row, row_menu, row_state, row_text, rows, say, text_input, toggle, tr,
 };
 
 /// What went wrong, and what the owner can do about it.
@@ -70,6 +70,7 @@ type Files = Signal<Option<(Provider, Vec<Watched>)>>;
 
 pub fn apps_page(store: BokiStore) -> impl IntoElement {
     let files: Files = signal(None);
+    effect(move || untracked(|| store.check_connections(Provider::all())));
     page(
         "connector-services",
         "nav.connections",
@@ -98,16 +99,29 @@ fn ask(
 fn service(store: BokiStore, p: Provider, files: Files) -> impl IntoElement {
     let state =
         computed(move || store.read(|s| s.connections.get(&p).cloned().unwrap_or_default()));
+    let look = move || {
+        state.with(|s| match s {
+            State::Busy | State::SigningIn | State::Challenge(_) => StatusLook::BUSY,
+            State::Connected { .. } => StatusLook::GOOD,
+            State::Expired => StatusLook::ATTENTION,
+            State::Failed(reason) if *reason != Problem::Missing => StatusLook::ATTENTION,
+            State::Failed(_) | State::Unchecked | State::Off => StatusLook::QUIET,
+        })
+    };
     let detail = move || match state.get() {
-        State::Connected { account, .. } => account.into(),
+        State::Connected { account, .. } if p.names_account() => account.into(),
+        State::Connected { .. } => tr("apps.connected"),
+        State::Busy => tr("mcp.checking"),
+        State::SigningIn | State::Challenge(_) => tr("apps.signingIn"),
+        // Nothing went wrong yet: the service needs a first step.
+        State::Unchecked | State::Off | State::Failed(Problem::Missing) => tr(hint(p)),
         State::Failed(reason) => problem(reason),
         State::Expired => tr("accounts.signInNeeded"),
-        _ => tr(hint(p)),
     };
     row()
         .test_id("connector-row")
         .child(icon_tile(glyph(p)))
-        .child(row_text(move || say(p.title()), detail))
+        .child(row_state(move || say(p.title()), look, detail))
         .child(dynamic(move || {
             let state = state.get();
             untracked(move || service_actions(store, p, state, files).into_element())
@@ -126,20 +140,15 @@ fn service(store: BokiStore, p: Provider, files: Files) -> impl IntoElement {
 }
 
 fn service_actions(store: BokiStore, p: Provider, state: State, files: Files) -> impl IntoElement {
-    let line = view().app_class("flex-row flex-wrap items-center gap-1");
+    let line = view().app_class("flex-row flex-wrap items-center gap-3");
     match state {
-        State::Busy => line.child(spinner().test_id("connector-loading")),
-        State::SigningIn | State::Challenge(_) => line
-            .child(
-                matches!(state, State::SigningIn)
-                    .then(|| spinner().test_id("connector-signing-in").into_element()),
-            )
-            .child(quiet_btn(
-                "connector-cancel",
-                move || tr("action.cancel"),
-                move || store.read(|s| s.maintenance_lock.blocks_mutations()),
-                move || store.connection(p, Action::Cancel),
-            )),
+        State::Busy => line,
+        State::SigningIn | State::Challenge(_) => line.child(quiet_btn(
+            "connector-cancel",
+            move || tr("action.cancel"),
+            move || store.read(|s| s.maintenance_lock.blocks_mutations()),
+            move || store.connection(p, Action::Cancel),
+        )),
         State::Connected { account, profile } => {
             let connected = State::Connected {
                 account,
@@ -172,10 +181,15 @@ fn service_actions(store: BokiStore, p: Provider, state: State, files: Files) ->
                 .disabled(move || busy(store)),
             );
             line.child(scope.map(|scope| report_bots(store, scope).into_element()))
-                .child((p == Provider::Outlook).then(|| {
-                    bots_pick(store, outlook::ID.into(), outlook::binding(&profile).into())
-                        .into_element()
-                }))
+                // What bots read and write there, beside what is kept there.
+                .child(
+                    match p {
+                        Provider::Outlook => Some((outlook::ID, outlook::binding(&profile))),
+                        Provider::Notion => Some((NOTION, NOTION_URL.to_owned())),
+                        _ => None,
+                    }
+                    .map(|(id, url)| bots_pick(store, id.into(), url.into()).into_element()),
+                )
                 .child(row_menu("connector-menu", move || say(p.title()), actions))
         }
         State::Failed(Problem::Missing | Problem::Install) if p.device_code() => {

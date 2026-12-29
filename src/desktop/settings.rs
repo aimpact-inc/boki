@@ -1,16 +1,15 @@
-//! Settings: accounts, models, skills, plugins, tools, about. Each page is a list and one
+//! Settings: accounts, models, skills, plugins, about. Each page is a list and one
 //! button that adds to it.
 
 use nsh_core::prelude::*;
 use nsh_design::{BadgeVariant, spinner};
 
-use super::abilities::{bots_pick, lost_tools};
 use super::models::add_model_page;
+use super::tools::tools_page;
 use crate::corgi::{CORGI_DISPLAY_PT, Scene, corgi_portrait, pet_boki};
 use crate::store::{
     AccountLoginUiState, AccountRecord, AgentState, BokiStore, DesktopTab, LocalAgent,
-    MaintenanceLockState, McpServerRecord, PluginRecord, ProviderKeyState, ProviderRecord,
-    SkillRecord,
+    MaintenanceLockState, PluginRecord, ProviderKeyState, ProviderRecord, SkillRecord,
 };
 use crate::trf;
 use crate::ui::{
@@ -903,182 +902,6 @@ fn plugin_row(store: BokiStore, plugin: PluginRecord) -> impl IntoElement {
             "plugins.removeAsk",
             None,
             move || store.remove_plugin(&name),
-        ))
-}
-
-// Connections
-
-fn tools_page(store: BokiStore) -> impl IntoElement {
-    let servers = computed(move || store.read(|s| s.mcp_servers.clone()));
-    let allowed = computed(move || store.read(|s| s.mcp_allowlist.clone()));
-    let adding = signal(false);
-    let name = signal(SharedString::default());
-    let url = signal(SharedString::default());
-    let token = signal(SharedString::default());
-    let allowing = signal(false);
-    let server = signal(SharedString::default());
-    let tool = signal(SharedString::default());
-    let has_servers = computed(move || servers.with(|s| !s.is_empty()));
-    let add_button = move || {
-        primary_btn(
-            "desktop-mcp-new-btn",
-            move || tr("mcp.add"),
-            false,
-            move || {
-                clear(&[name, url, token]);
-                adding.set(true);
-            },
-        )
-    };
-    let server_name = move |url: &str| {
-        servers.with(|s| {
-            s.iter()
-                .find(|s| s.url == *url)
-                .map_or_else(|| host_of(url), |s| s.name.clone())
-        })
-    };
-    page(
-        "desktop-mcp-panel",
-        "nav.mcp",
-        when(move || has_servers.get(), add_button),
-        view()
-            .app_class("gap-8")
-            .child(trouble(store))
-            .child(list_or_empty(
-                servers,
-                move |record| server_row(store, record),
-                move || empty("plug", "mcp.empty", add_button()),
-            ))
-            .child(lost_tools(store))
-            .child(when(
-                move || has_servers.get() || allowed.with(|a| !a.is_empty()),
-                move || {
-                    section_with(
-                        "mcp.allowed",
-                        when(
-                            move || has_servers.get(),
-                            move || {
-                                quiet_btn(
-                                    "desktop-mcp-allow-open-btn",
-                                    move || tr("mcp.allow"),
-                                    false,
-                                    move || {
-                                        clear(&[tool]);
-                                        server.set(servers.with_untracked(|s| {
-                                            s.first().map(|s| s.url.clone()).unwrap_or_default()
-                                        }));
-                                        allowing.set(true);
-                                    },
-                                )
-                            },
-                        ),
-                        view()
-                            .test_id("desktop-mcp-allowlist-card")
-                            .child(list_or_empty(
-                                allowed,
-                                move |entry| {
-                                    let (url, tool) =
-                                        (entry.server_url.clone(), entry.tool_name.clone());
-                                    row()
-                                        .test_id("desktop-mcp-allowlist-entry")
-                                        .child(row_text(entry.tool_name, move || {
-                                            server_name(&entry.server_url)
-                                        }))
-                                        .child(quiet_btn(
-                                            "desktop-mcp-revoke-btn",
-                                            move || tr("mcp.revoke"),
-                                            false,
-                                            move || store.revoke_mcp_tool(&url, &tool),
-                                        ))
-                                },
-                                || caption(move || tr("mcp.none")),
-                            )),
-                    )
-                },
-            ))
-            .child(form_dialog(
-                "desktop-mcp-dialog",
-                "mcp.add",
-                adding,
-                ("desktop-mcp-add-btn", "action.add"),
-                move || blank(name) || blank(url),
-                move || {
-                    let secret = token.get_untracked();
-                    clear(&[token]);
-                    store.add_remote_mcp(
-                        &name.get_untracked(),
-                        &url.get_untracked(),
-                        (!secret.trim().is_empty()).then_some(secret.as_ref()),
-                    );
-                },
-                view()
-                    .app_class("gap-4")
-                    .child(form_field(
-                        "mcp.name",
-                        text_input("desktop-mcp-name-input", "mcp.name", "docs", true, name),
-                    ))
-                    .child(form_field(
-                        "mcp.url",
-                        text_input("desktop-mcp-url-input", "mcp.url", "https://", true, url),
-                    ))
-                    .child(form_field(
-                        "mcp.token",
-                        secret_input("desktop-mcp-token-input", "mcp.token", token),
-                    )),
-            ))
-            .child(form_dialog(
-                "desktop-mcp-allow-dialog",
-                "mcp.allow",
-                allowing,
-                ("desktop-mcp-allow-btn", "ask.always"),
-                move || blank(tool) || blank(server),
-                move || store.allow_mcp_tool(&server.get_untracked(), &tool.get_untracked()),
-                view()
-                    .app_class("gap-4")
-                    .child(dynamic(move || {
-                        let options = servers.get().into_iter().map(|s| (s.url, s.name)).collect();
-                        untracked(|| {
-                            form_field(
-                                "mcp.server",
-                                choice_input(
-                                    "desktop-mcp-allow-server",
-                                    "mcp.server",
-                                    options,
-                                    server,
-                                ),
-                            )
-                            .into_element()
-                        })
-                    }))
-                    .child(form_field(
-                        "mcp.tool",
-                        text_input(
-                            "desktop-mcp-allow-tool-input",
-                            "mcp.tool",
-                            "search_docs",
-                            true,
-                            tool,
-                        ),
-                    )),
-            )),
-    )
-}
-
-fn server_row(store: BokiStore, server: McpServerRecord) -> impl IntoElement {
-    let id = server.id.clone();
-    row()
-        .test_id("desktop-mcp-card")
-        .child(icon_tile("plug"))
-        .child(row_text(server.name.clone(), host_of(&server.url)))
-        .child(bots_pick(store, server.id.clone(), server.url.clone()))
-        .child(remove_menu(
-            "desktop-mcp-menu",
-            "desktop-mcp-remove-btn",
-            "mcp.remove",
-            server.name,
-            "mcp.removeAsk",
-            None,
-            move || store.remove_remote_mcp(&id),
         ))
 }
 

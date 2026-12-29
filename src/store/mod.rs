@@ -64,12 +64,15 @@ pub use identities::{
 pub use types::{
     AccountLoginUiState, AccountRecord, AgentChoice, AgentModel, AgentState, ApprovalChoice,
     ApprovalTier, DesktopTab, HostStopped, LiveStep, LocalAgent, Lookup, MaintenanceLockState,
-    McpAllowlistEntry, McpServerRecord, MemoryView, MessageAuthor, MessageItem,
-    MobileConnectionState, MobileScreen, NeedsYouReason, PairedPhone, PairingInfo, PendingApproval,
-    PluginRecord, ProviderAccess, ProviderDraft, ProviderKeyState, ProviderModel, ProviderPreset,
-    ProviderRecord, ProviderRoute, RelayUiState, SkillRecord, StartHelp, ThreadKind, ThreadStatus,
-    ThreadSummary, TodoItem,
+    McpAllowlistEntry, McpLook, McpOwner, McpProblem, McpServerRecord, McpState, McpTool,
+    MemoryView, MessageAuthor, MessageItem, MobileConnectionState, MobileScreen, NeedsYouReason,
+    PairedPhone, PairingInfo, PendingApproval, PluginRecord, ProviderAccess, ProviderDraft,
+    ProviderKeyState, ProviderModel, ProviderPreset, ProviderRecord, ProviderRoute, RelayUiState,
+    SkillRecord, StartHelp, ThreadKind, ThreadStatus, ThreadSummary, TodoItem,
 };
+
+/// Hears whether a change was made, or why not.
+pub type Done = tokio::sync::oneshot::Sender<Result<(), String>>;
 
 /// Hears where a bot finds the files it was given, or why it did not get them.
 pub type KeptFiles = tokio::sync::oneshot::Sender<Result<Vec<String>, String>>;
@@ -181,7 +184,12 @@ pub trait StoreBackend: 'static {
 
     fn remove_plugin(&self, _name: &str) {}
 
-    fn add_remote_mcp(&self, _name: &str, _url: &str, _bearer_token: Option<&str>) {}
+    fn add_remote_mcp(&self, _name: &str, _url: &str, _bearer_token: Option<&str>, _done: Done) {}
+
+    fn set_mcp_token(&self, _id: &str, _token: &str, _done: Done) {}
+
+    /// The answer carries `ticket`.
+    fn list_mcp_tools(&self, _id: &str, _ticket: u64) {}
 
     fn remove_remote_mcp(&self, _name: &str) {}
 
@@ -251,6 +259,10 @@ pub struct BokiState {
     pub plugins: Vec<PluginRecord>,
     pub mcp_servers: Vec<McpServerRecord>,
     pub mcp_allowlist: Vec<McpAllowlistEntry>,
+    /// What the last look at each server found, by its id.
+    pub mcp_looks: std::collections::HashMap<SharedString, McpLook>,
+    /// The ticket of the last look, so that a late answer never counts for a newer one.
+    pub mcp_ticket: u64,
     pub pairing: PairingInfo,
     pub relay_url: SharedString,
     pub relay_enabled: bool,
@@ -312,6 +324,8 @@ impl Default for BokiState {
             plugins: Vec::new(),
             mcp_servers: Vec::new(),
             mcp_allowlist: Vec::new(),
+            mcp_looks: Default::default(),
+            mcp_ticket: 0,
             pairing: PairingInfo {
                 listener_enabled: false,
                 bind_addr: "127.0.0.1:0".into(),
@@ -338,6 +352,14 @@ impl Default for BokiState {
 }
 
 impl BokiState {
+    /// What the last look at `server` found. Nothing after its address changed.
+    pub fn mcp_state(&self, server: &McpServerRecord) -> Option<&McpState> {
+        self.mcp_looks
+            .get(&server.id)
+            .filter(|look| look.url == server.url)
+            .map(|look| &look.state)
+    }
+
     /// The bot a thread belongs to. Empty where only names are known, as on a phone.
     pub fn bot_of(&self, thread: &str) -> SharedString {
         #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -1103,9 +1125,82 @@ impl BokiStore {
         }
     }
 
-    pub fn add_remote_mcp(&self, name: &str, url: &str, bearer_token: Option<&str>) {
+    pub fn add_remote_mcp(&self, name: &str, url: &str, bearer_token: Option<&str>, done: Done) {
         if let Some(backend) = self.backend.with(|b| b.clone()) {
-            backend.add_remote_mcp(name, url, bearer_token);
+            backend.add_remote_mcp(name, url, bearer_token, done);
+        }
+    }
+
+    /// Another token for a server that stays where it is.
+    pub fn set_mcp_token(&self, id: &str, token: &str, done: Done) {
+        if let Some(backend) = self.backend.with(|b| b.clone()) {
+            backend.set_mcp_token(id, token, done);
+        }
+    }
+
+    /// Asks a server which tools it has.
+    pub fn look_at_mcp(&self, id: &str) {
+        let Some(url) = self.read_untracked(|s| {
+            (!s.maintenance_lock.blocks_mutations())
+                .then(|| s.mcp_servers.iter().find(|m| m.id == id))
+                .flatten()
+                .map(|m| m.url.clone())
+        }) else {
+            return;
+        };
+        if let Some(backend) = self.backend.with(|b| b.clone()) {
+            let ticket = self.read_untracked(|s| s.mcp_ticket) + 1;
+            self.update(|s| {
+                s.mcp_ticket = ticket;
+                let look = McpLook {
+                    url,
+                    ticket,
+                    state: McpState::Checking,
+                };
+                s.mcp_looks.insert(id.to_owned().into(), look);
+            });
+            backend.list_mcp_tools(id, ticket);
+        }
+    }
+
+    /// Looks again at each server that failed: it may be well by now.
+    pub fn retry_mcp(&self) {
+        let failed = self.read_untracked(|s| {
+            s.mcp_servers
+                .iter()
+                .filter(|m| matches!(s.mcp_state(m), Some(McpState::Failed(_))))
+                .map(|m| m.id.clone())
+                .collect::<Vec<_>>()
+        });
+        for id in failed {
+            self.look_at_mcp(&id);
+        }
+    }
+
+    /// The servers that nobody looked at yet.
+    pub fn unseen_mcp(&self) -> Vec<SharedString> {
+        self.read(|s| {
+            if s.maintenance_lock.blocks_mutations() {
+                return Vec::new();
+            }
+            s.mcp_servers
+                .iter()
+                .filter(|m| s.mcp_state(m).is_none())
+                .map(|m| m.id.clone())
+                .collect()
+        })
+    }
+
+    /// Looks once at each service that nobody looked at since Boki started. Signs in nowhere.
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    pub fn check_connections(
+        &self,
+        services: impl IntoIterator<Item = crate::connectors::Provider>,
+    ) {
+        for p in services {
+            if self.read_untracked(|s| s.connections.get(&p).is_none_or(|c| c.unchecked())) {
+                self.connection(p, crate::connectors::Action::Check);
+            }
         }
     }
 

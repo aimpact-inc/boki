@@ -8,15 +8,17 @@ use std::collections::HashMap;
 
 mod board;
 
+use boki_app::connectors::{Problem, Provider, State};
 use boki_app::shell::shell;
 use boki_app::store::{
-    AccountLoginUiState, AccountRecord, AgentModel, AgentState, ApprovalChoice, ApprovalTier, BokiState,
-    BokiStore, DesktopTab, HostStopped, LiveStep, LocalAgent, Lookup, MaintenanceLockState,
-    McpAllowlistEntry, McpServerRecord, MemoryView, MessageAuthor, MessageItem, MessageKey,
-    MobileConnectionState, MobileScreen, NeedsYouReason, PairedPhone, PairingInfo, PendingApproval,
-    PluginRecord, Progress, ProviderAccess, ProviderKeyState, ProviderPreset, ProviderRecord,
-    ProviderRoute, RelayUiState, SkillRecord, StartHelp, ThreadKind, ThreadStatus, ThreadSummary,
-    TodoItem, TurnId,
+    AccountLoginUiState, AccountRecord, AgentModel, AgentState, ApprovalChoice, ApprovalTier,
+    BokiState, BokiStore, DesktopTab, HostStopped, LiveStep, LocalAgent, Lookup,
+    MaintenanceLockState, McpAllowlistEntry, McpLook, McpOwner, McpProblem, McpServerRecord,
+    McpState, McpTool, MemoryView, MessageAuthor, MessageItem, MessageKey, MobileConnectionState,
+    MobileScreen, NeedsYouReason, PairedPhone, PairingInfo, PendingApproval, PluginRecord,
+    Progress, ProviderAccess, ProviderKeyState, ProviderPreset, ProviderRecord, ProviderRoute,
+    RelayUiState, SkillRecord, StartHelp, ThreadKind, ThreadStatus, ThreadSummary, TodoItem,
+    TurnId,
 };
 use boki_app::ui::{ensure_boki_theme, window_title_bar};
 use nsh_core::desktop::WindowAttributes;
@@ -57,7 +59,10 @@ const SCENES: [fn(&mut BokiState); 24] = [
                     "MEMORY.md",
                     "## How Mira works\n\n- Short answers, figures first.\n- Reports go out on Mondays.\n- Prices are in euros, without tax.",
                 ),
-                note("notes/lisbon-partner.md", "Signed in March. The first order came through Berlin."),
+                note(
+                    "notes/lisbon-partner.md",
+                    "Signed in March. The first order came through Berlin.",
+                ),
                 note("notes/客户/周报格式.md", "先写结论，再写数字。"),
             ])),
         });
@@ -268,6 +273,21 @@ fn full() -> BokiState {
         enabled: true,
         scope: SharedString::default(),
     };
+    let server = |id: &str, owner| McpServerRecord {
+        id: id.to_owned().into(),
+        name: id.to_owned().into(),
+        url: format!("https://{id}.example/mcp").into(),
+        owner,
+        auth_summary: "bearer".into(),
+        has_secret: true,
+        enabled: true,
+        always_allow_desktop_only: false,
+        transport_note: SharedString::default(),
+    };
+    let tool = |name: &str, about: &str| McpTool {
+        name: name.to_owned().into(),
+        about: about.to_owned().into(),
+    };
     let mut state = BokiState {
         tray_ready: true,
         board: board::full(),
@@ -443,18 +463,50 @@ fn full() -> BokiState {
             mcp_count: 1,
             diagnostics: Vec::new(),
         }],
-        mcp_servers: vec![McpServerRecord {
-            id: "docs".into(),
-            name: "Team docs".into(),
-            url: "https://mcp.docs.example/mcp".into(),
-            auth_summary: "bearer".into(),
-            has_secret: true,
-            enabled: true,
-            always_allow_desktop_only: true,
-            transport_note: SharedString::default(),
-        }],
+        mcp_servers: vec![
+            server("docs", McpOwner::User),
+            server("issues", McpOwner::User),
+            server("agenda", McpOwner::Plugin("calendar".into())),
+            server("notion", McpOwner::App),
+        ],
+        mcp_looks: [
+            (
+                "docs",
+                McpState::Ready(vec![
+                    tool("search_docs", "Finds pages by their words, newest first."),
+                    tool(
+                        "read_page",
+                        "Reads one page with its comments. Long pages come in parts; pass the cursor of the last answer to get the next one, and ask for the outline first when only a section matters.",
+                    ),
+                    tool("更新页面", "把一段文字写进页面"),
+                    tool("list_spaces", ""),
+                ]),
+            ),
+            ("issues", McpState::Failed(McpProblem::SignIn)),
+            ("agenda", McpState::Failed(McpProblem::Unreachable)),
+            ("notion", McpState::Checking),
+        ]
+        .into_iter()
+        .zip(0..)
+        .map(|((id, state), ticket)| {
+            let url = server(id, McpOwner::User).url;
+            (id.into(), McpLook { url, ticket, state })
+        })
+        .collect(),
+        connections: [
+            (
+                Provider::Notion,
+                State::Connected {
+                    account: "Notion".into(),
+                    profile: "1".into(),
+                },
+            ),
+            (Provider::Feishu, State::Expired),
+            (Provider::DingTalk, State::Failed(Problem::Missing)),
+        ]
+        .into(),
         mcp_allowlist: vec![McpAllowlistEntry {
-            server_url: "https://mcp.docs.example/mcp".into(),
+            server_url: "https://docs.example/mcp".into(),
             tool_name: "search_docs".into(),
         }],
         host_port_count: 1,

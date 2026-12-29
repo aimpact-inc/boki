@@ -11,6 +11,7 @@ use super::bots;
 use super::nav::{Nav, ProfileTab};
 use super::settings::list_or_empty;
 use crate::board::{Agent, BoardAction, Control};
+use crate::connectors::Provider;
 use crate::store::DesktopTab;
 use crate::ui::{
     bar_title, caption, empty, face, form_field, icon_btn, icon_tile, inset_bar, label,
@@ -270,6 +271,12 @@ fn tools(nav: Nav, id: String) -> impl IntoElement {
         )
     };
     let bot = stored(id);
+    effect(move || {
+        untracked(|| {
+            store.check_connections([Provider::Outlook]);
+            store.retry_mcp();
+        })
+    });
     view()
         .app_class("gap-6")
         .child(section_with(
