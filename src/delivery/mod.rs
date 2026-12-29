@@ -359,12 +359,7 @@ impl Deliveries {
         if outcome == Outcome::Unknown {
             return Ok(delivery);
         }
-        let delivery = self.records.settle(&delivery.request, outcome, now).await?;
-        if let (Outcome::Delivered { .. }, Some(checkout)) = (outcome, &delivery.checkout) {
-            // The delivery is done whatever comes of this, and the row says that nobody looked.
-            let _ = self.cleanup(&checkout.id, now).await;
-        }
-        Ok(delivery)
+        self.records.settle(&delivery.request, outcome, now).await
     }
 
     /// What the Host has to [`Self::reconcile`] after a start and after a lost answer.
@@ -378,7 +373,8 @@ impl Deliveries {
         Ok(self.with_running(listed))
     }
 
-    /// Looks again whether the checkout could go. None: nothing from it was delivered.
+    /// Looks whether the checkout could go, and saves that. A delivery only notes that nobody has
+    /// looked yet. None: nothing from it was delivered.
     pub async fn cleanup(
         &self,
         checkout: &str,

@@ -92,15 +92,11 @@ fn judge(git: &Git, aim: &Aim, preview: &mut Preview) -> Result<Option<Verdict>,
         return blocked(Blocked::TargetMoved);
     }
 
-    let (mut change, paths) = compare(git, root, &now, &aim.candidate)?;
-    let range = format!("{now}..{}", aim.candidate);
-    let commits = git.read(root, &["rev-list", "--count", &range])?;
-    let commits = String::from_utf8_lossy(&commits);
-    change.commits = commits.trim().parse().map_err(|_| Fault)?;
-    preview.change = Some(change);
+    let paths = compare(git, root, &now, &aim.candidate)?;
     if !has_all(git, root, &paths.contents)? {
         return blocked(Blocked::CandidateMissing);
     }
+    preview.change = Some(measure(git, root, &now, &aim.candidate)?);
 
     if moved_by_operation(aim)? {
         return blocked(Blocked::OperationInProgress);
@@ -234,7 +230,7 @@ fn folder_now(git: &Git, aim: &Aim, tree: &Tree, after: &str) -> Result<FolderNo
     }
     // Git writes the files first and the index last. A new file from a write that broke off is
     // untracked, so the status doesn't tell.
-    let (_, paths) = compare(git, &tree.folder, &aim.expected, &aim.candidate)?;
+    let paths = compare(git, &tree.folder, &aim.expected, &aim.candidate)?;
     Ok(if in_the_way(&tree.folder, &paths)?.is_empty() {
         FolderNow::Expected
     } else {
@@ -328,59 +324,67 @@ fn contains(git: &Git, root: &Path, outer: &str, inner: &str) -> Result<bool, Fa
     git.yes(root, &["merge-base", "--is-ancestor", inner, outer])
 }
 
-fn compare(git: &Git, folder: &Path, from: &str, to: &str) -> Result<(Change, Paths), Fault> {
-    let question = [
-        "diff-tree",
-        "-r",
-        "-z",
-        "--raw",
-        "--no-abbrev",
-        "--numstat",
-        "--no-renames",
-        "--no-ext-diff",
-        "--no-textconv",
-        from,
-        to,
-    ];
+const COMPARE: [&str; 6] = [
+    "diff-tree",
+    "-r",
+    "-z",
+    "--no-renames",
+    "--no-ext-diff",
+    "--no-textconv",
+];
+
+fn compare(git: &Git, folder: &Path, from: &str, to: &str) -> Result<Paths, Fault> {
+    let question = [&COMPARE[..], &["--raw", "--no-abbrev", from, to]].concat();
     let answer = git.read(folder, &question)?;
-    let (mut change, mut paths) = (Change::default(), Paths::default());
+    let mut paths = Paths::default();
     let mut entries = entries(&answer);
     while let Some(entry) = entries.next() {
-        if let Some(entry) = entry.strip_prefix(b":") {
-            // Old mode, new mode, old id, new id and what happened.
-            let words: Vec<_> = entry.split(|b| *b == b' ').collect();
-            let ([old, new, _, id, what], Some(name)) = (&words[..], entries.next()) else {
-                return Err(Fault);
-            };
-            let name = path(name);
-            let submodule = [old, new].iter().any(|mode| **mode == b"160000");
-            paths.submodule |= submodule;
-            if !submodule && **what != *b"D" {
-                paths.contents.extend_from_slice(id);
-                paths.contents.push(b'\n');
-            }
-            match *what {
-                b"A" => paths.added.push(name),
-                b"D" => _ = paths.removed.insert(name),
-                _ => paths.kept.push(name),
-            }
-        } else {
-            let mut words = entry.splitn(3, |b| *b == b'\t');
-            let (Some(added), Some(removed)) = (words.next(), words.next()) else {
-                return Err(Fault);
-            };
-            change.files += 1;
-            let number = |word| std::str::from_utf8(word).ok()?.parse::<u64>().ok();
-            match (number(added), number(removed)) {
-                (Some(added), Some(removed)) => {
-                    change.added_lines += added;
-                    change.removed_lines += removed;
-                }
-                _ => change.binary_files += 1,
-            }
+        // Old mode, new mode, old id, new id and what happened.
+        let words: Vec<_> = entry.split(|b| *b == b' ').collect();
+        let ([old, new, _, id, what], Some(name)) = (&words[..], entries.next()) else {
+            return Err(Fault);
+        };
+        let name = path(name);
+        let submodule = *old == b":160000" || *new == b"160000";
+        paths.submodule |= submodule;
+        if !submodule && *what != b"D" {
+            paths.contents.extend_from_slice(id);
+            paths.contents.push(b'\n');
+        }
+        match *what {
+            b"A" => paths.added.push(name),
+            b"D" => _ = paths.removed.insert(name),
+            _ => paths.kept.push(name),
         }
     }
-    Ok((change, paths))
+    Ok(paths)
+}
+
+/// It reads the contents, so they have to be there.
+fn measure(git: &Git, folder: &Path, from: &str, to: &str) -> Result<Change, Fault> {
+    let range = format!("{from}..{to}");
+    let commits = git.read(folder, &["rev-list", "--count", &range])?;
+    let commits = String::from_utf8_lossy(&commits);
+    let mut change = Change {
+        commits: commits.trim().parse().map_err(|_| Fault)?,
+        ..Change::default()
+    };
+    let question = [&COMPARE[..], &["--numstat", from, to]].concat();
+    for entry in entries(&git.read(folder, &question)?) {
+        let mut numbers = entry
+            .split(|b| *b == b'\t')
+            .map(|word| std::str::from_utf8(word).ok()?.parse::<u64>().ok());
+        change.files += 1;
+        // A binary file has none.
+        match (numbers.next().flatten(), numbers.next().flatten()) {
+            (Some(added), Some(removed)) => {
+                change.added_lines += added;
+                change.removed_lines += removed;
+            }
+            _ => change.binary_files += 1,
+        }
+    }
+    Ok(change)
 }
 
 /// The folders that have the target checked out.
@@ -503,8 +507,9 @@ fn needs_filter(git: &Git, folder: &Path, aim: &Aim, paths: &Paths) -> Result<bo
     let answer = git.ask(folder, &question, &names)?.success()?;
     // Path, attribute and value. The value can be empty.
     let words: Vec<_> = answer.split(|b| *b == 0).collect();
-    let mut answers = words.chunks_exact(3);
-    Ok(answers.any(|it| it[2] != b"unspecified" && it[2] != b"unset"))
+    let (answers, _) = words.as_chunks::<3>();
+    let plain = |value: &[u8]| value == b"unspecified" || value == b"unset";
+    Ok(!answers.iter().all(|[_, _, value]| plain(value)))
 }
 
 fn one_name_twice(git: &Git, folder: &Path, paths: &Paths) -> Result<bool, Fault> {
