@@ -195,9 +195,8 @@ impl Controller {
         let Some((turn, stop)) = self.checks.enter(task) else {
             return Err(busy);
         };
-        if self.open_check().await?.is_some() {
-            return Err(busy);
-        }
+        // This process runs none, so what is open was never put on record.
+        self.recover_checks().await?;
         let mut done = vec![];
         let Some((basis, started)) = self.begin(task, candidate, &mut done).await? else {
             return Err(TaskError::Refused("This can’t be done with this task now."));

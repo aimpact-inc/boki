@@ -107,10 +107,12 @@ impl Controller {
     }
 
     pub(super) async fn look(&self, task: &str) -> Result<Work, TaskError> {
+        // First, so that a check that ends meanwhile is never gone from both this and the record.
+        let checking = self.checks.checking(task);
         let basis = self.tasks.basis(task).await?;
         let verdict = decide(&basis.record, &self.facts(&basis).await?);
         Ok(Work {
-            checking: self.checks.checking(task),
+            checking,
             basis,
             verdict,
         })
