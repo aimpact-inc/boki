@@ -2,7 +2,9 @@
 //! here runs them. A phone, a bot and a connector neither see nor change one. See
 //! `docs/adr/0006-managed-task-boundary.md`.
 
+mod evidence;
 mod storage;
+mod verdict;
 
 use std::collections::BTreeSet;
 
@@ -10,7 +12,15 @@ use byok_store::StoreError;
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
+pub use evidence::{
+    Agent, By, Candidate, Entry, Evidence, EvidenceStore, Fact, Filed, Finding, HostStep, Kept,
+    Model, Opinion, Outcome, Record, Repository, Round, Seat, Seen, Submission, UserStep,
+};
 pub use storage::TaskStore;
+pub use verdict::{
+    Accepted, CheckGap, CheckRule, Facts, Judged, Missing, Policy, Relation, Reviews, Stage, Step,
+    Verdict, Worth, decide,
+};
 
 /// The most tasks of one [`TaskView`].
 pub const PAGE_MAX: usize = 200;
