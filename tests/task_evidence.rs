@@ -1,5 +1,8 @@
-//! What is known about a task's work, and what follows from it. No Host, no agent, no `hc` and no
-//! GitHub: the test tells what the Host would have checked.
+//! What is known about a task's work, and what follows from it. No Host and no agent: the test tells
+//! what the Host would have checked. The tasks are made with the isolated `hc` and GitHub.
+#![cfg(target_os = "macos")]
+
+mod common;
 
 use std::path::Path;
 use std::process::Command;
@@ -15,6 +18,7 @@ use boki_app::tasks::{
 use byok_kernel::TenantId;
 use byok_store::runs::{Place, RowChange, RunStore as _, write_rows};
 use byok_store::{SqliteStore, StoreError};
+use common::code::CodeFixture;
 use serde_json::json;
 use tempfile::TempDir;
 
@@ -30,6 +34,7 @@ fn tenant() -> TenantId {
 }
 
 struct Desk {
+    code: CodeFixture,
     tmp: TempDir,
     store: Arc<SqliteStore>,
     kept: Arc<EvidenceStore>,
@@ -148,8 +153,10 @@ impl Desk {
         let folder = tmp.path().join("shop");
         std::fs::create_dir(&folder).unwrap();
         git_init(&folder, tmp.path());
+        let code = CodeFixture::new();
+        code.connect(&folder, "sample/shop");
         let store = Arc::new(SqliteStore::open(&tmp.path().join("boki.sqlite")).unwrap());
-        let tasks = TaskStore::new(store.clone(), tenant());
+        let tasks = tasks(&store, &code);
         let send = |request: &str, action| {
             let request = request.into();
             tasks.command(TaskCommand { request, action }, 1)
@@ -173,7 +180,7 @@ impl Desk {
         let mut desk = Self {
             kept: Arc::new(EvidenceStore::new(store.clone(), tenant())),
             facts: Facts {
-                task: load(&store).await,
+                task: load(&store, &code).await,
                 policy: Some(policy()),
                 repository: Repository {
                     host: "github.com".into(),
@@ -182,6 +189,7 @@ impl Desk {
                 tip: delivery.map(|_| BASE.into()),
                 now: 100,
             },
+            code,
             tmp,
             store,
             requests: 0,
@@ -197,10 +205,10 @@ impl Desk {
             change,
         };
         let request = self.request();
-        let tasks = TaskStore::new(self.store.clone(), tenant());
         let command = TaskCommand { request, action };
+        let tasks = tasks(&self.store, &self.code);
         tasks.command(command, 1).await.unwrap();
-        self.facts.task = load(&self.store).await;
+        self.facts.task = load(&self.store, &self.code).await;
     }
 
     async fn edit(&mut self, change: impl FnOnce(&mut Brief)) {
@@ -345,9 +353,13 @@ impl Desk {
     }
 }
 
+fn tasks(store: &Arc<SqliteStore>, code: &CodeFixture) -> TaskStore {
+    TaskStore::new_with_socket(store.clone(), tenant(), Some(code.socket()), code.gh())
+}
+
 /// The only task there is.
-async fn load(store: &Arc<SqliteStore>) -> boki_app::tasks::Task {
-    let tasks = TaskStore::new(store.clone(), tenant());
+async fn load(store: &Arc<SqliteStore>, code: &CodeFixture) -> boki_app::tasks::Task {
+    let tasks = tasks(store, code);
     let query = TaskQuery {
         limit: 1,
         ..TaskQuery::default()
