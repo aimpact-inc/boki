@@ -5,7 +5,7 @@ use nsh_core::prelude::*;
 use nsh_design::{BadgeVariant, spinner};
 
 use super::abilities::{bots_pick, lost_tools};
-use crate::corgi::{CORGI_DISPLAY_PT, corgi_portrait};
+use crate::corgi::{CORGI_DISPLAY_PT, Scene, corgi_portrait, pet_boki};
 use crate::store::{
     AccountLoginUiState, AccountRecord, AgentState, BokiStore, DesktopTab, LocalAgent,
     MaintenanceLockState, McpServerRecord, PluginRecord, ProviderKeyState, ProviderRecord,
@@ -1189,7 +1189,15 @@ fn about_page(store: BokiStore) -> impl IntoElement {
                 view()
                     .test_id("desktop-lock-card")
                     .app_class("flex-row items-center gap-4")
-                    .child(corgi_portrait(CORGI_DISPLAY_PT))
+                    .child(dynamic(move || match update.get() {
+                        MaintenanceLockState::Checking => {
+                            Scene::Thinking.sticker(CORGI_DISPLAY_PT).into_element()
+                        }
+                        MaintenanceLockState::Unlocked => {
+                            untracked(|| pet_boki(CORGI_DISPLAY_PT).into_element())
+                        }
+                        _ => corgi_portrait(CORGI_DISPLAY_PT).into_element(),
+                    }))
                     .child(
                         view()
                             .app_class("min-w-0 flex-1 gap-0.5")

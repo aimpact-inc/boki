@@ -9,12 +9,12 @@ use nsh_core::prelude::*;
 use nsh_design::toast_error;
 
 use crate::conversation::{ChatIds, Conversation, thread_name};
-use crate::corgi::{CORGI_DISPLAY_PT, corgi_portrait};
+use crate::corgi::{CORGI_DISPLAY_PT, Scene, corgi_portrait};
 use crate::store::{BokiStore, MobileConnectionState, MobileScreen, boki_store};
 use crate::ui::{
-    ComposerIds, TabItem, caption, confirm, empty, form_field, hairline, icon_btn, icon_tile,
-    line_row, notice, page_title, primary_btn, quiet_btn, row, row_text, rows, say, service_name,
-    tab_bar, text_input_bound, thread_line, tr, ui_font_class, unread_dot,
+    ComposerIds, TabItem, caption, confirm, form_field, hairline, icon_btn, icon_tile, line_row,
+    notice, page_title, primary_btn, quiet_btn, row, row_text, rows, say, service_name, tab_bar,
+    text_input_bound, thread_line, tr, ui_font_class, unread_dot,
 };
 
 const IDS: ChatIds = ChatIds {
@@ -113,7 +113,7 @@ fn connection_banner(store: BokiStore) -> impl IntoElement {
                     "refresh-cw",
                     false,
                     move || tr("mobile.syncing"),
-                    view(),
+                    Scene::Thinking.sticker(40.0),
                 ))
                 .into_element(),
             MobileConnectionState::Revoked => view()
@@ -157,6 +157,8 @@ fn connection_banner(store: BokiStore) -> impl IntoElement {
 fn pair_screen(store: BokiStore) -> impl IntoElement {
     let with_address = signal(store.read_untracked(|s| !s.mobile_tunnel_url.is_empty()));
     let trouble = computed(move || store.read(|s| s.last_notice.clone()));
+    let welcome =
+        computed(move || store.read(|s| s.mobile_connection == MobileConnectionState::Unpaired));
     let revoked =
         computed(move || store.read(|s| s.mobile_connection == MobileConnectionState::Revoked));
     scroll()
@@ -170,7 +172,14 @@ fn pair_screen(store: BokiStore) -> impl IntoElement {
                     .child(
                         view()
                             .app_class("items-center gap-3")
-                            .child(corgi_portrait(CORGI_DISPLAY_PT * 1.5))
+                            .child(dynamic(move || {
+                                let side = CORGI_DISPLAY_PT * 1.5;
+                                if welcome.get() {
+                                    Scene::Welcome.sticker(side).into_element()
+                                } else {
+                                    corgi_portrait(side).into_element()
+                                }
+                            }))
                             .child(page_title(move || tr("mobile.pairTitle")))
                             .child(
                                 text(move || tr("mobile.pairLead"))
@@ -298,7 +307,10 @@ fn threads_screen(store: BokiStore) -> impl IntoElement {
                 store.read(|s| s.threads.iter().map(|t| t.id.clone()).collect::<Vec<_>>())
             })
             .estimated_item_size(px(64.0))
-            .empty(empty("message-square", "mobile.empty", view()))
+            .empty(when(
+                move || store.read(|s| s.mobile_connection == MobileConnectionState::Ready),
+                || crate::ui::surface::resting_empty("mobile.empty", view()),
+            ))
             .content_padding_y(px(8.0))
             .flex_1(),
         )

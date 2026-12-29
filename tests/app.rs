@@ -369,6 +369,9 @@ fn desktop_workbench_light_dark_and_maintenance_lock() -> Result<(), String> {
 
         app.press("id:open-settings")?;
         app.wait_for("id:settings-page-general")?;
+        app.press("id:nav-tab-automation")?;
+        app.wait_for("id:boki-scene-nap")?;
+        app.wait_for("id:schedule-new")?;
         app.press("id:nav-tab-updates")?;
         app.wait_for("id:desktop-updates-panel")?;
         app.press("id:nav-tab-remote")?;
@@ -492,6 +495,16 @@ fn an_update_holds_the_message_box_and_keeps_the_draft() -> Result<(), String> {
     app.wait_for("id:desktop-composer-input")?;
     app.type_text("id:desktop-composer-input", "Draft message")?;
     assert!(app.screen().enabled("id:desktop-send-btn")?);
+    app.wait_for("id:boki-scene-wiggle")?;
+    assert!(app.screen().id("boki-corgi-image").is_err());
+    app.press("id:boki-pet")?;
+    app.wait_for("id:boki-scene-love")?;
+    app.run_for(Duration::from_millis(2050))?;
+    app.wait_for("id:boki-scene-wiggle")?;
+    assert_eq!(
+        app.screen().input_text("id:desktop-composer-input")?,
+        Some("Draft message")
+    );
     app.press("id:drain")?;
     app.wait_for("id:desktop-maintenance-banner")?;
     assert!(!app.screen().enabled("id:desktop-send-btn")?);
@@ -500,6 +513,7 @@ fn an_update_holds_the_message_box_and_keeps_the_draft() -> Result<(), String> {
     assert!(app.screen().enabled("id:desktop-send-btn")?);
     app.press("id:desktop-send-btn")?;
     app.wait_for("id:desktop-message-list")?;
+    assert!(app.screen().id("boki-pet").is_err());
     app.wait_for("Draft message")?;
     app.wait_for("Sending…")?;
     Ok(())
@@ -544,10 +558,17 @@ fn only_the_computer_offers_always_allow() -> Result<(), String> {
     phone.press("Plan the trip")?;
     phone.wait_for("id:mobile-approval-bar")?;
     phone.wait_for("id:mobile-approve-once")?;
+    assert!(phone.screen().id("boki-pet").is_err());
     assert!(!phone.screen().shows("Always allow"));
     assert!(phone.screen().id("mobile-approve-choice").is_err());
     phone.press("id:mobile-chat-back")?;
     phone.wait_for("id:mobile-threads-screen")?;
+    phone.press("Boki")?;
+    phone.wait_for("id:boki-scene-wiggle")?;
+    phone.press("id:boki-pet")?;
+    phone.wait_for("id:boki-scene-love")?;
+    phone.press("id:mobile-chat-back")?;
+    phone.wait_for_gone("id:boki-scene-love", Duration::from_secs(1))?;
     Ok(())
 }
 
@@ -608,6 +629,7 @@ fn a_scanned_code_fills_the_form_and_pairs_nothing_by_itself() -> Result<(), Str
 
     let mut app = start_harness::<LinkHarness>(Os::Ios, 390.0);
     app.wait_for("id:mobile-pairing-screen")?;
+    app.wait_for("id:boki-scene-welcome")?;
     assert!(!app.screen().enabled("id:mobile-pair-connect-btn")?);
     app.press("id:scan")?;
     assert_eq!(
@@ -933,7 +955,15 @@ fn corgi_ready_for_review_switch_away_and_back_holds_static_without_stale_frame(
 
 #[test]
 fn corgi_assets_bundle_covers_every_manifest_entry() {
-    assert_eq!(CORGI_ASSETS.len(), 60);
+    let scenes = ["wiggle", "love", "welcome", "thinking", "search", "nap"];
+    assert_eq!(CORGI_ASSETS.len(), 60 + scenes.len() * 2 + 1);
+    assert!(corgi_image_asset("brand/boki/product/tray.png").is_some());
+    for scene in scenes {
+        for ext in ["webp", "png"] {
+            let path = format!("brand/boki/product/scenes/{scene}.{ext}");
+            assert!(corgi_image_asset(&path).is_some(), "missing {path}");
+        }
+    }
     for state in [
         CorgiState::Idle,
         CorgiState::Working,
@@ -2262,6 +2292,11 @@ fn a_bot_has_models_for_its_other_work_and_reports_take_plugin_data() -> Result<
     }
     let mut app = start_harness::<PluginHarness>(desktop_os(), 1280.0);
     app.wait_for("id:bot-model")?;
+    app.press("id:thread-menu")?;
+    app.press("id:bot-memory")?;
+    app.wait_for("id:boki-scene-search")?;
+    app.press("id:memory-close")?;
+    app.wait_for_gone("id:boki-scene-search", Duration::from_secs(1))?;
     app.press("id:bot-model")?;
     app.press("text:Claude")?;
     assert_eq!(

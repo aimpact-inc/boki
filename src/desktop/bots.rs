@@ -13,9 +13,9 @@ use crate::board::{Agent, BoardAction, Control, LeadModel, ThreadOp};
 use crate::store::{BokiStore, DesktopTab, LocalAgent, ProviderKeyState};
 use crate::trf;
 use crate::ui::{
-    Line, MenuAction, Pick, bar, bar_title, caption, confirm, face, form_dialog, form_field,
-    held_dialog, icon_btn, label, line_row, pick_btn, primary_btn, quiet_btn, row_menu, say,
-    service_name, text_area, text_input, thread_line, tr, waiting_count,
+    Line, MenuAction, Pick, bar, bar_title, caption, confirm, form_dialog, form_field, held_dialog,
+    icon_btn, label, line_row, pick_btn, primary_btn, quiet_btn, row_menu, say, service_name,
+    text_area, text_input, thread_line, tr, waiting_count,
 };
 
 /// A bot in the sidebar: its face, its name, and what it is doing.
@@ -70,7 +70,7 @@ pub fn bot_row(nav: Nav, bot: Memo<Option<Agent>>) -> impl IntoElement {
         "conv-bot",
         line,
         false,
-        face(name, false),
+        crate::ui::nav::bot_face(name, false, Some((line.unread, waiting))),
         waiting_count(waiting),
         move || {
             if let Some(main) = bot.with_untracked(|b| b.as_ref().map(|b| b.main.clone())) {
@@ -506,7 +506,11 @@ fn memory_dialog(store: BokiStore, bot: Signal<Option<String>>) -> impl IntoElem
                             )
                             .child(scroll_area().app_class("max-h-80").child(dynamic(move || {
                                 match found.get() {
-                                    None => caption(move || tr("memory.reading")).into_element(),
+                                    None => view()
+                                        .app_class("flex-row items-center gap-2")
+                                        .child(crate::corgi::Scene::Search.sticker(48.0))
+                                        .child(caption(move || tr("memory.reading")))
+                                        .into_element(),
                                     Some(Err(err)) => label(say(&err)).into_element(),
                                     Some(Ok(notes)) if notes.is_empty() => {
                                         caption(move || tr("memory.none")).into_element()

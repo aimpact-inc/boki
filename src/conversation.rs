@@ -64,6 +64,7 @@ pub struct Conversation {
     name: Memo<SharedString>,
     /// Where the thread's messages are, and their keys.
     messages: Memo<Rc<Vec<(usize, SharedString)>>>,
+    greeting: Memo<Option<SharedString>>,
     approval: Memo<Option<PendingApproval>>,
     /// The turn Stop would end: `(thread, turn)`.
     turn: Memo<Option<(SharedString, SharedString)>>,
@@ -101,6 +102,16 @@ impl Conversation {
         });
         let approval =
             computed(move || store.read(|s| s.pending_approvals.get(&s.active_thread_id).cloned()));
+        let greeting = computed(move || {
+            if held.get() || approval.with(Option::is_some) || !messages.with(|m| m.is_empty()) {
+                return None;
+            }
+            thread.with(|t| {
+                t.as_ref()
+                    .filter(|t| t.status == ThreadStatus::Idle)
+                    .map(|t| t.id.clone())
+            })
+        });
         let turn = computed(move || {
             thread.with(|t| {
                 t.as_ref()
@@ -125,6 +136,7 @@ impl Conversation {
             thread,
             name,
             messages,
+            greeting,
             approval,
             turn,
             held,
@@ -172,6 +184,7 @@ impl Conversation {
                 })
             })
             .review_seq(move || thread.with(|t| t.as_ref().map_or(0, |t| t.review_seq)))
+            .greeting(move || self.greeting.with(Option::is_some))
             .status_text(self.name)
     }
 
@@ -194,7 +207,12 @@ impl Conversation {
             .app_class("flex-1")
             .child(
                 view()
-                    .app_class("w-full max-w-3xl self-center gap-6 px-6 py-16")
+                    .app_class("w-full max-w-3xl self-center gap-6 px-6 py-4")
+                    .child(dynamic(move || {
+                        self.greeting.get().map(|_| {
+                            untracked(|| crate::corgi::pet_boki(if self.mobile { 88.0 } else { 112.0 }))
+                        })
+                    }))
                     .child(text(move || tr("chat.hello")).app_class(if self.mobile {
                         "text-center font-(family-name:--font-serif) text-2xl font-semibold text-foreground"
                     } else {

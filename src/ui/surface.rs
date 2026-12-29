@@ -121,21 +121,33 @@ pub fn empty(
     title: &'static str,
     action: impl IntoElement,
 ) -> impl IntoElement {
+    empty_with_media(
+        empty_media()
+            .icon(true)
+            .child(icon().name(icon_name).size(20.0)),
+        title,
+        action,
+    )
+}
+
+pub(crate) fn resting_empty(title: &'static str, action: impl IntoElement) -> impl IntoElement {
+    empty_with_media(crate::corgi::Scene::Nap.sticker(80.0), title, action)
+}
+
+fn empty_with_media(
+    media: impl IntoElement,
+    title: &'static str,
+    action: impl IntoElement,
+) -> impl IntoElement {
     nsh_design::empty()
         // Its dashed frame would stand against the hairlines around it.
         .app_class("border-0 py-12")
         .child(
-            empty_header()
-                .child(
-                    empty_media()
-                        .icon(true)
-                        .child(icon().name(icon_name).size(20.0)),
-                )
-                .child(
-                    empty_title()
-                        .text(move || Some(tr(title)))
-                        .app_class("text-base"),
-                ),
+            empty_header().child(media).child(
+                empty_title()
+                    .text(move || Some(tr(title)))
+                    .app_class("text-base"),
+            ),
         )
         .child(empty_content().child(action))
 }

@@ -1,30 +1,33 @@
 const sharp = require('sharp')
-const {states} = require('./motion.cjs')
-const fs = require('node:fs')
-const w=720, h=580
-const scene = Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="720" height="580">
-<rect width="720" height="580" fill="#fff9ef"/>
-<g font-family="Arial, sans-serif" fill="#0B1830" font-weight="bold">
-<text x="38" y="42" font-size="28">Boki</text>
-<text x="682" y="39" font-size="14" text-anchor="end" letter-spacing="2">CORGI  /  02</text>
-<path d="M38 58H682" stroke="#e6dfd3"/>
-<g text-anchor="middle" font-size="19">
-<text x="188" y="294">Idle</text><text x="532" y="294">Working</text>
-<text x="188" y="551">Needs you</text><text x="532" y="551">Ready for review</text>
-</g></g></svg>`)
-async function preview(){
- const layers=[]
- for (const [key,s] of Object.entries(states)){
-   const frames=[]
-   for(let i=0;i<s.frames;i++)frames.push(await sharp('Boki-Motion/frames-512/'+key+'/'+String(i).padStart(3,'0')+'.png').resize(216).png().toBuffer())
-   layers.push(i=>frames[s.loop?i%s.frames:Math.min(i,s.frames-1)])
- }
- const buffers=[]
- for(let i=0;i<80;i++){
-   const tiles=layers.map((get,j)=>({input:get(i),left:80+344*(j%2),top:60+257*Math.floor(j/2)}))
-   buffers.push(await sharp(scene).composite(tiles).raw().toBuffer())
- }
- await sharp(Buffer.concat(buffers),{raw:{width:w,height:h*80,channels:4,pageHeight:h}}).gif({delay:Array(80).fill(50),loop:0,colours:128,dither:0,effort:3}).toFile('Boki-Motion/Preview.gif')
- fs.copyFileSync('preview.cjs','Boki-Motion/source/preview.cjs')
+const { states, frameMs } = require('../manifest.json')
+
+module.exports = async function preview(clips, output) {
+  const width = 720
+  const height = 204
+  const keys = Object.keys(states)
+  const labels = keys.map((key, i) => `<text x="${i * 180 + 90}" y="179">${key}</text>`).join('')
+  const scene = Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}">
+    <rect width="100%" height="100%" fill="#fff1da" rx="24"/>
+    <g font-family="Arial, sans-serif" font-size="16" font-weight="bold" text-anchor="middle" fill="#633727">${labels}</g>
+  </svg>`)
+  const pages = []
+  const length = Math.max(...keys.map((key) => states[key].frames))
+  for (let i = 0; i < length; i++) {
+    const tiles = keys.map((key, idx) => {
+      const { mode, frames } = states[key]
+      const f = mode === 'loop' ? i % frames : Math.min(i, frames - 1)
+      return {
+        input: clips[key][f],
+        raw: { width: 128, height: 128, channels: 4 },
+        left: 26 + idx * 180,
+        top: 18,
+      }
+    })
+    pages.push(await sharp(scene).composite(tiles).raw().toBuffer())
+  }
+  await sharp(Buffer.concat(pages), {
+    raw: { width, height: height * length, channels: 4, pageHeight: height },
+  })
+    .gif({ delay: Array(length).fill(frameMs), loop: 0, dither: 0.05, effort: 4 })
+    .toFile(output)
 }
-preview().catch(e=>{console.error(e);process.exitCode=1})

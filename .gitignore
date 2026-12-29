@@ -1,6 +1,8 @@
 .DS_Store
 node_modules/
-/brand/boki/source/Boki-Motion/
+/brand/boki/artwork/sticker/motions/128/
+/brand/boki/artwork/sticker/motions/320/
+/brand/boki/artwork/sticker/motions/static/
 target
 .nsh
 /scratch/

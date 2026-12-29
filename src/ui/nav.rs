@@ -2,7 +2,7 @@
 
 use nsh_base::button as base_button;
 use nsh_core::prelude::*;
-use nsh_design::{AvatarSize, ItemSize, avatar, icon, item, kbd, sidebar_menu_button};
+use nsh_design::{ItemSize, icon, item, kbd, sidebar_menu_button};
 
 use super::i18n::{say, tr};
 use super::status::{StatusLook, status_glyph, thread_look};
@@ -189,15 +189,55 @@ pub fn thread_line(
     }
 }
 
-/// A bot's face in a list.
-pub fn face(name: Memo<SharedString>, small: bool) -> impl IntoElement {
-    view()
-        .accessibility_elements_hidden(true)
-        .child(avatar().name(name).size(if small {
-            AvatarSize::Xs
-        } else {
-            AvatarSize::Md
-        }))
+include!(concat!(env!("OUT_DIR"), "/bot_assets.rs"));
+
+fn portrait(name: &str, unread: bool, waiting: bool, motion: bool) -> String {
+    // All list surfaces carry the display name, including archived topic authors.
+    let bot = if name.eq_ignore_ascii_case("Boki") {
+        "boki"
+    } else {
+        let peers = ["sprout", "luna", "momo", "tide", "pico"];
+        let hash = name
+            .bytes()
+            .fold(0u32, |n, b| n.wrapping_mul(31).wrapping_add(b.into()));
+        peers[hash as usize % peers.len()]
+    };
+    let file = match (waiting, unread, motion) {
+        (true, _, true) => "waiting.webp",
+        (true, _, false) => "waiting.png",
+        (_, true, true) => "unread.webp",
+        (_, true, false) => "unread.png",
+        _ => "quiet.png",
+    };
+    format!("brand/bots/product/{bot}/{file}")
+}
+
+/// A stationary portrait outside the notification list.
+pub fn face(name: impl IntoReactive<SharedString>, small: bool) -> impl IntoElement {
+    bot_face(super::surface::memo(name), small, None)
+}
+
+/// The sidebar alone reacts to the main thread and the bot's inbox.
+pub fn bot_face(
+    name: Memo<SharedString>,
+    small: bool,
+    alerts: Option<(Memo<bool>, Memo<usize>)>,
+) -> impl IntoElement {
+    let side = if small { 20.0 } else { 32.0 };
+    image(move || {
+        let (unread, waiting) = alerts.map_or((false, false), |(u, w)| (u.get(), w.get() > 0));
+        let path = portrait(
+            &name.get(),
+            unread,
+            waiting,
+            (unread || waiting) && super::motion::motion_enabled(),
+        );
+        nsh_core::element::ImageSrc::from(bot_image_asset(&path).expect("bundled bot portrait"))
+    })
+    .w(px(side))
+    .h(px(side))
+    .accessible(false)
+    .accessibility_elements_hidden(true)
 }
 
 /// Opens the search over chats and settings, with the keys that do the same.
@@ -300,4 +340,19 @@ pub fn tab_bar(
                     Some(SharedString::from(format!("text-[11px] font-medium {}", tone())))
                 }))
         }))
+}
+
+#[test]
+fn notification_portraits_keep_pending_work_visible_before_unread_messages() {
+    for (unread, waiting, motion, expected) in [
+        (false, false, true, "quiet.png"),
+        (true, false, true, "unread.webp"),
+        (true, true, true, "waiting.webp"),
+        (false, true, false, "waiting.png"),
+        (true, false, false, "unread.png"),
+    ] {
+        let path = portrait("Boki", unread, waiting, motion);
+        assert_eq!(path, format!("brand/bots/product/boki/{expected}"));
+        assert!(bot_image_asset(&path).is_some());
+    }
 }

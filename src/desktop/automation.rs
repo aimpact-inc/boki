@@ -11,9 +11,8 @@ use super::settings::list_or_empty;
 use crate::board::Control;
 use crate::trf;
 use crate::ui::{
-    MenuAction, choice_input, confirm, empty, face, form_field, held_dialog, icon_tile, page,
-    primary_btn, quiet_btn, row, row_menu, row_text, say, section, text_area, time_input, toggle,
-    tr, when_at,
+    MenuAction, choice_input, confirm, face, form_field, held_dialog, icon_tile, page, primary_btn,
+    quiet_btn, row, row_menu, row_text, say, section, text_area, time_input, toggle, tr, when_at,
 };
 
 fn at(hour: u32, minute: u32) -> TimeOfDay {
@@ -63,7 +62,7 @@ pub fn automation_page(nav: Nav) -> impl IntoElement {
             .child(list_or_empty(
                 routines,
                 move |(routine, bot)| routine_row(nav, routine, bot),
-                move || empty("calendar-clock", "schedule.empty", add()),
+                move || crate::ui::surface::resting_empty("schedule.empty", add()),
             ))
             .child(dreaming(nav))
             .child(task_form(nav, adding)),
