@@ -10,7 +10,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 getrandom = "0.4"
 nsh-core = "0.11.1"
 nsh-base = { version = "0.11.1", default-features = false, features = ["rich-editor"] }
-nsh-design = { git = "https://github.com/aimpact-inc/nsh-design", rev = "f1202846658dbc4b7aa295c284f61f8c1b9baf1f" }
+nsh-design = { git = "https://github.com/aimpact-inc/nsh-design", rev = "c50f37988acc371fdbce41e39175d5a66c7405be" }
 byok-remote = { git = "https://github.com/aimpact-inc/byok-rust", rev = "6359764729e6a04e3ac933ac3ca09e7027d13fa5" }
 byok-wire = { git = "https://github.com/aimpact-inc/byok-rust", rev = "6359764729e6a04e3ac933ac3ca09e7027d13fa5" }
 qrcodegen = "1.8"

@@ -1,7 +1,9 @@
-//! Where things stand: pages, sections, rows. Hairlines separate; a card frames only what is one
-//! object of its own (a QR code, a sign-in, a question).
+//! Where things stand: pages, sections, rows. Space and ground part areas, hairlines the rows of
+//! a list; a card frames only what is one object of its own (a QR code, a sign-in, a question).
 
+use nsh_base::{TitleBarElement, title_bar};
 use nsh_core::LiveRegion;
+use nsh_core::desktop::{TitleBarOptions, TitleBarStyle};
 use nsh_core::prelude::*;
 use nsh_design::{
     BadgeVariant, badge, empty_content, empty_header, empty_media, empty_title, icon, item_media,
@@ -17,23 +19,58 @@ pub fn page(
     trailing: impl IntoElement,
     body: impl IntoElement,
 ) -> impl IntoElement {
-    scroll().test_id(test_id).app_class("flex-1").child(
-        view()
-            .app_class("w-full max-w-3xl self-center gap-8 px-8 pt-10 pb-12")
-            .child(
-                view()
-                    .app_class("flex-row items-center justify-between gap-4")
-                    .child(page_title(move || tr(title)))
-                    .child(trailing),
-            )
-            .child(body),
+    view().app_class("flex-1").child(title_strip()).child(
+        scroll().test_id(test_id).app_class("flex-1").child(
+            view()
+                .app_class("w-full max-w-3xl self-center gap-8 px-8 pb-12")
+                .child(
+                    view()
+                        .app_class("flex-row items-center justify-between gap-4")
+                        .child(page_title(move || tr(title)))
+                        .child(trailing),
+                )
+                .child(body),
+        ),
     )
 }
 
-/// The line over a conversation, a channel or a pane: what it is, then what can be done with it.
-/// Its height is fixed, so that the hairlines of panes side by side meet.
-pub fn bar() -> View {
-    view().app_class("h-14 shrink-0 flex-row items-center gap-1 border-b border-border px-3")
+/// How the window's own title bar gives way to the app's: a [`bar`], or a [`title_strip`] where
+/// there is none, stands in its place, and the system's window buttons in the middle of its height.
+pub fn window_title_bar() -> TitleBarOptions {
+    let mut options = TitleBarOptions::default();
+    options.style = TitleBarStyle::Hidden;
+    options.height = Some(px(BAR_PT));
+    options
+}
+
+/// The height of a [`bar`], `h-14`.
+const BAR_PT: f32 = 56.0;
+
+/// The empty top of a pane that has no [`bar`]: it moves the window and keeps what is under it
+/// clear of the window buttons.
+pub fn title_strip() -> impl IntoElement {
+    title_bar().app_class("h-11 min-h-0 shrink-0")
+}
+
+/// The top of a conversation or a channel, and of the window: what it is, then what can be done
+/// with it. Dragging it moves the window. Its sides are margins, as the padding is what keeps its
+/// content clear of the window buttons.
+pub fn bar() -> TitleBarElement {
+    title_bar().app_class("mx-3 h-14 shrink-0 gap-1")
+}
+
+/// The [`bar`] of an [`inset`]. As much lower as the inset is, so that both stand on one line.
+pub fn inset_bar() -> TitleBarElement {
+    title_bar().app_class("mx-2 h-9.5 min-h-0 shrink-0 gap-1")
+}
+
+/// What opens beside the page: a rounded sheet a little in from the window's edges.
+pub fn inset(content: impl IntoElement) -> impl IntoElement {
+    view().app_class("min-w-0 flex-1 py-2 pr-2").child(
+        view()
+            .app_class("flex-1 overflow-hidden rounded-xl border border-border bg-card")
+            .child(content),
+    )
 }
 
 /// The name in a [`bar`].
@@ -140,8 +177,7 @@ fn empty_with_media(
     action: impl IntoElement,
 ) -> impl IntoElement {
     nsh_design::empty()
-        // Its dashed frame would stand against the hairlines around it.
-        .app_class("border-0 py-12")
+        .app_class("py-12")
         .child(
             empty_header().child(media).child(
                 empty_title()

@@ -19,6 +19,7 @@ mod settings;
 pub(crate) mod voice;
 
 use nsh_core::element::linked_signal;
+use nsh_core::platform::Os;
 use nsh_core::prelude::*;
 use nsh_design::{
     ButtonVariant, CommandItem, ResizableDirection, command_dialog, resizable_panel,
@@ -32,8 +33,8 @@ use crate::store::{
     BokiStore, DesktopTab, RelayUiState, StartHelp, ThreadKind, ThreadSummary, boki_store,
 };
 use crate::ui::{
-    btn, face, heading, host_status, icon_btn, label, line_row, nav_item, nav_row, say, search_row,
-    thread_line, tr, ui_font_class, unread_dot,
+    btn, face, heading, host_status, icon_btn, inset, label, line_row, nav_item, nav_row, say,
+    search_row, thread_line, title_strip, tr, ui_font_class, unread_dot,
 };
 use nav::{Editor, Nav};
 
@@ -95,7 +96,13 @@ pub fn desktop_shell() -> impl IntoElement {
         .flex_1()
         .child(dynamic(move || {
             if stopped.get() {
-                untracked(|| stopped_page(store).into_element())
+                untracked(|| {
+                    view()
+                        .flex_1()
+                        .child(title_strip())
+                        .child(stopped_page(store))
+                        .into_element()
+                })
             } else {
                 untracked(|| panes(nav, tab).into_element())
             }
@@ -155,6 +162,7 @@ fn panes(nav: Nav, tab: Memo<DesktopTab>) -> impl IntoElement {
         .test_id("desktop-panes")
         .direction(ResizableDirection::Horizontal)
         .handle_accessibility_label(move || Some(tr("nav.resize")))
+        .quiet(true)
         .app_class("min-h-0 flex-1")
         .child(
             resizable_panel()
@@ -164,15 +172,20 @@ fn panes(nav: Nav, tab: Memo<DesktopTab>) -> impl IntoElement {
                 .max_size(px(400.0))
                 .fixed(true)
                 .visible(computed(move || nav.sidebar_shown()))
-                .child(view().test_id("desktop-sidebar").flex_1().child(
-                    sidebar().app_class("border-r-0").child(dynamic(move || {
-                        if in_settings.get() {
-                            untracked(|| settings_sidebar(nav.store).into_element())
-                        } else {
-                            untracked(|| main_sidebar(nav).into_element())
-                        }
-                    })),
-                )),
+                .child(
+                    view().test_id("desktop-sidebar").flex_1().child(
+                        sidebar()
+                            .app_class("border-r-0")
+                            .child(sidebar_top())
+                            .child(dynamic(move || {
+                                if in_settings.get() {
+                                    untracked(|| settings_sidebar(nav.store).into_element())
+                                } else {
+                                    untracked(|| main_sidebar(nav).into_element())
+                                }
+                            })),
+                    ),
+                ),
         )
         .child(
             resizable_panel()
@@ -190,6 +203,11 @@ fn panes(nav: Nav, tab: Memo<DesktopTab>) -> impl IntoElement {
                 .visible(computed(move || nav.panel_shown()))
                 .child(side_pane(nav, tab)),
         )
+}
+
+/// The sidebar's top: room for the traffic lights where the system draws them.
+fn sidebar_top() -> impl IntoElement {
+    view().children(matches!(try_os(), Some(Os::MacOs)).then(title_strip))
 }
 
 fn main_pane(nav: Nav, tab: Memo<DesktopTab>) -> impl IntoElement {
@@ -216,20 +234,18 @@ fn main_pane(nav: Nav, tab: Memo<DesktopTab>) -> impl IntoElement {
 }
 
 fn side_pane(nav: Nav, tab: Memo<DesktopTab>) -> impl IntoElement {
-    view()
-        .app_class("min-w-0 flex-1 bg-background")
-        .child(dynamic(move || {
-            if nav.reports.visible() {
-                untracked(|| reports::panel(nav).into_element())
-            } else if nav.browser.get() {
-                untracked(|| browser::pane(nav).into_element())
-            } else if nav.inspect.get() {
-                let topic = tab.get() == DesktopTab::Team && nav.topic.with(Option::is_some);
-                untracked(|| bots::chats_pane(nav, topic).into_element())
-            } else {
-                view().into_element()
-            }
-        }))
+    inset(dynamic(move || {
+        if nav.reports.visible() {
+            untracked(|| reports::panel(nav).into_element())
+        } else if nav.browser.get() {
+            untracked(|| browser::pane(nav).into_element())
+        } else if nav.inspect.get() {
+            let topic = tab.get() == DesktopTab::Team && nav.topic.with(Option::is_some);
+            untracked(|| bots::chats_pane(nav, topic).into_element())
+        } else {
+            view().into_element()
+        }
+    }))
 }
 
 /// Boki does not run: why, and the ways on.

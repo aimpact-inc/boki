@@ -8,7 +8,7 @@ use nsh_design::toaster;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 use crate::desktop::desktop_shell;
 use crate::mobile::mobile_shell;
-use crate::ui::is_compact_layout;
+use crate::ui::{is_compact_layout, is_mobile_platform, title_strip};
 
 /// Switches cleanly between [`desktop_shell`] and [`mobile_shell`] while keeping `BokiStore`
 /// alive above the branch boundary.
@@ -23,7 +23,14 @@ pub fn shell() -> impl IntoElement {
         .child(dynamic(move || {
             let use_mobile = compact.get();
             untracked(move || {
-                if use_mobile {
+                if use_mobile && !is_mobile_platform() {
+                    // The phone layout in a narrow window: the window buttons need a place.
+                    view()
+                        .flex_1()
+                        .child(title_strip())
+                        .child(mobile_shell())
+                        .into_element()
+                } else if use_mobile {
                     mobile_shell().into_element()
                 } else {
                     #[cfg(not(any(target_os = "ios", target_os = "android")))]

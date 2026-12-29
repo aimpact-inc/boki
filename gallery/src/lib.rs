@@ -17,7 +17,8 @@ use boki_app::store::{
     PluginRecord, Progress, ProviderKeyState, ProviderRecord, RelayUiState, SkillRecord, StartHelp,
     ThreadKind, ThreadStatus, ThreadSummary, TodoItem, TurnId,
 };
-use boki_app::ui::ensure_boki_theme;
+use boki_app::ui::{ensure_boki_theme, window_title_bar};
+use nsh_core::desktop::WindowAttributes;
 use nsh_core::element::desktop::window as app_window;
 use nsh_core::geometry::{Points, Size};
 use nsh_core::i18n::set_locale;
@@ -115,8 +116,11 @@ pub fn Gallery() -> impl IntoElement {
         locale.set((locale.get_untracked() + 1) % LOCALES.len());
         set_locale(Locale::parse(LOCALES[locale.get_untracked()]));
     });
+    let mut attributes = WindowAttributes::default();
+    attributes.title_bar = Some(window_title_bar());
     app_window()
         .id("main")
+        .attributes(attributes)
         .title("Boki Gallery")
         .default_size(Size::new(Points(1200.0), Points(780.0)))
         .content(move || {

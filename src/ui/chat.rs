@@ -3,8 +3,8 @@
 
 use nsh_core::prelude::*;
 use nsh_design::{
-    ButtonSize, ButtonVariant, CardSize, CardVariant, ProgressSize, SeparatorOrientation, button,
-    card, card_content, icon, progress, separator, textarea_base,
+    ButtonSize, ButtonVariant, CardSize, CardVariant, ProgressSize, button, card, card_content,
+    icon, progress, textarea_base,
 };
 
 use super::action::btn;
@@ -97,7 +97,9 @@ where
     // As high as the tallest button at the foot, which not every box has.
     let foot = if compact { "min-h-11" } else { "min-h-9" };
     view()
-        .app_class("rounded-3xl border border-input bg-card pb-2 shadow-sm focus-within:border-muted-foreground")
+        .app_class(
+            "rounded-3xl border border-border bg-card pb-2 shadow-[0_4px_20px_var(--shade)] focus-within:border-input",
+        )
         .child(
             view().on_key_down(move |e: &KeyEvent| on_key(e)).child(
                 textarea_base()
@@ -123,7 +125,11 @@ where
         .child(
             view()
                 .app_class(format!("{foot} flex-row items-center gap-1.5 pl-2.5 pr-2"))
-                .child(view().app_class("min-w-0 flex-1 flex-row items-center gap-1").child(lead))
+                .child(
+                    view()
+                        .app_class("min-w-0 flex-1 flex-row items-center gap-1")
+                        .child(lead),
+                )
                 .child(tools)
                 .child(when(
                     move || running.get(),
@@ -314,9 +320,4 @@ pub fn chat_empty(on_pick: impl Fn(SharedString) + Clone + 'static) -> impl Into
                 .child(icon().name("sparkles").size(16.0).icon_class("text-muted-foreground"))
                 .child(text(move || tr(key.get())).app_class("min-w-0 flex-1 text-sm text-foreground"))
         }))
-}
-
-/// A hairline between areas.
-pub fn hairline() -> impl IntoElement {
-    separator().orientation(SeparatorOrientation::Horizontal)
 }

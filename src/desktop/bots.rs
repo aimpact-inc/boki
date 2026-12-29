@@ -13,9 +13,9 @@ use crate::board::{Agent, BoardAction, Control, LeadModel, ThreadOp};
 use crate::store::{BokiStore, DesktopTab, LocalAgent, ProviderKeyState};
 use crate::trf;
 use crate::ui::{
-    Line, MenuAction, Pick, bar, bar_title, caption, confirm, form_dialog, form_field, held_dialog,
-    icon_btn, label, line_row, pick_btn, primary_btn, quiet_btn, row_menu, say, service_name,
-    text_area, text_input, thread_line, tr, waiting_count,
+    Line, MenuAction, Pick, bar_title, caption, confirm, form_dialog, form_field, held_dialog,
+    icon_btn, inset_bar, label, line_row, pick_btn, primary_btn, quiet_btn, row_menu, say,
+    service_name, text_area, text_input, thread_line, tr, waiting_count,
 };
 
 /// A bot in the sidebar: its face, its name, and what it is doing.
@@ -817,7 +817,7 @@ pub fn chats_pane(nav: Nav, topic: bool) -> impl IntoElement {
         return view()
             .flex_1()
             .child(
-                bar()
+                inset_bar()
                     .child(bar_title(move || {
                         store.read(|s| s.speaker(&s.active_thread_id))
                     }))
@@ -839,7 +839,7 @@ pub fn chats_pane(nav: Nav, topic: bool) -> impl IntoElement {
     view()
         .flex_1()
         .child(
-            bar()
+            inset_bar()
                 .child(bar_title(move || {
                     trf!(
                         "thread.of",
