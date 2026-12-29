@@ -6,7 +6,9 @@ Boki（波奇）是基于 [byok-rust](https://github.com/aimpact-inc/byok-rust) 
 
 从左侧 **+** 创建独立 Bot，在 **Channels** 新建频道，点击 **@** 选择 Lead 与专家。可在 **All bots** 指派 Chief、查看待办。详见[协作与复验](docs/research/bot-collaboration.md)。
 
-装好并登录过 Claude Code 或 Codex 的电脑上，新装的 Boki 不用再登录或加模型，直接用它们回答。设置中的 **模型** 列出这台电脑上的 agent；它们自带的工具按各自的权限设置走，Boki 交给它们的工具仍然每次先问你。Grok、OpenCode 和 Antigravity 不能限定为只读，所以只做任务，不进主对话，默认关闭，要在同一页逐个打开。Grok 会问，按你自己的规则执行；OpenCode 和 Antigravity 不会事先询问，打开前 Boki 会先让你确认。
+Boki 可以直接用这台电脑上已登录订阅的 Claude Code 或 Codex 主持 Bot 对话。在 **设置 → 模型** 逐项启用任务执行器后，Bot 可以把工作交给 Grok、OpenCode、Antigravity CLI、Cursor CLI、DeepSeek Harness、Hermes 或 Oh My Pi。打开对话顶栏的模型菜单，在 **任务执行器** 选择一个 Agent 或让 Bot 自行选择。委派结果会回到 Bot。已指定执行器的任务保持原选择。
+
+这七个 Agent 无法保证主对话所需的只读模式，因此只接收任务。它们使用本机 CLI 的登录、模型与计费设置，检测到安装不代表已登录。Grok 遵循自身权限设置，其余六个启用后能自行修改文件、运行命令。Boki 接入的外部工具仍逐次请求批准。
 
 打开对话顶栏的模型菜单可以为当前 Bot 选择默认模型。线程菜单提供记忆搜索、观察模式与上下文操作。设置中的 **Routines** 管理定时任务和夜间记忆整理。按 Cmd/Ctrl + K 可搜索 Bot、频道、话题及线程。见[原版页面与 Rust 对照](docs/research/desktop-parity.md)。
 

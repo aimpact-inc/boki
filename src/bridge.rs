@@ -1099,6 +1099,7 @@ struct BokiSeat {
 
 /// What a turn runs with.
 struct Seat {
+    can_resume: bool,
     /// What the Bot calls it, see [`LocalAgent::choice`].
     provider: String,
     runtime: String,
@@ -1159,46 +1160,22 @@ impl BokiSeat {
         }
     }
 
-    /// The account of the last turn, while `runtime` still has it. Another agent has other accounts.
     fn resolve_account_for_runtime(
         &self,
         runtime: &str,
         thread: &BotThread,
     ) -> Result<(BotAccount, Option<byok_wire::v9::common::Uuid>), String> {
-        let last = match thread.account() {
-            Some(BotAccount::Named(id)) => self.accounts.get(runtime, id).map(|_| id.clone()),
-            None | Some(BotAccount::Default) => None,
-        };
-        let mut found = self.agents.list().into_iter();
-        let signed_out = found.any(|a| a.id == runtime && a.state == AgentState::SignedOut);
-        let id = last.or_else(|| self.usable_account(runtime).filter(|_| signed_out));
-        let Some(id) = id else {
-            return Ok((BotAccount::Default, None));
-        };
-        self.accounts
-            .resolve_for_launch(runtime, &id)
-            .map_err(|e| format!("Account `{id}` for `{runtime}` {}.", e.public_reason()))?;
-        let wire_id = byok_wire::v9::common::Uuid::new(&id)
-            .map_err(|e| format!("Invalid account id `{id}`: {e}"))?;
-        Ok((BotAccount::Named(id), Some(wire_id)))
-    }
-
-    /// The agents of this computer. One that is signed out works with an account that Boki keeps.
-    fn agents(&self) -> Vec<LocalAgent> {
-        let mut agents = self.agents.list();
-        for agent in &mut agents {
-            if agent.state == AgentState::SignedOut && self.usable_account(&agent.id).is_some() {
-                agent.state = AgentState::Ready;
-                agent.subscribed = true;
+        match thread.account() {
+            None | Some(BotAccount::Default) => Ok((BotAccount::Default, None)),
+            Some(BotAccount::Named(id)) => {
+                self.accounts.resolve_for_launch(runtime, id).map_err(|e| {
+                    format!("Account `{id}` for `{runtime}` {}.", e.public_reason())
+                })?;
+                let wire_id = byok_wire::v9::common::Uuid::new(id)
+                    .map_err(|e| format!("Invalid account id `{id}`: {e}"))?;
+                Ok((BotAccount::Named(id.clone()), Some(wire_id)))
             }
         }
-        agents
-    }
-
-    fn usable_account(&self, runtime: &str) -> Option<String> {
-        let mut managed = self.accounts.list_managed(Some(runtime)).into_iter();
-        let usable = managed.find(|a| !a.paused && !a.verification_required);
-        usable.map(|a| a.id)
     }
 
     /// `wanted` is what the owner chose for this turn, if anything.
@@ -1208,13 +1185,14 @@ impl BokiSeat {
         is_main: bool,
     ) -> Result<Result<Seat, String>, StoreError> {
         let of_agent = |agent: LocalAgent| Seat {
+            can_resume: agent.can_resume,
             provider: agent.choice(),
             runtime: agent.id,
             selection: HarnessSelection::DeviceDefault {},
             effort: agent.effort,
         };
         if let Some(id) = wanted.and_then(LocalAgent::chosen) {
-            let Some(agent) = self.agents().into_iter().find(|a| a.id == id) else {
+            let Some(agent) = self.agents.list().into_iter().find(|a| a.id == id) else {
                 let why = if self.agents.has_looked() {
                     "This bot’s agent isn’t on this computer any more."
                 } else {
@@ -1236,6 +1214,7 @@ impl BokiSeat {
         };
         if let Some(profile) = profile {
             return Ok(Ok(Seat {
+                can_resume: true,
                 provider: profile.binding.profile_ref.as_str().to_owned(),
                 runtime: self.default_harness_id.clone(),
                 selection: HarnessSelection::ByokProfile {
@@ -1249,6 +1228,7 @@ impl BokiSeat {
             && let Some(ExecutionTarget::Harness(target)) = &self.fallback_selection
         {
             return Ok(Ok(Seat {
+                can_resume: true,
                 provider: DEVICE_DEFAULT.to_owned(),
                 runtime: target.harness_id.as_str().to_owned(),
                 selection: target.selection.clone(),
@@ -1260,7 +1240,7 @@ impl BokiSeat {
         }
         // A model that cannot be used now is still what the owner wants to be answered with.
         if self.prefers_local_agent && !self.has_profiles()? {
-            let mut agents = self.agents().into_iter();
+            let mut agents = self.agents.list().into_iter();
             if let Some(agent) = agents.find(LocalAgent::works_unchosen) {
                 return Ok(Ok(of_agent(agent)));
             }
@@ -1347,7 +1327,11 @@ impl TurnProduct for BokiSeat {
         } else {
             let (preferred, checks) = self
                 .board
-                .model_and_basis(thread.bot(), next.map(|q| (&q.turn, &q.root)))
+                .model_and_basis(
+                    thread.bot(),
+                    thread.is_main(),
+                    next.map(|q| (&q.turn, &q.root)),
+                )
                 .await
                 .map_err(|e| StoreError::Backend(e.into()))?;
             (preferred, checks, None)
@@ -1416,7 +1400,7 @@ impl TurnProduct for BokiSeat {
             provider: seat.provider,
             runtime: seat.runtime,
             account,
-            can_resume: true,
+            can_resume: seat.can_resume,
             target: ExecutionTarget::Harness(target),
             toolsets,
             skills: self.pinned_skills(),
@@ -1436,17 +1420,30 @@ impl TurnProduct for BokiSeat {
         });
         // The bot opens tasks with any of these, so it gets no agent that the owner has not let work.
         let preferred = self.preferred(bot).await?;
+        let task = self
+            .board
+            .task_model(bot)
+            .await
+            .map_err(|e| StoreError::Backend(e.into()))?
+            .and_then(|v| v.value);
         let chosen = preferred.as_deref().and_then(LocalAgent::chosen);
         let unchosen = self.prefers_local_agent && !self.has_profiles()?;
-        let agents = self.agents().into_iter().filter(|agent| {
-            let is_let = agent.allowed || chosen == Some(&agent.id);
+        let agents = self.agents.list().into_iter().filter(|agent| {
+            let is_let = agent.allowed
+                || chosen == Some(&agent.id)
+                || task.as_deref().and_then(LocalAgent::chosen) == Some(&agent.id);
             agent.refusal(false).is_none() && (is_let || unchosen && agent.works_unchosen())
         });
         let agents = agents.map(|agent| BotModel {
             id: agent.choice(),
             note: agent.version,
         });
-        let models = profiles.chain(agents).collect();
+        // open_thread requires an explicit provider. A pinned executor must also
+        // constrain the choices offered to the coordinator, including after revocation.
+        let models = profiles
+            .chain(agents)
+            .filter(|model| task.as_ref().is_none_or(|id| id == &model.id))
+            .collect();
         let accounts = outlook::account(&self.board, &self.keys, bot)
             .await
             .into_iter()
@@ -3203,10 +3200,14 @@ impl PersonalHostBridge {
         };
         let launch = place.launch(device_env::of_agents(std::env::vars_os()));
         let (agents, accounts) = (Arc::clone(&self.agents), Arc::clone(&self.accounts));
+        let inventory = matches!(
+            self.config.runtime_source,
+            RuntimeSource::WorkerBinary(_) | RuntimeSource::AutoWorker
+        );
         let retry = self.blocked_turns();
         *looking = Some(tokio::spawn(async move {
             let _scratch = scratch;
-            agents.look(candidates, &accounts, &launch).await;
+            agents.look(candidates, &accounts, &launch, inventory).await;
             retry();
         }));
         Ok(())
@@ -3425,6 +3426,10 @@ impl PersonalHostBridge {
             .map(|candidate| candidate.runtime.descriptor())
             .filter(|can| !can.tool_gate)
             .map(|can| can.id.clone())
+            .collect();
+        let candidates = candidates
+            .into_iter()
+            .map(crate::agents::for_execution)
             .collect();
         let runtimes = Runtimes::new(candidates, Arc::clone(&self.providers))
             .with_consent(self.agents.consent())
@@ -5077,28 +5082,29 @@ impl PersonalHostBridge {
             return Err(board::ChannelError::NotFound);
         }
         let chosen = match &action {
+            BoardAction::Manage(board::Control::TaskModel { provider, .. }) => {
+                provider.as_deref().map(|name| (name, false))
+            }
             BoardAction::Manage(
                 board::Control::Model { provider, .. }
                 | board::Control::SpecialistModel { provider, .. }
                 | board::Control::ChiefModel { provider, .. },
-            ) => provider.as_deref(),
+            ) => provider.as_deref().map(|name| (name, true)),
             BoardAction::Manage(board::Control::LeadModel { choice, .. }) => {
-                choice.as_ref().map(|c| c.provider.as_str())
+                choice.as_ref().map(|c| (c.provider.as_str(), true))
             }
             _ => None,
         };
-        // All of them work in a bot's chat, topics too.
-        if let Some(name) = chosen
-            && self.seat.seat(Some(name), true)?.is_err()
+        if let Some((name, is_main)) = chosen
+            && let Err(reason) = self.seat.seat(Some(name), is_main)?
         {
-            return Err(board::ChannelError::InvalidParams(
-                "Select an available provider".into(),
-            ));
+            return Err(board::ChannelError::InvalidParams(reason));
         }
         let retry = matches!(
             action,
             BoardAction::Manage(
                 board::Control::LeadModel { .. }
+                    | board::Control::TaskModel { .. }
                     | board::Control::SpecialistModel { .. }
                     | board::Control::ChiefModel { .. }
                     | board::Control::Model { .. }
@@ -5225,7 +5231,8 @@ impl PersonalHostBridge {
             }
         }
 
-        let accounts = self.project_accounts(pairing.host_port_count);
+        let agents = self.agents.list();
+        let accounts = self.project_accounts(pairing.host_port_count, &agents);
         let account_login = self
             .active_login
             .lock()
@@ -5288,7 +5295,7 @@ impl PersonalHostBridge {
             supported_account_runtimes: self.supported_account_runtimes.clone(),
             account_login,
             providers,
-            agents: self.seat.agents(),
+            agents,
             looking_for_agents: self.seat.prefers_local_agent && !self.agents.has_looked(),
             skills,
             plugins,
@@ -5297,7 +5304,11 @@ impl PersonalHostBridge {
         })
     }
 
-    fn project_accounts(&self, host_port_count: u16) -> Vec<HostAccountSnapshot> {
+    fn project_accounts(
+        &self,
+        host_port_count: u16,
+        agents: &[LocalAgent],
+    ) -> Vec<HostAccountSnapshot> {
         let quotas = self
             .account_quotas
             .lock()
@@ -5319,12 +5330,15 @@ impl PersonalHostBridge {
         }];
         for rt in &self.supported_account_runtimes {
             let cached = quotas.get(&(rt.clone(), "default".to_owned()));
-            let verification_required = cached.is_some_and(|q| q.verification_required);
+            let local = agents.iter().find(|agent| &agent.id == rt);
+            let verification_required = cached.is_some_and(|q| q.verification_required)
+                || local.is_some_and(|a| a.state == AgentState::SignedOut);
             out.push(HostAccountSnapshot {
                 id: "default".to_owned(),
                 runtime: rt.clone(),
                 display_name: format!("{rt} · {}", "System default"),
-                active: !verification_required,
+                active: !verification_required
+                    && local.is_some_and(|a| a.state == AgentState::Ready),
                 paused: false,
                 verification_required,
                 is_default: true,

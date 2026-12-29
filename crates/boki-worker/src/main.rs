@@ -3,8 +3,13 @@
 use std::process::ExitCode;
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
+mod acp;
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 fn main() -> ExitCode {
-    byok_worker::run(byok_worker::drivers())
+    let mut drivers = byok_worker::drivers();
+    drivers.extend(acp::drivers());
+    byok_worker::run(drivers)
 }
 
 #[cfg(any(target_os = "ios", target_os = "android"))]

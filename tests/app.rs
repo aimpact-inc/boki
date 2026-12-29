@@ -2194,6 +2194,7 @@ fn bot_with_a_plugin() -> BokiState {
         can_only_read: !never_asks,
         effort: false,
         allowed: never_asks,
+        can_resume: true,
     };
     state.agents = vec![agent("claude", false), agent("opencode", true)];
     let url = "https://tables.example/mcp".to_owned();
@@ -2268,6 +2269,18 @@ fn a_bot_has_models_for_its_other_work_and_reports_take_plugin_data() -> Result<
         Some(BoardAction::Manage(Control::Model {
             bot: "boki".into(),
             provider: Some("agent:claude".into()),
+        }))
+    );
+    app.press("id:answered")?;
+    app.press("id:bot-model")?;
+    assert!(!app.screen().shows("OpenCode"));
+    app.press("id:bot-task-executor")?;
+    app.press("text:OpenCode")?;
+    assert_eq!(
+        ASKED.lock().unwrap().pop(),
+        Some(BoardAction::Manage(Control::TaskModel {
+            bot: "boki".into(),
+            provider: Some("agent:opencode".into()),
         }))
     );
     app.press("id:answered")?;
@@ -2430,6 +2443,7 @@ fn an_agent_that_cannot_only_read_has_a_switch_and_one_that_never_asks_a_questio
             can_only_read: !never_asks,
             effort: false,
             allowed: false,
+            can_resume: true,
         };
         let store = BokiStore::new_with_state(BokiState {
             desktop_tab: DesktopTab::Providers,
@@ -2439,6 +2453,7 @@ fn an_agent_that_cannot_only_read_has_a_switch_and_one_that_never_asks_a_questio
                 agent("opencode", AgentState::Ready, true),
                 LocalAgent {
                     can_only_read: false,
+                    subscribed: false,
                     ..agent("grok", AgentState::Ready, false)
                 },
             ],
@@ -2453,7 +2468,7 @@ fn an_agent_that_cannot_only_read_has_a_switch_and_one_that_never_asks_a_questio
     app.wait_for("id:desktop-providers-panel")?;
     app.wait_for("OpenCode")?;
     app.wait_for("Signed out")?;
-    app.wait_for("1.2.3 · Tasks only, by its own permission settings")?;
+    app.wait_for("Tasks only · Uses its own permissions")?;
     app.on_dialog(|_| DialogAnswer::Press("Cancel".into()));
     app.press("Work without asking")?;
     assert!(ALLOWED.lock().expect("allowed").is_empty());

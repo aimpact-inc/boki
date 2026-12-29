@@ -230,6 +230,9 @@ pub enum AgentState {
     SignedOut,
     TooOld,
     Broken,
+    DetectedOnly,
+    Unknown,
+    NonSubscription,
 }
 
 /// An agent on this computer that brings its own model.
@@ -245,8 +248,9 @@ pub struct LocalAgent {
     /// It can be held to reading, as the main chat asks for.
     pub can_only_read: bool,
     pub effort: bool,
-    /// The owner lets bots give it tasks. One that never asks then works without asking.
+    /// The owner enabled this task agent in desktop settings.
     pub allowed: bool,
+    pub can_resume: bool,
 }
 
 impl LocalAgent {
@@ -266,6 +270,9 @@ impl LocalAgent {
     /// Why it cannot take a turn. These are whole sentences that `said.*` has in every language.
     pub fn refusal(&self, is_main: bool) -> Option<&'static str> {
         match self.state {
+            AgentState::DetectedOnly => Some("This installed agent has no Boki driver."),
+            AgentState::Unknown => Some("Boki could not verify this agent’s login."),
+            AgentState::NonSubscription => Some("This agent is not using a subscription."),
             AgentState::SignedOut => Some("Sign in to this bot’s agent first."),
             AgentState::TooOld => Some("Update this bot’s agent first."),
             AgentState::Broken => Some("This bot’s agent doesn’t start on this computer."),

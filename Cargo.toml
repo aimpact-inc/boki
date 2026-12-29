@@ -19,6 +19,7 @@ tokio = { version = "1", features = ["macros", "sync", "time"] }
 
 [target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
 boki-remote = { path = "crates/boki-remote" }
+oar = { git = "https://github.com/botiverse/oar-rs", rev = "45f67fd8874f94cc881e1c3925539843d7466042", default-features = false, features = ["local"] }
 gen-ui-nsh = "=0.8.0"
 gen-ui-host = "=0.8.0"
 gen-ui-core = "=0.8.0"
