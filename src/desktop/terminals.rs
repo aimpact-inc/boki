@@ -39,7 +39,9 @@ fn standing(hc: &HcState, link: Link) -> (StatusLook, &'static str, Option<Act>)
         (Step::Looking, _) => (Look::BUSY, "hc.looking", None),
         (Step::Missing, _) if hc.copy => (Look::ATTENTION, "hc.missing", Some(Act::Install)),
         (Step::Unknown, _) if hc.copy => (Look::ATTENTION, "hc.unknown", Some(Act::Install)),
-        (Step::Missing | Step::Unknown, _) => (Look::ATTENTION, "hc.noCopy", None),
+        (Step::Unknown, _) => (Look::ATTENTION, "hc.unknownNoCopy", None),
+        (Step::Missing, _) => (Look::ATTENTION, "hc.noCopy", None),
+        (Step::Elsewhere, _) => (Look::ATTENTION, "hc.elsewhere", None),
         (Step::Broken, _) => (Look::ATTENTION, "hc.broken", None),
         // Another try would find the same copy.
         (Step::Failed(Trouble::Damaged), _) => (Look::ATTENTION, "hc.damaged", None),
@@ -132,6 +134,16 @@ pub fn terminals_section() -> impl IntoElement {
     .into_element()
 }
 
+/// The page of Code while Boki looks, installs or starts.
+pub fn working(hc: HcStore) -> impl IntoElement {
+    view()
+        .test_id("code-setting-up")
+        .app_class("items-center gap-3")
+        .accessibility_live_region(|| LiveRegion::Polite)
+        .child(spinner())
+        .child(caption(move || tr(hc.read(|s| standing(s, Link::Down).1))))
+}
+
 /// The page of Code while nothing answers.
 pub fn not_running(store: BokiStore, hc: HcStore) -> impl IntoElement {
     hc.look();
@@ -139,6 +151,7 @@ pub fn not_running(store: BokiStore, hc: HcStore) -> impl IntoElement {
     enum Shown {
         Busy,
         Stopped,
+        Elsewhere,
         /// The settings tell why, and what helps.
         Unclear,
         Missing,
@@ -147,6 +160,7 @@ pub fn not_running(store: BokiStore, hc: HcStore) -> impl IntoElement {
         hc.read(|s| match s.step {
             Step::Looking | Step::Installing | Step::Starting => Shown::Busy,
             Step::Installed | Step::Failed(Trouble::NotStarted) => Shown::Stopped,
+            Step::Elsewhere => Shown::Elsewhere,
             Step::Unknown | Step::Broken => Shown::Unclear,
             Step::Missing | Step::Failed(_) => Shown::Missing,
         })
@@ -154,13 +168,7 @@ pub fn not_running(store: BokiStore, hc: HcStore) -> impl IntoElement {
     dynamic(move || {
         let shown = shown.get();
         untracked(move || match shown {
-            Shown::Busy => view()
-                .test_id("code-setting-up")
-                .app_class("items-center gap-3")
-                .accessibility_live_region(|| LiveRegion::Polite)
-                .child(spinner())
-                .child(caption(move || tr(hc.read(|s| standing(s, Link::Down).1))))
-                .into_element(),
+            Shown::Busy => working(hc).into_element(),
             Shown::Stopped => empty(
                 "square-terminal",
                 "code.down",
@@ -175,12 +183,12 @@ pub fn not_running(store: BokiStore, hc: HcStore) -> impl IntoElement {
                     )),
             )
             .into_element(),
-            Shown::Unclear | Shown::Missing => empty(
+            Shown::Elsewhere | Shown::Unclear | Shown::Missing => empty(
                 "square-terminal",
-                if shown == Shown::Missing {
-                    "code.missing"
-                } else {
-                    "code.down"
+                match shown {
+                    Shown::Elsewhere => "code.another",
+                    Shown::Missing => "code.missing",
+                    _ => "code.down",
                 },
                 quiet_btn(
                     "code-to-settings",

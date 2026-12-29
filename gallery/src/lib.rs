@@ -605,12 +605,20 @@ fn hc_states() -> Vec<(HcState, Link)> {
         (none(Step::Unknown), Link::Down),
         (
             HcState {
+                step: Step::Unknown,
+                ..HcState::default()
+            },
+            Link::Down,
+        ),
+        (
+            HcState {
                 broken: Some("/Users/may/.local/bin/herdr-core".into()),
                 ..none(Step::Broken)
             },
             Link::Down,
         ),
-        (none(Step::Looking), Link::Down),
+        (none(Step::Elsewhere), Link::Down),
+        (none(Step::Looking), Link::Connecting),
         (none(Step::Installing), Link::Down),
         (some(Step::Starting, "0.1.23"), Link::Down),
         (some(Step::Installed, "0.1.23"), Link::Connecting),

@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use nsh_core::prelude::*;
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, oneshot, watch};
 
 use crate::store::{BokiStore, DesktopTab, ThreadStatus};
 use hc::{Event, Fault, Foreground, Status, Terminal};
@@ -284,10 +284,9 @@ pub fn socket() -> Option<PathBuf> {
 }
 
 /// Keeps `state` at what runs in the `hc` behind `socket`, until nobody looks.
-async fn follow(at: watch::Receiver<PathBuf>, state: watch::Sender<CodeState>, again: Arc<Notify>) {
+async fn follow(socket: PathBuf, state: watch::Sender<CodeState>, again: Arc<Notify>) {
     let mut wait = FIRST_WAIT;
     loop {
-        let socket = at.borrow().clone();
         let fault = tokio::select! {
             () = state.closed() => return,
             fault = read(&socket, &state, &mut wait) => fault,
@@ -375,8 +374,10 @@ fn apply(terminals: &mut [Terminal], event: Event) -> Option<bool> {
     Some(true)
 }
 
+/// The connection to one core. A session is only good at the socket that its list came from, so
+/// neither is ever changed.
 struct Wire {
-    socket: watch::Sender<PathBuf>,
+    socket: PathBuf,
     state: watch::Receiver<CodeState>,
     again: Arc<Notify>,
 }
@@ -429,24 +430,34 @@ impl CodeStore {
 
     /// One that follows the `hc` behind `socket` for as long as the owner lives.
     pub fn follow(socket: PathBuf) -> Self {
+        let (store, settle) = Self::settling();
+        let _ = settle.send(socket);
+        store
+    }
+
+    /// One that connects once it is told the socket, and stays with it.
+    pub fn settling() -> (Self, oneshot::Sender<PathBuf>) {
         let store = Self::new(CodeState::default());
-        let (tell, mut state) = watch::channel(CodeState::default());
-        let again = Arc::new(Notify::new());
-        let (socket, at) = watch::channel(socket);
-        store.wire.replace(Some(Rc::new(Wire {
-            socket,
-            state: state.clone(),
-            again: again.clone(),
-        })));
+        let (settle, settled) = oneshot::channel::<PathBuf>();
         spawn(async move {
+            let Ok(socket) = settled.await else {
+                return;
+            };
+            let (tell, mut state) = watch::channel(CodeState::default());
+            let again = Arc::new(Notify::new());
+            store.wire.replace(Some(Rc::new(Wire {
+                socket: socket.clone(),
+                state: state.clone(),
+                again: again.clone(),
+            })));
             // The task ends once every receiver is gone.
-            let _task = background(follow(at, tell, again));
+            let _task = background(follow(socket, tell, again));
             while state.changed().await.is_ok() {
                 let next = state.borrow_and_update().clone();
                 store.state.set(next);
             }
         });
-        store
+        (store, settle)
     }
 
     pub fn read<R>(self, f: impl FnOnce(&CodeState) -> R) -> R {
@@ -612,21 +623,11 @@ impl CodeStore {
         }
     }
 
-    /// Follows the core that listens at `socket` from now on.
-    fn at(self, socket: PathBuf) {
-        if let Some(wire) = self.wire.get()
-            && *wire.socket.borrow() != socket
-        {
-            wire.socket.send_replace(socket);
-            self.try_again();
-        }
-    }
-
     /// The socket, and a wait for the session to be there; none once Code mode has ended.
     pub(crate) async fn running(self, id: &Id) -> Option<PathBuf> {
         let wire = self.wire.get()?;
         let mut state = wire.state.clone();
         state.wait_for(|s| s.session(id).is_some()).await.ok()?;
-        Some(wire.socket.borrow().clone())
+        Some(wire.socket.clone())
     }
 }

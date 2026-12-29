@@ -15,7 +15,7 @@ use tokio::sync::{mpsc, watch};
 use super::nav::{Nav, sidebar_btn};
 use super::terminals;
 use crate::code::hc::{self, Input, Viewer};
-use crate::code::install::{HcState, HcStore};
+use crate::code::install::{HcState, HcStore, Step};
 use crate::code::{Class, CodeState, CodeStore, Id, Link, Row, Session, last};
 use crate::store::{DesktopTab, ThreadStatus};
 use crate::trf;
@@ -619,6 +619,8 @@ pub fn open_found(nav: Nav, code: CodeStore, kind: &str, id: &str) -> bool {
 
 #[derive(Clone, PartialEq)]
 enum Shown {
+    /// Boki still looks for the core to connect to.
+    Looking,
     Connecting,
     Down,
     Outdated,
@@ -639,9 +641,12 @@ pub fn code_page(nav: Nav, code: CodeStore) -> impl IntoElement {
             untracked(|| code.look_at(&session));
         }
     });
+    let hc = use_context::<HcStore>();
     let shown = computed(move || {
         let (link, any) = code.read(|s| (s.link, !s.sessions.is_empty()));
+        let looking = hc.is_some_and(|hc| hc.read(|s| s.step == Step::Looking));
         match (link, code.selected()) {
+            (Link::Connecting, _) if looking => Shown::Looking,
             (Link::Connecting, _) => Shown::Connecting,
             (Link::Down, _) => Shown::Down,
             (Link::Outdated, _) => Shown::Outdated,
@@ -677,7 +682,6 @@ pub fn code_page(nav: Nav, code: CodeStore) -> impl IntoElement {
             .into_element(),
         )
     };
-    let hc = use_context::<HcStore>();
     let back = move || code.to_inbox();
     view()
         .test_id("code-page")
@@ -716,6 +720,7 @@ pub fn code_page(nav: Nav, code: CodeStore) -> impl IntoElement {
         .child(dynamic(move || {
             let shown = shown.get();
             untracked(move || match shown {
+                Shown::Looking => middle(terminals::working(hc.expect("looks")).into_element()),
                 Shown::Connecting => middle(spinner().into_element()),
                 Shown::Down => match hc {
                     Some(hc) => middle(terminals::not_running(nav.store, hc).into_element()),

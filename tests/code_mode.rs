@@ -67,6 +67,8 @@ struct Core {
     heard: Vec<(u8, Vec<u8>)>,
     /// Nobody answers.
     away: bool,
+    /// How many came.
+    met: usize,
 }
 
 #[derive(Clone)]
@@ -95,6 +97,7 @@ impl Fake {
     }
 
     fn serve(&self, mut stream: UnixStream) -> Option<()> {
+        self.lock().met += 1;
         if self.lock().away {
             return None;
         }
@@ -225,9 +228,9 @@ fn Window() -> impl IntoElement {
         ..BokiState::default()
     }));
     if let Some((setup, data)) = SETUP.lock().unwrap().clone() {
-        let code = CodeStore::follow(setup.socket());
+        let (code, settle) = CodeStore::settling();
         provide_context(code);
-        provide_context(HcStore::follow(setup, data, code));
+        provide_context(HcStore::follow(setup, data, code, settle));
     } else if let Some(socket) = SOCKET.lock().unwrap().clone() {
         provide_context(CodeStore::follow(socket));
     }
@@ -1060,10 +1063,75 @@ fn code_follows_the_core_that_the_users_terminals_have() -> Result<(), String> {
     std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
     let _core = Fake::start(&socket, Vec::new());
     says(&[("PATH", ""), ("XDG_STATE_HOME", state.to_str().unwrap())]);
+    // While the shell takes its time, Code only says that Boki looks.
+    let shell = SHELL.lock().unwrap();
     let mut app = start();
     app.wait_for("id:home-page")?;
     app.press("id:mode-code")?;
+    app.wait_for("id:code-setting-up")?;
+    app.wait_for("Checking…")?;
+    drop(shell);
     app.wait_for_within("No coding agent is running", FIRST_RUN)?;
+    Ok(())
+}
+
+/// ADR-0008, point 9. Every core gives out the same addresses.
+#[test]
+fn what_is_typed_reaches_the_core_that_listed_the_session() -> Result<(), String> {
+    let home = Home::new(true);
+    let at = |place: &str| home.dir.path().join(place);
+    let own = at("home/.local/state/herdr-core/default/default.sock");
+    let other = at("other/herdr-core/default/default.sock");
+    for socket in [&own, &other] {
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    }
+    let talk = |title| vec![terminal("t1", Some("claude-code"), "blocked", title)];
+    let first = Fake::start(&own, talk("OldTalk"));
+    let second = Fake::start(&other, talk("NewTalk"));
+    says(&[
+        ("PATH", ""),
+        ("XDG_STATE_HOME", at("other").to_str().unwrap()),
+    ]);
+    let mut app = start();
+    app.wait_for("id:home-page")?;
+    app.press("id:mode-code")?;
+    app.wait_for_within("OldTalk", FIRST_RUN)?;
+
+    // The first is not to be found for a while, though its connection holds.
+    std::fs::rename(&own, at("aside")).unwrap();
+    app.press("id:open-settings")?;
+    app.wait_until("a look at the second", FIRST_RUN, |_| second.lock().met > 0)?;
+    std::fs::rename(at("aside"), &own).unwrap();
+    first.tell(&json!({
+        "seq": 2, "type": "title", "terminal": "t1", "data": {"title": "OldTalk, still"},
+    }));
+    app.press("id:nav-tab-chat")?;
+    app.wait_for("OldTalk, still")?;
+    app.press("id:code-inbox-row")?;
+    app.wait_for("id:terminal")?;
+    app.wait_until("a terminal", FIRST_RUN, |_| {
+        !first.opened().is_empty() || !second.opened().is_empty()
+    })?;
+    app.type_text("label:OldTalk, still", "yes")?;
+    app.wait_until("the typing", SOON, |_| {
+        first.heard(DATA) == b"yes" || second.heard(DATA) == b"yes"
+    })?;
+    assert_eq!(first.heard(DATA), b"yes");
+    assert!(second.opened().is_empty());
+
+    // Once the first has ended, the second waits for the next start of Boki.
+    std::fs::remove_file(&own).unwrap();
+    first.lock().away = true;
+    first.hang_up();
+    app.press("id:open-settings")?;
+    app.wait_for_within("Another one is running. Restart Boki to use it.", FIRST_RUN)?;
+    assert!(app.screen().id("hc-start").is_err());
+    assert!(app.screen().id("hc-install").is_err());
+    drop(app);
+    let mut app = start();
+    app.wait_for("id:home-page")?;
+    app.press("id:mode-code")?;
+    app.wait_for_within("NewTalk", FIRST_RUN)?;
     Ok(())
 }
 
@@ -1075,7 +1143,7 @@ fn an_hc_is_found_wherever_the_user_keeps_it() {
         let at = home.dir.path().to_owned();
         prepare(&at);
         let setup = SETUP.lock().unwrap().clone().unwrap().0;
-        (setup.look().found, at)
+        (setup.settle().1, at)
     };
     let found = |place: &str, name: Option<&str>| {
         let (found, at) = look(&|at| {
@@ -1196,7 +1264,7 @@ fn the_bundled_hc_runs_the_terminals() -> Result<(), String> {
     }
     assert!(std::env::var_os("HC_SOCKET").is_none());
     let mut setup = Setup::here().expect("a home");
-    assert!(setup.socket().starts_with(&state));
+    assert!(setup.settle().0.socket.starts_with(&state));
     setup.copy = Some(var("BOKI_HC_APP"));
     *SETUP.lock().unwrap() = Some((setup, home.join("data")));
 
