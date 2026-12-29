@@ -14,6 +14,7 @@
   "capabilities": {
     "application": true,
     "clipboard": true,
+    "notifications": true,
     "openUrl": {
       "schemes": [
         "https"

@@ -1,0 +1,111 @@
+//! System notifications: a bot needs the owner, or has finished, while they are elsewhere.
+
+use std::collections::HashMap;
+
+use byok_bot_collaboration::rules::{OutboxItem, Subject};
+use nsh_core::element::desktop::current_window;
+use nsh_core::element::{
+    close_notification, next_notification_press, request_notification_permission, show_notification,
+};
+use nsh_core::notifications::{Notification, NotificationPermission};
+use nsh_core::prelude::*;
+
+use super::home::entry_words;
+use crate::store::{BokiStore, DesktopTab, MobileScreen};
+use crate::ui::tr;
+
+/// The entry that the notification of each conversation tells of.
+type Told = Stored<HashMap<String, Subject>>;
+
+/// Runs in the content of the main window, which stays there while the window is hidden. A
+/// notification has the id of its conversation, so that a press finds it in a later run too.
+pub fn install(store: BokiStore) {
+    let window = current_window();
+    let told: Told = stored(HashMap::new());
+    let here = {
+        let window = window.clone();
+        computed(move || window.state().is_some_and(|w| w.visible && w.focused))
+    };
+
+    // An effect ends what it started when it runs again; a notification may still wait then for
+    // the owner to allow it.
+    let owner = Owner::current();
+    let changed = computed(move || store.read(|s| !s.inbox_changes.is_empty()));
+    effect(move || {
+        if !changed.get() {
+            return;
+        }
+        untracked(|| {
+            let mut changes = Vec::new();
+            store.update(|s| changes = std::mem::take(&mut s.inbox_changes));
+            for item in changes {
+                let thread = item.thread.to_string();
+                if !item.state.is_open() {
+                    if told.with(|t| t.get(&thread) == Some(&item.subject)) {
+                        told.with(|t| t.remove(&thread));
+                        close_notification(thread);
+                    }
+                } else if !here.get() {
+                    told.with(|t| t.insert(thread, item.subject.clone()));
+                    owner.run(|| spawn(tell(store, told, item)));
+                }
+            }
+        });
+    });
+
+    // Looking at a conversation answers its notification, one of an earlier run too.
+    let shown = computed(move || {
+        store
+            .read(|s| {
+                (s.desktop_tab == DesktopTab::Chat && s.tray_ready)
+                    .then(|| s.active_thread_id.to_string())
+            })
+            .filter(|_| here.get())
+    });
+    effect(move || {
+        if let Some(thread) = shown.get() {
+            told.with(|t| t.remove(&thread));
+            close_notification(thread);
+        }
+    });
+
+    let pressed = signal(None::<String>);
+    spawn(async move {
+        loop {
+            pressed.set(Some(next_notification_press().await));
+            window.focus();
+        }
+    });
+    // A press can start Boki, before its conversations are there.
+    let ready = computed(move || store.read(|s| s.tray_ready));
+    effect(move || {
+        if ready.get()
+            && let Some(thread) = pressed.get()
+        {
+            untracked(|| {
+                store.select_thread(&thread);
+                store.set_desktop_tab(DesktopTab::Chat);
+                store.set_mobile_screen(MobileScreen::Chat);
+                pressed.set(None);
+            });
+        }
+    });
+}
+
+async fn tell(store: BokiStore, told: Told, item: OutboxItem) {
+    if request_notification_permission().await != NotificationPermission::Granted {
+        return;
+    }
+    let thread = item.thread.to_string();
+    // It can be settled, seen or followed by another while the owner is asked for the permission.
+    if told.with(|t| t.get(&thread) != Some(&item.subject)) {
+        return;
+    }
+    let (title, kind) = store.read(|s| entry_words(s, &item));
+    show_notification(Notification::new(
+        thread,
+        title.to_string(),
+        tr(kind).to_string(),
+    ))
+    .await;
+}

@@ -22,11 +22,13 @@ use crate::connectors::outlook;
 use async_trait::async_trait;
 use boki_remote::{PhoneRemoteMethod, RemoteBridgeHandler, RemoteRpcError, RemoteRpcResult};
 use byok_bot_collaboration::content::Model as BotModel;
+use byok_bot_collaboration::outbox::Outbox;
 use byok_bot_collaboration::rules::{
     Account as BotAccount, Block, Bot, Coalesce, Command as BotCommand, Decision as BotDecision,
     Ending, Failure as TurnFailure, Idle, Limits, Live as BotLive, Message as BotMessage, Need,
-    Receipt as BotReceipt, Reply as BotReply, Request as BotRequest, Source as TurnSource, Status,
-    Thread as BotThread, Title, Turn, Verdict as CardVerdict, decide_once,
+    OutboxItem, Receipt as BotReceipt, Reply as BotReply, Request as BotRequest,
+    Source as TurnSource, Status, Thread as BotThread, Title, Turn, Verdict as CardVerdict,
+    decide_once,
 };
 use byok_bot_collaboration::store::{
     Call as BotCall, Error as BotStoreError, Intent, Request as BotStoreRequest,
@@ -5211,6 +5213,39 @@ impl PersonalHostBridge {
         self.wake_tx.notify_one();
         self.remote_handler.bump_and_notify();
         Ok(id)
+    }
+
+    /// Where the owner's inbox stands now, for [`Self::inbox_since`] to go on from.
+    pub async fn inbox_head(&self) -> Result<u64, StoreError> {
+        Outbox::new(self.store.clone())
+            .initial_cursor(&self.config.tenant_id, &self.owner_id)
+            .await
+    }
+
+    /// The inbox entries that changed after `cursor`, oldest change first, and where the inbox
+    /// stands then. [`Board::inbox`](crate::board::Board) has the oldest open entries alone, so a
+    /// new one can be missing there.
+    pub async fn inbox_since(&self, mut cursor: u64) -> Result<(u64, Vec<OutboxItem>), StoreError> {
+        let outbox = Outbox::new(self.store.clone());
+        let (tenant, owner) = (self.config.tenant_id.clone(), self.owner_id.clone());
+        let host = tokio::runtime::Handle::current();
+        // The compiler cannot prove the future of the SDK's `Outbox::sync` to be `Send`, which a
+        // task needs, so it stays on one thread.
+        tokio::task::spawn_blocking(move || {
+            host.block_on(async {
+                let mut changed = Vec::new();
+                loop {
+                    let page = outbox.sync(&tenant, &owner, cursor, PAGE_MAX).await?;
+                    if page.items.is_empty() {
+                        return Ok((cursor, changed));
+                    }
+                    cursor = page.next_cursor;
+                    changed.extend(page.items);
+                }
+            })
+        })
+        .await
+        .map_err(|err| StoreError::Backend(err.into()))?
     }
 
     pub async fn snapshot(&self) -> Result<HostUiSnapshot, StoreError> {

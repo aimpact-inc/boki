@@ -14,6 +14,7 @@ mod home;
 mod messaging;
 mod models;
 mod nav;
+pub mod notices;
 mod phones;
 mod profile;
 mod reports;

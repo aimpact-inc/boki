@@ -143,6 +143,7 @@ enum DesktopUpdate {
     Memory(crate::store::MemoryView),
     Board(Result<(String, Box<HostUiSnapshot>), String>),
     Snapshot(Box<HostUiSnapshot>),
+    Inbox(Vec<byok_bot_collaboration::rules::OutboxItem>),
     Receipt(HostReceipt),
     Notice(Option<String>),
     ProviderPresets(Lookup<Vec<ProviderPreset>>),
@@ -1056,12 +1057,14 @@ fn attach_backend(store: BokiStore, ask: bool) {
                 root.clone(),
                 browsers.clone(),
             );
-            match bridge.snapshot().await {
-                Ok(snap) => {
+            let head = bridge.inbox_head().await;
+            let mut inbox = match (head, bridge.snapshot().await) {
+                (Ok(head), Ok(snap)) => {
                     connectors.observe(&snap.board);
                     let _ = worker_upd.send(DesktopUpdate::Snapshot(Box::new(snap)));
+                    head
                 }
-                Err(err) => {
+                (Err(err), _) | (_, Err(err)) => {
                     let _ = worker_upd.send(DesktopUpdate::Stopped(stopped(
                         format!("Boki couldn’t start: {err}"),
                         StartHelp::TryAgain,
@@ -1069,7 +1072,7 @@ fn attach_backend(store: BokiStore, ask: bool) {
                     tokio::join!(bridge.shutdown(), browsers.close());
                     return;
                 }
-            }
+            };
             if kept_version {
                 let message = crate::updates::NOT_UPDATED.into();
                 let _ = worker_upd.send(DesktopUpdate::Maintenance(
@@ -1684,6 +1687,15 @@ fn attach_backend(store: BokiStore, ask: bool) {
                             connectors.observe(&snap.board);
                             let _ = worker_upd.send(DesktopUpdate::Snapshot(Box::new(snap)));
                         }
+                        match bridge.inbox_since(inbox).await {
+                            Ok((head, items)) => {
+                                inbox = head;
+                                if !items.is_empty() {
+                                    let _ = worker_upd.send(DesktopUpdate::Inbox(items));
+                                }
+                            }
+                            Err(err) => log::warn!("inbox: {err}"),
+                        }
                     }
                     changed = remote_rx.changed() => {
                         if changed.is_err() {
@@ -1780,6 +1792,7 @@ fn attach_backend(store: BokiStore, ask: bool) {
                 DesktopUpdate::Snapshot(snap) => {
                     store.update(|s| apply_host_snapshot_to_state(store, s, *snap));
                 }
+                DesktopUpdate::Inbox(items) => store.update(|s| s.inbox_changes.extend(items)),
                 DesktopUpdate::Board(result) => store.update(|s| {
                     s.board_busy = false;
                     s.board_reply = Some(result.map(|(id, snap)| {
