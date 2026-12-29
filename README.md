@@ -15,7 +15,7 @@ Boki 可以直接用已登录订阅的 Claude Code 或 Codex 主持 Bot 对话�
 ## 架构与工作区
 
 - **`boki-app`（根目录）**：共享 UI、状态存储、四种任务动效和六种波奇贴纸、`PersonalHostBridge`（桌面端进程内 SQLite Host，默认 `0` TCP 端口）与移动远程客户端。
-- **`crates/boki-remote`**：13 方法 `PHONE_REMOTE_METHODS` 契约与出站净化（`phone_sanitize`），接到 SDK 的 `PhoneBridge`。配对、监听、吊销、中继连接与 LAN Direct 由 SDK 的 [`byok-remote`](https://github.com/aimpact-inc/byok-rust/blob/fe8d24ef58224c4273e41bdba0e51289f95049a6/docs/adr/0026-remote-crates.md) 提供。
+- **`crates/boki-remote`**：13 方法 `PHONE_REMOTE_METHODS` 契约与出站净化（`phone_sanitize`），接到 SDK 的 `PhoneBridge`。配对、监听、吊销、中继连接与 LAN Direct 由 SDK 的 [`byok-remote`](https://github.com/aimpact-inc/byok-rust/blob/6359764729e6a04e3ac933ac3ca09e7027d13fa5/docs/adr/0026-remote-crates.md) 提供。
 - **`crates/boki-worker`**：独立 Worker 二进制，拉起经 `codeSha256` 校验的 `pi-runtime` `v0.1.5` 及其他 CLI runtime。
 - **`crates/boki-relay` & `workers/boki-relay`**：可选的不存明文加密转发中继（Rust 服务端与 Cloudflare Workers + Durable Objects 版本）。
 
