@@ -1452,7 +1452,7 @@ fn a_review_is_asked_for_read_and_sent_back() -> Result<(), String> {
     t.app.press("id:code-board")?;
     t.app.press("id:task-open")?;
     // What leaves this computer, and whose allowance it takes, is said before the press.
-    t.app.wait_for("The goal, the project rules and all changes go as text to the service of the model chosen for tasks, once for each reviewer. This uses that account’s allowance. Reviewers have no tools and can’t reach your files.")?;
+    t.app.wait_for("The goal, the project rules, the check results, all changes and earlier findings go as text to the service of the model chosen for tasks, once for each reviewer. This uses that account’s allowance. Reviewers have no tools and can’t reach your files.")?;
     t.app.press("id:task-reviews-ask")?;
     t.app.wait_for("Reviewer 1")?;
     t.app.wait_for("id:task-reviews-stop")?;
