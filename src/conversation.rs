@@ -13,6 +13,7 @@ use crate::store::{
     PendingRequestStatus, ThreadKind, ThreadStatus, ThreadSummary,
 };
 use crate::trf;
+use crate::ui::nav::{peer_face, still_face};
 use crate::ui::{
     Approval, ApprovalAction, Composer, ComposerIds, PlainLines, approval_card, chat_empty,
     composer, owner_bubble, prose, remark, say, tr, turn_progress,
@@ -62,6 +63,8 @@ pub struct Conversation {
     draft: Memo<SharedString>,
     thread: Memo<Option<ThreadSummary>>,
     name: Memo<SharedString>,
+    /// The bot the thread belongs to.
+    bot: Memo<SharedString>,
     /// Where the thread's messages are, and their keys.
     messages: Memo<Rc<Vec<(usize, SharedString)>>>,
     greeting: Memo<Option<SharedString>>,
@@ -91,6 +94,7 @@ impl Conversation {
                     .map_or_else(|| "Boki".into(), |t| thread_name(s, t))
             })
         });
+        let bot = computed(move || store.read(|s| s.bot_of(&s.active_thread_id)));
         let messages = computed(move || store.read(|s| s.messages.index(&s.active_thread_id)));
         let draft = computed(move || {
             store.read(|s| {
@@ -135,6 +139,7 @@ impl Conversation {
             draft,
             thread,
             name,
+            bot,
             messages,
             greeting,
             approval,
@@ -158,10 +163,11 @@ impl Conversation {
         });
     }
 
-    /// Boki, the thread's name, and its state.
+    /// The bot's face, the thread's name, and its state.
     pub fn header(self) -> impl IntoElement {
         let thread = self.thread;
         corgi_indicator()
+            .bot(self.bot)
             .thread_id(move || {
                 thread.with(|t| t.as_ref().map_or_else(|| "none".into(), |t| t.id.clone()))
             })
@@ -202,6 +208,8 @@ impl Conversation {
     }
 
     fn first_message(self) -> impl IntoElement {
+        let side = if self.mobile { 88.0 } else { 112.0 };
+        let peer = peer_face(self.bot);
         scroll()
             .keyboard_taps(KeyboardTaps::Handled)
             .app_class("flex-1")
@@ -209,8 +217,12 @@ impl Conversation {
                 view()
                     .app_class("w-full max-w-3xl self-center gap-6 px-6 py-4")
                     .child(dynamic(move || {
-                        self.greeting.get().map(|_| {
-                            untracked(|| crate::corgi::pet_boki(if self.mobile { 88.0 } else { 112.0 }))
+                        self.greeting.with(Option::is_some).then(|| match peer.get() {
+                            Some(family) => still_face(family, side)
+                                .test_id("bot-greeting-face")
+                                .app_class("self-center")
+                                .into_element(),
+                            None => untracked(|| crate::corgi::pet_boki(side).into_element()),
                         })
                     }))
                     .child(text(move || tr("chat.hello")).app_class(if self.mobile {

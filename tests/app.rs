@@ -463,6 +463,100 @@ fn chat_state() -> BokiState {
 }
 
 #[test]
+fn the_chat_shows_the_face_of_the_bot_it_is_with() -> Result<(), String> {
+    use boki_app::board::{Agent, Board};
+    #[component]
+    fn BotsHarness() -> impl IntoElement {
+        ensure_boki_theme();
+        let bots = [("boki", "Boki"), ("ada", "Ada"), ("ben", "Ben")];
+        let store = BokiStore::new_with_state(BokiState {
+            tray_ready: true,
+            active_thread_id: "main-boki".into(),
+            threads: bots
+                .iter()
+                .map(|(id, _)| {
+                    test_thread(&format!("main-{id}"), ThreadKind::Main, ThreadStatus::Idle)
+                })
+                .collect(),
+            board: Board {
+                agents: bots
+                    .iter()
+                    .map(|(id, name)| Agent {
+                        id: (*id).into(),
+                        name: (*name).into(),
+                        main: format!("main-{id}"),
+                        standing: byok_bot_collaboration::rules::Standing::Active,
+                        mode: byok_bot_collaboration::rules::Mode::Auto,
+                        instructions: String::new(),
+                    })
+                    .collect(),
+                thread_bots: bots
+                    .iter()
+                    .map(|(id, _)| (format!("main-{id}"), (*id).to_owned()))
+                    .collect(),
+                ..Board::default()
+            },
+            ..BokiState::default()
+        });
+        provide_context(store);
+        harness_window(move || {
+            view()
+                .flex_1()
+                .child(boki_app::desktop::desktop_shell())
+                .children(bots.map(|(id, _)| {
+                    nsh_base::button()
+                        .test_id(&format!("open-{id}"))
+                        .child(text(id))
+                        .on_press(move || {
+                            store.update(|s| s.active_thread_id = format!("main-{id}").into());
+                        })
+                }))
+                .child(
+                    nsh_base::button()
+                        .test_id("work")
+                        .child(text("work"))
+                        .on_press(move || {
+                            store.update(|s| {
+                                for t in &mut s.threads {
+                                    t.status = ThreadStatus::Working;
+                                }
+                            });
+                        }),
+                )
+                .into_element()
+        })
+    }
+
+    let faces = ["sprout", "tide", "momo", "pico", "luna"];
+    let shown = |app: &Headless| {
+        faces
+            .into_iter()
+            .filter(|f| app.screen().id(&format!("bot-header-face-{f}")).is_ok())
+            .collect::<Vec<_>>()
+    };
+    let mut app = start_harness::<BotsHarness>(Os::MacOs, 1280.0);
+    app.wait_for("id:boki-pet")?;
+    app.press("id:open-ada")?;
+    app.wait_for("id:bot-greeting-face")?;
+    assert!(app.screen().id("boki-pet").is_err());
+
+    app.press("id:work")?;
+    app.wait_for_gone("id:bot-greeting-face", Duration::from_secs(1))?;
+    let ada = shown(&app);
+    assert_eq!(ada.len(), 1);
+    assert!(app.screen().id("boki-corgi-image").is_err());
+    app.press("id:open-ben")?;
+    app.run_for(Duration::from_millis(100))?;
+    let ben = shown(&app);
+    assert_eq!(ben.len(), 1);
+    assert_ne!(ada, ben);
+    app.press("id:open-boki")?;
+    app.wait_for("id:boki-corgi-image")?;
+    assert!(shown(&app).is_empty());
+    Ok(())
+}
+
+#[test]
 fn an_update_holds_the_message_box_and_keeps_the_draft() -> Result<(), String> {
     #[component]
     fn UpdateHarness() -> impl IntoElement {

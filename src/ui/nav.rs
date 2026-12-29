@@ -249,6 +249,28 @@ fn portrait(bot: &str, unread: bool, waiting: bool, motion: bool) -> String {
     format!("brand/bots/product/{bot}/{file}")
 }
 
+/// The face of a bot other than the default one, which Boki's own stickers stand for. `None` also
+/// where no roster is known, as on a phone.
+pub(crate) fn peer_face(id: Memo<SharedString>) -> Memo<Option<&'static str>> {
+    let faces = use_context::<Portraits>();
+    computed(move || {
+        faces?
+            .0
+            .with(|all| all.get(id.get().as_str()).copied())
+            .filter(|family| *family != "boki")
+    })
+}
+
+/// A quiet portrait, `side` points wide. Screen readers pass over it.
+pub(crate) fn still_face(family: &str, side: f32) -> nsh_core::element::Image {
+    let path = portrait(family, false, false, false);
+    image(bot_image_asset(&path).expect("bundled bot portrait"))
+        .w(px(side))
+        .h(px(side))
+        .accessible(false)
+        .accessibility_elements_hidden(true)
+}
+
 /// A stationary portrait outside the notification list.
 pub fn face(id: impl IntoReactive<SharedString>, small: bool) -> impl IntoElement {
     bot_face(super::surface::memo(id), small, None)
