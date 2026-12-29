@@ -144,8 +144,18 @@ pub fn full() -> Board {
         },
     ]));
     board.inbox = read(json!([
-        item(3, "bot-main", "trip", json!({"subject": "question", "question": "question-1"})),
-        item(4, "bot-research", "research", json!({"subject": "question", "question": "question-2"})),
+        item(
+            3,
+            "bot-main",
+            "trip",
+            json!({"subject": "question", "question": "question-1"})
+        ),
+        item(
+            4,
+            "bot-research",
+            "research",
+            json!({"subject": "question", "question": "question-2"})
+        ),
         item(
             1,
             "bot-research",

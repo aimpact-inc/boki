@@ -9,8 +9,8 @@ use super::{apps, bots, general, reports, voice};
 use crate::board::{BoardScope, TopicPostKind, split_reply};
 use crate::conversation::{ChatIds, Conversation};
 use crate::store::{
-    BokiStore, DesktopTab, MaintenanceLockState, MessageAuthor, MessageItem, MessageKey,
-    PendingRequestStatus,
+    BokiStore, DesktopTab, LocalAgent, MaintenanceLockState, MessageAuthor, MessageItem,
+    MessageKey, PendingRequestStatus,
 };
 use crate::ui::{
     ComposerIds, bar, copy_icon, icon_btn, notice, pane_btn, primary_btn, quiet_btn, say, tr,
@@ -169,6 +169,8 @@ fn onboarding(store: BokiStore) -> impl IntoElement {
             !later.get()
                 && store.read(|s| {
                     s.tray_ready
+                        && !s.looking_for_agents
+                        && !s.agents.iter().any(LocalAgent::works_unchosen)
                         && !s.providers.iter().any(|p| p.enabled)
                         // The Host lists the computer itself, always active, as a default account.
                         && !s.accounts.iter().any(|a| a.active && !a.is_default)

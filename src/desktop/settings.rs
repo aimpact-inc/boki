@@ -7,15 +7,16 @@ use nsh_design::{BadgeVariant, spinner};
 use super::abilities::{bots_pick, lost_tools};
 use crate::corgi::{CORGI_DISPLAY_PT, corgi_portrait};
 use crate::store::{
-    AccountLoginUiState, AccountRecord, BokiStore, DesktopTab, MaintenanceLockState,
-    McpServerRecord, PluginRecord, ProviderKeyState, ProviderRecord, SkillRecord,
+    AccountLoginUiState, AccountRecord, AgentState, BokiStore, DesktopTab, LocalAgent,
+    MaintenanceLockState, McpServerRecord, PluginRecord, ProviderKeyState, ProviderRecord,
+    SkillRecord,
 };
 use crate::trf;
 use crate::ui::{
     MenuAction, badge_text, caption, choice_input, confirm, copy_btn, empty, folder_input,
     form_dialog, form_field, heading, icon_tile, label_strong, may_open, notice, open_link, page,
     panel, primary_btn, quiet_btn, row, row_menu, row_text, rows, say, say_each, secret_input,
-    section_with, service_name, text_input, tr,
+    section, section_with, service_name, text_input, toggle, tr,
 };
 
 /// The settings page of `tab`.
@@ -526,6 +527,7 @@ fn login_panel(store: BokiStore) -> impl IntoElement {
 
 fn providers_page(store: BokiStore) -> impl IntoElement {
     let providers = computed(move || store.read(|s| s.providers.clone()));
+    let agents = computed(move || store.read(|s| s.agents.clone()));
     let adding = signal(false);
     let name = signal(SharedString::default());
     let protocol = signal(SharedString::from("openai-chat"));
@@ -551,6 +553,22 @@ fn providers_page(store: BokiStore) -> impl IntoElement {
         view()
             .app_class("gap-4")
             .child(trouble(store))
+            .child(when(
+                move || agents.with(|a| !a.is_empty()),
+                move || {
+                    section(
+                        "agents.title",
+                        dynamic(move || {
+                            let agents = agents.get();
+                            untracked(move || {
+                                rows()
+                                    .children(agents.into_iter().map(|a| agent_row(store, a)))
+                                    .into_element()
+                            })
+                        }),
+                    )
+                },
+            ))
             .child(list_or_empty(
                 providers,
                 move |provider| provider_row(store, provider),
@@ -639,6 +657,70 @@ fn providers_page(store: BokiStore) -> impl IntoElement {
                     )),
             )),
     )
+}
+
+/// An agent that is installed here. Only one that never asks has a switch: without it, it does nothing.
+fn agent_row(store: BokiStore, agent: LocalAgent) -> impl IntoElement {
+    let name = service_name(&agent.id);
+    // Each one writes its name around the number in its own way.
+    let version = agent.version.unwrap_or_default();
+    let number = version.split_whitespace().find(|word| {
+        word.trim_start_matches('v')
+            .starts_with(|c: char| c.is_ascii_digit())
+    });
+    let version = SharedString::from(number.unwrap_or_default().to_owned());
+    let (state, never_asks, allowed) = (agent.state, agent.never_asks, agent.without_asking);
+    let trouble = match state {
+        AgentState::Ready => None,
+        AgentState::SignedOut => Some("agents.signedOut"),
+        AgentState::TooOld => Some("agents.tooOld"),
+        AgentState::Broken => Some("agents.broken"),
+    };
+    let ask = trf!("agents.allowAsk", name = name);
+    let id = agent.id;
+    row()
+        .test_id("desktop-agent-row")
+        .child(icon_tile("square-terminal"))
+        .child(row_text(name, move || {
+            let how = tr(if never_asks {
+                "agents.neverAsks"
+            } else {
+                "agents.ownRules"
+            });
+            SharedString::from(if version.is_empty() {
+                how.to_string()
+            } else {
+                format!("{version} · {how}")
+            })
+        }))
+        .when_some(trouble, |el, key| {
+            el.child(badge_text(
+                "desktop-agent-state",
+                BadgeVariant::Warning,
+                move || tr(key),
+            ))
+        })
+        .when(never_asks && state == AgentState::Ready, |el| {
+            el.child(toggle(
+                "desktop-agent-allow",
+                "agents.allow",
+                allowed,
+                false,
+                move |may| {
+                    let id = id.clone();
+                    if !may {
+                        store.let_agent_work_without_asking(&id, false);
+                        return;
+                    }
+                    confirm(
+                        ask.clone(),
+                        Some(tr("agents.allowNote")),
+                        tr("agents.allowDo"),
+                        move || store.let_agent_work_without_asking(&id, true),
+                    );
+                },
+            ))
+        })
 }
 
 fn provider_row(store: BokiStore, provider: ProviderRecord) -> impl IntoElement {

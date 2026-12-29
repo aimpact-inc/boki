@@ -164,6 +164,9 @@ pub fn service_name(runtime: &str) -> SharedString {
         "codex" => "Codex".to_owned(),
         "gemini" => "Gemini".to_owned(),
         "pi" => "Pi".to_owned(),
+        "grok" => "Grok".to_owned(),
+        "opencode" => "OpenCode".to_owned(),
+        "agy" => "Antigravity".to_owned(),
         other => other.to_owned(),
     })
 }
