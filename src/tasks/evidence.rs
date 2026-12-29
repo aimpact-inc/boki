@@ -31,8 +31,8 @@ const ENTRIES_MAX: usize = 1_000;
 const ENTRIES_KEPT: usize = 100;
 const LIST_MAX: usize = 50;
 
-/// The answer to a version that was sent back and is put up again.
 pub(crate) const RECORD_FULL: &str = "Boki keeps no more about this task.";
+/// The answer to a version that was sent back and is put up again.
 pub(crate) const SAME_AGAIN: &str = "Nothing has changed since this was sent back.";
 
 /// A GitHub repository, whatever it is called now.
