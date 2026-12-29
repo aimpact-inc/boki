@@ -31,8 +31,9 @@ pub fn page(
 }
 
 /// The line over a conversation, a channel or a pane: what it is, then what can be done with it.
+/// Its height is fixed, so that the hairlines of panes side by side meet.
 pub fn bar() -> View {
-    view().app_class("min-h-14 shrink-0 flex-row items-center gap-1 border-b border-border px-3")
+    view().app_class("h-14 shrink-0 flex-row items-center gap-1 border-b border-border px-3")
 }
 
 /// The name in a [`bar`].
@@ -139,7 +140,8 @@ fn empty_with_media(
     action: impl IntoElement,
 ) -> impl IntoElement {
     nsh_design::empty()
-        .app_class("py-12")
+        // Its dashed frame would stand against the hairlines around it.
+        .app_class("border-0 py-12")
         .child(
             empty_header().child(media).child(
                 empty_title()
@@ -148,6 +150,13 @@ fn empty_with_media(
             ),
         )
         .child(empty_content().child(action))
+}
+
+/// A pane with nothing to show: [`empty`] in its middle.
+pub fn empty_pane(icon_name: &'static str, title: &'static str) -> View {
+    view()
+        .app_class("flex-1 justify-center p-4")
+        .child(empty(icon_name, title, view()))
 }
 
 /// One object of its own on a page: a sign-in, a pairing code.

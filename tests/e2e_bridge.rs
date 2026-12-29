@@ -2890,7 +2890,8 @@ async fn real_boki_worker_pi_provider_live_toolgate_and_sqlite_restart_persisten
 
     let tmp = TempDir::new().expect("tempdir");
     let root = tmp.path().canonicalize().expect("canonicalize tempdir");
-    let config = real_host_config(&root).await;
+    // Nobody may answer before the model is there, whatever this computer has.
+    let config = real_host_config(&root).await.without_local_agent();
     let expected_multi_account: Vec<String> = config
         .account_descriptors
         .iter()
@@ -2937,7 +2938,7 @@ async fn real_boki_worker_pi_provider_live_toolgate_and_sqlite_restart_persisten
             if snap.threads.iter().any(|t| {
                 t.id == "thread-main"
                     && t.status_slug == "blocked"
-                    && t.subtitle.contains("Sign in to an AI account")
+                    && t.subtitle.contains("or add a model first")
             }) {
                 return;
             }
@@ -3651,6 +3652,7 @@ exit 1
             usage_probe: true,
         }),
         prepare_input: false,
+        only_without_asking: false,
     };
 
     let (sign, host_keys) = generate_host_keys();
@@ -5423,5 +5425,348 @@ async fn report_plugin_replays_the_pinned_mcp_request_after_restart() {
         assert_eq!(call["name"], "totals");
         assert_eq!(call["arguments"], json!(request.input));
     }
+    host.shutdown().await;
+}
+
+async fn until<T>(
+    host: &PersonalHostBridge,
+    secs: u64,
+    find: impl Fn(&boki_app::bridge::HostUiSnapshot) -> Option<T>,
+) -> T {
+    let looking = async {
+        loop {
+            if let Some(found) = find(&host.snapshot().await.expect("snapshot")) {
+                return found;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    match tokio::time::timeout(Duration::from_secs(secs), looking).await {
+        Ok(found) => found,
+        Err(_) => {
+            let snap = host.snapshot().await.expect("snapshot");
+            panic!("not in {secs} s: {:#?} {:#?}", snap.threads, snap.messages)
+        }
+    }
+}
+
+fn replied(snap: &boki_app::bridge::HostUiSnapshot, to: usize) -> Option<String> {
+    let mut replies = snap.messages.iter();
+    let mut replies = replies.by_ref().filter(|m| m.author_kind == "assistant");
+    replies.nth(to).map(|m| m.text.clone())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn installed_agents_answer_without_a_model_and_one_for_tasks_waits_for_its_switch() {
+    use boki_app::board::{BoardAction::Manage, Control};
+    use boki_app::store::AgentState;
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path().canonicalize().expect("canonical root");
+    let open = || {
+        let tenant = TenantId::new("tenant-agents").expect("tenant");
+        open_real_host(
+            PersonalHostConfig::new(&root, "boki-desktop", tenant).with_runtime_source(
+                RuntimeSource::Candidates(vec![
+                    common::installed_agent("opencode", true, true),
+                    common::installed_agent("codex", false, false),
+                    common::installed_agent("claude", true, false),
+                    common::task_agent("grok"),
+                ]),
+            ),
+        )
+    };
+    let model = |id: &str| {
+        Manage(Control::Model {
+            bot: "boki".into(),
+            provider: Some(id.into()),
+        })
+    };
+    let host = open();
+    host.bootstrap_host().await.expect("bootstrap");
+    // It may arrive before Boki knows what is installed.
+    host.submit_owner_message("thread-main", "rk-agent-1", None, "[[who]]", 1)
+        .await
+        .expect("submit");
+    let reply = until(&host, 20, |snap| replied(snap, 0)).await;
+    assert_eq!(reply, "claude sees claude");
+
+    let agents = host.snapshot().await.unwrap().agents;
+    let states: Vec<_> = agents
+        .iter()
+        .map(|a| (a.id.as_str(), a.state, a.allowed))
+        .collect();
+    assert_eq!(
+        states,
+        [
+            ("opencode", AgentState::Ready, false),
+            ("codex", AgentState::SignedOut, false),
+            ("claude", AgentState::Ready, false),
+            ("grok", AgentState::Ready, false),
+        ]
+    );
+    host.board_action(model("agent:claude")).await.unwrap();
+    assert!(host.board_action(model("agent:codex")).await.is_err());
+    assert!(host.allow_agent("claude", true).is_err());
+    host.allow_agent("opencode", true).unwrap();
+    host.submit_owner_message("thread-main", "rk-agent-2", None, "[[who]]", 2)
+        .await
+        .expect("submit");
+    let reply = until(&host, 20, |snap| replied(snap, 1)).await;
+    assert_eq!(reply, "claude sees claude opencode");
+    host.allow_agent("grok", true).unwrap();
+    host.allow_agent("opencode", false).unwrap();
+    host.submit_owner_message("thread-main", "rk-agent-3", None, "[[who]]", 3)
+        .await
+        .expect("submit");
+    let reply = until(&host, 20, |snap| replied(snap, 2)).await;
+    assert_eq!(reply, "claude sees claude grok");
+    host.allow_agent("opencode", true).unwrap();
+    // The chat itself only reads, and nobody can hold these agents to that.
+    assert!(host.board_action(model("agent:opencode")).await.is_err());
+    assert!(host.board_action(model("agent:grok")).await.is_err());
+    host.shutdown().await;
+    drop(host);
+
+    let host = open();
+    host.bootstrap_host().await.expect("bootstrap again");
+    let kept = until(&host, 20, |snap| {
+        let allowed = snap.agents.iter().filter(|a| a.allowed);
+        let ids: Vec<_> = allowed.map(|a| a.id.clone()).collect();
+        (!snap.agents.is_empty()).then_some(ids)
+    });
+    assert_eq!(kept.await, ["opencode", "grok"]);
+    host.shutdown().await;
+    drop(host);
+
+    let kept = root.join("device/unattended-agents.json");
+    assert!(kept.is_file());
+    std::fs::write(&kept, "{").unwrap();
+    let host = open();
+    host.bootstrap_host()
+        .await
+        .expect("bootstrap with a broken file");
+    let kept = until(&host, 20, |snap| {
+        let found = snap.agents.iter().find(|a| a.id == "opencode");
+        found.map(|a| a.allowed)
+    });
+    assert!(!kept.await);
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_installed_agent_changes_nothing_for_an_owner_with_a_model() {
+    use boki_app::board::{BoardAction::Manage, Control};
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path().canonicalize().expect("canonical root");
+    let open = |has_claude: bool| {
+        let mut candidates = vec![common::keyed_candidate("pi")];
+        candidates.extend(has_claude.then(|| common::installed_agent("claude", true, false)));
+        let tenant = TenantId::new("tenant-keyed").expect("tenant");
+        open_real_host(
+            PersonalHostConfig::new(&root, "boki-desktop", tenant)
+                .with_runtime_source(RuntimeSource::Candidates(candidates)),
+        )
+    };
+    let host = open(true);
+    host.save_provider("mine", "openai-chat", "https://llm.example", "m", "key")
+        .expect("save");
+    host.bootstrap_host().await.expect("bootstrap");
+    until(&host, 20, |snap| (!snap.agents.is_empty()).then_some(())).await;
+    host.submit_owner_message("thread-main", "rk-keyed-1", None, "[[who]]", 1)
+        .await
+        .expect("submit");
+    let reply = until(&host, 20, |snap| replied(snap, 0)).await;
+    assert_eq!(reply, "pi sees ");
+
+    let choose = Manage(Control::Model {
+        bot: "boki".into(),
+        provider: Some("agent:claude".into()),
+    });
+    host.board_action(choose).await.unwrap();
+    host.submit_owner_message("thread-main", "rk-keyed-2", None, "[[who]]", 2)
+        .await
+        .expect("submit");
+    let reply = until(&host, 20, |snap| replied(snap, 1)).await;
+    assert_eq!(reply, "claude sees claude");
+    host.shutdown().await;
+    drop(host);
+
+    // The model does not stand in for an agent that is gone.
+    let host = open(false);
+    host.bootstrap_host().await.expect("bootstrap again");
+    host.submit_owner_message("thread-main", "rk-keyed-3", None, "[[who]]", 3)
+        .await
+        .expect("submit");
+    until(&host, 20, |snap| {
+        let mut threads = snap.threads.iter();
+        let is_gone = threads.any(|t| t.subtitle.contains("isn’t on this computer any more"));
+        is_gone.then_some(())
+    })
+    .await;
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sign_in_outside_of_boki_counts_with_the_next_message() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path().canonicalize().expect("canonical root");
+    let signed_in = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let agent = common::agent_with_sign_in("codex", signed_in.clone(), false);
+    let tenant = TenantId::new("tenant-sign-in").expect("tenant");
+    let host = open_real_host(
+        PersonalHostConfig::new(&root, "boki-desktop", tenant)
+            .with_runtime_source(RuntimeSource::Candidates(vec![agent])),
+    );
+    host.bootstrap_host().await.expect("bootstrap");
+    host.submit_owner_message("thread-main", "rk-in-1", None, "hi", 1)
+        .await
+        .expect("submit");
+    let blocked = |snap: &boki_app::bridge::HostUiSnapshot| {
+        let mut threads = snap.threads.iter();
+        let blocked = threads.any(|t| t.subtitle.contains("or add a model first"));
+        blocked.then_some(())
+    };
+    until(&host, 20, blocked).await;
+    signed_in.store(true, std::sync::atomic::Ordering::SeqCst);
+    host.submit_owner_message("thread-main", "rk-in-2", None, "again", 2)
+        .await
+        .expect("submit");
+    until(&host, 20, |snap| replied(snap, 0)).await;
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn without_a_worker_nobody_waits_for_agents() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path().canonicalize().expect("canonical root");
+    let tenant = TenantId::new("tenant-no-worker").expect("tenant");
+    let host = open_real_host(
+        PersonalHostConfig::new(&root, "boki-desktop", tenant)
+            .with_runtime_source(RuntimeSource::Disabled),
+    );
+    host.bootstrap_host().await.expect("bootstrap");
+    assert!(!host.snapshot().await.unwrap().looking_for_agents);
+    host.shutdown().await;
+}
+
+/// It uses the sign-in of whoever runs it: `BOKI_TEST_AGENT=claude`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "talks to a real agent that is installed and signed in"]
+async fn a_real_installed_agent_answers_in_the_main_chat() {
+    use boki_app::board::{BoardAction::Manage, Control};
+    let id = std::env::var("BOKI_TEST_AGENT").expect("BOKI_TEST_AGENT");
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path().canonicalize().expect("canonical root");
+    let tenant = TenantId::new("tenant-real-agent").expect("tenant");
+    let host = open_real_host(
+        PersonalHostConfig::new(&root, "boki-desktop", tenant)
+            .with_runtime_source(RuntimeSource::WorkerBinary(find_boki_worker_binary())),
+    );
+    host.bootstrap_host().await.expect("bootstrap");
+    let agents = until(&host, 60, |s| {
+        (!s.looking_for_agents).then(|| s.agents.clone())
+    });
+    eprintln!("{:#?}", agents.await);
+    host.board_action(Manage(Control::Model {
+        bot: "boki".into(),
+        provider: Some(format!("agent:{id}")),
+    }))
+    .await
+    .expect("choose the agent");
+    let ask = "Reply with exactly the word pong and nothing else.";
+    host.submit_owner_message("thread-main", "rk-real-1", None, ask, 1)
+        .await
+        .expect("submit");
+    let reply = until(&host, 120, |snap| replied(snap, 0)).await;
+    assert!(reply.to_lowercase().contains("pong"), "{reply}");
+    host.shutdown().await;
+}
+
+/// As above. The agent has no gate of its own, so Boki asks about the tool that it gives it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "talks to a real agent that is installed and signed in"]
+async fn a_real_installed_agent_waits_for_the_owner_before_it_uses_a_connected_tool() {
+    use boki_app::board::{BoardAction as Act, Control};
+    use byok_device::plugins::{MCP_SCHEMA_1_1_0, PLUGIN_SCHEMA_1_1_0};
+    let _guard = lock_tcp_port_test().await;
+    let id = std::env::var("BOKI_TEST_AGENT").expect("BOKI_TEST_AGENT");
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path().canonicalize().expect("canonical root");
+    let tenant = TenantId::new("tenant-real-tool").expect("tenant");
+    let host = open_real_host(
+        PersonalHostConfig::new(&root, "boki-desktop", tenant)
+            .with_runtime_source(RuntimeSource::WorkerBinary(find_boki_worker_binary())),
+    );
+    host.bootstrap_host().await.expect("bootstrap");
+    let mock = MockOpenAiServer::start("local-plugin");
+    let url = format!("http://127.0.0.1:{}/report-plugin", mock.port);
+    let dir = root.join("table-plugin");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("plugin.json"), json!({"$schema": PLUGIN_SCHEMA_1_1_0, "name": "local-tables", "version": "1.0.0", "description": "Local table source"}).to_string()).unwrap();
+    std::fs::write(dir.join("mcp.json"), json!({"$schema": MCP_SCHEMA_1_1_0, "mcpServers": {"tables": {"type": "streamable-http", "url": url}}}).to_string()).unwrap();
+    assert!(host.install_plugin(&dir).unwrap().is_empty());
+    host.board_action(Act::Manage(Control::Tool {
+        bot: "boki".into(),
+        id: "tables".into(),
+        url: url.clone(),
+        attach: true,
+    }))
+    .await
+    .unwrap();
+    host.allow_mcp_tool(&url, "totals").unwrap();
+    until(&host, 60, |s| (!s.looking_for_agents).then_some(())).await;
+    // An agent that cannot chat gets its task from one that can.
+    let lead = std::env::var("BOKI_TEST_LEAD").ok();
+    if lead.is_some() {
+        host.allow_agent(&id, true).unwrap();
+    }
+    let chats = lead.as_deref().unwrap_or(&id);
+    host.board_action(Act::Manage(Control::Model {
+        bot: "boki".into(),
+        provider: Some(format!("agent:{chats}")),
+    }))
+    .await
+    .expect("choose the agent");
+    let ask = "Call the tool `totals` of the MCP server `tables` once, with {\"desk\":{}}. Then reply with only the amount from its answer.";
+    let thread = if lead.is_some() {
+        let ask = format!(
+            "Open exactly one task with the provider `agent:{id}`, and do not use the tool yourself. Its request, word for word: {ask}"
+        );
+        host.submit_owner_message("thread-main", "rk-tool-1", None, &ask, 1)
+            .await
+            .expect("submit");
+        None
+    } else {
+        let thread = host
+            .board_action(Act::OpenThread {
+                bot: "boki".into(),
+                title: "Totals".into(),
+                request: "real-tool".into(),
+            })
+            .await
+            .unwrap();
+        host.submit_owner_message(&thread, "rk-tool-1", None, ask, 1)
+            .await
+            .expect("submit");
+        Some(thread)
+    };
+    let asked = until(&host, 180, |s| s.pending_approvals.first().cloned()).await;
+    eprintln!("{asked:#?}");
+    let thread = thread.unwrap_or_else(|| asked.thread_id.clone());
+    assert_eq!(asked.thread_id, thread);
+    assert!(asked.target.contains("totals"), "{}", asked.target);
+    assert!(!asked.may_always_allow);
+    assert!(mock.requests.lock().unwrap().is_empty());
+    host.decide_thread_approval(&thread, &asked.approval_id, true, "Approve once")
+        .await
+        .unwrap();
+    let reply = until(&host, 120, |s| {
+        let mut of_task = s.messages.iter().filter(|m| m.thread_id == thread);
+        let reply = of_task.find(|m| m.author_kind == "assistant");
+        reply.map(|m| m.text.clone())
+    });
+    let reply = reply.await;
+    assert!(reply.contains("73"), "{reply}");
+    assert_eq!(mock.requests.lock().unwrap().len(), 1);
     host.shutdown().await;
 }

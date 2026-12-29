@@ -10,11 +10,12 @@ mod board;
 
 use boki_app::shell::shell;
 use boki_app::store::{
-    AccountLoginUiState, AccountRecord, ApprovalChoice, ApprovalTier, BokiState, BokiStore,
-    DesktopTab, HostStopped, LiveStep, MaintenanceLockState, McpAllowlistEntry, McpServerRecord, MessageAuthor, MessageItem,
-    MessageKey, MobileConnectionState, MobileScreen, NeedsYouReason, PairedPhone, PairingInfo,
-    PendingApproval, PluginRecord, Progress, ProviderKeyState, ProviderRecord, RelayUiState,
-    SkillRecord, StartHelp, ThreadKind, ThreadStatus, ThreadSummary, TodoItem, TurnId,
+    AccountLoginUiState, AccountRecord, AgentState, ApprovalChoice, ApprovalTier, BokiState,
+    BokiStore, DesktopTab, HostStopped, LiveStep, LocalAgent, MaintenanceLockState,
+    McpAllowlistEntry, McpServerRecord, MessageAuthor, MessageItem, MessageKey,
+    MobileConnectionState, MobileScreen, NeedsYouReason, PairedPhone, PairingInfo, PendingApproval,
+    PluginRecord, Progress, ProviderKeyState, ProviderRecord, RelayUiState, SkillRecord, StartHelp,
+    ThreadKind, ThreadStatus, ThreadSummary, TodoItem, TurnId,
 };
 use boki_app::ui::ensure_boki_theme;
 use nsh_core::element::desktop::window as app_window;
@@ -78,8 +79,18 @@ const SCENES: [fn(&mut BokiState); 23] = [
             message: "The update didn’t go through. You still have the version you had, with everything in it.".into(),
         };
     },
-    |s| *s = stopped("This copy of Boki needs your OK to use its key in the keychain. When your Mac asks, choose Always Allow. Your bots and chats are safe.", StartHelp::AllowKeys),
-    |s| *s = stopped("An update stopped halfway and some of Boki’s files are missing. Install Boki again. Your bots and chats are still here.", StartHelp::Quit),
+    |s| {
+        *s = stopped(
+            "This copy of Boki needs your OK to use its key in the keychain. When your Mac asks, choose Always Allow. Your bots and chats are safe.",
+            StartHelp::AllowKeys,
+        )
+    },
+    |s| {
+        *s = stopped(
+            "An update stopped halfway and some of Boki’s files are missing. Install Boki again. Your bots and chats are still here.",
+            StartHelp::Quit,
+        )
+    },
     |s| *s = BokiState::new_mobile_unpaired(),
 ];
 
@@ -340,6 +351,22 @@ fn full() -> BokiState {
             key_state,
             enabled: true,
             answer_limit: None,
+        })
+        .to_vec(),
+        agents: [
+            ("claude", "2.1.358 (Claude Code)", AgentState::Ready, false),
+            ("codex", "codex-cli 0.180.0", AgentState::SignedOut, false),
+            ("opencode", "2.6.7", AgentState::Ready, true),
+        ]
+        .map(|(id, version, state, never_asks)| LocalAgent {
+            id: id.into(),
+            version: Some(version.into()),
+            state,
+            subscribed: state == AgentState::Ready && !never_asks,
+            never_asks,
+            can_only_read: !never_asks,
+            effort: !never_asks,
+            allowed: false,
         })
         .to_vec(),
         skills: vec![

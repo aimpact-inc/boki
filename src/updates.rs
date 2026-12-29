@@ -242,7 +242,7 @@ pub struct Prepared {
     staged: Staged,
     journal: Journal,
     updates: PathBuf,
-    _lock: File,
+    _lock: Lock,
 }
 
 /// The file `name` of the installation at `root`. Other installations share the directory.
@@ -254,13 +254,26 @@ fn journal_path(updates: &Path, root: &Path) -> PathBuf {
     of(updates, "pending-swap", root, "json")
 }
 
-fn lock(updates: &Path, root: &Path) -> io::Result<File> {
+/// The one update of an installation at a time. It ends with this value, not once every copy of the
+/// file is closed: a program that Boki starts meanwhile holds one until it runs.
+#[derive(Debug)]
+struct Lock(File);
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        if let Err(e) = self.0.unlock() {
+            log::warn!("Cannot let go of the update lock: {e}");
+        }
+    }
+}
+
+fn lock(updates: &Path, root: &Path) -> io::Result<Lock> {
     fs::create_dir_all(updates)?;
     let path = of(updates, "install", root, "lock");
     let file = byok_platform::directory::Directory::open(updates)?
         .open_or_create_file(Path::new(path.file_name().unwrap_or_default()))?;
     file.try_lock().map_err(bad)?;
-    Ok(file)
+    Ok(Lock(file))
 }
 
 /// At start, before anything opens the data: settles an update that was cut short. `Ok(true)` when
@@ -539,6 +552,19 @@ pub(crate) mod tests {
                 "{text}"
             );
         }
+    }
+
+    /// A program being started holds the open files of this one until it runs.
+    #[test]
+    fn an_update_that_ended_makes_way_though_its_lock_file_is_still_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        // The temporary folder of macOS is behind a link, which `lock` refuses.
+        let updates = tmp.path().canonicalize().unwrap();
+        let held = lock(&updates, &updates).unwrap();
+        let _inherited = held.0.try_clone().unwrap();
+        assert!(lock(&updates, &updates).is_err());
+        drop(held);
+        lock(&updates, &updates).unwrap();
     }
 
     #[cfg(unix)]

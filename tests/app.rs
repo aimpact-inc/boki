@@ -1315,6 +1315,7 @@ fn device_subsystems_round_trip_and_restart_persistence() -> Result<(), String> 
             usage_probe: false,
         }),
         prepare_input: false,
+        only_without_asking: false,
     };
 
     let open_bridge =
@@ -2214,6 +2215,17 @@ fn bot_with_a_plugin() -> BokiState {
         enabled: true,
         answer_limit: None,
     }];
+    let agent = |id: &str, never_asks| boki_app::store::LocalAgent {
+        id: id.into(),
+        version: None,
+        state: boki_app::store::AgentState::Ready,
+        subscribed: !never_asks,
+        never_asks,
+        can_only_read: !never_asks,
+        effort: false,
+        allowed: never_asks,
+    };
+    state.agents = vec![agent("claude", false), agent("opencode", true)];
     let url = "https://tables.example/mcp".to_owned();
     let mut board = Board {
         agents: vec![Agent {
@@ -2285,6 +2297,16 @@ fn a_bot_has_models_for_its_other_work_and_reports_take_plugin_data() -> Result<
     app.press("id:memory-close")?;
     app.wait_for_gone("id:boki-scene-search", Duration::from_secs(1))?;
     app.press("id:bot-model")?;
+    app.press("text:Claude")?;
+    assert_eq!(
+        ASKED.lock().unwrap().pop(),
+        Some(BoardAction::Manage(Control::Model {
+            bot: "boki".into(),
+            provider: Some("agent:claude".into()),
+        }))
+    );
+    app.press("id:answered")?;
+    app.press("id:bot-model")?;
     app.press("id:bot-model-tasks")?;
     app.wait_for("text:Same model")?;
     app.press("text:Fast · small >> nth=1")?;
@@ -2332,4 +2354,188 @@ fn a_bot_has_models_for_its_other_work_and_reports_take_plugin_data() -> Result<
     assert_eq!(request.input["year"], 2026);
     assert_eq!(request.pointer.as_deref(), Some("/tables/0"));
     Ok(())
+}
+
+#[test]
+fn the_lines_over_the_chat_and_the_pane_beside_it_meet() -> Result<(), String> {
+    #[component]
+    fn PanesHarness() -> impl IntoElement {
+        ensure_boki_theme();
+        provide_context(BokiStore::new_with_state(chat_state()));
+        harness_window(|| boki_app::desktop::desktop_shell().into_element())
+    }
+
+    let mut app = start_harness::<PanesHarness>(Os::MacOs, 1280.0);
+    app.wait_for("id:report-library")?;
+    app.press("id:report-library")?;
+    app.wait_for("id:reports-bar")?;
+    let foot = |id: &str| -> Result<Points, String> {
+        let at = app.screen().layout(id)?.ok_or("not laid out")?.bounds;
+        Ok(at.origin.y + at.size.height)
+    };
+    assert_eq!(foot("id:conv-header")?, foot("id:reports-bar")?);
+    Ok(())
+}
+
+#[test]
+fn message_boxes_are_as_high_with_a_microphone_as_without() -> Result<(), String> {
+    use boki_app::ui::{Composer, ComposerIds, composer, icon_btn};
+
+    fn message_box(input: &'static str, tools: AnyElement) -> impl IntoElement {
+        composer(
+            Composer {
+                ids: ComposerIds {
+                    input,
+                    send: "send",
+                    stop: "stop",
+                },
+                placeholder: computed(|| "Message".into()),
+                draft: computed(SharedString::default),
+                disabled: computed(|| false),
+                running: computed(|| false),
+                on_change: |_| {},
+                on_send: || {},
+                on_stop: Box::new(|| {}),
+                on_key: Box::new(|_| {}),
+            },
+            view(),
+            tools,
+        )
+    }
+
+    #[component]
+    fn BoxesHarness() -> impl IntoElement {
+        ensure_boki_theme();
+        harness_window(|| {
+            view()
+                .app_class("flex-1 flex-row items-end")
+                .child(message_box("plain", view().into_element()))
+                .child(message_box(
+                    "spoken",
+                    icon_btn("mic", "mic", "voice.start", false, || {}).into_element(),
+                ))
+                .into_element()
+        })
+    }
+
+    let mut app = start_harness::<BoxesHarness>(Os::MacOs, 1280.0);
+    app.wait_for("id:mic")?;
+    let top = |id: &str| -> Result<Points, String> {
+        Ok(app
+            .screen()
+            .layout(id)?
+            .ok_or("not laid out")?
+            .bounds
+            .origin
+            .y)
+    };
+    assert_eq!(top("id:plain")?, top("id:spoken")?);
+    Ok(())
+}
+
+#[test]
+fn an_agent_that_cannot_only_read_has_a_switch_and_one_that_never_asks_a_question_too()
+-> Result<(), String> {
+    use boki_app::store::{AgentState, DesktopTab, LocalAgent, StoreBackend};
+    use std::sync::Mutex;
+
+    static ALLOWED: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
+    struct Allows(BokiStore);
+    impl StoreBackend for Allows {
+        fn allow_agent(&self, id: &str, may: bool) {
+            ALLOWED.lock().expect("allowed").push((id.to_owned(), may));
+            self.0.update(|s| {
+                let mut agents = s.agents.iter_mut();
+                if let Some(agent) = agents.find(|a| a.id == id) {
+                    agent.allowed = may;
+                }
+            });
+        }
+    }
+
+    #[component]
+    fn AgentsHarness() -> impl IntoElement {
+        ensure_boki_theme();
+        let agent = |id: &str, state, never_asks| LocalAgent {
+            id: id.into(),
+            version: Some("1.2.3".into()),
+            state,
+            subscribed: !never_asks,
+            never_asks,
+            can_only_read: !never_asks,
+            effort: false,
+            allowed: false,
+        };
+        let store = BokiStore::new_with_state(BokiState {
+            desktop_tab: DesktopTab::Providers,
+            agents: vec![
+                agent("claude", AgentState::Ready, false),
+                agent("codex", AgentState::SignedOut, false),
+                agent("opencode", AgentState::Ready, true),
+                LocalAgent {
+                    can_only_read: false,
+                    ..agent("grok", AgentState::Ready, false)
+                },
+            ],
+            ..BokiState::default()
+        });
+        store.attach_backend(std::rc::Rc::new(Allows(store)));
+        provide_context(store);
+        harness_window(|| boki_app::desktop::desktop_shell().into_element())
+    }
+
+    let mut app = start_harness::<AgentsHarness>(Os::MacOs, 1100.0);
+    app.wait_for("id:desktop-providers-panel")?;
+    app.wait_for("OpenCode")?;
+    app.wait_for("Signed out")?;
+    app.wait_for("1.2.3 · Tasks only, by its own permission settings")?;
+    app.on_dialog(|_| DialogAnswer::Press("Cancel".into()));
+    app.press("Work without asking")?;
+    assert!(ALLOWED.lock().expect("allowed").is_empty());
+    app.on_dialog(|_| DialogAnswer::Press("Allow".into()));
+    app.press("Work without asking")?;
+    app.press("Work without asking")?;
+    // No question comes for one that asks for itself.
+    app.on_dialog(|_| DialogAnswer::Press("Cancel".into()));
+    app.press("Work on tasks")?;
+    let expected = [
+        ("opencode".to_owned(), true),
+        ("opencode".to_owned(), false),
+        ("grok".to_owned(), true),
+    ];
+    assert_eq!(*ALLOWED.lock().expect("allowed"), expected);
+    Ok(())
+}
+
+/// The whole window with a Host of its own, in a folder of its own. `BOKI_WORKER_BIN` names the worker.
+#[test]
+#[ignore = "talks to a real agent that is installed and signed in"]
+fn a_new_boki_answers_with_an_installed_agent() -> Result<(), String> {
+    #[component]
+    fn Whole() -> impl IntoElement {
+        ensure_boki_theme();
+        let store = BokiStore::new_with_state(BokiState::new_desktop_initializing());
+        provide_context(store);
+        boki_app::desktop_runtime::attach_desktop_backend(store);
+        nsh_core::element::desktop::window()
+            .id("main")
+            .content(boki_app::desktop::desktop_shell)
+    }
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(Points(1200.0), Points(780.0)),
+        environment: Environment {
+            os: Os::MacOs,
+            ..Environment::default()
+        },
+        ..EngineConfig::new(Root::of::<Whole>())
+    })
+    .map_err(|e| e.to_string())?;
+    let long = Duration::from_secs(90);
+    app.wait_for_within("id:desktop-tray-badge >> text:Ready", long)?;
+    app.type_text(
+        "id:desktop-composer-input",
+        "What is 17 times 3? Reply with only the number.",
+    )?;
+    app.press("id:desktop-send-btn")?;
+    app.wait_for_within("id:desktop-message-list >> text:51", long)
 }

@@ -90,6 +90,11 @@ enum DesktopCmd {
         answer_limit: String,
     },
     RemoveProvider(String),
+    LookForAgents,
+    AllowAgent {
+        id: String,
+        may: bool,
+    },
     PinSkill {
         id: String,
         path: String,
@@ -290,7 +295,7 @@ fn apply_host_snapshot_to_state(store: BokiStore, state: &mut BokiState, snap: H
                 target: SharedString::from(a.target),
                 impact: SharedString::from(a.impact),
                 tool_name: a.tool_name.map(SharedString::from),
-                choices: vec![
+                choices: [
                     ApprovalChoice {
                         id: "approve-once".into(),
                         label: "Approve once".into(),
@@ -309,8 +314,11 @@ fn apply_host_snapshot_to_state(store: BokiStore, state: &mut BokiState, snap: H
                         approve: true,
                         desktop_only: true,
                     },
-                ],
-                allow_always_on_desktop: true,
+                ]
+                .into_iter()
+                .filter(|choice| a.may_always_allow || !choice.desktop_only)
+                .collect(),
+                allow_always_on_desktop: a.may_always_allow,
             },
         );
     }
@@ -448,6 +456,8 @@ fn apply_host_snapshot_to_state(store: BokiStore, state: &mut BokiState, snap: H
             }
         })
         .collect();
+    state.agents = snap.agents;
+    state.looking_for_agents = snap.looking_for_agents;
     state.skills = snap
         .skills
         .into_iter()
@@ -763,6 +773,17 @@ impl StoreBackend for DesktopHostBackend {
 
     fn remove_provider(&self, name: &str) {
         let _ = self.tx.send(DesktopCmd::RemoveProvider(name.to_owned()));
+    }
+
+    fn look_for_agents(&self) {
+        let _ = self.tx.send(DesktopCmd::LookForAgents);
+    }
+
+    fn allow_agent(&self, id: &str, may: bool) {
+        let _ = self.tx.send(DesktopCmd::AllowAgent {
+            id: id.to_owned(),
+            may,
+        });
     }
 
     fn pin_skill(&self, id: &str, path: &str) {
@@ -1091,6 +1112,9 @@ fn attach_backend(store: BokiStore, ask: bool) {
                         };
                         use crate::store::MaintenanceLockState as Lock;
                         if maintenance.is_some() && !matches!(cmd,DesktopCmd::Shutdown(_)|DesktopCmd::Maintenance(_)|DesktopCmd::Suggestions(_)){
+                            if matches!(cmd, DesktopCmd::LookForAgents) {
+                                continue;
+                            }
                             let notice="Boki is updating. Try again in a moment.";
                             let response=match cmd{
                                 DesktopCmd::Board(_)=>DesktopUpdate::Board(Err(notice.to_owned())),
@@ -1429,6 +1453,15 @@ fn attach_backend(store: BokiStore, ask: bool) {
                                     let _ = worker_upd.send(DesktopUpdate::Notice(Some(err.to_string())));
                                 }
                             },
+                            DesktopCmd::LookForAgents => {
+                                if let Err(err) = bridge.look_for_agents() {
+                                    log::warn!("agents: {err}");
+                                }
+                            }
+                            DesktopCmd::AllowAgent { id, may } => {
+                                let result = bridge.allow_agent(&id, may);
+                                let _ = worker_upd.send(DesktopUpdate::Notice(result.err().map(|e| e.to_string())));
+                            }
                             DesktopCmd::RemoveProvider(name) => {
                                 match bridge.remove_provider(&name) {
                                     Ok(_) => {
@@ -1581,8 +1614,10 @@ fn attach_backend(store: BokiStore, ask: bool) {
                                 {
                                     Ok(()) => {
                                         if desktop_always_allow {
-                                            bridge.set_unattended_consent(true);
-                                            let _ = worker_upd.send(DesktopUpdate::AlwaysAllowEnabled);
+                                            let _ = worker_upd.send(match bridge.always_allow() {
+                                                Ok(()) => DesktopUpdate::AlwaysAllowEnabled,
+                                                Err(err) => DesktopUpdate::Notice(Some(err.to_string())),
+                                            });
                                         }
                                     }
                                     Err(err) => {

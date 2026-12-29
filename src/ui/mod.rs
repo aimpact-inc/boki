@@ -37,8 +37,8 @@ pub use prose::{PlainLines, prose};
 pub use qr::{qr_code, qr_svg};
 pub use status::{StatusLook, status_glyph, thread_look};
 pub use surface::{
-    badge_text, bar, bar_title, centered_panel, column, empty, icon_tile, notice, page, panel, row,
-    row_text, rows, section, section_with,
+    badge_text, bar, bar_title, centered_panel, column, empty, empty_pane, icon_tile, notice, page,
+    panel, row, row_text, rows, section, section_with,
 };
 pub use theme::{
     MOBILE_BREAKPOINT_PT, MOBILE_TOUCH_MIN_PT, ensure_boki_theme, is_compact_layout,
