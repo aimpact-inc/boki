@@ -522,6 +522,7 @@ fn workers(nav: Nav, topic: Memo<Option<TopicRow>>) -> impl IntoElement {
                     .filter_map(|a| {
                         let worker = t.workers.iter().rev().find(|w| w.bot_id.as_str() == a.id)?;
                         Some((
+                            SharedString::from(a.id.clone()),
                             SharedString::from(a.name.clone()),
                             a.main.clone(),
                             worker.status,
@@ -538,7 +539,7 @@ fn workers(nav: Nav, topic: Memo<Option<TopicRow>>) -> impl IntoElement {
             return view().into_element();
         }
         column("flex-row flex-wrap gap-1.5 pt-3")
-            .children(on_it.into_iter().map(|(name, main, status, gone)| {
+            .children(on_it.into_iter().map(|(id, name, main, status, gone)| {
                 let look = topic_look(status);
                 let spoken = SharedString::from(format!("{name}, {}", look.word()));
                 button()
@@ -549,7 +550,7 @@ fn workers(nav: Nav, topic: Memo<Option<TopicRow>>) -> impl IntoElement {
                     .disabled(gone)
                     .accessibility_label(Some(spoken))
                     .on_press(move |_: &()| beside(nav, &main))
-                    .child(face(name.clone(), true))
+                    .child(face(id, true))
                     .child(text(name))
                     .child(status_glyph(move || look))
             }))
@@ -609,14 +610,13 @@ fn post_view(nav: Nav, post: TopicPostRecord) -> AnyElement {
     } else {
         format!("board/{}/{}/{}", post.topic_id, post.author, post.seq)
     };
-    let who = name.clone();
     view()
         .test_id("topic-post")
         .app_class("flex-row items-start gap-3")
         .child(
             view()
                 .app_class("pt-0.5")
-                .child(face(computed(move || who.clone()), false)),
+                .child(face(SharedString::from(post.author), false)),
         )
         .child(
             view()
@@ -758,8 +758,11 @@ fn post_box(nav: Nav, fresh: bool) -> impl IntoElement {
 
 fn mention_btn(nav: Nav, write: impl Fn(SharedString) + Copy + 'static) -> impl IntoElement {
     let bots = computed(move || {
-        nav.board
-            .with(|b| active_bots(b).map(|a| a.name.clone()).collect::<Vec<_>>())
+        nav.board.with(|b| {
+            active_bots(b)
+                .map(|a| (a.id.clone(), a.name.clone()))
+                .collect::<Vec<_>>()
+        })
     });
     dynamic(move || {
         let mut menu = dropdown_menu().trigger(
@@ -770,11 +773,11 @@ fn mention_btn(nav: Nav, write: impl Fn(SharedString) + Copy + 'static) -> impl 
                 .accessibility_label(move || Some(tr("channels.mention")))
                 .child(icon().name("at-sign").size(16.0)),
         );
-        for name in bots.get() {
+        for (id, name) in bots.get() {
             menu = menu.child(
                 dropdown_menu_item()
                     .label(name.clone())
-                    .leading(face(SharedString::from(name.clone()), true))
+                    .leading(face(SharedString::from(id), true))
                     .on_select(move |_: &()| {
                         let draft = nav.draft.get_untracked();
                         let gap = if draft.is_empty() || draft.ends_with(char::is_whitespace) {

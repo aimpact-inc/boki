@@ -50,7 +50,7 @@ function ear(side, angle) {
       path('M69 -70 Q111 -146 150 -153 C181 -160 191 -107 184 -74 Q178 -29 129 4Z', 'inner'),
   )
 }
-function eye(side, closed, gaze, curious) {
+function eye(side, closed, gaze, curious, brow, shadow, halo) {
   const h = 21 * (1 - closed)
   const y = -7 + gaze[1]
   const x = 56 * side + gaze[0]
@@ -62,17 +62,13 @@ function eye(side, closed, gaze, curious) {
       -50 - (curious && side === 1 ? 10 : 0),
       side * 21,
       1,
-      oval(0, 3, 16, 9, '#ef982e') + oval(0, 0, 16, 9, 'white'),
-    ) + (closed < 0 || closed > 0.78 ? lid : open)
+      oval(0, 3, 16, 9, shadow) + oval(0, 0, 16, 9, brow),
+    ) + (halo ? oval(x, y, 23, Math.max(0, h) + 3, '#ffedd6') : '') + (closed < 0 || closed > 0.78 ? lid : open)
   )
 }
-function face({ blink = 0, wink = 0, gaze = [0, 0], ears = [0, 0], mood = 'happy', pant = 0 }) {
+function expression({ blink = 0, wink = 0, gaze = [0, 0], mood = 'happy', pant = 0, brow = 'white', shadow = '#ef982e', halo = false }) {
   const curious = mood === 'ask',
     happy = mood === 'happy'
-  const mask =
-    'M-148 24 C-150 -47 -83 -102 0 -102 C83 -102 150 -47 148 24 C157 85 83 137 0 137 C-83 137 -157 85 -148 24Z'
-  const cheek =
-    'M-150 36 Q-154 34 -159 37 Q-155 25 -146 18 Q-151 16 -153 17 C-139 3 -117 -8 -93 3 C-59 20 -54 26 -25 11 Q0 0 25 11 C54 26 59 20 93 3 C117 -8 139 3 153 17 Q151 16 146 18 Q155 25 159 37 Q154 34 150 36 C154 87 78 137 0 137 C-78 137 -154 87 -150 36Z'
   const mouth = happy
     ? path(`M-52 44 Q-34 67 0 52 Q34 67 52 44 C44 ${114 + pant} -44 ${114 + pant} -52 44`, 'mouth') +
       path(`M-27 67 Q0 54 27 67 C26 ${107 + pant} -26 ${107 + pant} -27 67`, 'tongue') +
@@ -82,14 +78,26 @@ function face({ blink = 0, wink = 0, gaze = [0, 0], ears = [0, 0], mood = 'happy
       ? oval(0, 65, 12, 14, 'mouth')
       : line('M-32 52 Q-19 70 0 55 Q19 70 32 52', 'nose', 6)
   return (
+    pair((s) => eye(s, s > 0 && wink ? wink : blink, gaze, curious, brow, shadow, halo)) +
+    mouth +
+    path('M-24 24 C-24 7 24 7 24 24 C24 36 10 47 0 47 C-10 47 -24 36 -24 24', 'nose')
+  )
+}
+// The menu bar and Bot portrait share the same crop and head angle.
+const portrait = { x: 244, y: 286, tilt: 7, scale: 1.085, ear: -8 }
+function face(options) {
+  const { ears = [0, 0] } = options
+  const mask =
+    'M-148 24 C-150 -47 -83 -102 0 -102 C83 -102 150 -47 148 24 C157 85 83 137 0 137 C-83 137 -157 85 -148 24Z'
+  const cheek =
+    'M-150 36 Q-154 34 -159 37 Q-155 25 -146 18 Q-151 16 -153 17 C-139 3 -117 -8 -93 3 C-59 20 -54 26 -25 11 Q0 0 25 11 C54 26 59 20 93 3 C117 -8 139 3 153 17 Q151 16 146 18 Q155 25 159 37 Q154 34 150 36 C154 87 78 137 0 137 C-78 137 -154 87 -150 36Z'
+  return (
     ear(-1, ears[0]) +
     ear(1, ears[1]) +
     path(mask, 'fur') +
     path('M-32 -99 Q0 -105 32 -99 C15 -71 16 -22 49 22 L-49 22 C-16 -22 -15 -71 -32 -99', 'white') +
     path(cheek, 'white') +
-    pair((s) => eye(s, s > 0 && wink ? wink : blink, gaze, curious)) +
-    mouth +
-    path('M-24 24 C-24 7 24 7 24 24 C24 36 10 47 0 47 C-10 47 -24 36 -24 24', 'nose')
+    expression(options)
   )
 }
 function paw(pads = false) {
@@ -128,4 +136,4 @@ function heart(x, y, s, r = 0) {
         path('M0 52 C-122 -22 -32 -90 0 -43 C32 -90 122 -22 0 52', 'pink') + oval(-32, -28, 10, 7, '#ffcdcf'),
       )
 }
-module.exports = { pi, group, place, path, oval, line, pair, defs, face, paw, tail, bib, spark, heart }
+module.exports = { pi, group, place, path, oval, line, pair, defs, grad, expression, portrait, face, paw, tail, bib, spark, heart }

@@ -101,7 +101,7 @@ fn waiting_row(nav: Nav, item: OutboxItem) -> impl IntoElement {
     let seen = subject.clone();
     row()
         .test_id("waiting-row")
-        .child(face(computed(move || bot.clone()), false))
+        .child(face(SharedString::from(item.bot.to_string()), false))
         .child(row_text(title, move || tr(kind)))
         .child(closes.then(|| {
             quiet_btn(

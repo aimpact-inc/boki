@@ -191,17 +191,54 @@ pub fn thread_line(
 
 include!(concat!(env!("OUT_DIR"), "/bot_assets.rs"));
 
-fn portrait(name: &str, unread: bool, waiting: bool, motion: bool) -> String {
-    // All list surfaces carry the display name, including archived topic authors.
-    let bot = if name.eq_ignore_ascii_case("Boki") {
-        "boki"
-    } else {
-        let peers = ["sprout", "luna", "momo", "tide", "pico"];
-        let hash = name
-            .bytes()
-            .fold(0u32, |n, b| n.wrapping_mul(31).wrapping_add(b.into()));
-        peers[hash as usize % peers.len()]
-    };
+// A roster shares the same animated and static faces across every desktop surface.
+#[derive(Clone, Copy)]
+struct Portraits(Memo<std::collections::BTreeMap<String, &'static str>>);
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub(crate) fn install_portraits(board: Memo<crate::board::Board>) {
+    provide_context(Portraits(computed(move || {
+        board.with(|b| assign_portraits(&b.agents))
+    })));
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn assign_portraits(
+    agents: &[crate::board::Agent],
+) -> std::collections::BTreeMap<String, &'static str> {
+    use byok_bot_collaboration::rules::Standing;
+    const PEERS: [&str; 5] = ["sprout", "tide", "momo", "pico", "luna"];
+    let mut roster: Vec<_> = agents.iter().collect();
+    // Archived bots still appear in channel history. Visible bots choose first.
+    roster.sort_unstable_by_key(|a| (a.standing == Standing::Archived, &a.id));
+    let primary = roster
+        .iter()
+        .find(|a| a.id == crate::bridge::DEFAULT_BOT_ID)
+        .or_else(|| roster.iter().find(|a| a.name.eq_ignore_ascii_case("Boki")))
+        .map(|a| &a.id);
+    let mut uses = [0usize; PEERS.len()];
+    let mut assigned = std::collections::BTreeMap::new();
+    for agent in roster {
+        let family = if Some(&agent.id) == primary {
+            "boki"
+        } else {
+            let hash = agent
+                .id
+                .bytes()
+                .fold(0u32, |n, b| n.wrapping_mul(31).wrapping_add(b.into()));
+            let slot = (0..PEERS.len())
+                .map(|offset| (hash as usize % PEERS.len() + offset) % PEERS.len())
+                .min_by_key(|&i| uses[i])
+                .expect("the portrait palette is nonempty");
+            uses[slot] += 1;
+            PEERS[slot]
+        };
+        assigned.insert(agent.id.clone(), family);
+    }
+    assigned
+}
+
+fn portrait(bot: &str, unread: bool, waiting: bool, motion: bool) -> String {
     let file = match (waiting, unread, motion) {
         (true, _, true) => "waiting.webp",
         (true, _, false) => "waiting.png",
@@ -213,21 +250,25 @@ fn portrait(name: &str, unread: bool, waiting: bool, motion: bool) -> String {
 }
 
 /// A stationary portrait outside the notification list.
-pub fn face(name: impl IntoReactive<SharedString>, small: bool) -> impl IntoElement {
-    bot_face(super::surface::memo(name), small, None)
+pub fn face(id: impl IntoReactive<SharedString>, small: bool) -> impl IntoElement {
+    bot_face(super::surface::memo(id), small, None)
 }
 
 /// The sidebar alone reacts to the main thread and the bot's inbox.
 pub fn bot_face(
-    name: Memo<SharedString>,
+    id: Memo<SharedString>,
     small: bool,
     alerts: Option<(Memo<bool>, Memo<usize>)>,
 ) -> impl IntoElement {
     let side = if small { 20.0 } else { 32.0 };
+    let faces = use_context::<Portraits>().expect("desktop portrait roster");
     image(move || {
         let (unread, waiting) = alerts.map_or((false, false), |(u, w)| (u.get(), w.get() > 0));
+        let family = faces
+            .0
+            .with(|all| all.get(id.get().as_str()).copied().unwrap_or("boki"));
         let path = portrait(
-            &name.get(),
+            family,
             unread,
             waiting,
             (unread || waiting) && super::motion::motion_enabled(),
@@ -351,8 +392,50 @@ fn notification_portraits_keep_pending_work_visible_before_unread_messages() {
         (false, true, false, "waiting.png"),
         (true, false, false, "unread.png"),
     ] {
-        let path = portrait("Boki", unread, waiting, motion);
+        let path = portrait("boki", unread, waiting, motion);
         assert_eq!(path, format!("brand/bots/product/boki/{expected}"));
         assert!(bot_image_asset(&path).is_some());
     }
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[test]
+fn visible_bots_get_distinct_faces_even_when_their_names_or_slots_collide() {
+    use crate::board::Agent;
+    use byok_bot_collaboration::rules::{Mode, Standing};
+    let mut roster: Vec<_> = [
+        ("boki", "Boki"),
+        ("research", "Research"),
+        ("writer", "小文"),
+        ("notes", "Notes"),
+        ("mail", "Mail"),
+        ("docs", "Docs"),
+    ]
+    .into_iter()
+    .map(|(id, name)| Agent {
+        id: id.into(),
+        name: name.into(),
+        main: id.into(),
+        standing: Standing::Active,
+        mode: Mode::Auto,
+        instructions: String::new(),
+    })
+    .collect();
+    let faces = assign_portraits(&roster);
+    assert_eq!(faces["boki"], "boki");
+    assert_ne!(faces["research"], faces["writer"]);
+    assert_eq!(
+        faces
+            .values()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        6
+    );
+    for family in faces.values() {
+        assert!(bot_image_asset(&portrait(family, false, false, false)).is_some());
+    }
+    roster[2].name = "Research".into();
+    roster[2].standing = Standing::Suspended;
+    roster.reverse();
+    assert_eq!(assign_portraits(&roster), faces);
 }

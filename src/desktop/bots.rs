@@ -24,6 +24,13 @@ pub fn bot_row(nav: Nav, bot: Memo<Option<Agent>>) -> impl IntoElement {
     let name = computed(move || {
         bot.with(|b| SharedString::from(b.as_ref().map(|b| b.name.clone()).unwrap_or_default()))
     });
+    let id = computed(move || {
+        bot.with(|b| {
+            b.as_ref()
+                .map(|b| SharedString::from(b.id.clone()))
+                .unwrap_or_default()
+        })
+    });
     let thread = computed(move || {
         let main = bot.with(|b| b.as_ref().map(|b| b.main.clone()))?;
         store.read(|s| s.threads.iter().find(|t| t.id.as_ref() == main).cloned())
@@ -70,7 +77,7 @@ pub fn bot_row(nav: Nav, bot: Memo<Option<Agent>>) -> impl IntoElement {
         "conv-bot",
         line,
         false,
-        crate::ui::nav::bot_face(name, false, Some((line.unread, waiting))),
+        crate::ui::nav::bot_face(id, false, Some((line.unread, waiting))),
         waiting_count(waiting),
         move || {
             if let Some(main) = bot.with_untracked(|b| b.as_ref().map(|b| b.main.clone())) {
