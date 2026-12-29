@@ -1085,7 +1085,7 @@ async fn what_appears_after_the_first_look_still_stops_the_write() {
 
 /// Stops `git` where it is about to update the files, until the file `go` is there.
 const HOLD: &str = r#"case "$*" in *read-tree*)
-    touch "$here/held"; while [ ! -f "$here/go" ]; do sleep 0.02; done;; esac"#;
+    touch "$here/held"; while [ -d "$here/bin" ] && [ ! -f "$here/go" ]; do sleep 0.02; done;; esac"#;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn of_two_deliveries_to_one_branch_one_wins_and_the_other_is_told() {
