@@ -556,7 +556,7 @@ fn full() -> BokiState {
     state
 }
 
-/// Coding agents in every state, in two folders of one name; or, with `BOKI_HC_SOCKET`, the ones that run
+/// Coding agents in every state, in two projects of one name and in a worktree; or, with `BOKI_HC_SOCKET`, the ones that run
 /// there, to try a terminal without a Host.
 #[cfg(target_os = "macos")]
 fn coding() -> CodeStore {
@@ -570,6 +570,7 @@ fn coding() -> CodeStore {
         }))
         .expect("a terminal")
     };
+    let copy = worktree();
     let terminals = [
         (
             1,
@@ -601,7 +602,25 @@ fn coding() -> CodeStore {
             "thinking",
             "A state from tomorrow",
         ),
+        (7, &copy, "claude-code", "working", "Write the importer"),
+        (8, &copy, "codex", "done", "Review the importer"),
     ]
     .map(terminal);
     CodeStore::new(CodeState::ready(&terminals))
+}
+
+/// A linked worktree, as far as the list looks at one.
+#[cfg(target_os = "macos")]
+fn worktree() -> String {
+    use std::fs;
+    let root = std::env::temp_dir().join("boki-gallery");
+    let (own, copy) = (
+        root.join("ledger/.git/worktrees/ledger-importer"),
+        root.join("ledger-importer"),
+    );
+    fs::create_dir_all(&own).expect("a repository");
+    fs::create_dir_all(&copy).expect("a worktree");
+    fs::write(own.join("commondir"), "../..").expect("its repository");
+    fs::write(copy.join(".git"), format!("gitdir: {}", own.display())).expect("its link");
+    copy.to_string_lossy().into_owned()
 }

@@ -2,7 +2,7 @@
 
 use nsh_base::button as base_button;
 use nsh_core::prelude::*;
-use nsh_design::{ItemSize, icon, item, kbd, sidebar_menu_button};
+use nsh_design::{ItemSize, collapsible_trigger_style, icon, item, kbd, sidebar_menu_button};
 
 use super::i18n::{say, tr};
 use super::status::{StatusLook, status_glyph, thread_look};
@@ -86,6 +86,33 @@ pub fn line_row(
     trailing: impl IntoElement,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
+    line_item(test_id, line, roomy, None, lead, trailing, on_press)
+}
+
+/// A [`line_row`] that stands for several, and shows or hides them.
+pub fn line_fold(
+    test_id: &'static str,
+    line: Line,
+    open: Memo<bool>,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    let arrow = collapsible_trigger_style();
+    let arrow = icon()
+        .name(arrow.chevron_icon_name())
+        .size(14.0)
+        .icon_class(move || Some(arrow.open(open.get()).chevron_class().into()));
+    line_item(test_id, line, false, Some(open), view(), arrow, on_press)
+}
+
+fn line_item(
+    test_id: &'static str,
+    line: Line,
+    roomy: bool,
+    open: Option<Memo<bool>>,
+    lead: impl IntoElement,
+    trailing: impl IntoElement,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
     let Line {
         title,
         detail,
@@ -98,6 +125,7 @@ pub fn line_row(
         .size(ItemSize::Sm)
         .pressable(true)
         .selected(selected)
+        .expanded(move || open.map(|open| open.get()))
         .app_class(if roomy {
             "min-h-16 rounded-xl px-3"
         } else {

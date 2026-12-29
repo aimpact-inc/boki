@@ -3,7 +3,8 @@
 
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
@@ -279,8 +280,102 @@ fn an_agent_that_asks_is_counted() -> Result<(), String> {
     t.core
         .tell(&json!({"seq": 3, "terminal": "t1", "type": "turn",
         "data": {"state": "blocked", "turn": 1}}));
-    t.app.wait_for("Claude Code · Needs you")?;
+    t.app.wait_for("Claude Code · Needs you · alpha")?;
     t.app.wait_for("label:1 waiting for you")?;
+    Ok(())
+}
+
+/// Where on the screen `words` stand among the texts.
+fn order(app: &Headless, words: &str) -> usize {
+    let texts = app.screen().texts();
+    texts
+        .iter()
+        .position(|text| *text == words)
+        .unwrap_or_else(|| panic!("no {words} in {texts:?}"))
+}
+
+#[test]
+fn what_waits_for_the_user_stands_on_top() -> Result<(), String> {
+    let mut asks = terminal("t2", Some("codex"), "blocked", "Asks");
+    asks["foreground"]["cwd"] = json!("/work/beta");
+    let mut t = open(
+        vec![terminal("t1", Some("claude-code"), "idle", "Rests"), asks],
+        |_| {},
+    );
+    t.app.press("id:mode-code")?;
+    // It is away from its project, so it names it.
+    t.app.wait_for("Codex · Needs you · beta")?;
+    assert!(order(&t.app, "Asks") < order(&t.app, "Rests"));
+    assert!(t.app.screen().texts().iter().all(|text| *text != "beta"));
+
+    t.core.tell(&status("t1", "blocked"));
+    t.core.tell(
+        &json!({"seq": 3, "terminal": "t2", "type": "status", "data": {
+            "status_ms": 10, "status": {"app": "codex", "state": "working"},
+        }}),
+    );
+    t.app.wait_for("Codex · Working")?;
+    t.app.wait_for("Claude Code · Needs you · alpha")?;
+    assert!(order(&t.app, "Rests") < order(&t.app, "beta"));
+    assert!(order(&t.app, "beta") < order(&t.app, "Asks"));
+    assert_eq!(rows(&t.app), 2);
+    Ok(())
+}
+
+fn git(at: &Path, args: &[&str]) {
+    let done = Command::new("git")
+        .args(["-c", "user.name=a", "-c", "user.email=a@example.com"])
+        .args(["-c", "commit.gpgsign=false"])
+        .args(args)
+        .current_dir(at)
+        .output()
+        .expect("git");
+    assert!(done.status.success(), "{done:?}");
+}
+
+#[test]
+fn a_repository_is_one_project_and_a_shared_worktree_one_row() -> Result<(), String> {
+    let dir = tempfile::tempdir().expect("a directory");
+    let main = dir.path().join("shop");
+    std::fs::create_dir_all(main.join("web")).expect("a folder");
+    git(&main, &["init", "-q"]);
+    git(&main, &["commit", "-q", "--allow-empty", "-m", "a"]);
+    git(&main, &["worktree", "add", "-q", "../shop-checkout"]);
+    git(&main, &["worktree", "add", "-q", "../shop-prices"]);
+    let at = |address: &str, folder: &str, state: &str, title: &str| {
+        let mut terminal = terminal(address, Some("codex"), state, title);
+        terminal["foreground"]["cwd"] = json!(dir.path().join(folder));
+        terminal
+    };
+    let mut t = open(
+        vec![
+            at("t1", "shop", "idle", "In the main folder"),
+            at("t2", "shop/web", "idle", "In a part of it"),
+            at("t3", "shop-prices", "idle", "Alone in a worktree"),
+            at("t4", "shop-checkout", "done", "Writes"),
+            at("t5", "shop-checkout", "working", "Reviews"),
+        ],
+        |_| {},
+    );
+    t.app.press("id:mode-code")?;
+    t.app.wait_for("Codex · Quiet · shop-prices")?;
+    let projects = t.app.screen().texts();
+    assert_eq!(projects.iter().filter(|text| **text == "shop").count(), 1);
+    // The one at work tells what the two are doing.
+    t.app.wait_for("shop-checkout")?;
+    t.app.wait_for("2 agents · Working")?;
+    assert_eq!(rows(&t.app), 3);
+
+    t.app.press("id:code-copy")?;
+    t.app.wait_for("Writes")?;
+    t.app.wait_for("Reviews")?;
+    assert_eq!(rows(&t.app), 5);
+
+    // The one that asks leaves the others.
+    t.core.tell(&status("t5", "blocked"));
+    t.app.wait_for("Claude Code · Needs you · shop")?;
+    t.app.wait_for("Codex · Ready for you · shop-checkout")?;
+    assert!(t.app.screen().id("code-copy").is_err());
     Ok(())
 }
 

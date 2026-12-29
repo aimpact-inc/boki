@@ -33,7 +33,7 @@ pub use form::{
 };
 pub use i18n::{l, lo, say, say_each, service_name, tr, when_at};
 pub use nav::{
-    Line, TabItem, face, host_status, line_row, nav_item, nav_row, search_row, tab_bar,
+    Line, TabItem, face, host_status, line_fold, line_row, nav_item, nav_row, search_row, tab_bar,
     thread_line, unread_dot, waiting_count,
 };
 pub use prose::{PlainLines, prose};

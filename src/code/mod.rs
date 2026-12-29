@@ -4,6 +4,7 @@
 //! phone. See `docs/adr/0005-code-mode-boundary.md`.
 
 pub mod hc;
+mod place;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -16,6 +17,7 @@ use tokio::sync::{Notify, watch};
 
 use crate::store::{BokiStore, DesktopTab, ThreadStatus};
 use hc::{Event, Fault, Foreground, Status, Terminal};
+use place::Place;
 
 /// Changes that come together are read together.
 const SETTLE: Duration = Duration::from_millis(150);
@@ -38,7 +40,7 @@ pub struct Session {
     pub agent: String,
     /// What it says it is about; empty while it says nothing.
     pub title: String,
-    pub folder: String,
+    pub place: Place,
     /// None: a word that Boki does not know.
     pub status: Option<ThreadStatus>,
     /// When the status last changed.
@@ -64,11 +66,12 @@ impl Session {
                 .trim_start_matches(|c: char| !c.is_alphanumeric())
                 .trim_end()
                 .to_owned(),
-            folder: terminal
-                .foreground
-                .as_ref()
-                .map_or(&terminal.cwd, |f| &f.cwd)
-                .clone(),
+            place: Place::of(
+                terminal
+                    .foreground
+                    .as_ref()
+                    .map_or(&terminal.cwd, |f| &f.cwd),
+            ),
             status: match status.state.as_str() {
                 "idle" => Some(ThreadStatus::Idle),
                 "working" => Some(ThreadStatus::Working),
@@ -80,6 +83,11 @@ impl Session {
             since: terminal.status_ms.unwrap_or_default(),
             created: terminal.created_ms,
         })
+    }
+
+    /// Whether it cannot go on without the user.
+    fn waits(&self) -> bool {
+        self.status == Some(ThreadStatus::NeedsYou)
     }
 
     pub fn name(&self) -> &str {
@@ -102,10 +110,27 @@ fn agent_name(app: &str) -> String {
     .to_owned()
 }
 
+/// One row of a project.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Row {
+    /// The linked worktree that all of `sessions` share; None for a row of one session.
+    pub copy: Option<String>,
+    pub sessions: Vec<Session>,
+}
+
+impl Row {
+    pub fn key(&self) -> String {
+        self.copy
+            .as_ref()
+            .unwrap_or(&self.sessions[0].address)
+            .clone()
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CodeState {
     pub link: Link,
-    /// By folder, and in a folder the oldest first.
+    /// By project, and in a project the oldest first.
     pub sessions: Vec<Session>,
 }
 
@@ -113,7 +138,11 @@ impl CodeState {
     pub fn ready(terminals: &[Terminal]) -> Self {
         let mut sessions: Vec<_> = terminals.iter().filter_map(Session::of).collect();
         sessions.sort_by(|a, b| {
-            (&a.folder, a.created, &a.address).cmp(&(&b.folder, b.created, &b.address))
+            (&a.place.project, a.created, &a.address).cmp(&(
+                &b.place.project,
+                b.created,
+                &b.address,
+            ))
         });
         Self {
             link: Link::Ready,
@@ -125,30 +154,84 @@ impl CodeState {
         self.sessions.iter().find(|s| s.address == address)
     }
 
-    /// Every folder with its shortest name that no other folder here has.
-    pub fn folders(&self) -> Vec<(String, String)> {
-        let mut paths: Vec<_> = self.sessions.iter().map(|s| s.folder.clone()).collect();
-        paths.dedup();
-        let last = |path: &str, parts: usize| {
-            let all: Vec<_> = path.split('/').filter(|part| !part.is_empty()).collect();
-            match all.get(all.len().saturating_sub(parts)..) {
-                Some(end) if !end.is_empty() => end.join("/"),
-                _ => path.to_owned(),
-            }
-        };
-        paths
+    /// The sessions that cannot go on without the user, the longest wait first.
+    pub fn waiting(&self) -> Vec<Session> {
+        let mut waiting: Vec<_> = self
+            .sessions
             .iter()
-            .map(|path| {
-                let shared = |parts| {
-                    paths
-                        .iter()
-                        .any(|other| other != path && last(other, parts) == last(path, parts))
-                };
-                let depth = path.split('/').count();
-                let parts = (1..depth).find(|n| !shared(*n)).unwrap_or(depth);
-                (path.clone(), last(path, parts))
+            .filter(|s| s.waits())
+            .cloned()
+            .collect();
+        waiting.sort_by_key(|s| s.since);
+        waiting
+    }
+
+    /// Every project that has a session which does not wait for the user.
+    pub fn projects(&self) -> Vec<String> {
+        let mut paths: Vec<_> = self
+            .sessions
+            .iter()
+            .filter(|s| !s.waits())
+            .map(|s| s.place.project.clone())
+            .collect();
+        paths.dedup();
+        paths
+    }
+
+    /// The rest of the sessions in `project`. Those that share a linked worktree work on the same
+    /// thing, so they share a row.
+    pub fn rows(&self, project: &str) -> Vec<Row> {
+        let mut rows: Vec<Row> = Vec::new();
+        for session in &self.sessions {
+            if session.waits() || session.place.project != project {
+                continue;
+            }
+            let copy = session.place.copy.clone();
+            match rows
+                .iter_mut()
+                .find(|row| copy.is_some() && row.copy == copy)
+            {
+                Some(row) => row.sessions.push(session.clone()),
+                None => rows.push(Row {
+                    copy,
+                    sessions: vec![session.clone()],
+                }),
+            }
+        }
+        for row in &mut rows {
+            if row.sessions.len() == 1 {
+                row.copy = None;
+            }
+        }
+        rows
+    }
+
+    /// The shortest name of `project` that no other project here has.
+    pub fn project_name(&self, project: &str) -> String {
+        let others: Vec<_> = self
+            .sessions
+            .iter()
+            .map(|s| s.place.project.as_str())
+            .filter(|other| *other != project)
+            .collect();
+        let depth = project.split('/').count();
+        let parts = (1..depth)
+            .find(|n| {
+                others
+                    .iter()
+                    .all(|other| last(other, *n) != last(project, *n))
             })
-            .collect()
+            .unwrap_or(depth);
+        last(project, parts)
+    }
+}
+
+/// The last `parts` of a path.
+pub fn last(path: &str, parts: usize) -> String {
+    let all: Vec<_> = path.split('/').filter(|part| !part.is_empty()).collect();
+    match all.get(all.len().saturating_sub(parts)..) {
+        Some(end) if !end.is_empty() => end.join("/"),
+        _ => path.to_owned(),
     }
 }
 
@@ -278,6 +361,8 @@ pub struct CodeStore {
     state: Signal<CodeState>,
     /// The session in the main pane.
     pub selected: Signal<Option<String>>,
+    /// The worktrees whose sessions are shown one by one.
+    pub open: Signal<Vec<String>>,
     /// The results the user has looked at: when each came.
     seen: Signal<HashMap<String, u64>>,
     /// Where Boki's own side was left.
@@ -293,6 +378,7 @@ impl CodeStore {
         Self {
             state: signal(state),
             selected: signal(None),
+            open: signal(Vec::new()),
             seen: signal(HashMap::new()),
             left: signal(DesktopTab::Chat),
             last: signal(false),
@@ -338,14 +424,23 @@ impl CodeStore {
         }
     }
 
+    /// What sessions that share a row are doing: the one that needs the user most tells.
+    pub fn status_of_all(self, sessions: &[Session]) -> Option<ThreadStatus> {
+        let all: Vec<_> = sessions.iter().map(|s| self.status(s)).collect();
+        [
+            Some(ThreadStatus::Failed),
+            Some(ThreadStatus::Working),
+            Some(ThreadStatus::ReadyForReview),
+            None,
+        ]
+        .into_iter()
+        .find(|status| all.contains(status))
+        .unwrap_or(Some(ThreadStatus::Idle))
+    }
+
     /// How many sessions cannot go on without the user.
     pub fn waiting(self) -> usize {
-        self.read(|s| {
-            s.sessions
-                .iter()
-                .filter(|s| s.status == Some(ThreadStatus::NeedsYou))
-                .count()
-        })
+        self.read(|s| s.sessions.iter().filter(|s| s.waits()).count())
     }
 
     /// The user looks at what the session has now.

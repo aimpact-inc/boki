@@ -1,22 +1,23 @@
-//! Code mode: the coding agents that run in the user's terminals, by folder, and the terminal of
+//! Code mode: the coding agents that run in the user's terminals, by project, and the terminal of
 //! the one at hand.
 
 use nsh_base::{Terminal, TerminalApi};
 use nsh_core::prelude::*;
 use nsh_design::{
-    ButtonVariant, TabsValue, sidebar_content, sidebar_group, sidebar_group_label, spinner, tabs,
-    tabs_list, tabs_trigger,
+    ButtonVariant, CollapsibleOpen, TabsValue, collapsible, sidebar_content, sidebar_group,
+    sidebar_group_label, spinner, tabs, tabs_list, tabs_trigger,
 };
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 
 use super::nav::{Nav, sidebar_btn};
 use crate::code::hc::{self, Input, Viewer};
-use crate::code::{CodeStore, Link, Session};
+use crate::code::{CodeStore, Link, Row, Session, last};
 use crate::store::{DesktopTab, ThreadStatus};
+use crate::trf;
 use crate::ui::{
-    Line, bar, bar_title, btn, caption, empty, line_row, notice, terminal_colors, terminal_screen,
-    thread_look, tr, waiting_count,
+    Line, bar, bar_title, btn, caption, empty, line_fold, line_row, notice, terminal_colors,
+    terminal_screen, thread_look, tr, waiting_count,
 };
 
 /// Between two tries to open a terminal that is there.
@@ -63,44 +64,71 @@ fn status_word(status: Option<ThreadStatus>) -> SharedString {
     status.map_or_else(|| tr("code.unknown"), |status| thread_look(status).word())
 }
 
-/// The sessions, by folder.
+/// The sessions that wait for the user, and then the others by project.
 pub fn session_list(code: CodeStore) -> impl IntoElement {
-    let folders = computed(move || code.read(|s| s.folders()));
-    sidebar_content().test_id("code-sessions").child(each(
-        folders,
-        |(path, _): &(String, String)| path.clone(),
-        move |folder, _| {
-            let path = folder.with_untracked(|(path, _)| path.clone());
-            let inside = computed(move || {
-                code.read(|s| {
-                    s.sessions
-                        .iter()
-                        .filter(|s| s.folder == path)
-                        .cloned()
-                        .collect::<Vec<_>>()
-                })
-            });
-            sidebar_group()
-                .child(
-                    sidebar_group_label()
-                        .text(move || Some(folder.with(|(_, name)| name.clone().into()))),
-                )
-                .child(view().app_class("gap-0.5").child(each(
-                    inside,
+    let waiting = computed(move || code.read(|s| s.waiting()));
+    let projects = computed(move || code.read(|s| s.projects()));
+    sidebar_content()
+        .test_id("code-sessions")
+        .child(when(
+            move || waiting.with(|w| !w.is_empty()),
+            move || {
+                let rows = each(
+                    waiting,
                     |s: &Session| s.address.clone(),
-                    move |session, _| session_row(code, computed(move || session.get())),
-                )))
-        },
-    ))
+                    move |session, _| {
+                        session_row(code, computed(move || session.get()), move |s| {
+                            Some(code.read(|all| all.project_name(&s.place.project)))
+                        })
+                    },
+                );
+                group(move || tr("status.needsYou"), rows)
+            },
+        ))
+        .child(each(projects, String::clone, move |project, _| {
+            let path = project.get_untracked();
+            let named = path.clone();
+            let rows = computed(move || code.read(|s| s.rows(&path)));
+            group(
+                move || code.read(|s| s.project_name(&named)).into(),
+                each(rows, Row::key, move |row, _| {
+                    let sessions = computed(move || row.with(|row| row.sessions.clone()));
+                    match row.with_untracked(|row| row.copy.clone()) {
+                        Some(copy) => copy_row(code, copy, sessions).into_element(),
+                        None => {
+                            let session = computed(move || sessions.with(|all| all[0].clone()));
+                            session_row(code, session, |s| {
+                                s.place.copy.as_ref().map(|copy| last(copy, 1))
+                            })
+                            .into_element()
+                        }
+                    }
+                }),
+            )
+        }))
 }
 
-fn session_row(code: CodeStore, session: Memo<Session>) -> impl IntoElement {
+fn group(name: impl Fn() -> SharedString + 'static, rows: impl IntoElement) -> impl IntoElement {
+    sidebar_group()
+        .child(sidebar_group_label().text(move || Some(name())))
+        .child(view().app_class("gap-0.5").child(rows))
+}
+
+/// One session; `place` says where it works, unless what stands around it does.
+fn session_row(
+    code: CodeStore,
+    session: Memo<Session>,
+    place: impl Fn(&Session) -> Option<String> + 'static,
+) -> impl IntoElement {
     let status = computed(move || session.with(|s| code.status(s)));
     let line = Line {
         title: computed(move || session.with(|s| s.name().to_owned().into())),
         detail: computed(move || {
             let word = status_word(status.get());
-            session.with(|s| format!("{} · {word}", s.agent).into())
+            session.with(|s| {
+                let place = place(s).map_or_else(String::new, |place| format!(" · {place}"));
+                format!("{} · {word}{place}", s.agent).into()
+            })
         }),
         look: computed(move || thread_look(status.get().unwrap_or(ThreadStatus::Idle))),
         unread: computed(move || status.get() == Some(ThreadStatus::ReadyForReview)),
@@ -112,6 +140,46 @@ fn session_row(code: CodeStore, session: Memo<Session>) -> impl IntoElement {
         code.selected
             .set(Some(session.with_untracked(|s| s.address.clone())));
     })
+}
+
+/// The sessions that share the worktree at `path`, one row until it is opened.
+fn copy_row(code: CodeStore, path: String, inside: Memo<Vec<Session>>) -> impl IntoElement {
+    let status = computed(move || inside.with(|all| code.status_of_all(all)));
+    let name = SharedString::from(last(&path, 1));
+    let at = path.clone();
+    let open = computed(move || code.open.with(|open| open.contains(&at)));
+    let line = Line {
+        title: computed(move || name.clone()),
+        detail: computed(move || {
+            let count = trf!("code.agents", count = inside.with(Vec::len));
+            format!("{count} · {}", status_word(status.get())).into()
+        }),
+        look: computed(move || thread_look(status.get().unwrap_or(ThreadStatus::Idle))),
+        unread: computed(move || status.get() == Some(ThreadStatus::ReadyForReview)),
+        // While it is closed it stands for the one at hand.
+        selected: computed(move || {
+            !open.get()
+                && code.selected.with(|at| {
+                    inside.with(|all| all.iter().any(|s| at.as_ref() == Some(&s.address)))
+                })
+        }),
+    };
+    collapsible()
+        .open(move || CollapsibleOpen::Controlled(open.get()))
+        .trigger(line_fold("code-copy", line, open, move || {
+            code.open.update(|open| {
+                if let Some(at) = open.iter().position(|open| *open == path) {
+                    open.remove(at);
+                } else {
+                    open.push(path.clone());
+                }
+            });
+        }))
+        .child(view().app_class("gap-0.5 pt-0.5 pl-4").child(each(
+            inside,
+            |s: &Session| s.address.clone(),
+            move |session, _| session_row(code, computed(move || session.get()), |_| None),
+        )))
 }
 
 #[derive(Clone, PartialEq)]

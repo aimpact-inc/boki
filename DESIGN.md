@@ -90,6 +90,7 @@
 | 选文件夹 | `folder_input` | `form.rs` |
 | 侧栏里的去处和对话 | `nav_row` `nav_item` `search_row` `host_status` | `nav.rs` |
 | 两行的列表：对话、话题、报告 | `line_row` `thread_line` | `nav.rs` |
+| 代表好几个的一行，点开才逐个列出 | `line_fold`，里面放在 `collapsible` 里 | `nav.rs` |
 | Bot 头像 | `face` 按 Bot ID 分配[贴纸头像](brand/bots/README.md)，侧栏 `bot_face` 按待办、未读、安静的优先级切换，减少动态效果时保留静态标记 | `nav.rs` |
 | 手机底栏 | `tab_bar` | `nav.rs` |
 | 输入框 | `composer`：上面是要带的文件，左下是「+」，右下是模型、麦克风和发送 | `chat.rs` |
@@ -156,7 +157,8 @@
 | 切换 Boki 和 Code | 选中的底色滑过去，用 `tabs` 自带的 | 直接到位 |
 | 悬停和按下会话 | 与其他 `line_row` 相同 | 只变色 |
 | 状态改变 | 图形和文字一起换，进行中转圈 | 不转 |
-| 会话出现或消失 | 没有动效：列表由外部程序决定，动起来会让人点错 | 相同 |
+| 共用 worktree 的几个会话展开和收起 | `collapsible` 带动，箭头一起转 | 直接到位 |
+| 会话出现、消失或换位置 | 没有动效：列表由外部程序决定，动起来会让人点错 | 相同 |
 | 终端内容 | 没有动效：每秒变化多次 | 相同 |
 | 光标 | 有焦点时闪烁，用 `Terminal` 自带的 | 不闪 |
 | 正在连接 | 转圈 | 静止 |
