@@ -1,5 +1,7 @@
 # Code mode 方案
 
+本文记录已批准的本机终端范围。新增的收件箱、受管任务和交付流程见 [Boki Code 设计提案](boki-code.md)、[分阶段实施计划](boki-code-plan.md)和[源码调研](research/boki-code.md)。
+
 - **状态**：已批准（2026-12-29）。阶段一已实现，真机检查还剩几项，见[阶段一的检查结果](#阶段一的检查结果)
 - **基线**：`main` 的 `1352d8e`。实现要从最新 `main` 新开 worktree
 - **范围**：macOS 桌面端，本机上由 herdr-core（`hc`）托管的编码对话
