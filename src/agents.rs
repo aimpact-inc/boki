@@ -293,6 +293,13 @@ fn read(directory: &Directory) -> std::io::Result<Stored> {
 }
 
 fn set_status(agent: &mut LocalAgent, status: &AccountStatus) {
+    // Only a new installation probe can clear a failed or missing driver.
+    if matches!(
+        agent.state,
+        AgentState::TooOld | AgentState::Broken | AgentState::DetectedOnly
+    ) {
+        return;
+    }
     agent.state = match status {
         AccountStatus::SignedIn {
             subscription: true, ..
@@ -348,5 +355,43 @@ impl Runtime for SubscriptionRuntime {
             ended,
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn login_refresh_does_not_clear_a_failed_installation_probe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let agents = LocalAgents::open(&tmp.path().canonicalize().unwrap()).unwrap();
+        for state in [
+            AgentState::TooOld,
+            AgentState::Broken,
+            AgentState::DetectedOnly,
+        ] {
+            agents.state().found = Some(vec![LocalAgent {
+                id: "claude".into(),
+                version: None,
+                state,
+                subscribed: false,
+                can_only_read: true,
+                never_asks: false,
+                effort: false,
+                access: AgentAccess::Off,
+                can_resume: true,
+            }]);
+            agents.says(
+                "claude",
+                &AccountStatus::SignedIn {
+                    subscription: true,
+                    identity: None,
+                },
+            );
+            let updated = agents.list().pop().unwrap();
+            assert_eq!(updated.state, state);
+            assert!(!updated.works_unchosen());
+        }
     }
 }

@@ -75,7 +75,7 @@
 | 选文件夹 | `folder_input` | `form.rs` |
 | 侧栏里的去处和对话 | `nav_row` `nav_item` `search_row` `host_status` | `nav.rs` |
 | 两行的列表：对话、话题、报告 | `line_row` `thread_line` | `nav.rs` |
-| 机器人、频道的头像 | `face`，取名字的第一个字 | `nav.rs` |
+| Bot 头像 | `face` 按显示名分配静态头像，侧栏 `bot_face` 按待办、未读、安静的优先级切换，减少动态效果时保留静态标记 | `nav.rs` |
 | 手机底栏 | `tab_bar` | `nav.rs` |
 | 对话 | `owner_bubble` `remark` `composer` `turn_progress` `chat_empty` | `chat.rs` |
 | 机器人写的正文 | `prose`，滚动时复用同一行，只换文字 | `prose.rs` |
@@ -103,7 +103,7 @@
 ## 6. 动效与两种尺寸
 
 - 悬停变色 100 ms，按下 150 ms 并轻微缩小。弹窗和菜单用 `nsh-design` 自带的进出场。
-- 系统要求减弱动效时全部静止，柯基显示 `static.png`。
+- 系统要求减弱动效时全部静止，任务动效显示 `static.png`，场景贴纸显示同名 PNG。
 
 | | 桌面 | 手机 |
 | --- | --- | --- |
@@ -117,7 +117,7 @@
 
 ## 7. 柯基 4 态动效（`20 fps` 单调时钟）
 
-统一规则：仅在 Boki 产品级提示区展示（**`48–64` 逻辑像素**，`128 × 128` 透明画布，straight alpha），**不替换具体 Bot 头像与列表图标**；**金耳为 Boki 自己的右耳，严禁镜像**；装饰性动效对读屏隐藏逐帧变化（`accessibilityElementsHidden`），依赖邻近文字播报状态；单调时钟按 **`floor(elapsed_ms / 50)`** 计算帧号并跳过过期帧；离开界面或切换任务立即停播并释放计时器；**任何解码失败回退同目录 `static.png`**。
+统一规则：仅在 Boki 产品级提示区展示（**`48–64` 逻辑像素**，`128 × 128` 透明画布，straight alpha），**不替换具体 Bot 头像与列表图标**；波奇采用白色贴纸边、蜜桃粉内耳和白鼻梁，保留原画朝向；装饰性动效对读屏隐藏逐帧变化（`accessibilityElementsHidden`），依赖邻近文字播报状态；单调时钟按 **`floor(elapsed_ms / 50)`** 计算帧号并跳过过期帧；离开界面或切换任务立即停播并释放计时器；**任何解码失败回退同目录 `static.png`**。
 
 | 柯基状态 | 素材路径（相对 `brand/boki/`） | 精灵图网格 | 帧率 / 时长 / 模式 | 触发条件与精确约束 | Reduced Motion 回退 |
 | --- | --- | --- | --- | --- | --- |
@@ -125,6 +125,12 @@
 | **`working`** | `product/working/loop.webp` | `sprites/working.png`（`4 × 4`） | `20 fps`（`50 ms`/帧），`16` 帧（`000–015`），`800 ms`，**`loop`** | 当前打开任务进入 `working` 且真正开始执行；**明确排除 `waiting`**（排队/等委派不小跑） | `product/working/static.png`（帧 `000`），不起计时器 |
 | **`needs-you`** | `product/needs-you/frames/{000}.png` | `sprites/needs-you.png`（`5 × 5`） | `20 fps`（`50 ms`/帧），`22` 帧（`000–021`），`1100 ms`，**`once-hold`（停在 `021`）** | `needs_you` 且原因仅限 `question` / `card` / `tool_approval`；**歪头只表示需主人决定，绝不默认授权**；`blocked`/`quota`/`failed` 不播放 | `product/needs-you/static.png`（帧 `021`），不起计时器 |
 | **`ready-for-review`** | `product/ready-for-review/frames/{000}.png` | `sprites/ready-for-review.png`（`6 × 6`） | `20 fps`（`50 ms`/帧），`32` 帧（`000–031`），`1600 ms`，**`once-hold`（停在 `031`）** | **仅非 `main` 线程**进入 `ready_for_review` 且有新结果；按 **`(thread_id, review_seq)`** 去重防重渲重播；**播放结束严禁自动已读/验收/关闭任务**；`resolved` 不播放 | `product/ready-for-review/static.png`（帧 `031`），不起计时器 |
+
+### 场景贴纸
+
+空闲的新对话在欢迎语上方显示回头摇尾的波奇，桌面宽 112 pt，手机宽 88 pt。点按后比心两秒，随后恢复摇尾。此时顶栏保留状态文字，隐藏重复的待机图。第一条消息出现时移除互动区。桌面「关于」页在没有更新任务时也能摸摸波奇。
+
+配对、同步、查找记忆和空列表有各自的[场景贴纸](brand/boki/artwork/sticker/motions/README.md)。它们不取代状态文字、任务动效或 Bot 头像。
 
 ## 8. 提交前
 
