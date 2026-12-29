@@ -101,7 +101,8 @@ pub struct TaskCommand {
 
 #[derive(Clone, Debug, Serialize)]
 pub enum TaskAction {
-    /// Any folder of the repository. One that is registered already stays as it is.
+    /// Any folder of the repository. One that is registered already stays as it is, and another
+    /// target for it is refused.
     Register {
         folder: String,
         target: Option<String>,
@@ -155,7 +156,7 @@ pub struct TaskQuery {
     pub state: Option<TaskState>,
     /// [`TaskView::next`] of the page before.
     pub after: Option<TaskCursor>,
-    /// At most [`PAGE_MAX`].
+    /// From 1 to [`PAGE_MAX`].
     pub limit: usize,
 }
 

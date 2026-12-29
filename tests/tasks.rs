@@ -540,13 +540,17 @@ async fn a_phone_hears_nothing_about_tasks() {
         ("status", json!({})),
         ("board.view", json!({})),
         ("board.view", thread.clone()),
-        ("thread.open", thread.clone()),
+        (
+            "thread.open",
+            json!({ "botId": "boki", "requestId": "open", "title": "Another chat" }),
+        ),
         ("thread.report", thread.clone()),
         ("thread.markViewed", thread),
         ("activity.cards", json!({})),
         ("activity.card", json!({ "taskId": task.id })),
     ] {
         let answer: Value = phone.call(method, params).await.unwrap();
+        assert_eq!(answer["ok"], true, "{method}: {answer}");
         // An answer names the id that the phone itself sent.
         heard.push(answer.to_string().replace(&task.id, ""));
     }

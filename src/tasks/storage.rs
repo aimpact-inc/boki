@@ -22,7 +22,8 @@ const REQUESTS: &str = "boki.task_request";
 const ALL: &str = "all";
 const PROJECT: &str = "project";
 
-/// The format of the rows that this build writes, and the newest one that it reads.
+/// The format of the rows that this build writes, and the newest one that it reads. Any new field
+/// or state needs the next number: an older Boki would drop the one and fail at the other.
 const FORMAT: u32 = 1;
 /// The room between two tasks that begin a millisecond apart.
 const GAP: u64 = 1 << 20;
@@ -220,7 +221,7 @@ impl TaskStore {
             let known = project(known);
             if target.is_some() && target != known.target {
                 return Err(TaskError::Refused(
-                    "This project is already in Boki with another branch.",
+                    "This project is already in Boki, and its branch can’t be changed here.",
                 ));
             }
             return Ok(Decision::there_already(id, known.revision));
