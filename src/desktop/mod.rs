@@ -36,10 +36,15 @@ use crate::ui::{
     btn, face, heading, host_status, icon_btn, label, line_row, nav_item, nav_row, say, search_row,
     thread_line, tr, ui_font_class, unread_dot,
 };
+pub(crate) use direct::Chats;
 use nav::{Editor, Nav};
 
 /// Desktop layout (`>= 768pt`).
 pub fn desktop_shell() -> impl IntoElement {
+    workbench(Chats::new())
+}
+
+pub(crate) fn workbench(direct: Chats) -> impl IntoElement {
     let store = boki_store();
     general::init();
     let save_dialog = apps::save_dialog(store);
@@ -48,7 +53,7 @@ pub fn desktop_shell() -> impl IntoElement {
         store,
         board: computed(move || store.read(|s| s.board.clone())),
         reports: reports::Desk::install(store),
-        direct: direct::Chats::new(),
+        direct,
         channel: signal(None),
         topic: signal(None),
         inspect: signal(false),

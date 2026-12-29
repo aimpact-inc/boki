@@ -2626,7 +2626,7 @@ fn local_text_chats_use_the_selected_cli_and_keep_turns_apart() -> Result<(), St
             })
             .collect();
         provide_context(BokiStore::new_with_state(state));
-        harness_window(|| boki_app::desktop::desktop_shell().into_element())
+        harness_window(|| boki_app::shell::shell().into_element())
     }
     let mut app = start_harness::<DirectHarness>(Os::MacOs, 1100.);
     app.wait_for("id:bot-model")?;
@@ -2652,6 +2652,18 @@ fn local_text_chats_use_the_selected_cli_and_keep_turns_apart() -> Result<(), St
         app.wait_for_within(&format!("reply-{}", a.exe()), Duration::from_secs(15))?;
         app.wait_for_gone("id:direct-stop", Duration::from_secs(10))?;
     }
+    app.type_text("id:direct-input", "unsent after resize")?;
+    app.set_viewport(Size::new(Points(600.), Points(820.)))?;
+    app.wait_for("id:mobile-shell")?;
+    app.set_viewport(Size::new(Points(1100.), Points(820.)))?;
+    app.wait_for("id:desktop-shell")?;
+    app.wait_for("id:direct-chat")?;
+    app.wait_for("reply-omp")?;
+    assert_eq!(
+        app.screen().input_text("id:direct-input")?,
+        Some("unsent after resize")
+    );
+    app.clear("id:direct-input")?;
     app.press("id:direct-check")?;
     app.wait_for_within(
         "Local check passed. Billing depends on the CLI.",
