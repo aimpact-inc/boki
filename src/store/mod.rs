@@ -61,12 +61,11 @@ pub use identities::{
     RequestKey, TurnId,
 };
 pub use types::{
-    AccountLoginUiState, AccountRecord, AgentAccess, AgentState, ApprovalChoice, ApprovalTier,
-    DesktopTab, HostStopped, LiveStep, LocalAgent, MaintenanceLockState, McpAllowlistEntry,
-    McpServerRecord, MemoryView, MessageAuthor, MessageItem, MobileConnectionState, MobileScreen,
-    NeedsYouReason, PairedPhone, PairingInfo, PendingApproval, PluginRecord, ProviderKeyState,
-    ProviderRecord, RelayUiState, SkillRecord, StartHelp, ThreadKind, ThreadStatus, ThreadSummary,
-    TodoItem,
+    AccountLoginUiState, AccountRecord, AgentState, ApprovalChoice, ApprovalTier, DesktopTab,
+    HostStopped, LiveStep, LocalAgent, MaintenanceLockState, McpAllowlistEntry, McpServerRecord,
+    MemoryView, MessageAuthor, MessageItem, MobileConnectionState, MobileScreen, NeedsYouReason,
+    PairedPhone, PairingInfo, PendingApproval, PluginRecord, ProviderKeyState, ProviderRecord,
+    RelayUiState, SkillRecord, StartHelp, ThreadKind, ThreadStatus, ThreadSummary, TodoItem,
 };
 
 /// Engine-thread backend trait decoupling [`BokiStore`] from desktop Host IPC and mobile remote
@@ -163,7 +162,7 @@ pub trait StoreBackend: 'static {
 
     fn remove_provider(&self, _name: &str) {}
 
-    fn set_agent_access(&self, _id: &str, _access: AgentAccess) {}
+    fn allow_agent(&self, _id: &str, _may: bool) {}
 
     fn look_for_agents(&self) {}
 
@@ -995,9 +994,9 @@ impl BokiStore {
         }
     }
 
-    pub fn set_agent_access(&self, id: &str, access: AgentAccess) {
+    pub fn allow_agent(&self, id: &str, may: bool) {
         if let Some(backend) = self.backend.with(|b| b.clone()) {
-            backend.set_agent_access(id, access);
+            backend.allow_agent(id, may);
         }
     }
 
