@@ -217,7 +217,7 @@ impl Desk {
         let record = self.kept.record(&self.facts.task.id).await.unwrap();
         Submission {
             attempt: record.attempt(),
-            replaces: record.candidates().last().map(|last| last.id.clone()),
+            replaces: record.candidates().next_back().map(|last| last.id.clone()),
             base: base.into(),
             commit: commit.into(),
             implementers: vec![By::Agent(by)],
@@ -399,7 +399,7 @@ async fn a_finding_is_fixed_in_round_2_which_reads_the_fix() {
     assert_eq!((verdict.stage, verdict.round), (Stage::ToAccept, Some(2)));
     assert_eq!(worth(&verdict, &found), Worth::OtherCandidate);
     let record = desk.kept.record(&desk.facts.task.id).await.unwrap();
-    let round = record.rounds().last().unwrap();
+    let round = record.rounds().next_back().unwrap();
     assert_eq!(round.since.as_deref(), Some(one.as_str()));
 
     // What passed ends the count, so a target that moves again and again never uses it up.
@@ -439,6 +439,34 @@ async fn what_round_2_still_finds_stops_the_work() {
     let policy = desk.facts.policy.as_mut().unwrap();
     policy.valid_ms = Some(10);
     assert_eq!(desk.stage().await, Stage::Blocked);
+}
+
+#[tokio::test]
+async fn a_round_that_was_cut_short_is_neither_used_up_nor_forgotten() {
+    let mut desk = Desk::new(Some("main")).await;
+    let one = desk.verified(FIRST).await;
+    desk.ask(&one, vec![seat("r1", reader())]).await.unwrap();
+    // The work changes while the reviewer still reads, so the next one reads all of it.
+    let two = desk.verified(SECOND).await;
+    desk.review(&two, "r2", blocks("Wrong zone")).await;
+    assert_eq!(desk.verdict().await.round, Some(1));
+    desk.send_back(&two).await.unwrap();
+    let three = desk.verified(THIRD).await;
+    desk.ask(&three, vec![seat("r3", reader())]).await.unwrap();
+    let four = desk.verified(BASE).await;
+    desk.ask(&four, vec![seat("r4", reader())]).await.unwrap();
+    // What comes in for an old version now does not number the round again.
+    desk.report(answer(&three, reader(), "r3", blocks("Wrong day")))
+        .await;
+    assert_eq!(desk.verdict().await.round, Some(2));
+    let record = desk.kept.record(&desk.facts.task.id).await.unwrap();
+    let rounds: Vec<_> = record
+        .rounds()
+        .map(|r| (r.number, r.since.clone()))
+        .collect();
+    let since = Some(two);
+    let expected = [(1, None), (1, None), (2, since.clone()), (2, since)];
+    assert_eq!(rounds, expected);
 }
 
 #[tokio::test]
@@ -540,8 +568,15 @@ async fn of_two_reviews_neither_hides_the_other() {
     let one = desk.verified(FIRST).await;
     desk.review(&one, "r1", passes()).await;
     let twice = desk.review(&one, "r2", passes()).await;
+    // Nor does another name make it a second one.
+    let renamed = agent("renamed", Some(("two", "large")));
+    desk.ask(&one, vec![seat("r3", renamed.clone())])
+        .await
+        .unwrap();
+    let renamed = desk.report(answer(&one, renamed, "r3", passes())).await;
     let verdict = desk.verdict().await;
     assert_eq!(worth(&verdict, &twice), Worth::SameReviewer);
+    assert_eq!(worth(&verdict, &renamed), Worth::SameReviewer);
     let missing = Missing::Reviews {
         needed: 2,
         have: 1,

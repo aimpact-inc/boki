@@ -39,7 +39,7 @@ pub struct CheckRule {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Reviews {
-    /// Each by a reviewer of its own, with another model than any implementer.
+    /// Each by a reviewer and a model of its own, which no implementer was or used.
     Needed {
         count: u8,
         /// The model has to come from another maker too.
@@ -203,7 +203,7 @@ pub enum Worth {
     /// The policy does not name this check, or there is no policy.
     NotTrusted,
     NotIndependent(Relation),
-    /// This reviewer counts already.
+    /// This reviewer counts already, or another one with the same model.
     SameReviewer,
     /// The review ended without an answer.
     NoAnswer,
@@ -275,9 +275,9 @@ pub(super) struct Standing<'a> {
 impl<'a> Standing<'a> {
     pub fn of(record: &'a Record, candidate: &str) -> Option<Self> {
         let rounds = || record.rounds().filter(|round| round.candidate == candidate);
-        let round = rounds().last()?;
+        let round = rounds().next_back()?;
         let mut answered = BTreeSet::new();
-        let mut independent = BTreeSet::new();
+        let mut independent = vec![];
         let mut blocking = vec![];
         let implementers = record.implementers(candidate);
         for (id, evidence) in record.evidence().filter(|(_, e)| e.candidate == candidate) {
@@ -291,7 +291,7 @@ impl<'a> Standing<'a> {
             if let (By::Agent(agent), false) = (&evidence.by, *opinion == Opinion::Ended)
                 && Relation::of(agent, &implementers).counts(round.other_maker)
             {
-                independent.insert(agent.id.as_str());
+                add(&mut independent, agent);
             }
         }
         let open: Vec<_> = rounds()
@@ -307,13 +307,22 @@ impl<'a> Standing<'a> {
     }
 }
 
+/// Whether it is one more reviewer, and not one of these under another name.
+fn add<'a>(reviewers: &mut Vec<&'a Agent>, reviewer: &'a Agent) -> bool {
+    let new = !reviewers.iter().any(|known| known.is_same(reviewer));
+    if new {
+        reviewers.push(reviewer);
+    }
+    new
+}
+
 /// The number of the next round, and the candidate that it can start from. Only what changed since
 /// then has to be read again. None: all of it.
 ///
 /// The number grows with each round that asks for a fix. One that everybody passed ends the count,
 /// so that a target which moves later does not use it up. One that was cut short keeps it.
 pub(super) fn next_round(record: &Record, candidate: &str) -> (u8, Option<String>) {
-    let Some(last) = record.rounds().last() else {
+    let Some(last) = record.rounds().next_back() else {
         return (1, None);
     };
     if last.candidate == candidate {
@@ -356,11 +365,11 @@ impl<'a> Case<'a> {
     }
 
     /// `counted` are the reviewers whose pass counts already.
-    fn worth(&self, id: &str, evidence: &'a Evidence, counted: &mut BTreeSet<&'a str>) -> Worth {
+    fn worth(&self, id: &str, evidence: &'a Evidence, counted: &mut Vec<&'a Agent>) -> Worth {
         let Some(current) = self.current.filter(|c| c.id == evidence.candidate) else {
             let base = |candidate: &Candidate| candidate.base.clone();
             let its = self.record.known(&evidence.candidate).map(base);
-            let now = self.record.candidates().last().map(base);
+            let now = self.record.candidates().next_back().map(base);
             return if its == now {
                 Worth::OtherCandidate
             } else {
@@ -407,7 +416,7 @@ impl<'a> Case<'a> {
                 if !relation.counts(other_maker) {
                     return Worth::NotIndependent(relation);
                 }
-                if counted.insert(&reviewer.id) {
+                if add(counted, reviewer) {
                     Worth::Counts
                 } else {
                     Worth::SameReviewer
@@ -517,7 +526,7 @@ pub fn decide(record: &Record, facts: &Facts) -> Verdict {
         current,
         target: current.and_then(|candidate| target_gap(candidate, facts)),
     };
-    let mut reviewers = BTreeSet::new();
+    let mut reviewers = vec![];
     let evidence: Vec<_> = record
         .evidence()
         .map(|(id, evidence)| Judged {

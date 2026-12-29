@@ -307,6 +307,11 @@ impl By {
 }
 
 impl Agent {
+    /// A name of its own does not make it another reviewer.
+    pub(super) fn is_same(&self, other: &Self) -> bool {
+        self.id == other.id || (self.model.is_some() && self.model == other.model)
+    }
+
     fn check(&self) -> Result<(), TaskError> {
         word(&self.id, ID_MAX)?;
         self.model.iter().try_for_each(|model| {
@@ -452,7 +457,7 @@ impl Record {
 enum Next {
     /// It is there already, under this id.
     There(String),
-    Add(Entry),
+    Add(Box<Entry>),
 }
 
 fn next(record: &Record, asked: &Asked, facts: &Facts) -> Result<Next, TaskError> {
@@ -468,10 +473,13 @@ fn next(record: &Record, asked: &Asked, facts: &Facts) -> Result<Next, TaskError
         Some(current) if current.id == candidate => Ok(()),
         _ => Err(TaskError::Stale),
     };
-    Ok(Next::Add(match asked {
+    let entry = match asked {
         Asked::Host(HostStep::Report(evidence)) => return report(record, evidence),
         Asked::Host(HostStep::Submit(submission)) => {
-            let last = record.candidates().last().map(|candidate| &candidate.id);
+            let last = record
+                .candidates()
+                .next_back()
+                .map(|candidate| &candidate.id);
             let made = Candidate::new(
                 facts.repository.clone(),
                 facts.task.brief.delivery.clone(),
@@ -528,7 +536,8 @@ fn next(record: &Record, asked: &Asked, facts: &Facts) -> Result<Next, TaskError
                 }
             }
         }
-    }))
+    };
+    Ok(Next::Add(Box::new(entry)))
 }
 
 fn round(
@@ -560,7 +569,10 @@ fn round(
                 "This reviewer isn’t independent of who made the change.",
             ));
         }
-        if busy.iter().any(|busy| busy.reviewer.id == seat.reviewer.id) {
+        if busy
+            .iter()
+            .any(|busy| busy.reviewer.is_same(&seat.reviewer))
+        {
             return Err(TaskError::Refused("This reviewer is already on it."));
         }
         if record.seat(&seat.id).is_some() || busy.iter().any(|busy| busy.id == seat.id) {
@@ -606,7 +618,7 @@ fn report(record: &Record, evidence: &Evidence) -> Result<Next, TaskError> {
             return Err(TaskError::Refused("This review already has an answer."));
         }
     }
-    Ok(Next::Add(Entry::Evidence(evidence.clone())))
+    Ok(Next::Add(Box::new(Entry::Evidence(evidence.clone()))))
 }
 
 /// The rows of what is known about each task's work. Like [`super::TaskStore`] it is for the Host
@@ -706,7 +718,7 @@ impl EvidenceStore {
                 });
             }
             let entry = match next(&record, &asked, facts)? {
-                Next::Add(entry) => entry,
+                Next::Add(entry) => *entry,
                 Next::There(id) => {
                     return Ok(Kept {
                         id,
