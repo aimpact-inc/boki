@@ -201,6 +201,9 @@ pub trait StoreBackend: 'static {
 pub struct BokiState {
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     pub board: crate::board::Board,
+    /// Inbox entries that changed and that no notification tells of yet.
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    pub inbox_changes: Vec<byok_bot_collaboration::rules::OutboxItem>,
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     pub board_reply: Option<Result<String, String>>,
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -265,6 +268,8 @@ impl Default for BokiState {
         Self {
             #[cfg(not(any(target_os = "ios", target_os = "android")))]
             board: Default::default(),
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            inbox_changes: Vec::new(),
             #[cfg(not(any(target_os = "ios", target_os = "android")))]
             board_reply: None,
             #[cfg(not(any(target_os = "ios", target_os = "android")))]

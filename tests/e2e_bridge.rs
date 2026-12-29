@@ -4831,6 +4831,7 @@ async fn an_answer_cut_at_its_limit_fails_the_turn() {
     save("512").unwrap();
     // Saving the profile again without a limit keeps the one it has.
     save("").unwrap();
+    let inbox = host.inbox_head().await.unwrap();
     host.submit_owner_message(
         "thread-main",
         "overrun",
@@ -4862,6 +4863,16 @@ async fn an_answer_cut_at_its_limit_fails_the_turn() {
     })
     .await
     .unwrap();
+    let (inbox, changed) = host.inbox_since(inbox).await.unwrap();
+    let [failed] = &changed[..] else {
+        panic!("one entry for the failed turn: {changed:?}");
+    };
+    assert!(matches!(
+        failed.subject,
+        byok_bot_collaboration::rules::Subject::Failed { .. }
+    ));
+    assert_eq!(failed.thread.as_str(), "thread-main");
+    assert_eq!(host.inbox_since(inbox).await.unwrap(), (inbox, vec![]));
     host.shutdown().await;
     let requests = mock.requests.lock().unwrap();
     assert!(requests.iter().all(|r| r["max_tokens"] == 512));

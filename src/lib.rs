@@ -94,6 +94,8 @@ fn install_desktop_lifecycle(store: BokiStore) {
         close.hide()
     });
     set_quit_request_options(QuitRequestOptions::default().system(true));
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    desktop::notices::install(store);
     let reopen = window.clone();
     on_reopen(move || reopen.focus());
     on_quit_request(move || {

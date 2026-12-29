@@ -556,6 +556,251 @@ fn the_chat_shows_the_face_of_the_bot_it_is_with() -> Result<(), String> {
     Ok(())
 }
 
+mod notices {
+    use super::*;
+    use boki_app::board::{Agent, Board};
+    use byok_bot_collaboration::rules::{
+        Attention, Audience, Mode, OutboxItem, OutboxState, Standing, Subject,
+    };
+    use byok_bot_collaboration::{BotId, PersonId, QuestionId, ThreadId};
+    use nsh_core::element::on_host_event;
+    use nsh_core::notifications::{Notification, NotificationCommand, NotificationEvent};
+    use nsh_core::{Command, EventKind, EventPayload, PayloadValue, ROOT_ID};
+
+    const TASK: &str = "Plan the trip";
+
+    fn entry(thread: &str, subject: Subject, state: OutboxState) -> OutboxItem {
+        OutboxItem {
+            subject,
+            owner: PersonId::new("owner").unwrap(),
+            bot: BotId::new("boki").unwrap(),
+            thread: ThreadId::new(thread).unwrap(),
+            audience: Audience::DirectOwner,
+            attention: Attention::L2,
+            state,
+            created_seq: 1,
+            change_seq: 1,
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    fn asks(state: OutboxState) -> OutboxItem {
+        let question = QuestionId::new("question-1").unwrap();
+        entry(TASK, Subject::Question { question }, state)
+    }
+
+    fn answers() -> OutboxItem {
+        let turn = byok_bot_collaboration::TurnId::new("turn-1").unwrap();
+        entry("thread-main", Subject::Answer { turn }, OutboxState::Open)
+    }
+
+    /// The window on its Home page. What happens to it comes from outside, as an event of its
+    /// name: a hidden window has no buttons.
+    fn window(ready: bool) -> impl IntoElement {
+        ensure_boki_theme();
+        let store = BokiStore::new_with_state(BokiState {
+            tray_ready: ready,
+            desktop_tab: DesktopTab::Team,
+            board: Board {
+                agents: vec![Agent {
+                    id: "boki".into(),
+                    name: "Boki".into(),
+                    main: "thread-main".into(),
+                    standing: Standing::Active,
+                    mode: Mode::Auto,
+                    instructions: String::new(),
+                }],
+                thread_bots: ["thread-main", TASK]
+                    .map(|id| (id.to_owned(), "boki".to_owned()))
+                    .into(),
+                ..Board::default()
+            },
+            ..chat_state()
+        });
+        provide_context(store);
+        harness_window(move || {
+            boki_app::desktop::notices::install(store);
+            let main = nsh_core::element::desktop::current_window();
+            on_host_event("leave", move |_| main.hide());
+            on_host_event("ready", move |_| store.update(|s| s.tray_ready = true));
+            let changes: [(_, fn() -> OutboxItem); 3] = [
+                ("asks", || asks(OutboxState::Open)),
+                ("settled", || asks(OutboxState::Resolved)),
+                ("answers", answers),
+            ];
+            for (name, item) in changes {
+                on_host_event(name, move |_| {
+                    store.update(|s| s.inbox_changes.push(item()));
+                });
+            }
+            boki_app::desktop::desktop_shell().into_element()
+        })
+    }
+
+    #[component]
+    fn Ready() -> impl IntoElement {
+        window(true)
+    }
+
+    #[component]
+    fn Starting() -> impl IntoElement {
+        window(false)
+    }
+
+    fn start<C: nsh_core::element::Component>() -> Result<Headless, String>
+    where
+        C::Props: Default,
+    {
+        let mut app = Headless::start(EngineConfig {
+            viewport: Size::new(Points(1280.0), Points(820.0)),
+            environment: Environment {
+                os: Os::MacOs,
+                notifications: true,
+                ..Environment::default()
+            },
+            clock: Clock::manual(SystemTime::UNIX_EPOCH),
+            ..EngineConfig::new(Root::of::<C>())
+        })
+        .map_err(|e| e.to_string())?;
+        app.wait_for("id:home-page")?;
+        Ok(app)
+    }
+
+    fn happens(app: &mut Headless, what: &str) -> Result<(), String> {
+        app.send_host_event(what, nsh_core::JsonValue::Null)
+    }
+
+    fn focused(app: &mut Headless) -> Result<bool, String> {
+        Ok(app.window_state("main")?.is_some_and(|w| w.focused))
+    }
+
+    /// What the app asked of the system's notifications since the last time.
+    fn sent(app: &mut Headless) -> Vec<NotificationCommand> {
+        let sent = app
+            .screen()
+            .commands()
+            .iter()
+            .filter_map(|(_, command)| match command {
+                Command::Notification(command) => Some(command.clone()),
+                _ => None,
+            })
+            .filter(|command| !matches!(command, NotificationCommand::Listen))
+            .collect();
+        app.clear_commands();
+        sent
+    }
+
+    fn system_says(
+        app: &mut Headless,
+        fields: Vec<(&'static str, PayloadValue)>,
+    ) -> Result<(), String> {
+        app.engine().control().dispatch_event(
+            ROOT_ID,
+            EventKind::Notification,
+            EventPayload::Map(fields),
+        );
+        app.run_for(Duration::from_millis(50))
+    }
+
+    /// The owner's answer to whether Boki may notify; the notification it then shows.
+    fn allow(app: &mut Headless, permission: &str) -> Result<Vec<Notification>, String> {
+        let commands = sent(app);
+        let [NotificationCommand::Permission { id, ask: true }] = commands[..] else {
+            panic!("one question for the permission: {commands:?}");
+        };
+        system_says(
+            app,
+            vec![
+                (NotificationEvent::ID, PayloadValue::Number(f64::from(id))),
+                (
+                    NotificationEvent::PERMISSION,
+                    PayloadValue::Str(permission.into()),
+                ),
+            ],
+        )?;
+        Ok(sent(app)
+            .into_iter()
+            .map(|command| match command {
+                NotificationCommand::Show { notification, .. } => notification,
+                other => panic!("a notification: {other:?}"),
+            })
+            .collect())
+    }
+
+    #[test]
+    fn a_notification_tells_what_waits_while_the_owner_is_away() -> Result<(), String> {
+        let mut app = start::<Ready>()?;
+        happens(&mut app, "asks")?;
+        assert_eq!(sent(&mut app), [], "the owner is looking at Boki");
+
+        happens(&mut app, "leave")?;
+        happens(&mut app, "asks")?;
+        assert_eq!(
+            allow(&mut app, "granted")?,
+            [Notification::new(TASK, TASK, "Needs you")]
+        );
+        happens(&mut app, "settled")?;
+        assert_eq!(sent(&mut app), [NotificationCommand::Close(TASK.into())]);
+
+        happens(&mut app, "answers")?;
+        assert_eq!(
+            allow(&mut app, "granted")?,
+            [Notification::new("thread-main", "Boki", "Answered you")]
+        );
+
+        happens(&mut app, "asks")?;
+        assert_eq!(allow(&mut app, "denied")?, []);
+        Ok(())
+    }
+
+    #[test]
+    fn what_is_settled_before_the_owner_allows_notifications_is_not_shown() -> Result<(), String> {
+        let mut app = start::<Ready>()?;
+        happens(&mut app, "leave")?;
+        happens(&mut app, "asks")?;
+        let asked = sent(&mut app);
+        let [NotificationCommand::Permission { id, ask: true }] = asked[..] else {
+            panic!("one question for the permission: {asked:?}");
+        };
+        happens(&mut app, "settled")?;
+        system_says(
+            &mut app,
+            vec![
+                (NotificationEvent::ID, PayloadValue::Number(f64::from(id))),
+                (
+                    NotificationEvent::PERMISSION,
+                    PayloadValue::Str("granted".into()),
+                ),
+            ],
+        )?;
+        assert_eq!(sent(&mut app), [NotificationCommand::Close(TASK.into())]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_pressed_notification_opens_its_conversation() -> Result<(), String> {
+        let press = || vec![(NotificationEvent::PRESSED, PayloadValue::Str(TASK.into()))];
+        let mut app = start::<Ready>()?;
+        happens(&mut app, "leave")?;
+        assert!(!focused(&mut app)?);
+        system_says(&mut app, press())?;
+        app.wait_for("id:side-approval-bar")?;
+        assert!(focused(&mut app)?);
+        let closed = sent(&mut app);
+        assert!(
+            closed.contains(&NotificationCommand::Close(TASK.into())),
+            "{closed:?}"
+        );
+
+        let mut app = start::<Starting>()?;
+        system_says(&mut app, press())?;
+        app.wait_for("id:home-page")?;
+        happens(&mut app, "ready")?;
+        app.wait_for("id:side-approval-bar")
+    }
+}
+
 #[test]
 fn an_update_holds_the_message_box_and_keeps_the_draft() -> Result<(), String> {
     #[component]
@@ -1474,11 +1719,12 @@ fn nsh_json_enforces_adr_0001_zero_network_and_no_ota_capabilities() {
         .as_object()
         .expect("capabilities must be explicitly declared");
     assert_eq!(caps["speech"], true);
+    assert_eq!(caps["notifications"], true);
     assert_eq!(
         caps["webview"],
         serde_json::json!({"hosts":[],"runtimeOrigin":true})
     );
-    for forbidden in ["network", "process", "fs", "host", "notifications"] {
+    for forbidden in ["network", "process", "fs", "host"] {
         assert!(
             !caps.contains_key(forbidden),
             "ADR-0001 forbids capability `{forbidden}` in nsh.json"

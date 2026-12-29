@@ -9,7 +9,7 @@ use super::nav::{Nav, bot_name, panel_btn, sidebar_btn};
 use super::thread_row;
 use crate::board::{BoardAction, topic_effective_status};
 use crate::conversation::thread_name;
-use crate::store::ThreadStatus;
+use crate::store::{BokiState, ThreadStatus};
 use crate::ui::{
     Approval, ApprovalAction, Line, approval_card, bar, bar_title, btn, caption, column, face,
     icon_tile, label, line_row, panel, primary_btn, quiet_btn, row, row_text, rows, section,
@@ -76,23 +76,30 @@ fn waiting(nav: Nav) -> impl IntoElement {
     })
 }
 
-fn waiting_row(nav: Nav, item: OutboxItem) -> impl IntoElement {
-    let store = nav.store;
+/// The conversation an inbox entry is about, and the words for what happened there.
+pub fn entry_words(state: &BokiState, item: &OutboxItem) -> (SharedString, &'static str) {
     let kind = match item.subject {
         Subject::Answer { .. } => "home.answered",
+        Subject::Question { .. } | Subject::Card { .. } => "status.needsYou",
         Subject::ToolApproval { .. } => "home.asks",
         Subject::Failed { .. } => "home.failed",
         Subject::Blocked { .. } => "home.stuck",
-        _ => "home.review",
+        Subject::Review { .. } => "home.review",
     };
+    let title = state
+        .threads
+        .iter()
+        .find(|t| t.id.as_ref() == item.thread.as_str())
+        .map_or_else(
+            || bot_name(&state.board, item.bot.as_str()),
+            |t| thread_name(state, t),
+        );
+    (title, kind)
+}
+
+fn waiting_row(nav: Nav, item: OutboxItem) -> impl IntoElement {
+    let (title, kind) = nav.store.read(|s| entry_words(s, &item));
     let thread = item.thread.to_string();
-    let bot = nav.board.with(|b| bot_name(b, item.bot.as_str()));
-    let title = store.read(|s| {
-        s.threads
-            .iter()
-            .find(|t| t.id.as_ref() == thread)
-            .map_or_else(|| bot.clone(), |t| thread_name(s, t))
-    });
     let closes = matches!(
         item.subject,
         Subject::Answer { .. } | Subject::Failed { .. }

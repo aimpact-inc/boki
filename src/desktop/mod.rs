@@ -14,6 +14,7 @@ mod home;
 mod messaging;
 mod models;
 mod nav;
+pub mod notices;
 mod phones;
 mod profile;
 mod reports;
@@ -73,6 +74,7 @@ pub fn desktop_shell() -> impl IntoElement {
     };
     crate::ui::nav::install_portraits(nav.board);
     follow_receipts(nav);
+    notices::follow(nav);
 
     let stopped = computed(move || store.read(|s| s.host_stopped.is_some()));
     on_key("mod+k", move |_| {
