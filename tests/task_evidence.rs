@@ -7,9 +7,9 @@ use std::sync::Arc;
 
 use boki_app::tasks::{
     Agent, Brief, By, CheckGap, CheckRule, Entry, Evidence, EvidenceStore, Fact, Facts, Finding,
-    HostStep, Kept, Missing, Opinion, Outcome, Policy, Relation, Repository, Reviews, Seat, Seen,
-    Stage, Step, Submission, TaskAction, TaskChange, TaskCommand, TaskError, TaskQuery, TaskStore,
-    UserStep, Verdict, Worth, decide,
+    HostStep, Kept, Lapse, Missing, Opinion, Outcome, Policy, Relation, Repository, Reviews, Seat,
+    Seen, Stage, Step, Submission, TaskAction, TaskChange, TaskCommand, TaskError, TaskQuery,
+    TaskStore, UserStep, Verdict, Worth, decide,
 };
 use byok_kernel::TenantId;
 use byok_store::SqliteStore;
@@ -22,6 +22,7 @@ const MOVED: &str = "dddddddddddddddddddddddddddddddddddddddd";
 const FIRST: &str = "1111111111111111111111111111111111111111";
 const SECOND: &str = "2222222222222222222222222222222222222222";
 const THIRD: &str = "3333333333333333333333333333333333333333";
+const FOURTH: &str = "4444444444444444444444444444444444444444";
 
 fn tenant() -> TenantId {
     TenantId::new("tenant-boki").unwrap()
@@ -201,6 +202,61 @@ impl Desk {
         self.facts.task = load(&self.store).await;
     }
 
+    async fn edit(&mut self, change: impl FnOnce(&mut Brief)) {
+        let mut brief = self.facts.task.brief.clone();
+        change(&mut brief);
+        self.change(TaskChange::Edit(brief)).await;
+    }
+
+    /// Adds so many pictures at once, as a Boki that has run for long would have.
+    async fn fill(&self, candidate: &str, count: u64) {
+        let task = &self.facts.task.id;
+        let from = self.seen().await.record;
+        for n in from + 1..=from + count {
+            let mut rows = vec![];
+            for (area, key, expected, body) in [
+                (
+                    "boki.task_evidence_head",
+                    task.clone(),
+                    Some(n - 1),
+                    json!({ "format": 1 }),
+                ),
+                (
+                    "boki.task_evidence",
+                    format!("{task}/{n}"),
+                    None,
+                    json!({
+                        "format": 1, "request": format!("fill-{n}"), "input": "", "at": 1,
+                        "entry": {
+                            "kind": "evidence", "candidate": candidate,
+                            "fact": { "kind": "screenshot" }, "by": { "kind": "boki" },
+                            "covers": "One page", "limits": "", "at": 1, "artifact": "run/1",
+                        },
+                    }),
+                ),
+            ] {
+                let entry = area == "boki.task_evidence";
+                rows.push(RowChange {
+                    area: area.into(),
+                    key,
+                    expected,
+                    body: body.to_string(),
+                    places: entry.then(|| place(task, n)).into_iter().collect(),
+                    ..RowChange::default()
+                });
+            }
+            write_rows(&*self.store, &tenant(), vec![], rows)
+                .await
+                .unwrap();
+        }
+    }
+
+    /// Where each round was told to start.
+    async fn scopes(&self) -> Vec<Option<String>> {
+        let record = self.kept.record(&self.facts.task.id).await.unwrap();
+        record.rounds().map(|round| round.since.clone()).collect()
+    }
+
     fn request(&mut self) -> String {
         self.requests += 1;
         format!("request-{}", self.requests)
@@ -295,6 +351,14 @@ async fn load(store: &Arc<SqliteStore>) -> boki_app::tasks::Task {
         ..TaskQuery::default()
     };
     tasks.view(query).await.unwrap().tasks.remove(0)
+}
+
+fn place(task: &str, at: u64) -> Place {
+    Place {
+        index: "task".into(),
+        group: task.into(),
+        at,
+    }
 }
 
 fn git_init(folder: &Path, home: &Path) {
@@ -475,20 +539,154 @@ async fn a_round_that_was_cut_short_is_neither_used_up_nor_forgotten() {
     desk.send_back(&two).await.unwrap();
     let three = desk.verified(THIRD).await;
     desk.ask(&three, vec![seat("r3", reader())]).await.unwrap();
-    let four = desk.verified(BASE).await;
+    let four = desk.verified(FOURTH).await;
     desk.ask(&four, vec![seat("r4", reader())]).await.unwrap();
-    // What comes in for an old version now does not number the round again.
-    desk.report(answer(&three, reader(), "r3", blocks("Wrong day")))
-        .await;
     assert_eq!(desk.verdict().await.round, Some(2));
-    let record = desk.kept.record(&desk.facts.task.id).await.unwrap();
-    let rounds: Vec<_> = record
-        .rounds()
-        .map(|r| (r.number, r.since.clone()))
-        .collect();
     let since = Some(two);
-    let expected = [(1, None), (1, None), (2, since.clone()), (2, since)];
-    assert_eq!(rounds, expected);
+    let expected = [None, None, since.clone(), since];
+    assert_eq!(desk.scopes().await, expected);
+}
+
+/// The second version of a task whose first one was blocked and sent back. Its review is open.
+async fn in_round_2() -> (Desk, String) {
+    let mut desk = Desk::new(Some("main")).await;
+    let one = desk.verified(FIRST).await;
+    desk.review(&one, "r1", blocks("Wrong zone")).await;
+    desk.send_back(&one).await.unwrap();
+    let two = desk.verified(SECOND).await;
+    desk.ask(&two, vec![seat("r2", reader())]).await.unwrap();
+    (desk, two)
+}
+
+#[tokio::test]
+async fn a_late_finding_of_round_2_stops_the_work_whenever_it_comes() {
+    // How far the work has gone on without the answer.
+    for steps in 0..=5 {
+        for send_back in [false, true] {
+            let (mut desk, two) = in_round_2().await;
+            if send_back {
+                desk.send_back(&two).await.unwrap();
+            }
+            let mut three = two.clone();
+            if steps > 0 {
+                three = desk.submit(THIRD, dev()).await.unwrap().id;
+            }
+            if steps > 1 {
+                desk.report(check(&three, 100, Outcome::Passed)).await;
+            }
+            if steps > 2 {
+                desk.ask(&three, vec![seat("r3", second_reader())])
+                    .await
+                    .unwrap();
+            }
+            if steps > 3 {
+                let passed = answer(&three, second_reader(), "r3", passes());
+                desk.report(passed).await;
+                assert_eq!(desk.stage().await, Stage::ToAccept);
+            }
+            if steps > 4 {
+                desk.accept(&three).await.unwrap();
+            }
+            let late = answer(&two, reader(), "r2", blocks("Loses money"));
+            let late = desk.report(late).await;
+            let verdict = desk.verdict().await;
+            let case = format!("{steps} {send_back} {verdict:?}");
+            assert_eq!(verdict.stage, Stage::Blocked, "{case}");
+            assert_eq!(verdict.steps, [], "{case}");
+            assert_eq!(worth(&verdict, &late), Worth::Counts, "{case}");
+            let blocking = Missing::Blocking {
+                evidence: late,
+                finding: finding("Loses money"),
+            };
+            assert!(verdict.missing.contains(&blocking), "{case}");
+            assert!(refused(desk.submit(FOURTH, dev()).await), "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_late_finding_that_nobody_sent_back_waits_for_the_user() {
+    for (sent_back, asked, late_first) in [
+        (false, false, false),
+        (false, true, false),
+        (true, false, false),
+        (true, true, false),
+        (true, false, true),
+    ] {
+        let case = format!("{sent_back} {asked} {late_first}");
+        let mut desk = Desk::new(Some("main")).await;
+        let one = desk.verified(FIRST).await;
+        desk.ask(&one, vec![seat("r1", reader())]).await.unwrap();
+        if sent_back {
+            desk.send_back(&one).await.unwrap();
+        }
+        let late = answer(&one, reader(), "r1", blocks("Loses money"));
+        if late_first {
+            desk.report(late.clone()).await;
+            // The next version may be on its way. The finding is shown, and waits for it.
+            assert_eq!(desk.stage().await, Stage::Working, "{case}");
+        }
+        let two = desk.verified(SECOND).await;
+        if asked {
+            desk.review(&two, "r2", passes()).await;
+            assert_eq!(desk.stage().await, Stage::ToAccept, "{case}");
+            desk.accept(&two).await.unwrap();
+        }
+        if !late_first {
+            desk.report(late).await;
+        }
+        let verdict = desk.verdict().await;
+        assert_eq!(verdict.steps, [Step::SendBack], "{case}");
+        assert_eq!(verdict.stage, Stage::InReview, "{case}");
+        let blocking = |missing: &Missing| matches!(missing, Missing::Blocking { finding: its, .. } if *its == finding("Loses money"));
+        assert!(verdict.missing.iter().any(blocking), "{case}");
+        assert!(refused(desk.accept(&two).await), "{case}");
+
+        // One fix was asked for by now, so this is round 2, and the last one.
+        desk.send_back(&two).await.unwrap();
+        let three = desk.verified(THIRD).await;
+        assert!(desk.verdict().await.allows(Step::AskReview), "{case}");
+        desk.review(&three, "r3", blocks("Wrong day")).await;
+        let verdict = desk.verdict().await;
+        assert_eq!(verdict.round, Some(2), "{case}");
+        assert_eq!(verdict.stage, Stage::Blocked, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn only_what_was_read_as_strictly_is_not_read_again() {
+    // A stricter policy between the rounds.
+    let mut desk = Desk::new(Some("main")).await;
+    let one = desk.verified(FIRST).await;
+    desk.review(&one, "r1", blocks("Wrong zone")).await;
+    desk.send_back(&one).await.unwrap();
+    desk.facts.policy.as_mut().unwrap().reviews = Some(other_models(2));
+    let two = desk.verified(SECOND).await;
+    let both = || vec![seat("r2", reader()), seat("r3", second_reader())];
+    desk.ask(&two, both()).await.unwrap();
+    assert_eq!(desk.scopes().await, [None, None]);
+
+    // And on the version that round 2 has passed already.
+    let (mut desk, two) = in_round_2().await;
+    desk.report(answer(&two, reader(), "r2", passes())).await;
+    assert_eq!(desk.stage().await, Stage::ToAccept);
+    desk.facts.policy.as_mut().unwrap().reviews = Some(other_models(2));
+    let both = vec![seat("r3", reader()), seat("r4", second_reader())];
+    desk.ask(&two, both).await.unwrap();
+    let scopes = desk.scopes().await;
+    assert!(scopes[1].is_some());
+    assert_eq!(scopes[2], None);
+
+    // Another goal is another way to read it too.
+    let mut desk = Desk::new(Some("main")).await;
+    let one = desk.verified(FIRST).await;
+    desk.review(&one, "r1", blocks("Wrong zone")).await;
+    desk.send_back(&one).await.unwrap();
+    desk.edit(|brief| brief.goal = "Export all of it".into())
+        .await;
+    let two = desk.verified(SECOND).await;
+    desk.ask(&two, vec![seat("r2", reader())]).await.unwrap();
+    assert_eq!(desk.scopes().await, [None, None]);
 }
 
 #[tokio::test]
@@ -692,6 +890,7 @@ async fn a_pass_counts_only_for_what_it_was_given_for() {
     desk.facts.now = 111;
     let checked = desk.verdict().await.evidence[0].evidence.clone();
     assert_eq!(worth(&desk.verdict().await, &checked), Worth::Expired);
+    assert_eq!(worth(&desk.verdict().await, &passed), Worth::Expired);
     desk.facts = was.clone();
 
     // Another number of reviews says nothing about the check.
@@ -741,7 +940,8 @@ async fn a_moved_target_needs_a_new_version_and_a_new_acceptance() {
     let moved = Missing::TargetMoved { to: MOVED.into() };
     assert!(verdict.missing.contains(&moved), "{verdict:?}");
     assert_eq!(worth(&verdict, &passed), Worth::OtherBase);
-    assert!(!verdict.accepted.as_ref().unwrap().holds);
+    let lapsed = verdict.accepted.as_ref().unwrap().lapsed;
+    assert_eq!(lapsed, Some(Lapse::OtherBase));
     assert!(!verdict.allows(Step::Deliver) && !verdict.allows(Step::RunChecks));
     assert!(refused(desk.accept(&one).await));
 
@@ -751,12 +951,14 @@ async fn a_moved_target_needs_a_new_version_and_a_new_acceptance() {
     desk.review(&two, "r2", passes()).await;
     let verdict = desk.verdict().await;
     assert_eq!(verdict.stage, Stage::ToAccept);
-    assert!(!verdict.accepted.unwrap().holds);
+    assert_eq!(
+        verdict.accepted.unwrap().lapsed,
+        Some(Lapse::OtherCandidate)
+    );
 
     // The user now wants it somewhere else.
-    let mut brief = desk.facts.task.brief.clone();
-    brief.delivery = Some("next".into());
-    desk.change(TaskChange::Edit(brief)).await;
+    desk.edit(|brief| brief.delivery = Some("next".into()))
+        .await;
     let verdict = desk.verdict().await;
     assert!(verdict.missing.contains(&Missing::OtherTarget));
     desk.facts.repository.id = 8;
@@ -824,19 +1026,23 @@ async fn late_and_repeated_reports_change_nothing_now() {
     let other = send(&HostStep::Report(check(&one, 90, Outcome::Passed))).await;
     assert!(matches!(other, Err(TaskError::RequestReused)), "{other:?}");
 
-    // Of two runs the one that ended last counts, in whatever order they are reported.
-    desk.report(check(&one, 100, Outcome::Passed)).await;
+    // Of two runs the one reported last counts, also when the clock was set back in between.
+    let passed = desk.report(check(&one, 100, Outcome::Passed)).await;
     assert_eq!(desk.stage().await, Stage::InReview);
-    let early = desk.report(check(&one, 95, Outcome::Failed)).await;
+    desk.facts.now = 50;
+    let failure = desk.report(check(&one, 50, Outcome::Failed)).await;
     let verdict = desk.verdict().await;
-    assert_eq!(verdict.stage, Stage::InReview);
-    assert_eq!(worth(&verdict, &early), Worth::Replaced);
-    let tie = desk.report(check(&one, 100, Outcome::Failed)).await;
+    assert_eq!(worth(&verdict, &passed), Worth::Replaced);
     let failed = Missing::Check {
         check: "tests".into(),
-        why: CheckGap::Failed { evidence: tie },
+        why: CheckGap::Failed { evidence: failure },
     };
-    assert!(desk.verdict().await.missing.contains(&failed));
+    assert!(verdict.missing.contains(&failed), "{verdict:?}");
+    desk.report(check(&one, 40, Outcome::Passed)).await;
+    assert_eq!(desk.stage().await, Stage::InReview);
+    let to_come = HostStep::Report(check(&one, 51, Outcome::Passed));
+    assert!(refused(desk.host(to_come).await));
+    desk.facts.now = 100;
 
     // The attempt was sent back, and what it still puts up is not taken.
     desk.send_back(&one).await.unwrap();
@@ -883,10 +1089,260 @@ async fn a_task_that_rests_or_has_changed_takes_no_step_but_keeps_reports() {
     desk.change(TaskChange::Pause { reason }).await;
     assert_eq!(desk.verdict().await.steps, []);
     assert!(refused(desk.send_back(&one).await));
-    desk.report(check(&one, 101, Outcome::Failed)).await;
+    desk.report(check(&one, 100, Outcome::Failed)).await;
     // The Host read the task before it was paused.
-    desk.facts = before;
+    let paused = std::mem::replace(&mut desk.facts, before);
     assert!(stale(desk.send_back(&one).await));
+    desk.facts = paused;
+    desk.change(TaskChange::Cancel).await;
+    assert_eq!(desk.verdict().await.steps, []);
+    desk.report(check(&one, 100, Outcome::Failed)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_task_that_changes_at_the_same_time_is_not_acted_on() {
+    let mut desk = Desk::new(Some("main")).await;
+    let mut done = 0;
+    for n in 0..60u64 {
+        let commit = format!("{n:040x}");
+        let submission = desk.submission(BASE, &commit, dev()).await;
+        let (kept, facts) = (desk.kept.clone(), desk.facts.clone());
+        let submit = tokio::spawn(async move {
+            let request = format!("race-{n}");
+            let step = HostStep::Submit(submission);
+            kept.host(&request, step, &facts).await
+        });
+        tokio::time::sleep(std::time::Duration::from_micros(n * 100)).await;
+        desk.edit(|brief| brief.goal = format!("Goal {n}")).await;
+        // The edit is in. Whatever is not in by now was decided on the task as it was before.
+        let record = desk.kept.record(&desk.facts.task.id).await.unwrap();
+        let there = record.candidates().any(|known| known.commit == commit);
+        match submit.await.unwrap() {
+            Ok(_) => assert!(there, "{n}"),
+            Err(TaskError::Stale) => assert!(!there, "{n}"),
+            Err(other) => panic!("{other:?}"),
+        }
+        done += usize::from(there);
+    }
+    assert!(done > 0);
+}
+
+#[tokio::test]
+async fn a_review_and_an_acceptance_are_for_what_was_asked_for_then() {
+    for delivery in [Some("main"), None] {
+        let mut desk = Desk::new(delivery).await;
+        let one = desk.verified(FIRST).await;
+        let passed = desk.review(&one, "r1", passes()).await;
+        desk.accept(&one).await.unwrap();
+        let accepted = desk.stage().await;
+        desk.edit(|brief| brief.title = "Another title".into())
+            .await;
+        assert_eq!(desk.stage().await, accepted);
+
+        desk.edit(|brief| brief.criteria = vec!["In every zone".into()])
+            .await;
+        let verdict = desk.verdict().await;
+        assert_eq!(worth(&verdict, &passed), Worth::OtherBrief);
+        let lapsed = verdict.accepted.as_ref().unwrap().lapsed;
+        assert_eq!(lapsed, Some(Lapse::OtherBrief));
+        assert_eq!(verdict.stage, Stage::InReview);
+        assert!(!verdict.allows(Step::Deliver));
+        desk.review(&one, "r2", passes()).await;
+        desk.accept(&one).await.unwrap();
+        assert_eq!(desk.stage().await, accepted);
+    }
+}
+
+#[tokio::test]
+async fn an_acceptance_under_another_policy_does_not_go_out() {
+    let mut desk = Desk::new(Some("main")).await;
+    let waived = |ground: &str| Reviews::Waived {
+        ground: ground.into(),
+    };
+    desk.facts.policy.as_mut().unwrap().reviews = Some(waived("Only a comment"));
+    let one = desk.verified(FIRST).await;
+    desk.accept(&one).await.unwrap();
+    assert!(desk.verdict().await.allows(Step::Deliver));
+    let lint = Fact::Check {
+        check: "lint".into(),
+        definition: "v1".into(),
+        outcome: Outcome::Passed,
+    };
+    desk.report(evidence(&one, By::Boki, 100, lint)).await;
+    let policy = desk.facts.policy.as_mut().unwrap();
+    policy.checks.push(rule("lint", "v1"));
+    let verdict = desk.verdict().await;
+    assert_eq!(verdict.missing, []);
+    let lapsed = verdict.accepted.as_ref().unwrap().lapsed;
+    assert_eq!(lapsed, Some(Lapse::OtherPolicy));
+    assert!(verdict.allows(Step::Accept) && !verdict.allows(Step::Deliver));
+
+    // It is kept with each review, so what it is made from never changes.
+    let policy = Policy {
+        checks: vec![rule("tests", "v1"), rule("lint", "v1"), rule("tests", "v1")],
+        reviews: Some(other_models(2)),
+        valid_ms: Some(10),
+        unclear: vec!["Is this risky?".into()],
+    };
+    let expected = "34055c29250407689bc39549236a12ad821bf6b05586b95a16fe55049b90f8f2";
+    assert_eq!(policy.fingerprint(), expected);
+    let mut other = policy.clone();
+    other.checks = vec![rule("lint", "v1"), rule("tests", "v1")];
+    other.valid_ms = None;
+    assert_eq!(other.fingerprint(), expected);
+}
+
+#[tokio::test]
+async fn a_target_that_is_changed_and_changed_back_keeps_what_is_known() {
+    let mut desk = Desk::new(Some("main")).await;
+    let one = desk.verified(FIRST).await;
+    desk.review(&one, "r1", passes()).await;
+    desk.accept(&one).await.unwrap();
+    desk.edit(|brief| brief.delivery = Some("next".into()))
+        .await;
+    let other = desk.submit(FIRST, dev()).await.unwrap().id;
+    assert_ne!(other, one);
+    desk.edit(|brief| brief.delivery = Some("main".into()))
+        .await;
+    let back = desk.submit(FIRST, dev()).await.unwrap();
+    assert_eq!((back.id.as_str(), back.new), (one.as_str(), true));
+    let verdict = desk.verdict().await;
+    assert_eq!(verdict.stage, Stage::ToAccept);
+    // The user has had another version in front of them since.
+    let lapsed = verdict.accepted.unwrap().lapsed;
+    assert_eq!(lapsed, Some(Lapse::OtherCandidate));
+
+    // The same work in another repository is another version, whatever its host is written like.
+    desk.facts.repository.host = " GitHub.com".into();
+    assert_eq!(desk.stage().await, Stage::ToAccept);
+    desk.facts.repository.id = 8;
+    let moved = desk.submit(FIRST, dev()).await.unwrap().id;
+    assert!(moved != one && moved != other);
+
+    // Another target does not shed what the work was sent back for.
+    desk.send_back(&moved).await.unwrap();
+    desk.edit(|brief| brief.delivery = Some("next".into()))
+        .await;
+    assert!(refused(desk.submit(FIRST, dev()).await));
+    let record = desk.kept.record(&desk.facts.task.id).await.unwrap();
+    let mut entries = record.entries.iter();
+    assert!(entries.any(|filed| matches!(filed.entry, Entry::SentBack { by: By::User, .. })));
+}
+
+#[tokio::test]
+async fn what_another_model_can_never_review_is_said_at_once() {
+    let mut desk = Desk::new(Some("main")).await;
+    desk.facts.policy.as_mut().unwrap().reviews = Some(other_models(1));
+    let one = desk.submit(FIRST, agent("dev", None)).await.unwrap().id;
+    desk.report(check(&one, 100, Outcome::Passed)).await;
+    let verdict = desk.verdict().await;
+    assert_eq!(verdict.stage, Stage::InReview);
+    assert!(verdict.missing.contains(&Missing::ImplementerModelUnknown));
+    assert!(!verdict.allows(Step::AskReview));
+    desk.facts.policy = Some(policy());
+    assert!(desk.verdict().await.allows(Step::AskReview));
+}
+
+#[tokio::test]
+async fn a_full_record_still_takes_what_stops_a_delivery() {
+    let mut desk = Desk::new(Some("main")).await;
+    let one = desk.verified(FIRST).await;
+    desk.review(&one, "r1", passes()).await;
+    let unaccepted = desk.seen().await.record;
+    // Ordinary reports up to the room that is kept.
+    desk.fill(&one, 899 - unaccepted).await;
+    assert!(desk.verdict().await.allows(Step::Accept));
+    desk.accept(&one).await.unwrap();
+    let verdict = desk.verdict().await;
+    assert_eq!(verdict.steps, [Step::Deliver]);
+    assert_eq!(verdict.missing, []);
+    let picture = || evidence(&one, By::Boki, 100, Fact::Screenshot);
+    assert!(refused(desk.host(HostStep::Report(picture())).await));
+    desk.report(check(&one, 100, Outcome::Failed)).await;
+    let verdict = desk.verdict().await;
+    assert_eq!(verdict.steps, []);
+    assert!(verdict.missing.contains(&Missing::RecordFull));
+
+    // Where not even a failure has room, nothing goes out.
+    let mut desk = Desk::new(Some("main")).await;
+    let one = desk.verified(FIRST).await;
+    desk.review(&one, "r1", passes()).await;
+    desk.accept(&one).await.unwrap();
+    let before = desk.seen().await.record;
+    desk.fill(&one, 999 - before).await;
+    assert_eq!(desk.verdict().await.steps, [Step::Deliver]);
+    desk.fill(&one, 1).await;
+    assert_eq!(desk.verdict().await.steps, []);
+    let late = HostStep::Report(check(&one, 100, Outcome::Failed));
+    assert!(refused(desk.host(late).await));
+}
+
+#[tokio::test]
+async fn whoever_acts_on_a_verdict_can_tie_it_to_the_record() {
+    let mut desk = Desk::new(Some("main")).await;
+    let one = desk.verified(FIRST).await;
+    desk.review(&one, "r1", passes()).await;
+    desk.accept(&one).await.unwrap();
+    let task = desk.facts.task.id.clone();
+    let claim = |key: &str| RowChange {
+        area: "test.claim".into(),
+        key: key.into(),
+        body: "{}".into(),
+        ..RowChange::default()
+    };
+    let read = desk.kept.record(&task).await.unwrap().check(&task);
+    let store = desk.store.clone();
+    write_rows(&*store, &tenant(), vec![read.clone()], vec![claim("a")])
+        .await
+        .unwrap();
+    desk.report(check(&one, 100, Outcome::Failed)).await;
+    let late = write_rows(&*store, &tenant(), vec![read], vec![claim("b")]).await;
+    assert!(matches!(late, Err(byok_store::StoreError::Conflict)));
+}
+
+#[tokio::test]
+async fn a_report_that_makes_no_sense_is_not_kept() {
+    let mut desk = Desk::new(Some("main")).await;
+    let good = desk.submission(BASE, FIRST, dev()).await;
+    for bad in [
+        Submission {
+            implementers: vec![],
+            ..good.clone()
+        },
+        Submission {
+            commit: "HEAD".into(),
+            ..good
+        },
+    ] {
+        assert!(refused(desk.host(HostStep::Submit(bad)).await));
+    }
+    desk.facts.policy.as_mut().unwrap().reviews = Some(needed(2));
+    let one = desk.verified(FIRST).await;
+    assert!(refused(desk.ask(&one, vec![]).await));
+    let both = vec![seat("r1", reader()), seat("r2", second_reader())];
+    desk.ask(&one, both).await.unwrap();
+    // Everyone who is needed was asked.
+    assert!(!desk.verdict().await.allows(Step::AskReview));
+
+    let empty = Opinion::Blocks { findings: vec![] };
+    let long = Evidence {
+        limits: " ".repeat(8_001),
+        ..check(&one, 100, Outcome::Passed)
+    };
+    for bad in [
+        answer(&one, reader(), "r1", empty),
+        long,
+        check("candidate-of-nobody", 100, Outcome::Passed),
+    ] {
+        assert!(refused(desk.host(HostStep::Report(bad)).await));
+    }
+
+    // An answer about one version is none about the next, and its seat is taken for good.
+    let two = desk.verified(SECOND).await;
+    let mixed = answer(&two, reader(), "r1", passes());
+    assert!(refused(desk.host(HostStep::Report(mixed)).await));
+    let again = desk.ask(&two, vec![seat("r1", reader())]).await;
+    assert!(matches!(again, Err(TaskError::RequestReused)));
 }
 
 #[tokio::test]
@@ -923,11 +1379,7 @@ async fn what_a_newer_boki_added_is_kept_shown_and_never_passed_over() {
         area: area.into(),
         key: key.clone(),
         body: body.clone(),
-        places: vec![Place {
-            index: "task".into(),
-            group: task.clone(),
-            at,
-        }],
+        places: vec![place(&task, at)],
         ..RowChange::default()
     };
     write_rows(&*desk.store, &tenant(), vec![], vec![row])
@@ -944,6 +1396,25 @@ async fn what_a_newer_boki_added_is_kept_shown_and_never_passed_over() {
     assert!(matches!(refused, Err(TaskError::NeedsNewerBoki)));
     let kept = desk.store.load_row(&tenant(), area, &key).await.unwrap();
     assert_eq!(kept.unwrap().value, body);
+
+    // The same for the head alone.
+    let mut desk = Desk::new(Some("main")).await;
+    let one = desk.verified(FIRST).await;
+    let head = RowChange {
+        area: "boki.task_evidence_head".into(),
+        key: desk.facts.task.id.clone(),
+        expected: Some(2),
+        body: json!({ "format": 2 }).to_string(),
+        ..RowChange::default()
+    };
+    write_rows(&*desk.store, &tenant(), vec![], vec![head])
+        .await
+        .unwrap();
+    let verdict = desk.verdict().await;
+    assert!(verdict.missing.contains(&Missing::NewerBoki));
+    let late = HostStep::Report(check(&one, 100, Outcome::Failed));
+    let late = desk.host(late).await;
+    assert!(matches!(late, Err(TaskError::NeedsNewerBoki)));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -956,7 +1427,7 @@ async fn nobody_accepts_past_a_failure_that_comes_in_at_the_same_time() {
         let step = UserStep::Accept {
             candidate: one.clone(),
         };
-        let failure = HostStep::Report(check(&one, 101, Outcome::Failed));
+        let failure = HostStep::Report(check(&one, 100, Outcome::Failed));
         let (kept, facts) = (desk.kept.clone(), desk.facts.clone());
         let press = tokio::spawn(async move { kept.user("press", step, seen, &facts).await });
         let (kept, facts) = (desk.kept.clone(), desk.facts.clone());
@@ -970,7 +1441,7 @@ async fn nobody_accepts_past_a_failure_that_comes_in_at_the_same_time() {
             Err(TaskError::Stale) => assert_eq!(place("press"), None),
             Err(other) => panic!("{other:?}"),
         }
-        let accepted = |e: &boki_app::tasks::Filed| matches!(e.entry, Entry::Accepted { .. });
+        let accepted = |e: &boki_app::tasks::Filed| matches!(e.entry, Entry::Accepted(_));
         assert!(record.entries.iter().filter(|e| accepted(e)).count() <= 1);
         assert!(!desk.verdict().await.allows(Step::Deliver));
     }

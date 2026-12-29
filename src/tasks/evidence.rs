@@ -9,12 +9,14 @@ use byok_store::runs::{Place, RowCheck, RunStore as _, write_rows};
 use byok_store::{SqliteStore, StoreError};
 use serde::{Deserialize, Serialize};
 
-use super::verdict::{Facts, Relation, Standing, Step, decide, next_round};
+use super::verdict::{Asks, Facts, Relation, Rounds, Step, decide};
 use super::{ID_MAX, TEXT_MAX, TaskError, text};
 use crate::board::sha256_hex;
 use crate::rows::{MAX_CAS_RETRIES, json_change, keys};
 
 const ENTRIES: &str = "boki.task_evidence";
+/// One row per task. Its revision is the number of entries, and each entry moves it.
+const HEADS: &str = "boki.task_evidence_head";
 /// Where [`super::TaskStore`] keeps the tasks. Read here only for their revisions.
 const TASKS: &str = "boki.task";
 const TASK: &str = "task";
@@ -25,11 +27,14 @@ const FORMAT: u32 = 1;
 const REQUEST_MAX: usize = 128;
 const REFERENCE_MAX: usize = 1_024;
 const ENTRIES_MAX: usize = 1_000;
+/// So many of them are kept for what can stop a delivery.
+const ENTRIES_KEPT: usize = 100;
 const LIST_MAX: usize = 50;
 
 /// A GitHub repository, whatever it is called now.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Repository {
+    /// Without regard to case.
     pub host: String,
     pub id: u64,
 }
@@ -37,7 +42,8 @@ pub struct Repository {
 /// One version of the work. Nothing in it ever changes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Candidate {
-    /// Made from the four fields below it, so that the same version keeps what is known about it.
+    /// Made from the four fields below it, so that the same version keeps what is known about it
+    /// when it is put up again.
     pub id: String,
     pub repository: Repository,
     pub base: String,
@@ -102,8 +108,7 @@ pub enum Fact {
     Screenshot,
 }
 
-/// The worse one is the greater one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
     Passed,
@@ -138,12 +143,12 @@ pub struct Finding {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Round {
     pub candidate: String,
-    /// 1 or 2. Asking more reviewers about the same candidate stays in its round.
-    pub number: u8,
     /// Read what changed since this candidate, and what that touches. None: read all of it.
     pub since: Option<String>,
     /// The fingerprint of the policy that asked for it.
     pub policy: String,
+    /// The digest of the goal, the conditions and the target that the work was read against.
+    pub brief: String,
     pub count: u8,
     pub other_model: bool,
     pub seats: Vec<Seat>,
@@ -171,12 +176,19 @@ pub enum Entry {
     SentBack {
         candidate: String,
         reason: String,
+        by: By,
     },
-    /// Only that the user takes this version. Whether it was delivered is kept elsewhere.
-    Accepted {
-        candidate: String,
-        policy: String,
-    },
+    Accepted(Acceptance),
+}
+
+/// Only that the user takes this version. Whether it was delivered is kept elsewhere.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Acceptance {
+    pub candidate: String,
+    /// The fingerprint of the policy, and the digest of the goal, the conditions and the target, that
+    /// it was accepted under.
+    pub policy: String,
+    pub brief: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,6 +207,16 @@ pub struct Record {
     pub entries: Vec<Filed>,
     /// Keys of entries that only a newer Boki can read. They are not in `entries`.
     pub newer: Vec<String>,
+    revision: u64,
+}
+
+/// What there is still room for in the record of a task.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Room {
+    ForAll,
+    /// Only for what takes away from the present version.
+    ForFailures,
+    None,
 }
 
 /// What the Host tells. No part of it is a decision of the user.
@@ -253,8 +275,8 @@ enum Asked {
     User(UserStep, Seen),
 }
 
-#[derive(Deserialize)]
-struct Format {
+#[derive(Serialize, Deserialize)]
+struct Head {
     format: u32,
 }
 
@@ -284,6 +306,8 @@ impl Candidate {
             return Err(TaskError::Refused("Boki can’t tell who made this version."));
         }
         implementers.iter().try_for_each(By::check)?;
+        let repository = repository.normal();
+        word(&repository.host, ID_MAX)?;
         // Kept for good, so it is spelled out.
         let id = digest(&(&repository.host, repository.id, base, commit, &target));
         Ok(Self {
@@ -333,6 +357,32 @@ impl Evidence {
     }
 }
 
+impl Evidence {
+    /// What has to change. Empty for anything but a reviewer who says so.
+    pub(super) fn findings(&self) -> &[Finding] {
+        match &self.fact {
+            Fact::Review {
+                opinion: Opinion::Blocks { findings },
+                ..
+            } => findings,
+            _ => &[],
+        }
+    }
+
+    pub(super) fn blocks(&self) -> bool {
+        !self.findings().is_empty()
+    }
+}
+
+impl Repository {
+    pub(super) fn normal(&self) -> Self {
+        Self {
+            host: self.host.trim().to_ascii_lowercase(),
+            id: self.id,
+        }
+    }
+}
+
 impl Opinion {
     fn check(&self) -> Result<(), TaskError> {
         let findings = match self {
@@ -361,7 +411,7 @@ impl Entry {
             Self::Asked(Round { candidate, .. })
             | Self::Evidence(Evidence { candidate, .. })
             | Self::SentBack { candidate, .. }
-            | Self::Accepted { candidate, .. } => candidate,
+            | Self::Accepted(Acceptance { candidate, .. }) => candidate,
         }
     }
 }
@@ -369,7 +419,25 @@ impl Entry {
 impl Record {
     /// What a decision about this record has to name.
     pub fn revision(&self) -> u64 {
-        (self.entries.len() + self.newer.len()) as u64
+        self.revision
+    }
+
+    /// For the commit of whoever acts on a verdict about this record, such as a delivery. It fails
+    /// when anything was added since. The record has to be of `task`, and not empty.
+    pub fn check(&self, task: &str) -> RowCheck {
+        RowCheck {
+            area: HEADS.into(),
+            key: task.to_owned(),
+            revision: self.revision,
+        }
+    }
+
+    pub(super) fn room(&self) -> Room {
+        match self.entries.len() {
+            ENTRIES_MAX.. => Room::None,
+            len if len >= ENTRIES_MAX - ENTRIES_KEPT => Room::ForFailures,
+            _ => Room::ForAll,
+        }
     }
 
     pub fn attempt(&self) -> u32 {
@@ -416,33 +484,25 @@ impl Record {
 
     /// Everyone who worked on it, also in the attempts before.
     pub(super) fn implementers(&self, candidate: &str) -> Vec<&By> {
-        let mut left = false;
-        let until = self.candidates().take_while(|known| {
-            let before = !left;
-            left |= known.id == candidate;
-            before
-        });
+        let until = self.candidates().rev();
+        let until = until.skip_while(|known| known.id != candidate);
         until.flat_map(|known| &known.implementers).collect()
     }
 
-    pub(super) fn accepted(&self) -> Option<(&Filed, &str)> {
-        let mut entries = self.entries.iter().rev();
-        entries.find_map(|filed| match &filed.entry {
-            Entry::Accepted { candidate, .. } => Some((filed, candidate.as_str())),
+    /// The last one, and its place in `entries`.
+    pub(super) fn accepted(&self) -> Option<(usize, &Filed, &Acceptance)> {
+        let mut entries = self.entries.iter().enumerate().rev();
+        entries.find_map(|(at, filed)| match &filed.entry {
+            Entry::Accepted(accepted) => Some((at, filed, accepted)),
             _ => None,
         })
     }
 
-    fn seat(&self, id: &str) -> Option<(&Round, &Seat)> {
+    pub(super) fn seat(&self, id: &str) -> Option<(&Round, &Seat)> {
         self.rounds().find_map(|round| {
             let seat = round.seats.iter().find(|seat| seat.id == id)?;
             Some((round, seat))
         })
-    }
-
-    /// The policy that a review was asked for by.
-    pub(super) fn policy_of(&self, review: &str) -> Option<&str> {
-        self.seat(review).map(|(round, _)| round.policy.as_str())
     }
 }
 
@@ -467,7 +527,7 @@ fn next(record: &Record, asked: &Asked, facts: &Facts) -> Result<Next, TaskError
         _ => Err(TaskError::Stale),
     };
     let entry = match asked {
-        Asked::Host(HostStep::Report(evidence)) => return report(record, evidence),
+        Asked::Host(HostStep::Report(evidence)) => return report(record, evidence, facts.now),
         Asked::Host(HostStep::Submit(submission)) => {
             let last = record
                 .candidates()
@@ -492,8 +552,16 @@ fn next(record: &Record, asked: &Asked, facts: &Facts) -> Result<Next, TaskError
             if submission.replaces.as_ref() != last {
                 return Err(TaskError::Stale);
             }
-            if record.known(&made.id).is_some() {
-                return Err(TaskError::Refused("This version was here before."));
+            // Not even for another target: what was said about it would be lost.
+            let back = |filed: &Filed| matches!(filed.entry, Entry::SentBack { .. });
+            let before = record.entries.iter().rposition(back).unwrap_or(0);
+            let mut before = record.entries[..before].iter();
+            if before.any(
+                |filed| matches!(&filed.entry, Entry::Candidate(old) if old.commit == made.commit),
+            ) {
+                return Err(TaskError::Refused(
+                    "Nothing has changed since this was sent back.",
+                ));
             }
             allowed(Step::Submit)?;
             Entry::Candidate(made)
@@ -520,16 +588,18 @@ fn next(record: &Record, asked: &Asked, facts: &Facts) -> Result<Next, TaskError
                 UserStep::Accept { candidate } => {
                     allowed(Step::Accept)?;
                     let policy = facts.policy.as_ref().ok_or(TaskError::Stale)?;
-                    Entry::Accepted {
+                    Entry::Accepted(Acceptance {
                         candidate: candidate.clone(),
                         policy: policy.fingerprint(),
-                    }
+                        brief: facts.brief(),
+                    })
                 }
                 UserStep::SendBack { candidate, reason } => {
                     allowed(Step::SendBack)?;
                     Entry::SentBack {
                         candidate: candidate.clone(),
                         reason: text(reason)?,
+                        by: By::User,
                     }
                 }
             }
@@ -550,12 +620,8 @@ fn round(
         return Err(TaskError::Refused("Choose who should review this."));
     }
     let implementers = record.implementers(candidate);
-    let asked = Standing::of(record, candidate);
-    let mut busy: Vec<_> = asked
-        .iter()
-        .flat_map(|asked| &asked.open)
-        .copied()
-        .collect();
+    let rounds = Rounds::of(record);
+    let mut busy = rounds.open(candidate);
     for seat in seats {
         word(&seat.id, ID_MAX)?;
         word(&seat.input, ID_MAX)?;
@@ -586,20 +652,41 @@ fn round(
         }
         busy.push(seat);
     }
-    let (number, since) = next_round(record, candidate);
+    let brief = facts.brief();
+    let asks = Asks {
+        count,
+        other_model,
+        brief: &brief,
+    };
     Ok(Round {
         candidate: candidate.to_owned(),
-        number,
-        since,
+        since: rounds.since(candidate, asks),
         policy: policy.fingerprint(),
+        brief,
         count,
         other_model,
         seats: seats.to_vec(),
     })
 }
 
-fn report(record: &Record, evidence: &Evidence) -> Result<Next, TaskError> {
+fn report(record: &Record, evidence: &Evidence, now: u64) -> Result<Next, TaskError> {
     evidence.check()?;
+    if evidence.at > now {
+        return Err(TaskError::Refused("This report is from a time to come."));
+    }
+    let current = record.candidate();
+    let failure = match &evidence.fact {
+        Fact::Check { outcome, .. } => {
+            *outcome != Outcome::Passed
+                && evidence.by == By::Boki
+                && current.is_some_and(|now| now.id == evidence.candidate)
+        }
+        Fact::Review { .. } => evidence.blocks(),
+        Fact::Screenshot => false,
+    };
+    if record.room() == Room::None || (record.room() == Room::ForFailures && !failure) {
+        return Err(TaskError::Refused("Boki keeps no more about this task."));
+    }
     if record.known(&evidence.candidate).is_none() {
         return Err(TaskError::Refused("Boki doesn’t know this version."));
     }
@@ -641,11 +728,17 @@ impl EvidenceStore {
 
     pub async fn record(&self, task: &str) -> Result<Record, TaskError> {
         let mut record = Record::default();
+        let head = self.store.load_row(&self.tenant, HEADS, task).await?;
+        if let Some(head) = head
+            && format(&head.value)? > FORMAT
+        {
+            record.newer.push(task.to_owned());
+        }
         for key in keys(&*self.store, &self.tenant, ENTRIES, TASK, task).await? {
             let row = self.store.load_row(&self.tenant, ENTRIES, &key).await?;
             let Some(row) = row else { continue };
-            let Format { format } = serde_json::from_str(&row.value).map_err(broken)?;
-            if format > FORMAT {
+            record.revision += 1;
+            if format(&row.value)? > FORMAT {
                 record.newer.push(key);
             } else {
                 let filed = serde_json::from_str(&row.value).map_err(broken)?;
@@ -733,18 +826,18 @@ impl EvidenceStore {
                     });
                 }
             };
-            if record.entries.len() >= ENTRIES_MAX {
-                return Err(TaskError::Refused("Boki keeps no more about this task."));
-            }
             let filed = Filed {
                 request: request.to_owned(),
                 input: input.clone(),
                 at: facts.now,
                 entry,
             };
-            // Whoever adds takes the next number, so of two that decided on the same record only one
-            // gets in, and the other decides again.
-            let revision = record.revision() + 1;
+            // Of two that decided on the same record only one moves the head, and the other decides
+            // again.
+            let before = (record.revision > 0).then_some(record.revision);
+            let head = Head { format: FORMAT };
+            let head = json_change(HEADS, task.id.clone(), before, &head, vec![])?;
+            let revision = record.revision + 1;
             let row = Row {
                 format: FORMAT,
                 filed: &filed,
@@ -756,7 +849,7 @@ impl EvidenceStore {
             };
             let key = format!("{}/{revision}", task.id);
             let row = json_change(ENTRIES, key, None, &row, vec![place])?;
-            match write_rows(&*self.store, &self.tenant, checks, vec![row]).await {
+            match write_rows(&*self.store, &self.tenant, checks, vec![head, row]).await {
                 Ok(()) => {
                     return Ok(Kept {
                         id: filed.id().to_owned(),
@@ -811,6 +904,12 @@ fn bounded(words: &str) -> Result<(), TaskError> {
 pub(super) fn digest<T: Serialize>(value: &T) -> String {
     let value = serde_json::to_vec(value).expect("these have no map and no fallible part");
     sha256_hex(&value)
+}
+
+/// Of any row here. A newer one may have nothing else that this build knows.
+fn format(row: &str) -> Result<u32, StoreError> {
+    let Head { format } = serde_json::from_str(row).map_err(broken)?;
+    Ok(format)
 }
 
 fn broken(error: serde_json::Error) -> StoreError {

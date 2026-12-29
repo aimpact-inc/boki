@@ -13,13 +13,13 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
 pub use evidence::{
-    Agent, By, Candidate, Entry, Evidence, EvidenceStore, Fact, Filed, Finding, HostStep, Kept,
-    Opinion, Outcome, Record, Repository, Round, Seat, Seen, Submission, UserStep,
+    Acceptance, Agent, By, Candidate, Entry, Evidence, EvidenceStore, Fact, Filed, Finding,
+    HostStep, Kept, Opinion, Outcome, Record, Repository, Round, Seat, Seen, Submission, UserStep,
 };
 pub use storage::TaskStore;
 pub use verdict::{
-    Accepted, CheckGap, CheckRule, Facts, Judged, Missing, Policy, Relation, Reviews, Stage, Step,
-    Verdict, Worth, decide,
+    Accepted, CheckGap, CheckRule, Facts, Judged, Lapse, Missing, Policy, Relation, Reviews, Stage,
+    Step, Verdict, Worth, decide,
 };
 
 /// The most tasks of one [`TaskView`].
