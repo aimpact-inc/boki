@@ -109,7 +109,7 @@ fn judge(git: &Git, aim: &Aim, preview: &mut Preview) -> Result<Option<Verdict>,
     preview.place = place.clone();
     let tree = match place {
         None => None,
-        Some(place) => match tree(git, aim, &place) {
+        Some(place) => match tree(git, aim, &place)? {
             Some(tree) => Some(tree),
             None => return blocked(Blocked::PlaceMissing),
         },
@@ -169,12 +169,12 @@ fn look_back(git: &Git, aim: &Aim, found: bool) -> Result<Outcome, Fault> {
         return Err(Fault);
     }
     let places = places(git, aim)?;
-    let trees: Vec<_> = places
-        .into_iter()
-        .map(|place| tree(git, aim, &place).ok_or(Fault))
-        .collect::<Result<_, _>>()?;
+    let mut trees = vec![];
+    for place in &places {
+        trees.push(tree(git, aim, place)?);
+    }
     // A command that Boki began may still run after Boki itself was killed.
-    if !unlocked(aim, &trees) {
+    if !unlocked(aim, trees.iter().flatten()) {
         return Err(Fault);
     }
     let now = match target(git, aim)? {
@@ -195,7 +195,10 @@ fn look_back(git: &Git, aim: &Aim, found: bool) -> Result<Outcome, Fault> {
     // In each folder, the first that isn't as it should be. There is hardly ever more than one.
     let mut folder = FolderNow::NotCheckedOut;
     for tree in &trees {
-        folder = folder_now(git, aim, tree, after)?;
+        folder = match tree {
+            Some(tree) => folder_now(git, aim, tree, after)?,
+            None => FolderNow::Missing,
+        };
         if folder != FolderNow::Candidate {
             break;
         }
@@ -238,7 +241,7 @@ fn folder_now(git: &Git, aim: &Aim, tree: &Tree, after: &str) -> Result<FolderNo
     })
 }
 
-fn unlocked(aim: &Aim, trees: &[Tree]) -> bool {
+fn unlocked<'a>(aim: &Aim, trees: impl Iterator<Item = &'a Tree>) -> bool {
     let common = Path::new(&aim.common_dir);
     let mut locks = vec![
         common.join(format!("{}.lock", aim.target)),
@@ -409,8 +412,11 @@ fn places(git: &Git, aim: &Aim) -> Result<Vec<Place>, Fault> {
     Ok(places)
 }
 
-fn tree(git: &Git, aim: &Aim, place: &Place) -> Option<Tree> {
-    let folder = fs::canonicalize(&place.folder).ok()?;
+/// None: the folder is gone, or something else is there.
+fn tree(git: &Git, aim: &Aim, place: &Place) -> Result<Option<Tree>, Fault> {
+    let Ok(folder) = fs::canonicalize(&place.folder) else {
+        return Ok(None);
+    };
     let question = [
         "rev-parse",
         "--path-format=absolute",
@@ -418,11 +424,17 @@ fn tree(git: &Git, aim: &Aim, place: &Place) -> Option<Tree> {
         "--git-common-dir",
         "--git-dir",
     ];
-    let answer = git.read(&folder, &question).ok()?;
-    let mut lines = answer.split(|b| *b == b'\n').map(path);
+    let answer = git.ask(&folder, &question, &[])?;
+    if answer.code != Some(0) {
+        return Ok(None);
+    }
+    let mut lines = answer.out.split(|b| *b == b'\n').map(path);
     let mut next = || fs::canonicalize(lines.next()?).ok();
-    let (top, common, git_dir) = (next()?, next()?, next()?);
-    (top == folder && common == Path::new(&aim.common_dir)).then_some(Tree { folder, git_dir })
+    let (Some(top), Some(common), Some(git_dir)) = (next(), next(), next()) else {
+        return Ok(None);
+    };
+    let is_it = top == folder && common == Path::new(&aim.common_dir);
+    Ok(is_it.then_some(Tree { folder, git_dir }))
 }
 
 /// A rebase or bisect of the target. Its folder then has no branch checked out, so that the list of

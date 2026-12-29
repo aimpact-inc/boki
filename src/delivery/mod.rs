@@ -214,6 +214,8 @@ pub enum BranchNow {
 #[serde(rename_all = "snake_case")]
 pub enum FolderNow {
     NotCheckedOut,
+    /// Git still lists a folder for the branch, and it is gone or can't be read.
+    Missing,
     /// It has the files from before. With a delivered branch, Git shows the candidate taken back
     /// as a staged change there.
     Expected,

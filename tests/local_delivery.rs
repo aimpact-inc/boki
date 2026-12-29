@@ -475,6 +475,29 @@ async fn what_the_branch_has_already_is_recorded_without_a_write() {
     assert_eq!(stage.writes(), [""; 0]);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_that_is_gone_keeps_no_delivery_open() {
+    let stage = Stage::with_candidate();
+    let gone = stage.root.join("gone");
+    let base = stage.at_ref("main");
+    stage.git(&stage.project, &["switch", "-q", "--detach"]);
+    let add = ["worktree", "add", "-q", gone.to_str().unwrap(), "main"];
+    stage.git(&stage.project, &add);
+    stage.git(&gone, &["merge", "-q", "--ff-only", "task"]);
+    fs::remove_dir_all(gone).unwrap();
+    let boki = stage.open();
+    for request in ["one", "two"] {
+        let mut order = stage.order(request);
+        order.aim.expected = base.clone();
+        let done = boki.deliver(order, NOW).await.unwrap();
+        let found = Outcome::Delivered {
+            folder: FolderNow::Missing,
+            found: true,
+        };
+        assert_eq!(done.outcome, found);
+    }
+}
+
 /// Something about the repository, and what it has to be refused for.
 type Case = (Blocked, fn(&Stage));
 
@@ -615,25 +638,29 @@ fn stage_order(stage: &Stage, place: Option<Place>) -> Order {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn files_that_git_does_not_track_are_never_overwritten() {
-    let ignore = |stage: &Stage| write(stage.project.join(".git/info/exclude"), "new*\n");
-    let cases: [(&str, &str, &dyn Fn(&Stage)); 5] = [
-        ("new.txt", "new.txt", &|stage| {
+    fn ignore(stage: &Stage) {
+        write(stage.project.join(".git/info/exclude"), "new*\n");
+    }
+    // What the candidate adds, what is found in its way, and how that gets there.
+    type Case = (&'static str, &'static str, fn(&Stage));
+    let cases: [Case; 5] = [
+        ("new.txt", "new.txt", |stage| {
             write(stage.project.join("new.txt"), "mine\n");
         }),
-        ("new.txt", "new.txt", &|stage| {
+        ("new.txt", "new.txt", |stage| {
             ignore(stage);
             write(stage.project.join("new.txt"), "mine\n");
         }),
         // Git would remove all of the folder.
-        ("new.txt", "new.txt/deep/mine", &|stage| {
+        ("new.txt", "new.txt/deep/mine", |stage| {
             ignore(stage);
             write(stage.project.join("new.txt/deep/mine"), "mine\n");
         }),
-        ("new/file", "new", &|stage| {
+        ("new/file", "new", |stage| {
             ignore(stage);
             write(stage.project.join("new"), "mine\n");
         }),
-        ("new/file", "new", &|stage| {
+        ("new/file", "new", |stage| {
             ignore(stage);
             fs::create_dir(stage.root.join("outside")).unwrap();
             symlink(stage.root.join("outside"), stage.project.join("new")).unwrap();
@@ -701,6 +728,8 @@ async fn no_hook_runs_and_one_that_could_forbid_the_change_is_not_passed_by() {
     );
     stage.git(&stage.project, &["config", "--unset", "hook.guard.event"]);
 
+    // Git runs this one for each index that it writes.
+    hook(&own, "post-index-change");
     assert!(stage.preview().await.skips_hook);
     let done = boki.deliver(stage.order("two"), NOW).await.unwrap();
     assert_eq!(done.outcome, DELIVERED);
