@@ -72,6 +72,7 @@ boki-relay = { path = "crates/boki-relay" }
 byok-relay-wire = { git = "https://github.com/aimpact-inc/byok-rust", rev = "037fa70dce9376a76038c27fda73fed848a5c6cb" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+nsh-base = { version = "0.11.1", default-features = false, features = ["term"] }
 security-framework = "3.7"
 
 [workspace]

@@ -651,5 +651,15 @@
   "chat.filesFailed": "Boki couldn’t add the files. Try again.",
   "said.fileTooBig": "A file can have 100 MB at most.",
   "said.fileNotCopied": "Boki couldn’t copy the file. Check that it is still there.",
-  "profile.alone": "Starts work on its own"
+  "profile.alone": "Starts work on its own",
+  "code.modes": "Boki or your coding agents",
+  "code.boki": "Boki",
+  "code.code": "Code",
+  "code.unknown": "Status unknown",
+  "code.down": "Your coding terminals aren’t running",
+  "code.outdated": "Your coding terminals need an update",
+  "code.nothing": "No coding agent is running",
+  "code.choose": "Choose a coding agent on the left",
+  "code.ended": "This session has ended",
+  "code.lost": "Reconnecting. What you type now isn’t sent."
 }

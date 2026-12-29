@@ -651,5 +651,15 @@
   "chat.filesFailed": "没能添加文件，再试一次。",
   "said.fileTooBig": "一个文件最大 100 MB。",
   "said.fileNotCopied": "没能复制这个文件，看看它还在不在。",
-  "profile.alone": "自己开始做事"
+  "profile.alone": "自己开始做事",
+  "code.modes": "Boki 或编码 Agent",
+  "code.boki": "Boki",
+  "code.code": "Code",
+  "code.unknown": "状态未知",
+  "code.down": "编码终端没有在运行",
+  "code.outdated": "编码终端需要更新",
+  "code.nothing": "没有正在运行的编码 Agent",
+  "code.choose": "在左侧选一个编码 Agent",
+  "code.ended": "这个对话已结束",
+  "code.lost": "正在重新连接，现在输入的内容不会发出。"
 }

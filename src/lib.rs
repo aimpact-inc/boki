@@ -8,6 +8,8 @@ mod attachments;
 pub mod board;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod bridge;
+#[cfg(target_os = "macos")]
+pub mod code;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod connectors;
 pub mod conversation;
@@ -62,6 +64,10 @@ fn provide_runtime_store() -> BokiStore {
             let store = BokiStore::new_with_state(BokiState::new_desktop_initializing());
             provide_context(store);
             desktop_runtime::attach_desktop_backend(store);
+            #[cfg(target_os = "macos")]
+            if let Some(socket) = code::socket(data_dir().is_some()) {
+                provide_context(code::CodeStore::follow(socket));
+            }
             store
         }
     }

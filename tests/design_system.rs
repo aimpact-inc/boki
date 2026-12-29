@@ -263,6 +263,7 @@ fn text_reads_in_both_themes() {
         ("warning", &["background", "card"]),
         ("destructive", &["background", "card"]),
         ("status-review", &["background", "sidebar"]),
+        ("terminal-foreground", &["terminal"]),
     ];
     for scheme in ["light", "dark"] {
         let palette = Palette::load(scheme);

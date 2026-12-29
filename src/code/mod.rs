@@ -1,0 +1,398 @@
+//! Code mode: the coding agents that already run in `hc`, the user's own terminals.
+//!
+//! Nothing here is Boki's: it keeps no copy, writes no record of it, and never passes it on to a
+//! phone. See `docs/adr/0005-code-mode-boundary.md`.
+
+pub mod hc;
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+
+use nsh_core::prelude::*;
+use tokio::sync::{Notify, watch};
+
+use crate::store::{BokiStore, DesktopTab, ThreadStatus};
+use hc::{Event, Fault, Foreground, Status, Terminal};
+
+/// Changes that come together are read together.
+const SETTLE: Duration = Duration::from_millis(150);
+const FIRST_WAIT: Duration = Duration::from_secs(1);
+const LONGEST_WAIT: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Link {
+    #[default]
+    Connecting,
+    Ready,
+    Down,
+    Outdated,
+}
+
+/// One coding agent at work in a terminal on this computer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Session {
+    pub address: String,
+    pub agent: String,
+    /// What it says it is about; empty while it says nothing.
+    pub title: String,
+    pub folder: String,
+    /// None: a word that Boki does not know.
+    pub status: Option<ThreadStatus>,
+    /// When the status last changed.
+    pub since: u64,
+    created: u64,
+}
+
+impl Session {
+    /// None for what is not an agent of this computer.
+    fn of(terminal: &Terminal) -> Option<Self> {
+        // `machine/t7` runs on another one.
+        if terminal.state != "live" || terminal.address.contains('/') {
+            return None;
+        }
+        let status = terminal.status.as_ref()?;
+        let app = status.app.as_deref().filter(|app| !app.is_empty())?;
+        Some(Self {
+            address: terminal.address.clone(),
+            agent: agent_name(app),
+            // Agents put a spinner in front.
+            title: terminal
+                .title
+                .trim_start_matches(|c: char| !c.is_alphanumeric())
+                .trim_end()
+                .to_owned(),
+            folder: terminal
+                .foreground
+                .as_ref()
+                .map_or(&terminal.cwd, |f| &f.cwd)
+                .clone(),
+            status: match status.state.as_str() {
+                "idle" => Some(ThreadStatus::Idle),
+                "working" => Some(ThreadStatus::Working),
+                "blocked" => Some(ThreadStatus::NeedsYou),
+                "done" => Some(ThreadStatus::ReadyForReview),
+                "error" => Some(ThreadStatus::Failed),
+                _ => None,
+            },
+            since: terminal.status_ms.unwrap_or_default(),
+            created: terminal.created_ms,
+        })
+    }
+
+    pub fn name(&self) -> &str {
+        if self.title.is_empty() {
+            &self.agent
+        } else {
+            &self.title
+        }
+    }
+}
+
+fn agent_name(app: &str) -> String {
+    match app {
+        "claude-code" => "Claude Code",
+        "codex" => "Codex",
+        "antigravity" => "Antigravity",
+        "pi" => "Pi",
+        other => other,
+    }
+    .to_owned()
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CodeState {
+    pub link: Link,
+    /// By folder, and in a folder the oldest first.
+    pub sessions: Vec<Session>,
+}
+
+impl CodeState {
+    pub fn ready(terminals: &[Terminal]) -> Self {
+        let mut sessions: Vec<_> = terminals.iter().filter_map(Session::of).collect();
+        sessions.sort_by(|a, b| {
+            (&a.folder, a.created, &a.address).cmp(&(&b.folder, b.created, &b.address))
+        });
+        Self {
+            link: Link::Ready,
+            sessions,
+        }
+    }
+
+    pub fn session(&self, address: &str) -> Option<&Session> {
+        self.sessions.iter().find(|s| s.address == address)
+    }
+
+    /// Every folder with its shortest name that no other folder here has.
+    pub fn folders(&self) -> Vec<(String, String)> {
+        let mut paths: Vec<_> = self.sessions.iter().map(|s| s.folder.clone()).collect();
+        paths.dedup();
+        let last = |path: &str, parts: usize| {
+            let all: Vec<_> = path.split('/').filter(|part| !part.is_empty()).collect();
+            match all.get(all.len().saturating_sub(parts)..) {
+                Some(end) if !end.is_empty() => end.join("/"),
+                _ => path.to_owned(),
+            }
+        };
+        paths
+            .iter()
+            .map(|path| {
+                let shared = |parts| {
+                    paths
+                        .iter()
+                        .any(|other| other != path && last(other, parts) == last(path, parts))
+                };
+                let depth = path.split('/').count();
+                let parts = (1..depth).find(|n| !shared(*n)).unwrap_or(depth);
+                (path.clone(), last(path, parts))
+            })
+            .collect()
+    }
+}
+
+/// Where `hc` listens, when this computer has it.
+///
+/// Without a data directory Boki is a headless test, which must not find the user's own terminals: it
+/// sees some only when told where they are. `HC_SOCKET` does not tell it, because `hc` sets that one
+/// in every terminal it starts, also in one that runs the tests.
+pub fn socket(installed: bool) -> Option<PathBuf> {
+    let set = |name| {
+        std::env::var_os(name)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    let socket = if installed {
+        set("HC_SOCKET").or_else(|| {
+            let state = set("XDG_STATE_HOME")
+                .or_else(|| Some(std::env::home_dir()?.join(".local/state")))?;
+            Some(state.join("herdr-core/default/default.sock"))
+        })
+    } else {
+        set("BOKI_HC_SOCKET")
+    }?;
+    socket.parent()?.is_dir().then_some(socket)
+}
+
+/// Keeps `state` at what runs in the `hc` behind `socket`, until nobody looks.
+async fn follow(socket: PathBuf, state: watch::Sender<CodeState>, again: Arc<Notify>) {
+    let mut wait = FIRST_WAIT;
+    loop {
+        let fault = tokio::select! {
+            () = state.closed() => return,
+            fault = read(&socket, &state, &mut wait) => fault,
+        };
+        state.send_replace(CodeState {
+            link: if fault == Fault::Outdated {
+                Link::Outdated
+            } else {
+                Link::Down
+            },
+            sessions: Vec::new(),
+        });
+        tokio::select! {
+            () = state.closed() => return,
+            () = again.notified() => wait = FIRST_WAIT,
+            () = tokio::time::sleep(wait) => wait = (wait * 2).min(LONGEST_WAIT),
+        }
+    }
+}
+
+async fn read(socket: &Path, state: &watch::Sender<CodeState>, wait: &mut Duration) -> Fault {
+    let publish = |terminals: &[Terminal]| {
+        let next = CodeState::ready(terminals);
+        state.send_if_modified(|now| {
+            let new = *now != next;
+            *now = next;
+            new
+        });
+    };
+    loop {
+        let (mut terminals, mut events) = match hc::subscribe(socket).await {
+            Ok(subscribed) => subscribed,
+            Err(fault) => return fault,
+        };
+        *wait = FIRST_WAIT;
+        publish(&terminals);
+        loop {
+            let event = match events.next().await {
+                Ok(event) => event,
+                Err(fault) => return fault,
+            };
+            match apply(&mut terminals, event) {
+                Some(true) => publish(&terminals),
+                Some(false) => {}
+                // A new subscription starts from a whole snapshot.
+                None => break,
+            }
+        }
+        tokio::time::sleep(SETTLE).await;
+    }
+}
+
+/// Whether the event changed something; none when only a snapshot can tell what is there now.
+fn apply(terminals: &mut [Terminal], event: Event) -> Option<bool> {
+    #[derive(serde::Deserialize)]
+    struct Said {
+        status: Option<Status>,
+        status_ms: Option<u64>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Titled {
+        title: String,
+    }
+    match event.kind.as_str() {
+        // `turn` repeats the state that `status` told.
+        "turn" | "size" | "doc" | "keep" => return Some(false),
+        _ => {}
+    }
+    let terminal = terminals.iter_mut().find(|t| t.address == event.terminal)?;
+    match event.kind.as_str() {
+        "status" => {
+            let said: Said = serde_json::from_value(event.data).ok()?;
+            terminal.status = said.status;
+            terminal.status_ms = said.status_ms;
+        }
+        "title" => {
+            let Titled { title } = serde_json::from_value(event.data).ok()?;
+            terminal.title = title;
+        }
+        "foreground" => {
+            terminal.foreground = serde_json::from_value::<Option<Foreground>>(event.data).ok()?;
+        }
+        _ => return None,
+    }
+    Some(true)
+}
+
+struct Wire {
+    socket: PathBuf,
+    state: watch::Receiver<CodeState>,
+    again: Arc<Notify>,
+}
+
+/// Code mode as the window shows it. Only in memory.
+#[derive(Clone, Copy)]
+pub struct CodeStore {
+    state: Signal<CodeState>,
+    /// The session in the main pane.
+    pub selected: Signal<Option<String>>,
+    /// The results the user has looked at: when each came.
+    seen: Signal<HashMap<String, u64>>,
+    /// Where Boki's own side was left.
+    left: Signal<DesktopTab>,
+    /// Code mode was shown last, so settings go back to it.
+    last: Signal<bool>,
+    wire: Stored<Option<Rc<Wire>>>,
+}
+
+impl CodeStore {
+    /// One that stays as it is.
+    pub fn new(state: CodeState) -> Self {
+        Self {
+            state: signal(state),
+            selected: signal(None),
+            seen: signal(HashMap::new()),
+            left: signal(DesktopTab::Chat),
+            last: signal(false),
+            wire: stored(None),
+        }
+    }
+
+    /// One that follows the `hc` behind `socket` for as long as the owner lives.
+    pub fn follow(socket: PathBuf) -> Self {
+        let store = Self::new(CodeState::default());
+        let (tell, mut state) = watch::channel(CodeState::default());
+        let again = Arc::new(Notify::new());
+        store.wire.replace(Some(Rc::new(Wire {
+            socket: socket.clone(),
+            state: state.clone(),
+            again: again.clone(),
+        })));
+        spawn(async move {
+            // The task ends once every receiver is gone.
+            let _task = background(follow(socket, tell, again));
+            while state.changed().await.is_ok() {
+                let next = state.borrow_and_update().clone();
+                store.state.set(next);
+            }
+        });
+        store
+    }
+
+    pub fn read<R>(self, f: impl FnOnce(&CodeState) -> R) -> R {
+        self.state.with(f)
+    }
+
+    /// The state of a session, quiet once its result was looked at.
+    pub fn status(self, session: &Session) -> Option<ThreadStatus> {
+        let looked = session.status == Some(ThreadStatus::ReadyForReview)
+            && self
+                .seen
+                .with(|seen| seen.get(&session.address) == Some(&session.since));
+        if looked {
+            Some(ThreadStatus::Idle)
+        } else {
+            session.status
+        }
+    }
+
+    /// How many sessions cannot go on without the user.
+    pub fn waiting(self) -> usize {
+        self.read(|s| {
+            s.sessions
+                .iter()
+                .filter(|s| s.status == Some(ThreadStatus::NeedsYou))
+                .count()
+        })
+    }
+
+    /// The user looks at what the session has now.
+    pub fn look_at(self, session: &Session) {
+        self.seen.update(|seen| {
+            seen.insert(session.address.clone(), session.since);
+        });
+    }
+
+    /// Remembers which side of Boki `tab` is on.
+    pub fn visit(self, tab: DesktopTab) {
+        if tab == DesktopTab::Code {
+            self.last.set(true);
+        } else if !tab.in_settings() {
+            self.last.set(false);
+            self.left.set(tab);
+        }
+    }
+
+    /// Goes to the other side, to where it was left.
+    pub fn switch(self, store: BokiStore, code: bool) {
+        store.set_desktop_tab(if code {
+            DesktopTab::Code
+        } else {
+            self.left.get_untracked()
+        });
+    }
+
+    pub fn was_last(self) -> bool {
+        self.last.get_untracked()
+    }
+
+    pub fn try_again(self) {
+        if let Some(wire) = self.wire.get() {
+            self.state.update(|s| s.link = Link::Connecting);
+            wire.again.notify_one();
+        }
+    }
+
+    /// The socket, and a wait for the session to be there; none once Code mode has ended.
+    pub(crate) async fn running(self, address: &str) -> Option<PathBuf> {
+        let wire = self.wire.get()?;
+        let mut state = wire.state.clone();
+        state
+            .wait_for(|s| s.session(address).is_some())
+            .await
+            .ok()?;
+        Some(wire.socket.clone())
+    }
+}
