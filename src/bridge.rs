@@ -1890,6 +1890,7 @@ impl HostRemoteHandler {
 
             threads.push(ProjectedThread {
                 info: board::ThreadInfo {
+                    title: thread.title().as_str().to_owned(),
                     open: thread.is_open(),
                     model: thread.provider().map(str::to_owned),
                     last: thread.last().map(|v| v.turn.clone()),

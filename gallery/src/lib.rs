@@ -36,9 +36,9 @@ const LOCALES: [&str; 3] = ["en", "zh-Hans", "zh-Hant"];
 /// The scenes, in the order F2 shows them.
 const SCENES: [fn(&mut BokiState); 24] = [
     |_| {},
-    |s| s.active_thread_id = "trip".into(),
-    |s| s.active_thread_id = "invoice".into(),
-    |s| s.active_thread_id = "new".into(),
+    |s| s.side_thread_id = Some("trip".into()),
+    |s| s.side_thread_id = Some("invoice".into()),
+    |s| s.side_thread_id = Some("new".into()),
     // Files beside the draft, and a bot that remembers: its profile opens from the ⋯ menu.
     |s| {
         s.active_thread_id = "research".into();
@@ -268,7 +268,7 @@ fn full() -> BokiState {
         enabled: true,
         scope: SharedString::default(),
     };
-    BokiState {
+    let mut state = BokiState {
         tray_ready: true,
         board: board::full(),
         active_thread_id: "main".into(),
@@ -477,5 +477,11 @@ fn full() -> BokiState {
         has_saved_mobile_pairing: true,
         mobile_screen: MobileScreen::Chat,
         ..BokiState::default()
+    };
+    for t in &state.threads {
+        if let Some(info) = state.board.thread_info.get_mut(t.id.as_ref()) {
+            info.title = t.title.to_string();
+        }
     }
+    state
 }

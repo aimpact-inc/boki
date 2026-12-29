@@ -407,7 +407,8 @@ fn route_name(label: &str) -> SharedString {
 
 fn chat_screen(store: BokiStore) -> impl IntoElement {
     let held = computed(move || store.read(|s| !s.mobile_connection.actions_enabled()));
-    let chat = Conversation::new(store, IDS, true, held);
+    let at = computed(move || store.read(|s| s.active_thread_id.clone()));
+    let chat = Conversation::new(store, at, IDS, true, held);
     // An approval the computer refused, or anything else said while this is open.
     effect(move || {
         if let Some(message) = store.read(|s| s.last_notice.clone()) {

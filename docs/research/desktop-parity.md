@@ -5,7 +5,7 @@ AiphaBee 的 [UPSTREAM.json](https://github.com/aimpact-inc/aiphabee/blob/ec0546
 | TSX 页面 | Rust 入口 | 使用与边界 |
 | --- | --- | --- |
 | shell/HostStateScreen、onboarding/OnboardingScreen | [mod.rs](../../src/desktop/mod.rs)、[home.rs](../../src/desktop/home.rs) | 启动失败显示原因与恢复引导。未配置模型时提供本地端点和账号入口，可先建 Bot。尚无自动导入其它客户端配置的向导。 |
-| shell/ShellSidebar、Inspector | [mod.rs](../../src/desktop/mod.rs) | 240 pt 侧栏、360 pt 右栏、可调列宽。隐藏检查器不挂载线程列表。列表按 thread ID 虚拟化。全局搜索使用 NSH CommandDialog。 |
+| shell/ShellSidebar、Inspector | [mod.rs](../../src/desktop/mod.rs) | 240 pt 侧栏、360 pt 右栏、可调列宽。隐藏检查器不挂载线程列表。中间只放 Bot 的主线程，工作线程在右栏打开并有自己的输入框。列表按 thread ID 虚拟化。全局搜索使用 NSH CommandDialog。 |
 | threads/BoardScreen、Inbox | [home.rs](../../src/desktop/home.rs) | All bots 显示待处理、即将执行、最近交付和线程。SDK Outbox 提供已读及解决状态。 |
 | conversation/Transcript、Composer、MessageMenu | [chat.rs](../../src/desktop/chat.rs) | 按消息 ID 保留顺序，只读取可视消息的正文。助手答复用 NSH TextView 渲染 Markdown，支持选中、复制。草稿按线程隔离。未覆盖语音、表情、浏览器和富媒体附件。 |
 | conversation/BotSettingsPane、BotMemoryPanel | [chat.rs](../../src/desktop/chat.rs)、[bridge.rs](../../src/bridge.rs) | 自主或观察模式、Bot 默认 Provider、主线程清空上下文、工作线程的命名与开关、结果复核。已有工作线程优先沿用固定模型。读取和搜索只允许 owner 对应的 Bot 目录，不向手机投影记忆。 |

@@ -218,6 +218,8 @@ pub struct BokiState {
     pub desktop_tab: DesktopTab,
     pub mobile_screen: MobileScreen,
     pub active_thread_id: SharedString,
+    /// The chat last opened on the right of a bot's main one.
+    pub side_thread_id: Option<SharedString>,
     pub threads: Vec<ThreadSummary>,
     pub messages: Transcript,
     pub pending_requests: Vec<PendingRequest>,
@@ -278,6 +280,7 @@ impl Default for BokiState {
             desktop_tab: DesktopTab::Chat,
             mobile_screen: MobileScreen::Pairing,
             active_thread_id: SharedString::default(),
+            side_thread_id: None,
             threads: Vec::new(),
             messages: Transcript::default(),
             pending_requests: Vec::new(),
@@ -334,6 +337,14 @@ impl BokiState {
         }
         let _ = thread;
         SharedString::default()
+    }
+
+    /// The main chat of the bot a thread belongs to: the thread itself, or the one it works for.
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    pub fn main_of(&self, thread: &str) -> Option<&str> {
+        let bot = self.board.thread_bots.get(thread)?;
+        let agent = self.board.agents.iter().find(|a| a.id == *bot)?;
+        Some(&agent.main)
     }
 
     pub fn speaker(&self, id: &str) -> SharedString {

@@ -32,7 +32,8 @@ use nsh_design::{
 use crate::board::Agent;
 use crate::conversation::thread_name;
 use crate::store::{
-    BokiStore, DesktopTab, RelayUiState, StartHelp, ThreadKind, ThreadSummary, boki_store,
+    BokiState, BokiStore, DesktopTab, RelayUiState, StartHelp, ThreadKind, ThreadSummary,
+    boki_store,
 };
 use crate::ui::{
     btn, face, heading, host_status, icon_btn, inset, label, line_row, nav_item, nav_row, say,
@@ -52,7 +53,7 @@ pub fn desktop_shell() -> impl IntoElement {
         reports: reports::Desk::install(store),
         channel: signal(None),
         topic: signal(None),
-        inspect: signal(false),
+        inspect: signal(store.read_untracked(|s| s.side_thread_id.is_some())),
         browser: linked_signal(move || {
             let _ = tab.get();
             false
@@ -208,7 +209,7 @@ fn panes(nav: Nav, tab: Memo<DesktopTab>) -> impl IntoElement {
                 .max_size(px(960.0))
                 .fixed(true)
                 .visible(computed(move || nav.panel_shown()))
-                .child(side_pane(nav, tab)),
+                .child(side_pane(nav)),
         )
 }
 
@@ -226,7 +227,7 @@ fn main_pane(nav: Nav, tab: Memo<DesktopTab>) -> impl IntoElement {
             let tab = tab.get();
             let in_channel = tab == DesktopTab::Team && in_channel.get();
             untracked(move || match tab {
-                DesktopTab::Chat => chat::chat_view(nav, false).into_element(),
+                DesktopTab::Chat => chat::main_chat(nav).into_element(),
                 DesktopTab::Team if in_channel => channels::channel_view(nav).into_element(),
                 DesktopTab::Team => home::home_page(nav).into_element(),
                 DesktopTab::General => general::general_page(store).into_element(),
@@ -240,16 +241,14 @@ fn main_pane(nav: Nav, tab: Memo<DesktopTab>) -> impl IntoElement {
         }))
 }
 
-fn side_pane(nav: Nav, tab: Memo<DesktopTab>) -> impl IntoElement {
+fn side_pane(nav: Nav) -> impl IntoElement {
     let beside = computed(move || nav.beside());
     inset(dynamic(move || match beside.get() {
         Some(Beside::Reports) => untracked(|| reports::panel(nav).into_element()),
         Some(Beside::Browser) => untracked(|| browser::pane(nav).into_element()),
         Some(Beside::Profile) => untracked(|| profile::pane(nav).into_element()),
-        Some(Beside::Chats) => {
-            let topic = tab.get() == DesktopTab::Team && nav.topic.with(Option::is_some);
-            untracked(|| bots::chats_pane(nav, topic).into_element())
-        }
+        Some(Beside::Chats) => untracked(|| bots::chats_pane(nav).into_element()),
+        Some(Beside::Chat) => untracked(|| bots::side_chat(nav).into_element()),
         None => view().into_element(),
     }))
 }
@@ -610,13 +609,13 @@ fn thread_row(
     nav: Nav,
     test_id: &'static str,
     thread: Memo<Option<ThreadSummary>>,
-    selected: Memo<bool>,
+    name: fn(&BokiState, &ThreadSummary) -> SharedString,
 ) -> impl IntoElement {
     let store = nav.store;
     let title = computed(move || {
         thread.with(|t| {
             t.as_ref()
-                .map(|t| store.read(|s| thread_name(s, t)))
+                .map(|t| store.read(|s| name(s, t)))
                 .unwrap_or_default()
         })
     });
@@ -632,7 +631,7 @@ fn thread_row(
     });
     line_row(
         test_id,
-        thread_line(thread, title, selected),
+        thread_line(thread, title, computed(|| false)),
         false,
         face(bot, false),
         unread_dot(computed(move || {

@@ -170,6 +170,21 @@ test("desktop creates an independent bot and posts to a channel from the board",
   await app.press("id:inspector-toggle");
   await app.waitFor("id:inspector-close");
   await app.press("id:inspector-close");
+  await app.press("id:thread-new-start");
+  await app.type("id:thread-title", "Read the filings");
+  await app.press("id:thread-save");
+  await app.waitFor("id:side-chat");
+  await app.waitFor("id:side-composer-input");
+  // Beside its bot's chat the name needs no bot in front, and that chat keeps its draft.
+  expect(app.texts()).toContain("Read the filings");
+  expect(app.value("id:desktop-composer-input")).toBe("Research draft");
+  await app.press("id:side-menu");
+  await app.press("id:thread-rename");
+  await app.waitFor("id:rename-title");
+  expect(app.value("id:rename-title")).toBe("Read the filings");
+  await app.keyboard.press("escape");
+  await app.waitFor("id:rename-title", { state: "gone" });
+  await app.press("id:inspector-close");
   await app.press("id:shell-all");
   await app.waitFor("id:home-page");
   await app.press("id:inspector-toggle");
@@ -189,6 +204,11 @@ test("desktop creates an independent bot and posts to a channel from the board",
   await app.waitFor("id:topic-screen");
   expect(app.texts().join("\n")).toContain("Lead: Research");
   expect(app.texts().join("\n")).toContain("Check quarterly results");
+  await app.waitFor("id:topic-worker");
+  await app.press("id:topic-worker");
+  await app.waitFor("id:side-composer-input");
+  await app.waitFor("id:side-back", { state: "gone" });
+  await app.press("id:inspector-close");
   await app.press("id:topic-back");
   await app.waitFor("id:topic-row");
   await app.press("id:shell-all");
