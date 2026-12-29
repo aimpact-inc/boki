@@ -940,8 +940,8 @@ fn github_loss_hides_the_inbox_board_and_search_results() -> Result<(), String> 
 
 use boki_app::tasks::{
     Answer, Basis, By, Candidate, Entry, Evidence, Fact, GitHubBinding, Outcome, Project, Record,
-    Repository, Rules, Task, TaskAction, TaskCommand, TaskDone, TaskQuery, TaskState, TaskTotals,
-    TaskView, decide,
+    Repository, Rules, Task, TaskAction, TaskCommand, TaskDone, TaskError, TaskQuery, TaskState,
+    TaskTotals, TaskView, decide,
 };
 
 #[derive(Default)]
@@ -956,6 +956,25 @@ struct BoardFixture {
 }
 
 impl BoardFixture {
+    fn end_check(&self) {
+        assert!(self.checking.replace(false));
+        let check = self.rules.borrow().as_ref().unwrap().checks[0].clone();
+        let evidence = Entry::Evidence(Evidence {
+            candidate: "v1".into(),
+            fact: Fact::Check {
+                check: check.name.clone(),
+                definition: check.definition(),
+                outcome: Outcome::Unfinished,
+            },
+            by: By::Boki,
+            covers: check.command.clone(),
+            limits: "It was stopped before it was done.".into(),
+            at: 5,
+            artifact: "/work/output.log".into(),
+        });
+        self.record.borrow_mut().push(evidence);
+    }
+
     fn look(&self) -> Work {
         let mut record = Record::default();
         let kept = self.record.borrow();
@@ -1119,30 +1138,20 @@ impl boki_app::store::StoreBackend for BoardFixture {
                 assert_eq!(candidate, "v1");
                 self.checking.set(true);
             }
-            WorkAction::StopChecks => {
-                assert!(self.checking.replace(false));
-                let check = self.rules.borrow().as_ref().unwrap().checks[0].clone();
-                let evidence = Entry::Evidence(Evidence {
-                    candidate: "v1".into(),
-                    fact: Fact::Check {
-                        check: check.name.clone(),
-                        definition: check.definition(),
-                        outcome: Outcome::Unfinished,
-                    },
-                    by: By::Boki,
-                    covers: check.command.clone(),
-                    limits: "It was stopped before it was done.".into(),
-                    at: 5,
-                    artifact: "/work/output.log".into(),
-                });
-                self.record.borrow_mut().push(evidence);
-            }
+            WorkAction::StopChecks => self.end_check(),
             WorkAction::SendBack {
                 candidate,
                 reason,
                 seen,
                 ..
             } => {
+                assert_eq!(reason, "Finish them");
+                if self.checking.get() {
+                    // It ended just now, and nobody but the page can find that out.
+                    self.end_check();
+                    let _ = answer.send(Err(TaskError::Stale));
+                    return;
+                }
                 assert_eq!(seen, self.look().seen());
                 self.record.borrow_mut().push(Entry::SentBack {
                     candidate,
@@ -1313,11 +1322,23 @@ fn a_session_becomes_a_task_only_after_the_owner_confirms_a_project() -> Result<
     t.app.wait_for("half of the tests")?;
     t.app.wait_for("make test")?;
     t.app.wait_for("It was stopped before it was done.")?;
+
+    // A refused step leaves the page neither behind nor without what the user wrote.
+    t.app.press("id:check-open")?;
+    t.app.press("id:task-checks-run")?;
+    t.app.wait_for("id:task-checks-stop")?;
     t.app.press("id:task-send-back")?;
     t.app.type_text("id:send-back-reason", "Finish them")?;
     t.app.press("id:send-back-confirm")?;
+    let refused = "This task has changed since you opened it. Check it, then try again.";
+    t.app.wait_for(refused)?;
+    t.app.wait_for("id:task-checks-run")?;
+    assert!(t.app.shows(refused));
+    t.app.press("id:task-send-back")?;
+    t.app.press("id:send-back-confirm")?;
     t.app.wait_for("id:task-start")?;
     t.app.wait_for("No version to check yet")?;
+    assert!(!t.app.shows(refused));
     assert!(!t.app.screen().matches("id:task-send-back")?);
     // What it had shows on, and says why it doesn't count.
     t.app.wait_for("No longer counts")?;
