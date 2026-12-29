@@ -1165,25 +1165,34 @@ async fn a_task_that_rests_or_has_changed_takes_no_step_but_keeps_reports() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_task_that_changes_at_the_same_time_is_not_acted_on() {
     let mut desk = Desk::new(Some("main")).await;
-    for n in 0..60u64 {
-        let commit = format!("{n:040x}");
-        let submission = desk.submission(BASE, &commit, dev()).await;
-        let (kept, facts) = (desk.kept.clone(), desk.facts.clone());
-        let submit = tokio::spawn(async move {
-            let request = format!("race-{n}");
-            let step = HostStep::Submit(submission);
-            kept.host(&request, step, &facts).await
-        });
-        tokio::time::sleep(std::time::Duration::from_micros(n * 100)).await;
-        desk.edit(|brief| brief.goal = format!("Goal {n}")).await;
-        // The edit is in. Whatever is not in by now was decided on the task as it was before.
-        let record = desk.kept.record(&desk.facts.task.id).await.unwrap();
-        let there = record.candidates().any(|known| known.commit == commit);
-        match submit.await.unwrap() {
-            Ok(_) => assert!(there, "{n}"),
-            Err(TaskError::Stale) => assert!(!there, "{n}"),
-            Err(other) => panic!("{other:?}"),
-        }
+    let one = desk.verified(FIRST).await;
+    let task = desk.facts.task.clone();
+    let row = desk.store.load_row(&tenant(), "boki.task", &task.id).await;
+    // A change of the task that takes long to write, so that the press reads the task before it and
+    // writes after it. It gets in only when the press did not.
+    let mut rows = vec![RowChange {
+        area: "boki.task".into(),
+        key: task.id.clone(),
+        expected: Some(task.revision),
+        body: row.unwrap().unwrap().value,
+        ..RowChange::default()
+    }];
+    rows.extend((0..20_000).map(|n| RowChange {
+        area: "test.slow".into(),
+        key: format!("{n}"),
+        body: "{}".into(),
+        ..RowChange::default()
+    }));
+    let record = desk.kept.record(&task.id).await.unwrap();
+    let before = vec![record.checks(&task)[0].clone()];
+    let other = SqliteStore::open(&desk.tmp.path().join("boki.sqlite")).unwrap();
+    let change = tokio::spawn(async move { write_rows(&other, &tenant(), before, rows).await });
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    let press = desk.send_back(&one).await;
+    match change.await.unwrap() {
+        Ok(()) => assert!(stale(press)),
+        Err(StoreError::Conflict) => assert!(press.is_ok()),
+        Err(other) => panic!("{other:?}"),
     }
 }
 
