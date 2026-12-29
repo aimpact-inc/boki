@@ -75,7 +75,7 @@
 | 收起、打开左右两栏 | `sidebar_btn` 在顶栏最左，`panel_btn` 在最右，主页、频道、话题、对话都有 | `nav.rs` |
 | 顶栏里打开某一种内容（报告、浏览器） | `pane_btn` | `action.rs` |
 | 复制 | `copy_btn` `copy_icon` | `action.rs` |
-| 从几个里选一个 | `pick_btn`（即选即用，另一项选择用 `Pick::More` 放进子菜单）`choice_input`（在表单里） | `action.rs` `form.rs` |
+| 从几个里选一个 | `pick_btn`（即选即用，另一项选择用 `Pick::More` 放进子菜单，一项里还分几种的用 `Pick::Kinds`，例如 Agent 和它的模型）`choice_input`（在表单里） | `action.rs` `form.rs` |
 | 一行的其他动作 | `row_menu`，删除类排最后、标红 | `action.rs` |
 | 输入框左下的「+」：文件、工具 | `plus_menu` | `action.rs` |
 | 不能撤销的事 | `confirm`，系统原生对话框 | `action.rs` |

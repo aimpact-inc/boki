@@ -62,12 +62,13 @@ pub use identities::{
     RequestKey, TurnId,
 };
 pub use types::{
-    AccountLoginUiState, AccountRecord, AgentState, ApprovalChoice, ApprovalTier, DesktopTab,
-    HostStopped, LiveStep, LocalAgent, Lookup, MaintenanceLockState, McpAllowlistEntry,
-    McpServerRecord, MemoryView, MessageAuthor, MessageItem, MobileConnectionState, MobileScreen,
-    NeedsYouReason, PairedPhone, PairingInfo, PendingApproval, PluginRecord, ProviderAccess,
-    ProviderDraft, ProviderKeyState, ProviderModel, ProviderPreset, ProviderRecord, ProviderRoute,
-    RelayUiState, SkillRecord, StartHelp, ThreadKind, ThreadStatus, ThreadSummary, TodoItem,
+    AccountLoginUiState, AccountRecord, AgentChoice, AgentModel, AgentState, ApprovalChoice,
+    ApprovalTier, DesktopTab, HostStopped, LiveStep, LocalAgent, Lookup, MaintenanceLockState,
+    McpAllowlistEntry, McpServerRecord, MemoryView, MessageAuthor, MessageItem,
+    MobileConnectionState, MobileScreen, NeedsYouReason, PairedPhone, PairingInfo, PendingApproval,
+    PluginRecord, ProviderAccess, ProviderDraft, ProviderKeyState, ProviderModel, ProviderPreset,
+    ProviderRecord, ProviderRoute, RelayUiState, SkillRecord, StartHelp, ThreadKind, ThreadStatus,
+    ThreadSummary, TodoItem,
 };
 
 /// Hears where a bot finds the files it was given, or why it did not get them.

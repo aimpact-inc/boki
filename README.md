@@ -10,14 +10,14 @@ Boki 可以直接用按自身权限规则运行的 Claude Code、Codex 和 Grok 
 
 Grok Build 使用本机的 `grok` 命令。Boki 通过 Worker 查询它报告的登录状态，登录成功不代表有付费订阅。未登录时在终端运行 `grok login`，然后到 **设置 → 模型** 重新检测。旧版单独选择 Cursor 的 Bot 需要重新选定主模型或任务执行器，原有授权不会转给 Grok Build。
 
-主对话和任务使用统一边界：主 Agent 可以直接调用工具，也可以委派子任务并接收结果。**任务执行器** 可指定另一位 Agent 或让 Bot 自行选择。来自外部的输入与夜间记忆整理仍保持只读；Boki 接入的外部工具仍需逐次批准。登录、模型和费用取决于本机 CLI 设置，检测到安装不代表已登录。
+主对话和任务使用统一边界：主 Agent 可以直接调用工具，也可以委派子任务并接收结果。**任务执行器** 可指定另一位 Agent 或让 Bot 自行选择。来自外部的输入与夜间记忆整理仍保持只读；Boki 接入的外部工具仍需逐次批准。登录和费用取决于本机 CLI 设置，模型默认也是，检测到安装不代表已登录。
 
-输入框右下角的模型菜单为当前 Bot 选择默认模型，左下角的 **+** 可以添加文件：文件会复制到这个 Bot 的工作目录，单个最大 100 MB。线程菜单的 **编辑机器人** 在右侧打开它的资料，分人设、工具和记忆三页。设置中的 **Routines** 管理定时任务和夜间记忆整理。按 Cmd/Ctrl + K 可搜索 Bot、频道、话题及线程。见[原版页面与 Rust 对照](docs/research/desktop-parity.md)。
+输入框右下角的模型菜单为当前 Bot 选择默认模型，能列出模型的 Agent 可以再选具体模型，左下角的 **+** 可以添加文件：文件会复制到这个 Bot 的工作目录，单个最大 100 MB。线程菜单的 **编辑机器人** 在右侧打开它的资料，分人设、工具和记忆三页。设置中的 **Routines** 管理定时任务和夜间记忆整理。按 Cmd/Ctrl + K 可搜索 Bot、频道、话题及线程。见[原版页面与 Rust 对照](docs/research/desktop-parity.md)。
 
 ## 架构与工作区
 
 - **`boki-app`（根目录）**：共享 UI、状态存储、四种任务动效和六种波奇贴纸、`PersonalHostBridge`（桌面端进程内 SQLite Host，默认 `0` TCP 端口）与移动远程客户端。
-- **`crates/boki-remote`**：13 方法 `PHONE_REMOTE_METHODS` 契约与出站净化（`phone_sanitize`），接到 SDK 的 `PhoneBridge`。配对、监听、吊销、中继连接与 LAN Direct 由 SDK 的 [`byok-remote`](https://github.com/aimpact-inc/byok-rust/blob/85d2c4fa60e5c0435e4e3b637cfbdbde6685bf27/docs/adr/0026-remote-crates.md) 提供。
+- **`crates/boki-remote`**：13 方法 `PHONE_REMOTE_METHODS` 契约与出站净化（`phone_sanitize`），接到 SDK 的 `PhoneBridge`。配对、监听、吊销、中继连接与 LAN Direct 由 SDK 的 [`byok-remote`](https://github.com/aimpact-inc/byok-rust/blob/037fa70dce9376a76038c27fda73fed848a5c6cb/docs/adr/0026-remote-crates.md) 提供。
 - **`crates/boki-worker`**：独立 Worker 二进制，拉起经 `codeSha256` 校验的 `pi-runtime` `v0.1.5` 及其他 CLI runtime。
 - **`crates/boki-relay` & `workers/boki-relay`**：可选的不存明文加密转发中继（Rust 服务端与 Cloudflare Workers + Durable Objects 版本）。
 

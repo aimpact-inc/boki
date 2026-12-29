@@ -7,9 +7,9 @@ use async_trait::async_trait;
 use byok_device::runtimes::Candidate;
 use byok_kernel::Executor;
 use byok_runtime::{
-    AccountConfig, AccountStatus, AccountUsage, Control, ControlError, Descriptor, Event, Found,
-    Launch, OpenError, Runtime, Session, SessionRef, StillRunning, ToolCall, ToolGate, ToolText,
-    TurnEnd, UserInput, Verdict,
+    AccountConfig, AccountStatus, AccountUsage, Control, ControlError, Descriptor, DiscoveredModel,
+    Event, Found, Launch, OpenError, Runtime, Session, SessionRef, StillRunning, ToolCall,
+    ToolGate, ToolText, TurnEnd, UserInput, Verdict,
 };
 use byok_wire::v9::offer::ExecutionTarget;
 use byok_wire::v9::{MessageType, Payload};
@@ -25,6 +25,7 @@ use tokio::sync::{mpsc, oneshot};
 /// - `[[hold]]`: emits `"Holding turn..."` and waits until interrupted.
 /// - `[[delegate]]`: use the Host result tool to open work with the selected executor.
 /// - `[[who]]`: names this runtime and the agents that its prompt offers for tasks.
+/// - `[[model]]`: names this runtime and the model that it was started with.
 /// - anything else: emits `"Scripted reply."` and completes.
 #[derive(Debug)]
 pub struct GatedRuntime {
@@ -182,6 +183,7 @@ struct GatedControlState {
     turn: Mutex<TurnState>,
     tool_gate: Option<Arc<dyn ToolGate>>,
     id: String,
+    model: Option<String>,
 }
 
 impl GatedControlState {
@@ -280,6 +282,9 @@ impl GatedControlState {
             let agents = ["claude", "codex", "grok", "opencode"];
             let sees: Vec<_> = agents.into_iter().filter(sees).collect();
             format!("{} sees {}", self.id, sees.join(" "))
+        } else if text.contains("[[model]]") {
+            let model = self.model.as_deref().unwrap_or("its own model");
+            format!("{} on {model}", self.id)
         } else {
             "Scripted reply.".to_owned()
         };
@@ -320,6 +325,14 @@ impl Runtime for GatedRuntime {
         })
     }
 
+    async fn models(&self, _launch: Launch) -> Result<Vec<DiscoveredModel>, OpenError> {
+        if self.status.is_none() {
+            return Err(OpenError::Unsupported("models".into()));
+        }
+        let models = json!([{"id": "large", "name": "Large"}, {"id": "vendor/small:1"}]);
+        Ok(serde_json::from_value(models).expect("models"))
+    }
+
     async fn start(&self, launch: Launch) -> Result<Session, OpenError> {
         if self.descriptor.subscription && (!launch.subscription || launch.provider_key.is_some()) {
             return Err(OpenError::Missing("subscription".into()));
@@ -330,6 +343,7 @@ impl Runtime for GatedRuntime {
             servers: launch.mcp_servers,
             tool_gate: launch.tool_gate,
             id: self.descriptor.id.as_str().to_owned(),
+            model: launch.model,
         });
         Ok(Session {
             control: Arc::new(GatedControl(state)),

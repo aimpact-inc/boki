@@ -398,19 +398,23 @@ fn login_panel(store: BokiStore) -> impl IntoElement {
         let state = state.get();
         untracked(move || match state {
             AccountLoginUiState::Idle => view().into_element(),
-            AccountLoginUiState::Completed { summary, .. } => notice(
-                "desktop-account-login-completed",
-                "circle-check",
-                false,
-                move || say(&summary),
-                quiet_btn(
-                    "desktop-account-login-dismiss-btn",
-                    move || tr("action.dismiss"),
+            AccountLoginUiState::Completed { summary, .. } => {
+                // The agent lists its models only now that somebody is signed in.
+                store.look_for_agents();
+                notice(
+                    "desktop-account-login-completed",
+                    "circle-check",
                     false,
-                    close,
-                ),
-            )
-            .into_element(),
+                    move || say(&summary),
+                    quiet_btn(
+                        "desktop-account-login-dismiss-btn",
+                        move || tr("action.dismiss"),
+                        false,
+                        close,
+                    ),
+                )
+                .into_element()
+            }
             AccountLoginUiState::Failed { message, .. } => notice(
                 "desktop-account-login-failed",
                 "triangle-alert",

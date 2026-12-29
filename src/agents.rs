@@ -17,12 +17,13 @@ use byok_runtime::{
     AccountStatus, Descriptor, DetectedAgent, Found, Launch, OpenError, Runtime, Session,
     UnavailableCause, probe,
 };
+use byok_wire::v9::offer::ModelId;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tokio::time::timeout;
 
 use crate::bridge::write_private_atomic;
-use crate::store::{AgentState, LocalAgent};
+use crate::store::{AgentModel, AgentState, LocalAgent};
 
 const FILE: &str = "unattended-agents.json";
 const MOST_BYTES: u64 = 16 * 1024;
@@ -169,6 +170,12 @@ impl LocalAgents {
             .map(|candidate| look_at(candidate, accounts, launch.clone()));
         let found = futures_util::future::join_all(looks).await;
         let mut found: Vec<_> = found.into_iter().flatten().collect();
+        // The last list serves until the agent has given another one.
+        for before in self.list() {
+            if let Some(agent) = found.iter_mut().find(|agent| agent.id == before.id) {
+                agent.models = before.models;
+            }
+        }
         for profile in detected {
             let id = profile.id.as_str();
             // Worker inventory also includes installed CLIs that have no driver.
@@ -183,10 +190,58 @@ impl LocalAgents {
                     effort: false,
                     allowed: false,
                     can_resume: false,
+                    models: Vec::new(),
                 });
             }
         }
         self.state().found = Some(found);
+    }
+
+    /// Asks the agents that [`look`](Self::look) has found ready for their models, and calls `changed`
+    /// after each answer. Some need half a minute, so no turn waits for it.
+    pub async fn list_models(
+        &self,
+        candidates: Vec<Candidate>,
+        launch: &Launch,
+        changed: impl Fn(),
+    ) {
+        let ready = self
+            .list()
+            .into_iter()
+            .filter(|a| a.state == AgentState::Ready);
+        let ready: BTreeSet<_> = ready.map(|agent| agent.id).collect();
+        let lists = candidates.into_iter().map(|candidate| {
+            let (ready, changed) = (&ready, &changed);
+            async move {
+                let id = candidate.runtime.descriptor().id.as_str();
+                if !ready.contains(id) {
+                    return;
+                }
+                let mut launch = launch.clone();
+                launch.executable = candidate.executable;
+                let models = match candidate.runtime.models(launch).await {
+                    Ok(models) => models,
+                    Err(why) => {
+                        log::info!("{id} lists no models: {why}");
+                        return;
+                    }
+                };
+                let models = models.into_iter().filter(|m| ModelId::new(&m.id).is_ok());
+                let models = models.map(|m| AgentModel {
+                    name: m.name.unwrap_or_else(|| m.id.clone()).into(),
+                    id: m.id,
+                });
+                let models = models.collect();
+                let mut state = self.state();
+                let mut found = state.found.iter_mut().flatten();
+                if let Some(agent) = found.find(|agent| agent.id == id) {
+                    agent.models = models;
+                }
+                drop(state);
+                changed();
+            }
+        });
+        futures_util::future::join_all(lists).await;
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -214,6 +269,7 @@ async fn look_at(
         effort: can.effort,
         allowed: false,
         can_resume: can.resume,
+        models: Vec::new(),
     };
     match timeout(LOOK_WITHIN, probe(&*candidate.runtime, launch.clone())).await {
         Ok(Ok(found)) => {
@@ -354,6 +410,7 @@ mod tests {
                 effort: false,
                 allowed: false,
                 can_resume: true,
+                models: Vec::new(),
             }]);
             agents.says(
                 "claude",

@@ -5625,6 +5625,75 @@ async fn installed_agents_answer_without_a_model_and_one_for_tasks_waits_for_its
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_answers_and_takes_tasks_with_the_model_that_the_owner_chose() {
+    use boki_app::board::{BoardAction::Manage, Control};
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path().canonicalize().expect("canonical root");
+    let tenant = TenantId::new("tenant-agent-models").expect("tenant");
+    let host = open_real_host(
+        PersonalHostConfig::new(&root, "boki-desktop", tenant).with_runtime_source(
+            RuntimeSource::Candidates(vec![
+                common::installed_agent("claude", true, false),
+                // It cannot tell whether its login is a subscription.
+                common::task_agent("grok"),
+            ]),
+        ),
+    );
+    host.bootstrap_host().await.expect("bootstrap");
+    let models = until(&host, 20, |snap| {
+        let has_listed = snap.agents.iter().filter(|a| !a.models.is_empty()).count() == 2;
+        has_listed.then(|| snap.agents[0].models.clone())
+    });
+    let models = models.await;
+    let models: Vec<_> = models.iter().map(|m| (&*m.id, &*m.name)).collect();
+    let expected = [("large", "Large"), ("vendor/small:1", "vendor/small:1")];
+    assert_eq!(models, expected);
+
+    let model = |choice: &str| {
+        Manage(Control::Model {
+            bot: "boki".into(),
+            provider: Some(choice.into()),
+        })
+    };
+    for (turn, (choice, answer)) in [
+        ("agent:claude", "claude on its own model"),
+        ("agent:claude:vendor/small:1", "claude on vendor/small:1"),
+        ("agent:grok:large", "grok on large"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        host.board_action(model(choice)).await.unwrap();
+        let key = format!("rk-model-{turn}");
+        host.submit_owner_message("thread-main", &key, None, "[[model]]", 1)
+            .await
+            .expect("submit");
+        let reply = until(&host, 20, |snap| replied(snap, turn)).await;
+        assert_eq!(reply, answer);
+    }
+    let gone = host.board_action(model("agent:claude:gone")).await;
+    assert!(gone.is_err());
+
+    let chosen = "agent:claude:large";
+    host.board_action(Manage(Control::TaskModel {
+        bot: "boki".into(),
+        provider: Some(chosen.into()),
+    }))
+    .await
+    .unwrap();
+    host.submit_owner_message("thread-main", "rk-model-task", None, "[[delegate]]", 1)
+        .await
+        .expect("submit");
+    until(&host, 20, |snap| {
+        let mut threads = snap.board.thread_info.values();
+        let task = threads.any(|thread| thread.model.as_deref() == Some(chosen));
+        task.then_some(())
+    })
+    .await;
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_installed_agent_changes_nothing_for_an_owner_with_a_model() {
     use boki_app::board::{BoardAction::Manage, Control};
     let tmp = TempDir::new().expect("tempdir");

@@ -308,6 +308,21 @@ pub enum AgentState {
     NonSubscription,
 }
 
+/// A model that an agent of this computer offers, as the agent names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentModel {
+    pub id: String,
+    pub name: SharedString,
+}
+
+/// What a Bot names when it uses an agent of this computer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentChoice<'a> {
+    pub agent: &'a str,
+    /// Without one the agent uses the model that its user has set.
+    pub model: Option<&'a str>,
+}
+
 /// An agent on this computer that brings its own model.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalAgent {
@@ -324,6 +339,8 @@ pub struct LocalAgent {
     /// Whether the owner lets this agent run without asking (both main chat and tasks).
     pub allowed: bool,
     pub can_resume: bool,
+    /// Empty until the agent has listed them, and for one that lists none.
+    pub models: Vec<AgentModel>,
 }
 
 impl LocalAgent {
@@ -337,9 +354,24 @@ impl LocalAgent {
         format!("{}{}", Self::PREFIX, self.id)
     }
 
-    /// The id of the agent that a [`choice`](Self::choice) names.
-    pub fn chosen(choice: &str) -> Option<&str> {
-        choice.strip_prefix(Self::PREFIX)
+    /// How a Bot names this agent together with one of its models.
+    pub fn choice_of(&self, model: &str) -> String {
+        format!("{}:{model}", self.choice())
+    }
+
+    /// What a [`choice`](Self::choice) or [`choice_of`](Self::choice_of) names. The name of a model
+    /// may have colons of its own.
+    pub fn chosen(choice: &str) -> Option<AgentChoice<'_>> {
+        let named = choice.strip_prefix(Self::PREFIX)?;
+        let (agent, model) = named
+            .split_once(':')
+            .map_or((named, None), |(agent, model)| (agent, Some(model)));
+        Some(AgentChoice { agent, model })
+    }
+
+    /// Whether it can be asked for `model`. Before it has listed its models only it can tell.
+    pub fn offers(&self, model: &str) -> bool {
+        self.models.is_empty() || self.models.iter().any(|m| m.id == model)
     }
 
     /// Why it cannot take a turn. These are whole sentences that `said.*` has in every language.

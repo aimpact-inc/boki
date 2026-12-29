@@ -10,7 +10,7 @@ mod board;
 
 use boki_app::shell::shell;
 use boki_app::store::{
-    AccountLoginUiState, AccountRecord, AgentState, ApprovalChoice, ApprovalTier, BokiState,
+    AccountLoginUiState, AccountRecord, AgentModel, AgentState, ApprovalChoice, ApprovalTier, BokiState,
     BokiStore, DesktopTab, HostStopped, LiveStep, LocalAgent, Lookup, MaintenanceLockState,
     McpAllowlistEntry, McpServerRecord, MemoryView, MessageAuthor, MessageItem, MessageKey,
     MobileConnectionState, MobileScreen, NeedsYouReason, PairedPhone, PairingInfo, PendingApproval,
@@ -416,7 +416,17 @@ fn full() -> BokiState {
             can_only_read: !never_asks,
             effort: !never_asks,
             allowed: false,
-            can_resume:true,
+            can_resume: true,
+            models: match id {
+                "claude" => ["Opus 5.6", "Fable 5.2", "Sonnet 5.6", "Haiku 5.5"].as_slice(),
+                _ => &[],
+            }
+            .iter()
+            .map(|name| AgentModel {
+                id: name.to_lowercase().replace(' ', "-"),
+                name: (*name).into(),
+            })
+            .collect(),
         })
         .to_vec(),
         skills: vec![

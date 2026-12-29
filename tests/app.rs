@@ -2708,8 +2708,16 @@ fn bot_with_a_plugin() -> BokiState {
         effort: false,
         allowed: never_asks,
         can_resume: true,
+        models: Vec::new(),
     };
-    state.agents = vec![agent("claude", false), agent("opencode", true)];
+    let codex = boki_app::store::LocalAgent {
+        models: vec![boki_app::store::AgentModel {
+            id: "m-large".into(),
+            name: "M Large".into(),
+        }],
+        ..agent("codex", false)
+    };
+    state.agents = vec![agent("claude", false), agent("opencode", true), codex];
     let url = "https://tables.example/mcp".to_owned();
     let mut board = Board {
         agents: vec![Agent {
@@ -2770,6 +2778,17 @@ fn a_bot_has_models_for_its_other_work_and_reports_take_plugin_data() -> Result<
                         .child(text("answered"))
                         .on_press(move || store.update(|s| s.board_busy = false)),
                 )
+                .child(
+                    nsh_base::button()
+                        .test_id("unlisted")
+                        .child(text("unlisted"))
+                        .on_press(move || {
+                            store.update(|s| {
+                                let models = &mut s.board.automation.models;
+                                models.insert("boki".into(), "agent:claude:m-unlisted".into());
+                            });
+                        }),
+                )
                 .into_element()
         })
     }
@@ -2797,6 +2816,33 @@ fn a_bot_has_models_for_its_other_work_and_reports_take_plugin_data() -> Result<
         Some(BoardAction::Manage(Control::Model {
             bot: "boki".into(),
             provider: Some("agent:opencode".into()),
+        }))
+    );
+    app.press("id:answered")?;
+    app.press("id:unlisted")?;
+    app.wait_for("text:m-unlisted")?;
+    app.press("id:bot-model")?;
+    app.press("id:bot-agent-claude")?;
+    app.wait_for("text:m-unlisted >> nth=1")?;
+    app.press("id:bot-agent-codex")?;
+    app.press("text:M Large")?;
+    assert_eq!(
+        ASKED.lock().unwrap().pop(),
+        Some(BoardAction::Manage(Control::Model {
+            bot: "boki".into(),
+            provider: Some("agent:codex:m-large".into()),
+        }))
+    );
+    app.press("id:answered")?;
+    app.press("id:bot-model")?;
+    app.press("id:bot-task-executor")?;
+    app.press("id:bot-agent-codex >> nth=1")?;
+    app.press("text:M Large")?;
+    assert_eq!(
+        ASKED.lock().unwrap().pop(),
+        Some(BoardAction::Manage(Control::TaskModel {
+            bot: "boki".into(),
+            provider: Some("agent:codex:m-large".into()),
         }))
     );
     app.press("id:answered")?;
@@ -3195,6 +3241,7 @@ fn desktop_grants_the_main_role_only_after_confirmation() -> Result<(), String> 
             effort: false,
             allowed: false,
             can_resume: true,
+            models: Vec::new(),
         };
         let store = BokiStore::new_with_state(BokiState {
             desktop_tab: DesktopTab::Providers,

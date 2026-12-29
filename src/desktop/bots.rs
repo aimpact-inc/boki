@@ -95,6 +95,64 @@ struct Model {
     name: SharedString,
     label: SharedString,
     enabled: bool,
+    /// The models of an agent, each with what a bot calls the two together.
+    kinds: Vec<(String, SharedString)>,
+}
+
+impl Model {
+    /// Whether `choice` is this one, or a model of it that it may not have listed yet.
+    fn holds(&self, choice: &str) -> bool {
+        choice == self.id
+            || LocalAgent::chosen(choice).is_some_and(|choice| {
+                LocalAgent::chosen(&self.id).is_some_and(|own| own.agent == choice.agent)
+            })
+    }
+
+    /// Its models, and the chosen one of `now` also while the agent does not list it. It then has only
+    /// its id for a name.
+    fn kinds_with(&self, now: Option<&str>) -> Vec<(String, SharedString)> {
+        let mut kinds = self.kinds.clone();
+        if let Some(now) = now.filter(|now| self.holds(now))
+            && let Some(model) = LocalAgent::chosen(now).and_then(|choice| choice.model)
+            && !kinds.iter().any(|(id, _)| id == now)
+        {
+            kinds.push((now.to_owned(), model.to_owned().into()));
+        }
+        kinds
+    }
+
+    fn name_of(&self, choice: &str) -> SharedString {
+        let mut kinds = self.kinds_with(Some(choice)).into_iter();
+        let kind = kinds.find(|(id, _)| id == choice);
+        kind.map_or_else(|| self.name.clone(), |(_, name)| name)
+    }
+}
+
+/// The lines for `models`. `lines` makes those of one choice, from its id and its name.
+fn model_picks(
+    models: &[Model],
+    now: Option<&str>,
+    lines: impl Fn(&str, &SharedString) -> Vec<Pick>,
+) -> Vec<Pick> {
+    let of_model = |model: &Model| {
+        let own = lines(&model.id, &model.label);
+        let kinds = model.kinds_with(now);
+        if !model.enabled || kinds.is_empty() {
+            let own = own.into_iter();
+            return own.map(|pick| pick.disabled(!model.enabled)).collect();
+        }
+        let kinds = kinds.iter().flat_map(|(id, name)| lines(id, name));
+        vec![Pick::Kinds {
+            id: format!("bot-{}", model.id.replace(':', "-")).into(),
+            label: model.label.clone(),
+            checked: now.is_some_and(|now| model.holds(now)),
+            picks: lines(&model.id, &tr("bots.defaultModel"))
+                .into_iter()
+                .chain(kinds)
+                .collect(),
+        }]
+    };
+    models.iter().flat_map(of_model).collect()
 }
 
 /// Which model answers for the bot of this chat, and which ones do its other work.
@@ -110,6 +168,7 @@ pub fn model_pick(nav: Nav, test_id: &'static str, quiet: bool) -> impl IntoElem
                 name: p.name.clone(),
                 label: format!("{} · {}", p.name, p.model).into(),
                 enabled: p.key_state != ProviderKeyState::Missing,
+                kinds: Vec::new(),
             });
             let local = s
                 .agents
@@ -120,6 +179,11 @@ pub fn model_pick(nav: Nav, test_id: &'static str, quiet: bool) -> impl IntoElem
                     name: service_name(&a.id),
                     label: service_name(&a.id),
                     enabled: a.refusal().is_none(),
+                    kinds: a
+                        .models
+                        .iter()
+                        .map(|m| (a.choice_of(&m.id), m.name.clone()))
+                        .collect(),
                 });
             keyed.chain(local).collect::<Vec<_>>()
         });
@@ -149,10 +213,10 @@ pub fn model_pick(nav: Nav, test_id: &'static str, quiet: bool) -> impl IntoElem
                 })
             },
             |m| {
-                let known = models.iter().find(|p| p.id == m);
+                let known = models.iter().find(|p| p.holds(&m));
                 known.map_or_else(
-                    || service_name(LocalAgent::chosen(&m).unwrap_or(&m)),
-                    |p| p.name.clone(),
+                    || service_name(LocalAgent::chosen(&m).map_or(&*m, |choice| choice.agent)),
+                    |p| p.name_of(&m),
                 )
             },
         );
@@ -161,20 +225,19 @@ pub fn model_pick(nav: Nav, test_id: &'static str, quiet: bool) -> impl IntoElem
                        set: fn(String, Option<String>) -> Control| {
             let id = bot.id.clone();
             let mut picks = Vec::new();
-            if now.as_deref().and_then(LocalAgent::chosen) == Some(LocalAgent::RETIRED_CURSOR) {
+            let chosen = now.as_deref().and_then(LocalAgent::chosen);
+            if chosen.is_some_and(|choice| choice.agent == LocalAgent::RETIRED_CURSOR) {
                 picks.push(Pick::Title(tr("agents.selectAgain")));
             }
             picks.push(Pick::choice(first, now.is_none(), move || {
                 nav.manage(set(id.clone(), None));
             }));
-            picks.extend(models.iter().map(|p| {
-                let (id, name) = (bot.id.clone(), p.id.clone());
-                Pick::choice(
-                    p.label.clone(),
-                    now.as_deref() == Some(p.id.as_str()),
-                    move || nav.manage(set(id.clone(), Some(name.clone()))),
-                )
-                .disabled(!p.enabled)
+            picks.extend(model_picks(&models, now.as_deref(), |choice, name| {
+                let (id, choice) = (bot.id.clone(), choice.to_owned());
+                let is_now = now.as_deref() == Some(&*choice);
+                vec![Pick::choice(name.clone(), is_now, move || {
+                    nav.manage(set(id.clone(), Some(choice.clone())));
+                })]
             }));
             picks
         };
@@ -207,33 +270,28 @@ pub fn model_pick(nav: Nav, test_id: &'static str, quiet: bool) -> impl IntoElem
                 });
             },
         )];
-        for p in &models {
-            for low_effort in [false, true] {
+        let now = summaries.as_ref().map(|now| now.provider.as_str());
+        leads.extend(model_picks(&models, now, |provider, name| {
+            let line = |low_effort| {
                 let choice = LeadModel {
-                    provider: p.id.clone(),
+                    provider: provider.to_owned(),
                     low_effort,
                 };
-                let model = p.label.clone();
+                let label = if low_effort {
+                    trf!("bots.modelBrief", model = name.clone())
+                } else {
+                    name.clone()
+                };
                 let id = bot.id.clone();
-                leads.push(
-                    Pick::choice(
-                        if low_effort {
-                            trf!("bots.modelBrief", model = model)
-                        } else {
-                            model
-                        },
-                        summaries.as_ref() == Some(&choice),
-                        move || {
-                            nav.manage(Control::LeadModel {
-                                bot: id.clone(),
-                                choice: Some(choice.clone()),
-                            });
-                        },
-                    )
-                    .disabled(!p.enabled),
-                );
-            }
-        }
+                Pick::choice(label, summaries.as_ref() == Some(&choice), move || {
+                    nav.manage(Control::LeadModel {
+                        bot: id.clone(),
+                        choice: Some(choice.clone()),
+                    });
+                })
+            };
+            [false, true].map(line).into()
+        }));
         picks.push(Pick::More {
             id: "bot-model-summaries",
             label: tr("bots.modelSummaries"),

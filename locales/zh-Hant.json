@@ -582,6 +582,7 @@
   "said.needsModel": "先在這台電腦上登入 Claude 或 Codex，或新增一個模型。",
   "said.agentLooking": "Boki 正在尋找這台電腦上的 agent。",
   "said.agentGone": "這個機器人用的 agent 已經不在這台電腦上。",
+  "said.agentModelGone": "這個機器人用的 agent 已經不提供所選的模型。",
   "said.agentSignedOut": "先登入這個機器人用的 agent。",
   "said.agentTooOld": "先更新這個機器人用的 agent。",
   "said.agentBroken": "這個機器人用的 agent 在這台電腦上無法啟動。",
