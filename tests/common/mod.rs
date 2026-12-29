@@ -1,5 +1,7 @@
 //! Shared deterministic `byok_runtime::Runtime` fixture for integration tests.
 
+pub mod host;
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
