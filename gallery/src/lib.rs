@@ -12,7 +12,7 @@ use boki_app::shell::shell;
 use boki_app::store::{
     AccountLoginUiState, AccountRecord, AgentState, ApprovalChoice, ApprovalTier, BokiState,
     BokiStore, DesktopTab, HostStopped, LiveStep, LocalAgent, MaintenanceLockState,
-    McpAllowlistEntry, McpServerRecord, MessageAuthor, MessageItem, MessageKey,
+    McpAllowlistEntry, McpServerRecord, MemoryView, MessageAuthor, MessageItem, MessageKey,
     MobileConnectionState, MobileScreen, NeedsYouReason, PairedPhone, PairingInfo, PendingApproval,
     PluginRecord, Progress, ProviderKeyState, ProviderRecord, RelayUiState, SkillRecord, StartHelp,
     ThreadKind, ThreadStatus, ThreadSummary, TodoItem, TurnId,
@@ -33,11 +33,34 @@ fn native(registry: &mut Registry) {
 const LOCALES: [&str; 3] = ["en", "zh-Hans", "zh-Hant"];
 
 /// The scenes, in the order F2 shows them.
-const SCENES: [fn(&mut BokiState); 23] = [
+const SCENES: [fn(&mut BokiState); 24] = [
     |_| {},
     |s| s.active_thread_id = "trip".into(),
     |s| s.active_thread_id = "invoice".into(),
     |s| s.active_thread_id = "new".into(),
+    // Files beside the draft, and a bot that remembers: its profile opens from the ⋯ menu.
+    |s| {
+        s.active_thread_id = "research".into();
+        s.drafts
+            .insert("research".into(), "Compare these with last month.".into());
+        s.attached.insert(
+            "research".into(),
+            vec!["/desk/sales-may.csv".into(), "/desk/价格表.pdf".into()],
+        );
+        let note = |path: &str, words: &str| (path.to_owned(), words.to_owned());
+        s.memory_view = Some(MemoryView {
+            bot: "bot-research".into(),
+            query: String::new(),
+            result: Some(Ok(vec![
+                note(
+                    "MEMORY.md",
+                    "## How Mira works\n\n- Short answers, figures first.\n- Reports go out on Mondays.\n- Prices are in euros, without tax.",
+                ),
+                note("notes/lisbon-partner.md", "Signed in March. The first order came through Berlin."),
+                note("notes/客户/周报格式.md", "先写结论，再写数字。"),
+            ])),
+        });
+    },
     |s| {
         let mut first = BokiState::default();
         first.tray_ready = true;

@@ -14,6 +14,7 @@ mod home;
 mod messaging;
 mod nav;
 mod phones;
+mod profile;
 mod reports;
 mod settings;
 pub(crate) mod voice;
@@ -36,7 +37,7 @@ use crate::ui::{
     btn, face, heading, host_status, icon_btn, inset, label, line_row, nav_item, nav_row, say,
     search_row, thread_line, title_strip, tr, ui_font_class, unread_dot,
 };
-use nav::{Editor, Nav};
+use nav::{Beside, Editor, Nav};
 
 /// Desktop layout (`>= 768pt`).
 pub fn desktop_shell() -> impl IntoElement {
@@ -54,6 +55,10 @@ pub fn desktop_shell() -> impl IntoElement {
         browser: linked_signal(move || {
             let _ = tab.get();
             false
+        }),
+        profile: linked_signal(move || {
+            let _ = tab.get();
+            None
         }),
         sidebar: signal(true),
         searching: signal(false),
@@ -82,7 +87,7 @@ pub fn desktop_shell() -> impl IntoElement {
     on_key("mod+,", move |_| store.set_desktop_tab(DesktopTab::General));
     on_key("mod+n", move |_| {
         if !stopped.get_untracked() {
-            nav.editor.set(Some(Editor::Bot(None)));
+            nav.editor.set(Some(Editor::Bot));
         }
     });
     on_key("mod+b", move |_| {
@@ -135,7 +140,7 @@ fn follow_receipts(nav: Nav) {
                 .board
                 .with(|b| b.agents.iter().find(|a| a.id == id).map(|a| a.main.clone()));
             match nav.editor.get_untracked() {
-                Some(Editor::Bot(_)) => {
+                Some(Editor::Bot) => {
                     if let Some(main) = main {
                         nav.open_chat(&main);
                     }
@@ -235,17 +240,16 @@ fn main_pane(nav: Nav, tab: Memo<DesktopTab>) -> impl IntoElement {
 }
 
 fn side_pane(nav: Nav, tab: Memo<DesktopTab>) -> impl IntoElement {
-    inset(dynamic(move || {
-        if nav.reports.visible() {
-            untracked(|| reports::panel(nav).into_element())
-        } else if nav.browser.get() {
-            untracked(|| browser::pane(nav).into_element())
-        } else if nav.inspect.get() {
+    let beside = computed(move || nav.beside());
+    inset(dynamic(move || match beside.get() {
+        Some(Beside::Reports) => untracked(|| reports::panel(nav).into_element()),
+        Some(Beside::Browser) => untracked(|| browser::pane(nav).into_element()),
+        Some(Beside::Profile) => untracked(|| profile::pane(nav).into_element()),
+        Some(Beside::Chats) => {
             let topic = tab.get() == DesktopTab::Team && nav.topic.with(Option::is_some);
             untracked(|| bots::chats_pane(nav, topic).into_element())
-        } else {
-            view().into_element()
         }
+        None => view().into_element(),
     }))
 }
 
@@ -343,7 +347,7 @@ fn main_sidebar(nav: Nav) -> impl IntoElement {
                                     "plus",
                                     "bots.new",
                                     move || nav.busy(),
-                                    move || nav.editor.set(Some(Editor::Bot(None))),
+                                    move || nav.editor.set(Some(Editor::Bot)),
                                 )),
                         )
                         .child(view().test_id("bot-list").app_class("gap-0.5").child(each(

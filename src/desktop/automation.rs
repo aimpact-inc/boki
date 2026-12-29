@@ -8,7 +8,7 @@ use nsh_design::{TimeOfDay, toast_error};
 
 use super::nav::{Nav, active_bots, bot_name, new_id};
 use super::settings::list_or_empty;
-use crate::board::Control;
+use crate::board::{Board, Control};
 use crate::trf;
 use crate::ui::{
     MenuAction, choice_input, confirm, face, form_field, held_dialog, icon_tile, page, primary_btn,
@@ -218,17 +218,7 @@ fn dreaming(nav: Nav) -> impl IntoElement {
     let bots = computed(move || {
         nav.board.with(|b| {
             active_bots(b)
-                .map(|a| {
-                    let night = b
-                        .automation
-                        .dreams
-                        .iter()
-                        .find(|(id, _)| id.as_str() == a.id)
-                        .filter(|(_, d)| d.is_enabled())
-                        .and_then(|(_, d)| d.schedule())
-                        .map(|n| (n.hour() as u32, n.minute() as u32));
-                    (a.id.clone(), a.name.clone(), night)
-                })
+                .map(|a| (a.id.clone(), a.name.clone(), night_of(b, &a.id)))
                 .collect::<Vec<_>>()
         })
     });
@@ -248,10 +238,25 @@ fn dreaming(nav: Nav) -> impl IntoElement {
     )
 }
 
+/// When a bot tidies up what it remembers: the hour and the minute, if it does.
+pub(super) fn night_of(board: &Board, bot: &str) -> Option<(u32, u32)> {
+    let dreams = &board.automation.dreams;
+    let (_, dream) = dreams.iter().find(|(id, _)| id.as_str() == bot)?;
+    let night = dream.schedule().filter(|_| dream.is_enabled())?;
+    Some((night.hour() as u32, night.minute() as u32))
+}
+
 fn dream_row(nav: Nav, id: String, name: String, night: Option<(u32, u32)>) -> impl IntoElement {
+    row()
+        .child(face(SharedString::from(id.clone()), false))
+        .child(row_text(SharedString::from(name), SharedString::default()))
+        .child(tidy_controls(nav, id, night))
+}
+
+/// The switch of the nightly tidying, and its time while it is on.
+pub(super) fn tidy_controls(nav: Nav, id: String, night: Option<(u32, u32)>) -> impl IntoElement {
     let now = night.map(|(hour, minute)| at(hour, minute));
     let time = signal(now.unwrap_or_else(|| at(3, 0)));
-    let portrait = face(SharedString::from(id.clone()), false);
     let set = move |on: bool| {
         let night = if on {
             match daily(time.get_untracked()) {
@@ -270,11 +275,9 @@ fn dream_row(nav: Nav, id: String, name: String, night: Option<(u32, u32)>) -> i
         });
     };
     let again = set.clone();
-    let title = SharedString::from(name);
     let on = now.is_some();
-    row()
-        .child(portrait)
-        .child(row_text(title, SharedString::default()))
+    view()
+        .app_class("flex-row items-center gap-3")
         .child(when(
             move || now.is_some_and(|now| time.get() != now),
             move || {

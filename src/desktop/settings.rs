@@ -71,7 +71,7 @@ pub(super) fn list_or_empty<T: Clone + PartialEq + 'static, E: IntoElement, N: I
 }
 
 /// The part of an address people recognize.
-fn host_of(url: &str) -> SharedString {
+pub(super) fn host_of(url: &str) -> SharedString {
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     SharedString::from(rest.split('/').next().unwrap_or(rest).to_owned())
 }

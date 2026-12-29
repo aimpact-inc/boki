@@ -1,11 +1,13 @@
 //! One conversation as both layouts draw it: Boki's state at the top, the messages, what the turn
 //! is doing, the question it stops at, and the message box.
 
+use std::path::PathBuf;
 use std::rc::Rc;
 
+use nsh_core::file_dialog::FileDialog;
 use nsh_core::prelude::*;
 use nsh_core::time::unix_ms;
-use nsh_design::{ButtonVariant, toast_error};
+use nsh_design::{ButtonVariant, TagVariant, tag, toast_error};
 
 use crate::corgi::{corgi_indicator, needs_you_reason_slug, thread_status_slug};
 use crate::store::{
@@ -73,6 +75,10 @@ pub struct Conversation {
     turn: Memo<Option<(SharedString, SharedString)>>,
     /// Nothing may be sent or decided now.
     held: Memo<bool>,
+    /// The files that go with the draft.
+    files: Memo<Vec<PathBuf>>,
+    /// The files are on their way to the bot, and the words wait for them.
+    copying: Signal<bool>,
 }
 
 impl Conversation {
@@ -103,6 +109,11 @@ impl Conversation {
                     .cloned()
                     .unwrap_or_default()
             })
+        });
+        let files = computed(move || {
+            store
+                .read(|s| s.attached.get(&s.active_thread_id).cloned())
+                .unwrap_or_default()
         });
         let approval =
             computed(move || store.read(|s| s.pending_approvals.get(&s.active_thread_id).cloned()));
@@ -145,6 +156,8 @@ impl Conversation {
             approval,
             turn,
             held,
+            files,
+            copying: signal(false),
         }
     }
 
@@ -161,6 +174,116 @@ impl Conversation {
         self.store.update(|s| {
             s.drafts.insert(s.active_thread_id.clone(), text);
         });
+    }
+
+    /// Lets the owner pick files that go with the draft.
+    pub fn attach(self) {
+        let thread = self.store.read_untracked(|s| s.active_thread_id.clone());
+        let picked = FileDialog::new().open_files();
+        spawn(async move {
+            if let Ok(paths) = picked.await {
+                self.store.update(|s| {
+                    let files = s.attached.entry(thread).or_default();
+                    for path in paths {
+                        if !files.contains(&path) {
+                            files.push(path);
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    /// The files that go with the draft, each with a way to leave it out.
+    fn along(self) -> impl IntoElement {
+        let files = self.files;
+        when(
+            move || files.with(|f| !f.is_empty()),
+            move || {
+                view()
+                    .test_id("composer-files")
+                    .app_class("flex-row flex-wrap gap-1.5 px-3 pt-3")
+                    .child(each(
+                        files,
+                        |path: &PathBuf| path.display().to_string(),
+                        move |path, _| {
+                            let name = computed(move || {
+                                path.with(|p| {
+                                    SharedString::from(
+                                        p.file_name()
+                                            .map(|n| n.to_string_lossy().into_owned())
+                                            .unwrap_or_default(),
+                                    )
+                                })
+                            });
+                            tag()
+                                .variant(TagVariant::Outline)
+                                .icon("paperclip")
+                                .closable(true)
+                                .close_label(move || Some(tr("chat.leaveOut")))
+                                .close_test_id("composer-file-remove")
+                                .disabled(self.copying)
+                                .on_close(move |_: &()| {
+                                    let path = path.get_untracked();
+                                    self.store.update(|s| {
+                                        if let Some(files) = s.attached.get_mut(&s.active_thread_id)
+                                        {
+                                            files.retain(|f| *f != path);
+                                        }
+                                    });
+                                })
+                                .child(text(name).app_class("max-w-56 line-clamp-1"))
+                        },
+                    ))
+            },
+        )
+    }
+
+    fn send(self) {
+        let store = self.store;
+        let thread = store.read_untracked(|s| s.active_thread_id.clone());
+        let words = self.draft.get_untracked();
+        let files = self.files.get_untracked();
+        if files.is_empty() {
+            self.deliver(&thread, &words);
+            return;
+        }
+        let (kept, paths) = tokio::sync::oneshot::channel();
+        self.copying.set(true);
+        store.keep_files(thread.to_string(), files, kept);
+        spawn(async move {
+            let paths = paths.await;
+            self.copying.set(false);
+            match paths {
+                Ok(Ok(paths)) => {
+                    let along = trf!("chat.withFiles", files = paths.join(", "));
+                    let words = words.trim();
+                    let gap = if words.is_empty() { "" } else { "\n\n" };
+                    self.deliver(&thread, &format!("{words}{gap}{along}"));
+                }
+                Ok(Err(err)) => {
+                    toast_error(say(&err));
+                }
+                Err(_) => {
+                    toast_error(tr("chat.filesFailed"));
+                }
+            }
+        });
+    }
+
+    fn deliver(self, thread: &SharedString, body: &str) {
+        match self
+            .store
+            .send_owner_message(thread, body, unix_ms() as u64, self.mobile)
+        {
+            Ok(_) => self.store.update(|s| {
+                s.drafts.remove(thread);
+                s.attached.remove(thread);
+            }),
+            Err(err) => {
+                toast_error(say(&err));
+            }
+        }
     }
 
     /// The bot's face, the thread's name, and its state.
@@ -451,7 +574,6 @@ impl Conversation {
         on_key: impl Fn(&KeyEvent) + 'static,
     ) -> impl IntoElement {
         let store = self.store;
-        let mobile = self.mobile;
         let turn = self.turn;
         let typed = edited.clone();
         composer(
@@ -462,7 +584,10 @@ impl Conversation {
                     trf!("chat.placeholder", name = name)
                 }),
                 draft: self.draft,
-                disabled: computed(move || self.held.get() || self.thread.with(Option::is_none)),
+                loaded: computed(move || self.files.with(|f| !f.is_empty())),
+                disabled: computed(move || {
+                    self.held.get() || self.copying.get() || self.thread.with(Option::is_none)
+                }),
                 running: computed(move || turn.with(Option::is_some)),
                 on_change: move |next| {
                     typed();
@@ -470,16 +595,7 @@ impl Conversation {
                 },
                 on_send: move || {
                     edited();
-                    let thread = store.read_untracked(|s| s.active_thread_id.clone());
-                    let body = self.draft.get_untracked();
-                    match store.send_owner_message(&thread, &body, unix_ms() as u64, mobile) {
-                        Ok(_) => store.update(|s| {
-                            s.drafts.remove(&thread);
-                        }),
-                        Err(err) => {
-                            toast_error(say(&err));
-                        }
-                    }
+                    self.send();
                 },
                 on_stop: Box::new(move || {
                     if let Some((thread, turn)) = turn.get_untracked() {
@@ -488,6 +604,7 @@ impl Conversation {
                 }),
                 on_key: Box::new(on_key),
             },
+            self.along(),
             lead,
             tools,
         )

@@ -562,6 +562,7 @@ fn workers(nav: Nav, topic: Memo<Option<TopicRow>>) -> impl IntoElement {
 fn beside(nav: Nav, thread: &str) {
     nav.store.select_thread(thread);
     nav.reports.hide();
+    nav.profile.set(None);
     nav.inspect.set(true);
 }
 
@@ -704,6 +705,7 @@ fn post_box(nav: Nav, fresh: bool) -> impl IntoElement {
                 })
             }),
             draft: computed(move || nav.draft.get()),
+            loaded: computed(|| false),
             disabled: computed(move || nav.busy()),
             running: computed(|| false),
             on_change: write,
@@ -741,6 +743,7 @@ fn post_box(nav: Nav, fresh: bool) -> impl IntoElement {
             on_stop: Box::new(|| {}),
             on_key: Box::new(|_| {}),
         },
+        view(),
         view()
             .app_class("min-w-0 flex-1 flex-row items-center gap-1")
             .child(mention_btn(nav, write))

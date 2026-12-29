@@ -3,19 +3,17 @@
 
 use byok_bot_collaboration::rules::{Choice, Standing};
 use nsh_core::prelude::*;
-use nsh_design::{
-    dialog, dialog_body, dialog_footer, dialog_header, dialog_title, scroll_area, toast_error,
-};
+use nsh_design::toast_error;
 
-use super::nav::{Editor, Nav, new_id};
+use super::nav::{Editor, Nav, ProfileTab, new_id};
 use super::{chat, thread_row};
 use crate::board::{Agent, BoardAction, Control, LeadModel, ThreadOp};
 use crate::store::{BokiStore, DesktopTab, LocalAgent, ProviderKeyState};
 use crate::trf;
 use crate::ui::{
     Line, MenuAction, Pick, bar_title, caption, confirm, form_dialog, form_field, held_dialog,
-    icon_btn, inset_bar, label, line_row, pick_btn, primary_btn, quiet_btn, row_menu, say,
-    service_name, text_area, text_input, thread_line, tr, waiting_count,
+    icon_btn, inset_bar, line_row, pick_btn, pick_btn_at, row_menu, say, service_name, text_area,
+    text_input, thread_line, tr, waiting_count,
 };
 
 /// A bot in the sidebar: its face, its name, and what it is doing.
@@ -96,7 +94,7 @@ struct Model {
 }
 
 /// Which model answers for the bot of this chat, and which ones do its other work.
-pub fn model_pick(nav: Nav) -> impl IntoElement {
+pub fn model_pick(nav: Nav, test_id: &'static str, quiet: bool) -> impl IntoElement {
     let store = nav.store;
     dynamic(move || {
         let Some(bot) = nav.active() else {
@@ -249,14 +247,13 @@ pub fn model_pick(nav: Nav) -> impl IntoElement {
         picks.push(Pick::link("bots.models", move || {
             store.set_desktop_tab(DesktopTab::Providers);
         }));
-        pick_btn("bot-model", true, title, picks).into_element()
+        pick_btn_at(Align::End, test_id, quiet, title, picks).into_element()
     })
 }
 
 /// Everything else about this chat and its bot.
 pub fn chat_menu(nav: Nav) -> impl IntoElement {
     let store = nav.store;
-    let remembering = signal(None::<String>);
     let renaming = signal(None::<String>);
     let title = signal(SharedString::default());
     let rename_open = signal(false);
@@ -355,17 +352,13 @@ pub fn chat_menu(nav: Nav) -> impl IntoElement {
                     });
                 }
             }
-            let (remembers, edits, rests, leaves) =
-                (bot.id.clone(), bot.clone(), bot.id.clone(), bot.clone());
+            let (rests, leaves) = (bot.id.clone(), bot.clone());
             let paused = bot.standing == Standing::Suspended;
             actions.push(MenuAction::new(
                 "bot-memory",
                 "bots.memory",
                 "book-open",
-                move || {
-                    remembering.set(Some(remembers.clone()));
-                    store.read_memory(remembers.clone(), String::new());
-                },
+                move || nav.open_profile(ProfileTab::Memory),
             ));
             actions.push(MenuAction::new(
                 "bot-schedule",
@@ -377,9 +370,7 @@ pub fn chat_menu(nav: Nav) -> impl IntoElement {
                 "bot-edit",
                 "bots.edit",
                 "settings-2",
-                move || {
-                    nav.editor.set(Some(Editor::Bot(Some(edits.clone()))));
-                },
+                move || nav.open_profile(ProfileTab::Persona),
             ));
             actions.push(MenuAction::new(
                 "bot-pause",
@@ -417,13 +408,12 @@ pub fn chat_menu(nav: Nav) -> impl IntoElement {
             let actions = actions
                 .into_iter()
                 .map(|action| match action.id() {
-                    "bot-memory" | "bot-schedule" => action,
+                    "bot-edit" | "bot-memory" | "bot-schedule" => action,
                     _ => action.disabled(held),
                 })
                 .collect();
             row_menu("thread-menu", move || tr("action.more"), actions).into_element()
         }))
-        .child(memory_dialog(store, remembering))
         .child(form_dialog(
             "rename-dialog",
             "thread.renameTitle",
@@ -445,102 +435,7 @@ pub fn chat_menu(nav: Nav) -> impl IntoElement {
         ))
 }
 
-/// What a bot remembers, and a search over it.
-fn memory_dialog(store: BokiStore, bot: Signal<Option<String>>) -> impl IntoElement {
-    let open = computed(move || bot.with(Option::is_some));
-    when(
-        move || open.get(),
-        move || {
-            let query = signal(SharedString::default());
-            let search = move || {
-                if let Some(bot) = bot.get_untracked() {
-                    store.read_memory(bot, query.get_untracked().trim().to_owned());
-                }
-            };
-            let found = computed(move || {
-                let bot = bot.get()?;
-                store
-                    .read(|s| s.memory_view.clone())
-                    .filter(|v| v.bot == bot)
-                    .and_then(|v| v.result)
-            });
-            dialog()
-                .open(true)
-                .dialog_test_id("bot-memory-panel")
-                .panel_class("max-w-xl")
-                .on_open_change(move |next: &bool| {
-                    if !*next {
-                        bot.set(None);
-                    }
-                })
-                .child(
-                    dialog_header().child(dialog_title().child(text(move || tr("memory.title")))),
-                )
-                .child(
-                    dialog_body().child(
-                        view()
-                            .app_class("gap-4")
-                            .child(
-                                view()
-                                    .app_class("flex-row items-center gap-2")
-                                    .child(
-                                        view()
-                                            .app_class("min-w-0 flex-1")
-                                            .on_key_down(move |e: &KeyEvent| {
-                                                if e.key == "Enter" {
-                                                    search();
-                                                }
-                                            })
-                                            .child(text_input(
-                                                "memory-query",
-                                                "memory.search",
-                                                "memory.search",
-                                                false,
-                                                query,
-                                            )),
-                                    )
-                                    .child(quiet_btn(
-                                        "memory-search",
-                                        move || tr("nav.search"),
-                                        false,
-                                        search,
-                                    )),
-                            )
-                            .child(scroll_area().app_class("max-h-80").child(dynamic(move || {
-                                match found.get() {
-                                    None => view()
-                                        .app_class("flex-row items-center gap-2")
-                                        .child(crate::corgi::Scene::Search.sticker(48.0))
-                                        .child(caption(move || tr("memory.reading")))
-                                        .into_element(),
-                                    Some(Err(err)) => label(say(&err)).into_element(),
-                                    Some(Ok(notes)) if notes.is_empty() => {
-                                        caption(move || tr("memory.none")).into_element()
-                                    }
-                                    Some(Ok(notes)) => view()
-                                        .app_class("gap-4")
-                                        .children(notes.into_iter().map(|(title, note)| {
-                                            view()
-                                                .app_class("gap-0.5")
-                                                .child(caption(title))
-                                                .child(label(note))
-                                        }))
-                                        .into_element(),
-                                }
-                            }))),
-                    ),
-                )
-                .child(dialog_footer().child(primary_btn(
-                    "memory-close",
-                    move || tr("action.done"),
-                    false,
-                    move || bot.set(None),
-                )))
-        },
-    )
-}
-
-/// The forms that make or change a bot, a channel, a chat or a topic's limit.
+/// The forms that make a bot, and make or change a channel, a chat or a topic's limit.
 pub fn editor(nav: Nav) -> impl IntoElement {
     dynamic(move || match nav.editor.get() {
         Some(editor) => untracked(move || editor_form(nav, editor).into_element()),
@@ -550,7 +445,6 @@ pub fn editor(nav: Nav) -> impl IntoElement {
 
 fn editor_form(nav: Nav, editor: Editor) -> impl IntoElement {
     let (name, words) = match &editor {
-        Editor::Bot(Some(bot)) => (bot.name.clone(), bot.instructions.clone()),
         Editor::Channel(Some(channel)) => (channel.name.clone(), channel.announcement.clone()),
         Editor::Limit(topic) => (
             topic.budget.map(|n| n.to_string()).unwrap_or_default(),
@@ -561,8 +455,7 @@ fn editor_form(nav: Nav, editor: Editor) -> impl IntoElement {
     let name = signal(SharedString::from(name));
     let words = signal(SharedString::from(words));
     let (dialog_id, title, submit) = match &editor {
-        Editor::Bot(None) => ("bot-dialog", "bots.new", ("bot-save", "action.create")),
-        Editor::Bot(Some(_)) => ("bot-dialog", "bots.edit", ("bot-save", "action.save")),
+        Editor::Bot => ("bot-dialog", "bots.new", ("bot-save", "action.create")),
         Editor::Channel(None) => (
             "channel-dialog",
             "channels.new",
@@ -585,7 +478,7 @@ fn editor_form(nav: Nav, editor: Editor) -> impl IntoElement {
         ),
     };
     let body = match &editor {
-        Editor::Bot(_) => view()
+        Editor::Bot => view()
             .app_class("gap-4")
             .child(form_field(
                 "bots.name",
@@ -668,11 +561,11 @@ fn editor_form(nav: Nav, editor: Editor) -> impl IntoElement {
             let name = name.get_untracked().trim().to_owned();
             let words = words.get_untracked().to_string();
             nav.act(match &editor {
-                Editor::Bot(bot) => BoardAction::Bot {
-                    id: bot.as_ref().map_or(id, |b| b.id.clone()),
+                Editor::Bot => BoardAction::Bot {
+                    id,
                     name,
                     instructions: words,
-                    edit: bot.is_some(),
+                    edit: false,
                 },
                 Editor::Channel(channel) => BoardAction::Channel {
                     id: channel.as_ref().map_or(id, |g| g.id.clone()),

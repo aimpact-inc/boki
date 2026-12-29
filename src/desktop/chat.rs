@@ -4,7 +4,7 @@
 use nsh_core::prelude::*;
 use nsh_design::{ButtonSize, ButtonVariant, button, icon};
 
-use super::nav::{Editor, Nav, bot_name, panel_btn, sidebar_btn};
+use super::nav::{Editor, Nav, ProfileTab, bot_name, panel_btn, sidebar_btn};
 use super::{apps, bots, general, reports, voice};
 use crate::board::{BoardScope, TopicPostKind, split_reply};
 use crate::conversation::{ChatIds, Conversation};
@@ -13,7 +13,8 @@ use crate::store::{
     MessageKey, PendingRequestStatus,
 };
 use crate::ui::{
-    ComposerIds, bar, copy_icon, icon_btn, notice, pane_btn, primary_btn, quiet_btn, say, tr,
+    ComposerIds, MenuAction, bar, copy_icon, icon_btn, notice, pane_btn, plus_menu, primary_btn,
+    quiet_btn, say, tr,
 };
 
 const IDS: ChatIds = ChatIds {
@@ -54,21 +55,44 @@ pub fn chat_view(nav: Nav, aside: bool) -> impl IntoElement {
                     view()
                         .child(chat.attention())
                         .child(next.pill(locked))
-                        .child(chat.composer(
-                            bots::model_pick(nav),
-                            voice.controls(locked),
-                            move || {
-                                next.set_aside();
-                                voice.release(false);
-                            },
-                            move |e| {
-                                if matches!(e.key.as_ref(), "Tab" | "ArrowRight")
-                                    && !locked.get_untracked()
-                                {
-                                    next.accept();
-                                }
-                            },
-                        )),
+                        .child(
+                            chat.composer(
+                                plus_menu(
+                                    "composer-plus",
+                                    "chat.add",
+                                    move || locked.get(),
+                                    vec![
+                                        MenuAction::new(
+                                            "composer-attach",
+                                            "chat.attach",
+                                            "paperclip",
+                                            move || chat.attach(),
+                                        ),
+                                        MenuAction::new(
+                                            "composer-tools",
+                                            "chat.tools",
+                                            "wrench",
+                                            move || nav.open_profile(ProfileTab::Tools),
+                                        ),
+                                    ],
+                                ),
+                                view()
+                                    .app_class("flex-row items-center gap-1")
+                                    .child(bots::model_pick(nav, "bot-model", true))
+                                    .child(voice.controls(locked)),
+                                move || {
+                                    next.set_aside();
+                                    voice.release(false);
+                                },
+                                move |e| {
+                                    if matches!(e.key.as_ref(), "Tab" | "ArrowRight")
+                                        && !locked.get_untracked()
+                                    {
+                                        next.accept();
+                                    }
+                                },
+                            ),
+                        ),
                 ),
         )
 }
@@ -106,6 +130,7 @@ fn toolbar(nav: Nav, chat: Conversation) -> impl IntoElement {
                     computed(move || nav.reports.visible()),
                     move || {
                         nav.browser.set(false);
+                        nav.profile.set(None);
                         nav.inspect.set(false);
                         nav.reports.toggle();
                     },
@@ -120,6 +145,7 @@ fn toolbar(nav: Nav, chat: Conversation) -> impl IntoElement {
             move || {
                 let shown = nav.browser.get_untracked() && !untracked(|| nav.reports.visible());
                 nav.reports.hide();
+                nav.profile.set(None);
                 nav.browser.set(!shown);
             },
         ))

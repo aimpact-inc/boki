@@ -53,6 +53,8 @@ pub struct Composer<S, C> {
     /// What it says while empty.
     pub placeholder: Memo<SharedString>,
     pub draft: Memo<SharedString>,
+    /// Something goes along that may be sent without words.
+    pub loaded: Memo<bool>,
     pub disabled: Memo<bool>,
     /// Something runs that Stop ends.
     pub running: Memo<bool>,
@@ -63,10 +65,11 @@ pub struct Composer<S, C> {
     pub on_key: Box<dyn Fn(&KeyEvent)>,
 }
 
-/// The message box: a wide rounded field, `lead` at its left foot, `tools` and the round button
+/// The message box: a wide rounded field under `along`, what goes with it; `lead` at its left foot, `tools` and the round button
 /// that sends at its right. While Boki works, Stop stands beside it.
 pub fn composer<S, C>(
     composer: Composer<S, C>,
+    along: impl IntoElement,
     lead: impl IntoElement,
     tools: impl IntoElement,
 ) -> impl IntoElement
@@ -78,6 +81,7 @@ where
         ids,
         placeholder,
         draft,
+        loaded,
         disabled,
         running,
         on_change,
@@ -86,7 +90,8 @@ where
         on_key,
     } = composer;
     let compact = untracked(is_compact_layout);
-    let can_send = computed(move || !disabled.get() && draft.with(|d| !d.trim().is_empty()));
+    let can_send =
+        computed(move || !disabled.get() && (loaded.get() || draft.with(|d| !d.trim().is_empty())));
     let submit = on_send.clone();
     let on_stop = std::rc::Rc::new(on_stop);
     let round = if compact {
@@ -100,6 +105,7 @@ where
         .app_class(
             "rounded-3xl border border-border bg-card pb-2 shadow-[0_4px_20px_var(--shade)] focus-within:border-input",
         )
+        .child(along)
         .child(
             view().on_key_down(move |e: &KeyEvent| on_key(e)).child(
                 textarea_base()

@@ -14,12 +14,48 @@ const THREE_PANES: f32 = 976.0;
 /// The form open over the window.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Editor {
-    Bot(Option<Agent>),
+    /// A new bot. One that is there is changed in its profile.
+    Bot,
     Channel(Option<ChannelRow>),
     /// A new chat with this bot.
     Thread(String),
     /// How much a topic may use.
     Limit(Box<TopicRow>),
+}
+
+/// The parts of a bot's profile.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProfileTab {
+    #[default]
+    Persona,
+    Tools,
+    Memory,
+}
+
+impl ProfileTab {
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Persona => "persona",
+            Self::Tools => "tools",
+            Self::Memory => "memory",
+        }
+    }
+
+    pub fn named(id: &str) -> Self {
+        [Self::Tools, Self::Memory]
+            .into_iter()
+            .find(|tab| tab.id() == id)
+            .unwrap_or_default()
+    }
+}
+
+/// What stands beside the main pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Beside {
+    Reports,
+    Browser,
+    Profile,
+    Chats,
 }
 
 #[derive(Copy, Clone)]
@@ -33,6 +69,8 @@ pub struct Nav {
     /// The chats beside the main pane.
     pub inspect: Signal<bool>,
     pub browser: LinkedSignal<bool>,
+    /// The profile of the bot at hand, open at one of its parts.
+    pub profile: LinkedSignal<Option<ProfileTab>>,
     pub sidebar: Signal<bool>,
     pub searching: Signal<bool>,
     pub editor: Signal<Option<Editor>>,
@@ -89,11 +127,28 @@ impl Nav {
         })
     }
 
+    pub fn beside(self) -> Option<Beside> {
+        if self.reports.visible() {
+            Some(Beside::Reports)
+        } else if self.browser.get() {
+            Some(Beside::Browser)
+        } else if self.profile.get().is_some() {
+            Some(Beside::Profile)
+        } else {
+            self.inspect.get().then_some(Beside::Chats)
+        }
+    }
+
+    pub fn open_profile(self, tab: ProfileTab) {
+        self.close_panel();
+        self.profile.set(Some(tab));
+    }
+
     /// Something shows on the right; settings have nothing there.
     pub fn panel_shown(self) -> bool {
         self.store
             .read(|s| matches!(s.desktop_tab, DesktopTab::Chat | DesktopTab::Team))
-            && (self.inspect.get() || self.browser.get() || self.reports.visible())
+            && self.beside().is_some()
     }
 
     /// In a narrow window the sidebar gives its place to the panel.
@@ -115,6 +170,7 @@ impl Nav {
     fn close_panel(self) {
         self.reports.hide();
         self.browser.set(false);
+        self.profile.set(None);
         self.inspect.set(false);
     }
 

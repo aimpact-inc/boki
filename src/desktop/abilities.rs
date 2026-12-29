@@ -5,12 +5,13 @@ use byok_bot_collaboration::rules::{Mode, Rule, Scope, Standing, Target};
 use nsh_core::prelude::*;
 
 use super::nav::{active_bots, board_busy, bot_name};
-use super::settings::list_or_empty;
+use super::settings::{host_of, list_or_empty};
 use crate::board::{BoardAction, Control};
-use crate::store::BokiStore;
+use crate::connectors::{Provider, State, outlook};
+use crate::store::{BokiState, BokiStore};
 use crate::trf;
 use crate::ui::{
-    Pick, caption, empty, face, icon_tile, page, pick_btn, quiet_btn, row, row_text, section,
+    Pick, caption, empty, face, icon_tile, page, pick_btn, quiet_btn, row, row_text, say, section,
     toggle, tr,
 };
 
@@ -171,6 +172,65 @@ pub fn bots_pick(store: BokiStore, id: SharedString, url: SharedString) -> impl 
     })
 }
 
+/// A tool as one bot has it.
+#[derive(Clone, PartialEq)]
+pub struct Tool {
+    pub id: String,
+    pub url: String,
+    pub name: SharedString,
+    pub about: SharedString,
+    pub on: bool,
+    /// The bot was given it, and it is gone or moved.
+    pub lost: bool,
+}
+
+/// Everything `bot` may be given, and what it was given that is gone.
+pub fn tools_of(s: &BokiState, bot: &str) -> Vec<Tool> {
+    let given = s.board.automation.tools.get(bot);
+    let has = |id: &str, url: &str| given.and_then(|t| t.get(id)).is_some_and(|v| v == url);
+    let mut tools: Vec<_> = s
+        .mcp_servers
+        .iter()
+        .map(|m| Tool {
+            on: has(&m.id, &m.url),
+            id: m.id.to_string(),
+            url: m.url.to_string(),
+            name: m.name.clone(),
+            about: host_of(&m.url),
+            lost: false,
+        })
+        .collect();
+    let mail = say(Provider::Outlook.title());
+    if let Some(State::Connected { account, profile }) = s.connections.get(&Provider::Outlook) {
+        let url = outlook::binding(profile);
+        tools.push(Tool {
+            on: has(outlook::ID, &url),
+            id: outlook::ID.to_owned(),
+            url,
+            name: mail.clone(),
+            about: account.clone().into(),
+            lost: false,
+        });
+    }
+    for (id, url) in given.into_iter().flatten() {
+        if !tools.iter().any(|t| t.id == *id && t.url == *url) {
+            tools.push(Tool {
+                name: if id == outlook::ID {
+                    mail.clone()
+                } else {
+                    SharedString::from(id.clone())
+                },
+                id: id.clone(),
+                url: url.clone(),
+                about: SharedString::default(),
+                on: true,
+                lost: true,
+            });
+        }
+    }
+    tools
+}
+
 /// Tools a bot was given that are gone or moved, and the way to forget them.
 pub fn lost_tools(store: BokiStore) -> impl IntoElement {
     let lost = computed(move || {
@@ -183,9 +243,12 @@ pub fn lost_tools(store: BokiStore) -> impl IntoElement {
                     tools
                         .iter()
                         .filter(|(id, url)| {
-                            !s.mcp_servers
-                                .iter()
-                                .any(|m| m.id == id.as_str() && m.url == url.as_str())
+                            // Outlook is no server: it stands under Apps.
+                            id.as_str() != outlook::ID
+                                && !s
+                                    .mcp_servers
+                                    .iter()
+                                    .any(|m| m.id == id.as_str() && m.url == url.as_str())
                         })
                         .map(|(id, url)| (a.id.clone(), a.name.clone(), id.clone(), url.clone()))
                 })
