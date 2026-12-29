@@ -22,21 +22,23 @@ use tokio::sync::watch;
 use tokio::time::timeout;
 
 use crate::bridge::write_private_atomic;
-use crate::store::{AgentState, LocalAgent};
+use crate::store::{AgentAccess, AgentState, LocalAgent};
 
 const FILE: &str = "unattended-agents.json";
 const MOST_BYTES: u64 = 16 * 1024;
 /// An agent that has not answered by then has something wrong with it.
 const LOOK_WITHIN: Duration = Duration::from_secs(45);
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Stored {
     schema_version: u32,
-    agents: BTreeSet<String>,
-    /// They ask, so they get no more than tasks.
+    agents: BTreeSet<Executor>,
     #[serde(default)]
-    for_tasks: BTreeSet<String>,
+    for_tasks: BTreeSet<Executor>,
+    // Older grants authorized tasks alone. Never infer permission to lead a Bot from them.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    for_main: BTreeSet<Executor>,
 }
 
 pub struct LocalAgents {
@@ -49,31 +51,33 @@ pub struct LocalAgents {
 struct State {
     /// `None` until the first look has ended.
     found: Option<Vec<LocalAgent>>,
-    /// The agents of the file that may work without asking.
-    kept: BTreeSet<Executor>,
-    /// Those that may work on tasks, and ask.
-    for_tasks: BTreeSet<Executor>,
+    grants: Stored,
     /// Boki forgets these when it quits.
     until_quit: BTreeSet<Executor>,
 }
 
 impl State {
     fn consent(&self) -> Consent {
-        Consent::Only(self.kept.union(&self.until_quit).cloned().collect())
+        Consent::Only(
+            self.grants
+                .agents
+                .union(&self.until_quit)
+                .cloned()
+                .collect(),
+        )
     }
 }
 
 impl LocalAgents {
     pub fn open(device_dir: &Path) -> std::io::Result<Self> {
         let directory = Directory::open(device_dir)?;
-        let (kept, for_tasks) = read(&directory).unwrap_or_else(|error| {
+        let grants = read(&directory).unwrap_or_else(|error| {
             // Without it no agent has a permission, so nothing is lost but a choice.
             log::error!("{FILE} cannot be read, so every agent needs its switch again: {error}");
             Default::default()
         });
         let state = State {
-            kept,
-            for_tasks,
+            grants,
             ..State::default()
         };
         Ok(Self {
@@ -95,49 +99,52 @@ impl LocalAgents {
         let state = self.state();
         let mut agents = state.found.clone().unwrap_or_default();
         for agent in &mut agents {
-            let all = if agent.never_asks {
-                &state.kept
+            let grants = &state.grants;
+            let allowed = if agent.never_asks {
+                &grants.agents
             } else {
-                &state.for_tasks
+                &grants.for_tasks
             };
-            agent.allowed = all.iter().any(|id| id.as_str() == agent.id);
+            let contains = |ids: &BTreeSet<Executor>| ids.iter().any(|id| id.as_str() == agent.id);
+            agent.access = if !contains(allowed) {
+                AgentAccess::Off
+            } else if contains(&grants.for_main) {
+                AgentAccess::MainAndTasks
+            } else {
+                AgentAccess::Tasks
+            };
         }
         agents
     }
 
-    /// Whether bots may give the agent tasks. One that never asks then works without asking. The next
-    /// turn begins with it. `false` when there is no such agent, or it needs no permission.
-    pub fn allow(&self, id: &str, may: bool) -> std::io::Result<bool> {
+    pub fn set_access(&self, id: &str, access: AgentAccess) -> std::io::Result<bool> {
         let mut state = self.state();
-        let (mut kept, mut for_tasks) = (state.kept.clone(), state.for_tasks.clone());
+        let mut grants = state.grants.clone();
+        let executor = Executor::new(id).map_err(std::io::Error::other)?;
         // Never carry unattended consent across a change of driver capabilities.
-        kept.retain(|kept| kept.as_str() != id);
-        for_tasks.retain(|kept| kept.as_str() != id);
-        if may {
+        grants.agents.remove(&executor);
+        grants.for_tasks.remove(&executor);
+        grants.for_main.remove(&executor);
+        if access != AgentAccess::Off {
             let mut found = state.found.iter().flatten();
-            let agent = found.find(|agent| {
+            let Some(agent) = found.find(|agent| {
                 agent.id == id && !agent.can_only_read && agent.state == AgentState::Ready
-            });
-            let Some(agent) = agent else {
+            }) else {
                 return Ok(false);
             };
-            let all = if agent.never_asks {
-                &mut kept
+            if access == AgentAccess::MainAndTasks {
+                grants.for_main.insert(executor.clone());
+            }
+            if agent.never_asks {
+                grants.agents.insert(executor);
             } else {
-                &mut for_tasks
-            };
-            all.insert(Executor::new(id).map_err(std::io::Error::other)?);
+                grants.for_tasks.insert(executor);
+            }
         }
-        let names =
-            |all: &BTreeSet<Executor>| all.iter().map(|id| id.as_str().to_owned()).collect();
-        let stored = Stored {
-            schema_version: 1,
-            agents: names(&kept),
-            for_tasks: names(&for_tasks),
-        };
-        let bytes = serde_json::to_vec(&stored)?;
+        grants.schema_version = 1;
+        let bytes = serde_json::to_vec(&grants)?;
         write_private_atomic(&self.directory, FILE, "boki-unattended-agents", &bytes)?;
-        (state.kept, state.for_tasks) = (kept, for_tasks);
+        state.grants = grants;
         self.consent.send_replace(state.consent());
         Ok(true)
     }
@@ -200,7 +207,7 @@ impl LocalAgents {
                         never_asks: false,
                         can_only_read: false,
                         effort: false,
-                        allowed: false,
+                        access: AgentAccess::Off,
                         can_resume: false,
                     });
                 }
@@ -232,7 +239,7 @@ async fn look_at(
         never_asks: can.only_without_asking,
         can_only_read: can.read_only,
         effort: can.effort,
-        allowed: false,
+        access: AgentAccess::Off,
         can_resume: can.resume,
     };
     match timeout(LOOK_WITHIN, probe(&*candidate.runtime, launch.clone())).await {
@@ -263,7 +270,7 @@ async fn look_at(
     Some(agent)
 }
 
-fn read(directory: &Directory) -> std::io::Result<(BTreeSet<Executor>, BTreeSet<Executor>)> {
+fn read(directory: &Directory) -> std::io::Result<Stored> {
     let mut bytes = Vec::new();
     match directory.open_file(Path::new(FILE)) {
         Ok(file) => file.take(MOST_BYTES).read_to_end(&mut bytes)?,
@@ -274,11 +281,15 @@ fn read(directory: &Directory) -> std::io::Result<(BTreeSet<Executor>, BTreeSet<
     if stored.schema_version != 1 {
         return Err(std::io::Error::other("another version wrote it"));
     }
-    let ids = |names: BTreeSet<String>| {
-        let ids = names.iter().map(|id| Executor::new(id.as_str()));
-        ids.collect::<Result<_, _>>().map_err(std::io::Error::other)
-    };
-    Ok((ids(stored.agents)?, ids(stored.for_tasks)?))
+    if !stored.agents.is_disjoint(&stored.for_tasks)
+        || stored
+            .for_main
+            .iter()
+            .any(|id| !stored.agents.contains(id) && !stored.for_tasks.contains(id))
+    {
+        return Err(std::io::Error::other("inconsistent local agent grants"));
+    }
+    Ok(stored)
 }
 
 fn set_status(agent: &mut LocalAgent, status: &AccountStatus) {

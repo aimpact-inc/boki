@@ -116,7 +116,7 @@ pub fn model_pick(nav: Nav) -> impl IntoElement {
                     id: a.choice(),
                     name: service_name(&a.id),
                     label: service_name(&a.id),
-                    task_only: !a.can_only_read,
+                    task_only: !a.can_lead(),
                     chats: a.refusal(true).is_none(),
                     works: a.refusal(false).is_none(),
                 });

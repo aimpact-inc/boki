@@ -2,7 +2,7 @@
 
 - **状态**：已采纳（P5 批准实施，2026-12-25）
 - **关联文档**：[ADR-0003](0003-mobile-remote-security-boundary.md)（D1–D9 安全边界基线）、[ADR-0001](0001-pure-rust-nsh-and-shell.md)、[ADR-0002](0002-client-identities-and-testing.md)。
-- **实现位置**：官方服务使用 [Workers + Durable Objects](../../workers/boki-relay/README.md)，自托管使用 [Rust 服务](../../crates/boki-relay/)。两者在同一 workspace 仓库维护，同一 Relay Wire Contract v1，分别验收和发布。桌面连接中继（D4）、直连（D7）、成帧与心跳（D8）在 SDK 的 [`byok-remote`](https://github.com/aimpact-inc/byok-rust/tree/19e58f9b8158b1d4ab2d7d7245b98597df2cd698/crates/byok-remote/src)。
+- **实现位置**：官方服务使用 [Workers + Durable Objects](../../workers/boki-relay/README.md)，自托管使用 [Rust 服务](../../crates/boki-relay/)。两者在同一 workspace 仓库维护，同一 Relay Wire Contract v1，分别验收和发布。桌面连接中继（D4）、直连（D7）、成帧与心跳（D8）在 SDK 的 [`byok-remote`](https://github.com/aimpact-inc/byok-rust/tree/fe8d24ef58224c4273e41bdba0e51289f95049a6/crates/byok-remote/src)。
 - **加密权威**：`byok-rust/crates/byok-wire/src/direct_channel.rs`（**零修改复用**；`boki-relay` 本身不链接任何 `direct_channel` 加解密、AES-GCM 或 HPKE 代码）。
 
 ---

@@ -366,7 +366,7 @@ fn full() -> BokiState {
             never_asks,
             can_only_read: !never_asks,
             effort: !never_asks,
-            allowed: false,
+            access: Default::default(),
             can_resume:true,
         })
         .to_vec(),

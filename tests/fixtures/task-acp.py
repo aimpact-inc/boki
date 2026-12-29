@@ -39,8 +39,39 @@ def totals():
         for tool in gateway(server, "tools/list")["tools"]:
             if tool["name"].endswith("totals"):
                 result = gateway(server, "tools/call", name=tool["name"], arguments={"desk": {}})
-                return "fixture-totals " + json.dumps(result["content"])
+                return result["content"]
     raise AssertionError("missing totals")
+
+
+def main_state(text):
+    _, state = text.rsplit("# State of the Host now (data)\n", 1)
+    return json.loads(state.splitlines()[0])
+
+
+def lead(text):
+    model, = main_state(text)["models"]
+    result, = totals()
+    amount = json.loads(result["text"])["pages"][0]["net/value~"]["rows"][0]["amount"]
+    server = next(s for s in servers if s["name"] == "byokagentresult")
+    work = {"localId": "verify", "title": "Check totals", "provider": model["id"],
+            "request": f"[[verify]] {amount} for {agent}", "reason": "Independent check"}
+    answer = gateway(server, "tools/call", name="submit_result", arguments={"open_thread": [work]})
+    assert not answer.get("isError")
+    return "delegated to " + model["id"]
+
+
+def respond(text):
+    if text.endswith("[[lead]]"):
+        return lead(text)
+    if "# News of your threads (data)" in text:
+        threads = main_state(text)["threads"]
+        report = next(row["last"] for row in threads if (row.get("last") or "").endswith(" for " + agent))
+        return "received " + report
+    if "# Request of the main thread\n[[verify]] " in text:
+        return "checked " + text.rsplit("[[verify]] ", 1)[1]
+    if "[[totals]]" in text:
+        return "fixture-totals " + json.dumps(totals())
+    return "ok"
 
 
 for line in sys.stdin:
@@ -48,8 +79,13 @@ for line in sys.stdin:
     method = request.get("method")
     params = request.get("params", {})
     if method == "initialize":
-        result = {"protocolVersion": 1, "agentCapabilities": {"_meta": {"antigravity": {"systemPrompt": {"append": True}}}, "loadSession": True, "mcpCapabilities": {"http": True}}}
-    elif method == "session/new":
+        result = {"protocolVersion": 1, "agentCapabilities": {
+            "_meta": {"antigravity": {"systemPrompt": {"append": True}}},
+            "loadSession": True, "sessionCapabilities": {"list": {}}, "mcpCapabilities": {"http": True}
+        }}
+    elif method == "session/list":
+        result = {"sessions": [{"sessionId": "test-session", "cwd": str(Path.cwd())}]}
+    elif method in ("session/new", "session/load"):
         servers = params["mcpServers"]
         if agent == "grok":
             for server in servers:
@@ -64,7 +100,7 @@ for line in sys.stdin:
         if "[[hold]]" in text:
             pending = request["id"]
             continue
-        answer = totals() if "[[totals]]" in text else "ok"
+        answer = respond(text.strip())
         update = {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": agent + " " + answer}}
         send(method="session/update", params={"sessionId": "test-session", "update": update})
         result = {"stopReason": "end_turn"}

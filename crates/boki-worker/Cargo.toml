@@ -10,10 +10,10 @@ name = "boki-worker"
 path = "src/main.rs"
 
 [target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
-byok-worker = { git = "https://github.com/aimpact-inc/byok-rust", rev = "19e58f9b8158b1d4ab2d7d7245b98597df2cd698" }
-byok-runtime = { git = "https://github.com/aimpact-inc/byok-rust", rev = "19e58f9b8158b1d4ab2d7d7245b98597df2cd698" }
-byok-platform = { git = "https://github.com/aimpact-inc/byok-rust", rev = "19e58f9b8158b1d4ab2d7d7245b98597df2cd698" }
-byok-kernel = { git = "https://github.com/aimpact-inc/byok-rust", rev = "19e58f9b8158b1d4ab2d7d7245b98597df2cd698" }
+byok-worker = { git = "https://github.com/aimpact-inc/byok-rust", rev = "fe8d24ef58224c4273e41bdba0e51289f95049a6" }
+byok-runtime = { git = "https://github.com/aimpact-inc/byok-rust", rev = "fe8d24ef58224c4273e41bdba0e51289f95049a6" }
+byok-platform = { git = "https://github.com/aimpact-inc/byok-rust", rev = "fe8d24ef58224c4273e41bdba0e51289f95049a6" }
+byok-kernel = { git = "https://github.com/aimpact-inc/byok-rust", rev = "fe8d24ef58224c4273e41bdba0e51289f95049a6" }
 oar = { git = "https://github.com/botiverse/oar-rs", rev = "45f67fd8874f94cc881e1c3925539843d7466042", default-features = false, features = ["local"] }
 agent-client-protocol-schema = { version = "=1.26.1", default-features = false }
 async-trait = "0.1"
@@ -23,7 +23,7 @@ tokio-util = { version = "0.7", features = ["codec"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink","std"] }
 
 [target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dev-dependencies]
-byok-device = { git = "https://github.com/aimpact-inc/byok-rust", rev = "19e58f9b8158b1d4ab2d7d7245b98597df2cd698" }
-byok-runtime = { git = "https://github.com/aimpact-inc/byok-rust", rev = "19e58f9b8158b1d4ab2d7d7245b98597df2cd698", features = ["testing"] }
+byok-device = { git = "https://github.com/aimpact-inc/byok-rust", rev = "fe8d24ef58224c4273e41bdba0e51289f95049a6" }
+byok-runtime = { git = "https://github.com/aimpact-inc/byok-rust", rev = "fe8d24ef58224c4273e41bdba0e51289f95049a6", features = ["testing"] }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
