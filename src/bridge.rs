@@ -5274,10 +5274,8 @@ impl PersonalHostBridge {
         for rt in &self.supported_account_runtimes {
             let cached = quotas.get(&(rt.clone(), "default".to_owned()));
             let local = agents.iter().find(|agent| &agent.id == rt);
-            let verification_required = local.map_or_else(
-                || cached.is_some_and(|q| q.verification_required),
-                |a| a.state == AgentState::SignedOut,
-            );
+            let verification_required = cached.is_some_and(|q| q.verification_required)
+                || local.is_some_and(|a| a.state == AgentState::SignedOut);
             out.push(HostAccountSnapshot {
                 id: "default".to_owned(),
                 runtime: rt.clone(),

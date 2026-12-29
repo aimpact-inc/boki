@@ -6,9 +6,9 @@ use async_trait::async_trait;
 use byok_device::runtimes::Candidate;
 use byok_kernel::Executor;
 use byok_runtime::{
-    AccountConfig, AccountStatus, Control, ControlError, Descriptor, Event, Found, Launch,
-    OpenError, Runtime, Session, SessionRef, StillRunning, ToolCall, ToolGate, ToolText, TurnEnd,
-    UserInput, Verdict,
+    AccountConfig, AccountStatus, AccountUsage, Control, ControlError, Descriptor, Event, Found,
+    Launch, OpenError, Runtime, Session, SessionRef, StillRunning, ToolCall, ToolGate, ToolText,
+    TurnEnd, UserInput, Verdict,
 };
 use byok_wire::v9::offer::ExecutionTarget;
 use byok_wire::v9::{MessageType, Payload};
@@ -75,7 +75,7 @@ pub fn installed_agent(harness_id: &str, signed_in: bool, never_asks: bool) -> C
             keychain_service_prefix: None,
             login_args: vec!["login".into()],
             login_origins: Vec::new(),
-            usage_probe: false,
+            usage_probe: true,
         });
         runtime.status = Some(signed_in);
     }
@@ -222,6 +222,12 @@ impl Runtime for GatedRuntime {
             },
             Some(false) => AccountStatus::SignedOut { reason: None },
             None => AccountStatus::Unknown { reason: None },
+        })
+    }
+
+    async fn account_usage(&self, _launch: Launch) -> Result<AccountUsage, OpenError> {
+        Ok(AccountUsage::ReauthRequired {
+            reason: Some("expired".into()),
         })
     }
 
