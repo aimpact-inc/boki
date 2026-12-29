@@ -20,7 +20,7 @@ use tokio::net::UnixListener;
 use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
 
-use crate::code::hc::call_on;
+use crate::code::hc::{Fault, call_on};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Launch {
@@ -209,9 +209,14 @@ fn failed(reason: impl ToString) -> OpenError {
 }
 
 impl Managed {
-    async fn start_worker(&self, dir: &Path, proxy_pid: i32) -> Result<Receipt, String> {
-        if inspect(&self.launch).await?.is_some() {
-            return Err("This attempt already has a managed terminal.".into());
+    async fn start_worker(&self, dir: &Path, proxy_pid: i32) -> Result<Receipt, OpenError> {
+        if let Some(prior) = inspect(&self.launch).await.map_err(failed)? {
+            let reason = "This attempt already has a managed terminal.";
+            return Err(if prior.finished {
+                failed(reason)
+            } else {
+                StillRunning(reason.into()).into()
+            });
         }
         let params = json!({
             "argv": [self.program, "--hc-worker", dir, proxy_pid.to_string()],
@@ -220,7 +225,20 @@ impl Managed {
             "labels": self.launch.labels(),
             "no_parent":true, "no_notify":true,
         });
-        self.launch.terminal("terminal.run", params).await
+        // A lost response after submission cannot release the checkout. The Host has the intent
+        // and can look up its terminal by labels without issuing another run.
+        match call_on(
+            &self.launch.socket,
+            &self.launch.core_id,
+            "terminal.run",
+            &params,
+        )
+        .await
+        {
+            Ok(terminal) => Ok(self.launch.check(terminal).map_err(StillRunning)?),
+            Err(Fault::Refused) => Err(failed("The core refused to start the managed terminal.")),
+            Err(_) => Err(StillRunning(UNKNOWN.into()).into()),
+        }
     }
 }
 
@@ -277,11 +295,12 @@ impl Runtime for Managed {
         if *cancelled.borrow() {
             return Err(failed("The start was cancelled."));
         }
-        let receipt = self.start_worker(dir.path(), pid).await.map_err(failed)?;
+        let receipt = self.start_worker(dir.path(), pid).await?;
         let child = receipt
             .pid
             .and_then(|p| i32::try_from(p).ok())
-            .ok_or_else(|| failed(IDENTITY))?;
+            .filter(|pid| *pid > 0)
+            .ok_or_else(|| StillRunning(IDENTITY.into()))?;
         let opening = async {
             proxy.write_i32(child).await.map_err(failed)?;
             started.await
