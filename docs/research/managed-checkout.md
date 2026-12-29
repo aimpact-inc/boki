@@ -1,6 +1,6 @@
 # 受管任务能否在指定工作副本里执行
 
-用现在锁定的 byok-rust `037fa70` 就能做，SDK 不用改。Boki 在 Device 外面包两层：里层 `Admission` 把交给 `TaskAdmission` 的 `Place.home` 换成工作副本，外层 `Workspaces` 管副本的独占资格。M3 PR 1 存「话题 → 工作副本」登记和认领，PR 2 把两层包装接进 `start_embedded_device`。首个执行器用内建 Pi。只给话题线程开放，主线程不要绑定副本。
+**结论仅覆盖目录准入实验。** 锁定的 byok-rust `037fa70` 能在测试 Device 中实现目录绑定，无需修改 SDK。本实验没有接入 hc 和 GitHub，不能证明 [ADR-0007](../adr/0007-code-dependencies.md) 要求的受管执行链已经成立。Boki 在 Device 外面包两层：里层 `Admission` 把交给 `TaskAdmission` 的 `Place.home` 换成工作副本，外层 `Workspaces` 管副本的独占资格。M3 PR 1 存「话题 → 工作副本」登记和认领，PR 2 把两层包装接进 `start_embedded_device`。首个执行器用内建 Pi。只给话题线程开放，主线程不要绑定副本。
 
 实验在 [tests/managed_checkout.rs](../../tests/managed_checkout.rs)，2026-12-30 在 macOS arm64 上跑。Host、Turns、`boki-worker` 和 `pi-runtime` 都是真的，模型是本地假服务，按消息里的清单调用工具。Boki 现在没有插入包装的位置，所以测试自己组装了 Device，顺序照 `start_embedded_device`，但只装了跑任务必需的部分。产品代码没有改动。
 
