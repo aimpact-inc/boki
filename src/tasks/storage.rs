@@ -141,6 +141,7 @@ impl TaskStore {
     }
 
     pub async fn view(&self, query: TaskQuery) -> Result<TaskView, TaskError> {
+        self.deps.readable().await?;
         let (index, group) = match &query.project {
             Some(project) => (PROJECT, project.as_str()),
             None => (ALL, ""),
@@ -771,4 +772,18 @@ fn digest<T: Serialize>(value: &T) -> Result<String, StoreError> {
 
 fn broken(error: serde_json::Error) -> StoreError {
     StoreError::Backend(error.into())
+}
+
+#[cfg(all(test, not(target_os = "macos")))]
+#[tokio::test]
+async fn no_code_commands_without_a_supported_core() {
+    use crate::tasks::{DependencyError, TaskError, TaskQuery, TaskStore};
+    use std::sync::Arc;
+    let dir = tempfile::tempdir().unwrap();
+    let store = byok_store::SqliteStore::open(&dir.path().join("tasks.sqlite")).unwrap();
+    let tasks = TaskStore::new(Arc::new(store), byok_kernel::TenantId::new("test").unwrap());
+    assert!(matches!(
+        tasks.view(TaskQuery::default()).await,
+        Err(TaskError::Dependency(DependencyError::CoreMissing))
+    ));
 }

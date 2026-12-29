@@ -1,6 +1,8 @@
-//! The tasks that Boki keeps, through the Host: no worker, no model, no `hc` and no GitHub.
+//! The Host's task boundary with isolated hc and GitHub providers.
+#![cfg(target_os = "macos")]
 
 mod common;
+use common::code::CodeFixture;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -26,6 +28,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 struct Home {
+    code: CodeFixture,
     _tmp: TempDir,
     root: PathBuf,
 }
@@ -34,7 +37,11 @@ impl Home {
     fn new() -> Self {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().canonicalize().unwrap();
-        Self { _tmp: tmp, root }
+        Self {
+            _tmp: tmp,
+            root,
+            code: CodeFixture::new(),
+        }
     }
 
     fn tenant() -> TenantId {
@@ -44,7 +51,9 @@ impl Home {
     fn open(&self) -> PersonalHostBridge {
         let config =
             PersonalHostConfig::new(self.root.join("data"), "boki-desktop", Self::tenant())
-                .with_runtime_source(RuntimeSource::Disabled);
+                .with_runtime_source(RuntimeSource::Disabled)
+                .with_code_socket(self.code.socket())
+                .with_github_cli(self.code.gh());
         open_real_host(config)
     }
 
@@ -52,6 +61,7 @@ impl Home {
         let folder = self.root.join(name);
         std::fs::create_dir_all(&folder).unwrap();
         git(&folder, &["init", "-q"]);
+        self.code.connect(&folder, "sample/shop");
         folder
     }
 }
@@ -214,6 +224,7 @@ async fn a_repository_is_one_project_and_a_clone_another() {
         assert_eq!((again.id, again.created), (first.id.clone(), false));
     }
     let clone = home.root.join("two/shop");
+    home.code.connect(&clone, "sample/shop");
     let second = run(&host, register(&clone)).await.unwrap();
     assert!(second.created);
     let view = all(&host).await;
@@ -265,12 +276,14 @@ async fn the_root_of_a_project_is_a_work_tree() {
     ];
     git(&app, &add);
     let module = app.join("a #1 part");
+    home.code.connect(&module, "sample/part");
     git(&module, &["worktree", "add", "-q", "../../module-copy"]);
     let store = home.root.join("store");
     let apart = home.root.join("apart");
     std::fs::create_dir(&apart).unwrap();
     let separate = format!("--separate-git-dir={}", store.display());
     git(&apart, &["init", "-q", &separate]);
+    home.code.connect(&apart, "sample/apart");
     git(&apart, &["commit", "-q", "--allow-empty", "-m", "first"]);
     git(&apart, &["worktree", "add", "-q", "../apart-copy"]);
     let bare = home.root.join("bare");
@@ -302,7 +315,12 @@ async fn a_new_task_goes_last_whatever_the_clock_says() {
     let file = home.root.join("tasks.sqlite");
     let open = || {
         let store = SqliteStore::open(&file).unwrap();
-        TaskStore::new(Arc::new(store), Home::tenant())
+        TaskStore::new_with_socket(
+            Arc::new(store),
+            Home::tenant(),
+            Some(home.code.socket()),
+            home.code.gh(),
+        )
     };
     let shown = async |tasks: &TaskStore| {
         let query = TaskQuery {
@@ -717,4 +735,202 @@ async fn a_phone_hears_nothing_about_tasks() {
     }
     phone.close();
     host.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_host_without_either_dependency_cannot_write_tasks() {
+    use boki_app::tasks::DependencyError;
+    let home = Home::new();
+    let repo = home.repository("local");
+    let config =
+        PersonalHostConfig::new(home.root.join("missing-hc"), "boki-desktop", Home::tenant())
+            .with_runtime_source(RuntimeSource::Disabled)
+            .with_github_cli(home.code.gh());
+    let host = open_real_host(config);
+    assert!(matches!(
+        run(&host, register(&repo)).await,
+        Err(TaskError::Dependency(DependencyError::CoreMissing))
+    ));
+    let host = home.open();
+    for (state, expected) in [
+        ("login", DependencyError::GhLogin),
+        ("limited", DependencyError::GhLimited),
+        ("offline", DependencyError::GhOffline),
+    ] {
+        home.code.state(state);
+        let denied = run(&host, register(&repo)).await;
+        assert!(
+            matches!(denied,Err(TaskError::Dependency(actual)) if expected==actual),
+            "{denied:?}"
+        );
+    }
+    home.code.state("ok");
+    assert!(all(&host).await.projects.is_empty());
+    git(&repo, &["remote", "remove", "origin"]);
+    assert!(matches!(
+        run(&host, register(&repo)).await,
+        Err(TaskError::Refused(_))
+    ));
+    home.code.connect(&repo, "sample/first");
+    let registered = run(&host, register(&repo)).await.unwrap();
+    home.code.state("revoked");
+    assert!(matches!(
+        run(&host, create(&registered.id, "Not accepted")).await,
+        Err(TaskError::RepositoryUnavailable)
+    ));
+    home.code.state("ok");
+    assert!(all(&host).await.tasks.is_empty());
+}
+
+#[tokio::test]
+async fn moving_a_repository_keeps_its_tasks_off_the_replacement() {
+    let home = Home::new();
+    let host = home.open();
+    let repo = home.repository("local");
+    git(
+        &repo,
+        &[
+            "remote",
+            "add",
+            "upstream",
+            "git@github.com:sample/second.git",
+        ],
+    );
+    assert!(matches!(
+        run(&host, register(&repo)).await,
+        Err(TaskError::Refused(_))
+    ));
+    let preview = host
+        .preview_project(repo.to_str().unwrap(), Some("origin"), None)
+        .await
+        .unwrap();
+    let confirm = TaskAction::Confirm {
+        project: preview.clone(),
+    };
+    home.code.set_sha(&"b".repeat(40));
+    assert!(matches!(
+        run(&host, confirm.clone()).await,
+        Err(TaskError::BindingChanged)
+    ));
+    home.code.set_sha(&"a".repeat(40));
+    let first = run(&host, confirm).await.unwrap();
+    let old = run(&host, create(&first.id, "Only in first"))
+        .await
+        .unwrap();
+    let moved = home.root.join("moved");
+    std::fs::rename(&repo, &moved).unwrap();
+    home.repository("local");
+    home.code.connect(&repo, "sample/second");
+    assert!(matches!(
+        run(&host, register(&repo)).await,
+        Err(TaskError::BindingChanged)
+    ));
+    assert!(matches!(
+        run(&host, change(&old, TaskChange::Cancel)).await,
+        Err(TaskError::BindingChanged)
+    ));
+    let relocate = |confirmed| TaskAction::Rebind {
+        project: first.id.clone(),
+        revision: first.revision,
+        confirmed,
+    };
+    let wrong = host
+        .preview_project(repo.to_str().unwrap(), None, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        run(&host, relocate(wrong)).await,
+        Err(TaskError::BindingChanged)
+    ));
+    let right = host
+        .preview_project(moved.to_str().unwrap(), Some("origin"), None)
+        .await
+        .unwrap();
+    let rebound = run(&host, relocate(right)).await.unwrap();
+    assert_eq!(rebound.id, first.id);
+    let second = run(&host, register(&repo)).await.unwrap();
+    assert_ne!(second.id, first.id);
+    let query = |id| TaskQuery {
+        project: Some(id),
+        limit: 10,
+        ..TaskQuery::default()
+    };
+    assert!(host.tasks(query(second.id)).await.unwrap().tasks.is_empty());
+    assert_eq!(
+        titles(&host.tasks(query(first.id)).await.unwrap()),
+        ["Only in first"]
+    );
+}
+
+#[tokio::test]
+async fn an_unbound_project_needs_a_new_confirmation_and_keeps_its_tasks() {
+    let home = Home::new();
+    let host = home.open();
+    let repo = home.repository("legacy");
+    let registered = run(&host, register(&repo)).await.unwrap();
+    run(&host, create(&registered.id, "Existing task"))
+        .await
+        .unwrap();
+    host.shutdown().await;
+    drop(host);
+    let file = home.root.join("data/host/byok.sqlite");
+    let store = SqliteStore::open(&file).unwrap();
+    let tenant = Home::tenant();
+    let key = registered.id.clone();
+    let row = store
+        .load_row(&tenant, "boki.project", &key)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut json: Value = serde_json::from_str(&row.value).unwrap();
+    json["format"] = 1.into();
+    json.as_object_mut().unwrap().remove("binding");
+    let change = RowChange {
+        area: "boki.project".into(),
+        key: key.clone(),
+        expected: Some(row.revision),
+        body: json.to_string(),
+        places: vec![byok_store::runs::Place {
+            index: "all".into(),
+            group: "".into(),
+            at: 1,
+        }],
+        wake: None,
+    };
+    write_rows(&store, &tenant, vec![], vec![change])
+        .await
+        .unwrap();
+    drop(store);
+    let host = home.open();
+    let before = all(&host).await;
+    assert_eq!(titles(&before), ["Existing task"]);
+    let legacy = &before.projects[0];
+    assert!(legacy.binding.is_none());
+    assert!(matches!(
+        run(&host, create(&key, "Not allowed")).await,
+        Err(TaskError::BindingChanged)
+    ));
+    assert!(matches!(
+        run(&host, register(&repo)).await,
+        Err(TaskError::BindingChanged)
+    ));
+    let confirmed = host
+        .preview_project(repo.to_str().unwrap(), None, None)
+        .await
+        .unwrap();
+    run(
+        &host,
+        TaskAction::Rebind {
+            project: key.clone(),
+            revision: legacy.revision,
+            confirmed,
+        },
+    )
+    .await
+    .unwrap();
+    run(&host, create(&key, "After binding")).await.unwrap();
+    assert_eq!(
+        titles(&all(&host).await),
+        ["Existing task", "After binding"]
+    );
 }
