@@ -69,7 +69,7 @@ TS 版 `desktop-bot-app` 为复用 JS 包 `@byok-sdk/keys/model-route` 与 `zod`
 
 ### D4. Boki 柯基 4 态动效运行规则
 
-依据 `brand/boki/README.md:1-59` 与 `brand/boki/manifest.json:1-53`：
+依据 `brand/boki/README.md` 与 `brand/boki/manifest.json:1-53`：
 
 - 画布与帧率：`128 × 128` 透明画布（straight alpha），建议展示尺寸 `48–64` 逻辑像素，固定 **`20 fps`（每帧 `50 ms`）**。
 - 单调时钟调度：使用单调时钟按 `floor(elapsed_ms / 50)` 计算目标帧号，自动跳过已过期帧；会话刷新不得把已播放完毕的 `once-hold` 动画重置回第 `000` 帧。
@@ -79,7 +79,7 @@ TS 版 `desktop-bot-app` 为复用 JS 包 `@byok-sdk/keys/model-route` 与 `zod`
   - `needs-you`（`product/needs-you/frames/{000}.png`，`000–021`，`1100 ms` 单次播放后停在 `021` 帧；仅用于 `question`/`card`/`tool_approval`，动画永不默认授权）。
   - `ready-for-review`（`product/ready-for-review/frames/{000}.png`，`000–031`，`1600 ms` 单次播放后停在 `031` 帧；仅非 `main` 线程，按 `(thread_id, review_seq)` 去重，播放完成严禁自动标记已读/验收/关闭任务）。
 - 解码与生命周期：解码失败回退同目录 `static.png`；切换任务或离开界面时立即停止播放并释放计时器；启用「减少动态效果」（`reduceMotion()`）时仅渲染 `static.png` 且不启动计时器。
-- 方向与无障碍：金耳为 Boki 自己的右耳，严禁水平镜像；装饰动效不向读屏软件逐帧播报，相邻状态文字保持完整可读。
+- 方向与无障碍：保留各动作的原画朝向，小跑朝右；装饰动效不向读屏软件逐帧播报，相邻状态文字保持完整可读。
 
 ### D5. Desktop 与 Mobile 目标平台与布局边界
 
