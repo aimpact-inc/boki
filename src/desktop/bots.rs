@@ -85,11 +85,7 @@ struct Model {
     id: String,
     name: SharedString,
     label: SharedString,
-    task_only: bool,
-    /// It can answer in the chat itself.
-    chats: bool,
-    /// It can work on tasks.
-    works: bool,
+    enabled: bool,
 }
 
 /// Which model answers for the bot of this chat, and which ones do its other work.
@@ -104,9 +100,7 @@ pub fn model_pick(nav: Nav) -> impl IntoElement {
                 id: p.name.to_string(),
                 name: p.name.clone(),
                 label: format!("{} · {}", p.name, p.model).into(),
-                task_only: false,
-                chats: p.key_state != ProviderKeyState::Missing,
-                works: p.key_state != ProviderKeyState::Missing,
+                enabled: p.key_state != ProviderKeyState::Missing,
             });
             let local = s
                 .agents
@@ -116,9 +110,7 @@ pub fn model_pick(nav: Nav) -> impl IntoElement {
                     id: a.choice(),
                     name: service_name(&a.id),
                     label: service_name(&a.id),
-                    task_only: !a.can_lead(),
-                    chats: a.refusal(true).is_none(),
-                    works: a.refusal(false).is_none(),
+                    enabled: a.refusal().is_none(),
                 });
             keyed.chain(local).collect::<Vec<_>>()
         });
@@ -157,37 +149,36 @@ pub fn model_pick(nav: Nav) -> impl IntoElement {
         );
         let choices = |now: Option<String>,
                        first: SharedString,
-                       for_task: bool,
                        set: fn(String, Option<String>) -> Control| {
             let id = bot.id.clone();
             let mut picks = vec![Pick::choice(first, now.is_none(), move || {
                 nav.manage(set(id.clone(), None));
             })];
-            picks.extend(models.iter().filter(|p| for_task || !p.task_only).map(|p| {
+            picks.extend(models.iter().map(|p| {
                 let (id, name) = (bot.id.clone(), p.id.clone());
                 Pick::choice(
                     p.label.clone(),
                     now.as_deref() == Some(p.id.as_str()),
                     move || nav.manage(set(id.clone(), Some(name.clone()))),
                 )
-                .disabled(if for_task { !p.works } else { !p.chats })
+                .disabled(!p.enabled)
             }));
             picks
         };
-        let mut picks = choices(model, tr("bots.defaultModel"), false, |bot, provider| {
+        let mut picks = choices(model, tr("bots.defaultModel"), |bot, provider| {
             Control::Model { bot, provider }
         });
         picks.push(Pick::More {
             id: "bot-task-executor",
             label: tr("bots.taskExecutor"),
-            picks: choices(worker, tr("bots.autoDelegate"), true, |bot, provider| {
+            picks: choices(worker, tr("bots.autoDelegate"), |bot, provider| {
                 Control::TaskModel { bot, provider }
             }),
         });
         picks.push(Pick::More {
             id: "bot-model-tasks",
             label: tr("bots.modelTasks"),
-            picks: choices(tasks, tr("bots.sameModel"), false, |bot, provider| {
+            picks: choices(tasks, tr("bots.sameModel"), |bot, provider| {
                 Control::SpecialistModel { bot, provider }
             }),
         });
@@ -203,7 +194,7 @@ pub fn model_pick(nav: Nav) -> impl IntoElement {
                 });
             },
         )];
-        for p in models.iter().filter(|p| !p.task_only) {
+        for p in &models {
             for low_effort in [false, true] {
                 let choice = LeadModel {
                     provider: p.id.clone(),
@@ -226,7 +217,7 @@ pub fn model_pick(nav: Nav) -> impl IntoElement {
                             });
                         },
                     )
-                    .disabled(!p.chats),
+                    .disabled(!p.enabled),
                 );
             }
         }
@@ -239,7 +230,7 @@ pub fn model_pick(nav: Nav) -> impl IntoElement {
             picks.push(Pick::More {
                 id: "bot-model-updates",
                 label: tr("bots.modelUpdates"),
-                picks: choices(now, tr("bots.sameModel"), false, |bot, provider| {
+                picks: choices(now, tr("bots.sameModel"), |bot, provider| {
                     Control::ChiefModel { bot, provider }
                 }),
             });

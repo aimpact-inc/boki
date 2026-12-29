@@ -103,7 +103,7 @@ use zeroize::Zeroizing;
 
 use crate::agents::LocalAgents;
 use crate::board::{self, Agent, Board, BoardAction, ChannelsStore, Coordinator};
-use crate::store::{AgentAccess, AgentState, LocalAgent, ProviderKeyState};
+use crate::store::{AgentState, LocalAgent, ProviderKeyState};
 use byok_bot_collaboration::rules::{Audience, Standing};
 use byok_device::{
     assertions::Assertions,
@@ -1179,11 +1179,7 @@ impl BokiSeat {
     }
 
     /// `wanted` is what the owner chose for this turn, if anything.
-    fn seat(
-        &self,
-        wanted: Option<&str>,
-        is_main: bool,
-    ) -> Result<Result<Seat, String>, StoreError> {
+    fn seat(&self, wanted: Option<&str>) -> Result<Result<Seat, String>, StoreError> {
         let of_agent = |agent: LocalAgent| Seat {
             can_resume: agent.can_resume,
             provider: agent.choice(),
@@ -1200,7 +1196,7 @@ impl BokiSeat {
                 };
                 return Ok(Err(why.to_owned()));
             };
-            if let Some(why) = agent.refusal(is_main) {
+            if let Some(why) = agent.refusal() {
                 return Ok(Err(why.to_owned()));
             }
             return Ok(Ok(of_agent(agent)));
@@ -1256,11 +1252,8 @@ impl BokiSeat {
 
 #[async_trait]
 impl TurnProduct for BokiSeat {
-    fn main_uses_task_tools(&self, place: &TurnPlace) -> bool {
-        LocalAgent::chosen(&place.provider) == Some(place.runtime.as_str())
-            && self.agents.list().iter().any(|agent| {
-                agent.id == place.runtime && !agent.can_only_read && agent.refusal(true).is_none()
-            })
+    fn main_uses_task_tools(&self, _place: &TurnPlace) -> bool {
+        true
     }
 
     async fn lead_answer(
@@ -1382,7 +1375,7 @@ impl TurnProduct for BokiSeat {
             Some(UniqueList::new(ids).map_err(|e| StoreError::Backend(e.into()))?)
         };
         let wanted = thread.provider().or(preferred.as_deref());
-        let seat = match self.seat(wanted, thread.is_main())? {
+        let seat = match self.seat(wanted)? {
             Ok(seat) => seat,
             Err(reason) => return Ok(Placed::Nowhere { reason, basis }),
         };
@@ -1436,10 +1429,10 @@ impl TurnProduct for BokiSeat {
         let chosen = preferred.as_deref().and_then(LocalAgent::chosen);
         let unchosen = self.prefers_local_agent && !self.has_profiles()?;
         let agents = self.agents.list().into_iter().filter(|agent| {
-            let is_let = agent.access != AgentAccess::Off
+            let is_let = agent.allowed
                 || chosen == Some(&agent.id)
                 || task.as_deref().and_then(LocalAgent::chosen) == Some(&agent.id);
-            agent.refusal(false).is_none() && (is_let || unchosen && agent.works_unchosen())
+            agent.refusal().is_none() && (is_let || unchosen && !agent.never_asks)
         });
         let agents = agents.map(|agent| BotModel {
             id: agent.choice(),
@@ -2864,6 +2857,7 @@ pub struct PersonalHostBridge {
     bootstrap_lock: tokio::sync::Mutex<()>,
     bootstrapped: AtomicBool,
     runtime_handles: Mutex<Option<RuntimeHandles>>,
+    workers: Mutex<Option<Workers>>,
     /// The search for the agents of this computer.
     looking: Mutex<Option<JoinHandle<()>>>,
     relay_active: AtomicBool,
@@ -3158,6 +3152,7 @@ impl PersonalHostBridge {
             bootstrap_lock: tokio::sync::Mutex::new(()),
             bootstrapped: AtomicBool::new(false),
             runtime_handles: Mutex::new(None),
+            workers: Mutex::new(None),
             looking: Mutex::new(None),
             relay_active: AtomicBool::new(false),
             lan_direct_active: AtomicBool::new(false),
@@ -3165,8 +3160,8 @@ impl PersonalHostBridge {
     }
 
     /// Only this computer's owner can grant access. Changes apply to the next turn.
-    pub fn set_agent_access(&self, id: &str, access: AgentAccess) -> Result<(), BridgeError> {
-        if !self.agents.set_access(id, access)? {
+    pub fn allow_agent(&self, id: &str, may: bool) -> Result<(), BridgeError> {
+        if !self.agents.allow(id, may)? {
             return Err(BridgeError::InvalidInput(format!(
                 "`{id}` does not need this"
             )));
@@ -3205,14 +3200,21 @@ impl PersonalHostBridge {
         };
         let launch = place.launch(device_env::of_agents(std::env::vars_os()));
         let (agents, accounts) = (Arc::clone(&self.agents), Arc::clone(&self.accounts));
-        let inventory = matches!(
-            self.config.runtime_source,
-            RuntimeSource::WorkerBinary(_) | RuntimeSource::AutoWorker
-        );
+        let workers = self.workers.lock().ok().and_then(|guard| guard.clone());
         let retry = self.blocked_turns();
         *looking = Some(tokio::spawn(async move {
             let _scratch = scratch;
-            agents.look(candidates, &accounts, &launch, inventory).await;
+            let detected = match workers {
+                Some(workers) => match workers.detect_agents(launch.env.clone()).await {
+                    Ok(detected) => detected,
+                    Err(err) => {
+                        log::warn!("agents: detection failed: {err}");
+                        Vec::new()
+                    }
+                },
+                None => Vec::new(),
+            };
+            agents.look(candidates, &accounts, &launch, detected).await;
             retry();
         }));
         Ok(())
@@ -3231,7 +3233,7 @@ impl PersonalHostBridge {
         let preferred = self.seat.preferred(thread.bot()).await?;
         let wanted = thread.provider().or(preferred.as_deref());
         if self.agents.has_looked()
-            && self.seat.seat(wanted, thread.is_main())?.is_err()
+            && self.seat.seat(wanted)?.is_err()
             && let Err(err) = self.look_for_agents()
         {
             // The message counts more than the search.
@@ -3396,10 +3398,12 @@ impl PersonalHostBridge {
             .ok_or_else(|| BridgeError::Bootstrap("device root already consumed".to_owned()))?;
         let homes = device_root.recover().await;
         let env = device_env::of_agents(std::env::vars_os());
+        let mut active_workers = None;
         let candidates = match candidates_or_worker {
             ResolvedRuntime::Candidates(list) => list,
             ResolvedRuntime::Worker(worker_bin) => {
                 let workers = homes.workers(worker_bin.clone());
+                active_workers = Some(workers.clone());
                 let known = workers
                     .runtimes(env.clone())
                     .await
@@ -3420,6 +3424,9 @@ impl PersonalHostBridge {
                     .collect()
             }
         };
+        if let Ok(mut guard) = self.workers.lock() {
+            *guard = active_workers;
+        }
 
         if let Ok(mut guard) = self.account_candidates.lock() {
             *guard = candidates.clone();
@@ -3808,6 +3815,9 @@ impl PersonalHostBridge {
         if let Some(looking) = looking {
             looking.abort();
             let _ = looking.await;
+        }
+        if let Ok(mut guard) = self.workers.lock() {
+            guard.take();
         }
         let handles = self.runtime_handles.lock().ok().and_then(|mut g| g.take());
         self.disable_remote().await;
@@ -5087,21 +5097,19 @@ impl PersonalHostBridge {
             return Err(board::ChannelError::NotFound);
         }
         let chosen = match &action {
-            BoardAction::Manage(board::Control::TaskModel { provider, .. }) => {
-                provider.as_deref().map(|name| (name, false))
-            }
             BoardAction::Manage(
-                board::Control::Model { provider, .. }
+                board::Control::TaskModel { provider, .. }
+                | board::Control::Model { provider, .. }
                 | board::Control::SpecialistModel { provider, .. }
                 | board::Control::ChiefModel { provider, .. },
-            ) => provider.as_deref().map(|name| (name, true)),
+            ) => provider.as_deref(),
             BoardAction::Manage(board::Control::LeadModel { choice, .. }) => {
-                choice.as_ref().map(|c| (c.provider.as_str(), true))
+                choice.as_ref().map(|c| c.provider.as_str())
             }
             _ => None,
         };
-        if let Some((name, is_main)) = chosen
-            && let Err(reason) = self.seat.seat(Some(name), is_main)?
+        if let Some(name) = chosen
+            && let Err(reason) = self.seat.seat(Some(name))?
         {
             return Err(board::ChannelError::InvalidParams(reason));
         }

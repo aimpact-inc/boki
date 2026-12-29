@@ -11,15 +11,14 @@ getrandom = "0.4"
 nsh-core = "0.11.1"
 nsh-base = { version = "0.11.1", default-features = false, features = ["rich-editor"] }
 nsh-design = { git = "https://github.com/aimpact-inc/nsh-design", rev = "5305dd4c6e81d33c62e35c67e28f4c9174ff022b" }
-byok-remote = { git = "https://github.com/aimpact-inc/byok-rust", rev = "6359764729e6a04e3ac933ac3ca09e7027d13fa5" }
-byok-wire = { git = "https://github.com/aimpact-inc/byok-rust", rev = "6359764729e6a04e3ac933ac3ca09e7027d13fa5" }
+byok-remote = { git = "https://github.com/aimpact-inc/byok-rust", rev = "214a372d7b28fb41a967b8347609cc35c948422f" }
+byok-wire = { git = "https://github.com/aimpact-inc/byok-rust", rev = "214a372d7b28fb41a967b8347609cc35c948422f" }
 qrcodegen = "1.8"
 serde_json = { version = "1", features = ["raw_value"] }
 tokio = { version = "1", features = ["macros", "sync", "time"] }
 
 [target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
 boki-remote = { path = "crates/boki-remote" }
-oar = { git = "https://github.com/botiverse/oar-rs", rev = "45f67fd8874f94cc881e1c3925539843d7466042", default-features = false, features = ["local"] }
 gen-ui-nsh = "=0.8.0"
 gen-ui-host = "=0.8.0"
 gen-ui-core = "=0.8.0"
@@ -40,13 +39,13 @@ url = "2"
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.11"
 async-trait = "0.1"
-byok-bot-collaboration = { git = "https://github.com/aimpact-inc/byok-rust", rev = "6359764729e6a04e3ac933ac3ca09e7027d13fa5" }
-byok-device = { git = "https://github.com/aimpact-inc/byok-rust", rev = "6359764729e6a04e3ac933ac3ca09e7027d13fa5" }
-byok-host = { git = "https://github.com/aimpact-inc/byok-rust", rev = "6359764729e6a04e3ac933ac3ca09e7027d13fa5" }
-byok-kernel = { git = "https://github.com/aimpact-inc/byok-rust", rev = "6359764729e6a04e3ac933ac3ca09e7027d13fa5" }
-byok-platform = { git = "https://github.com/aimpact-inc/byok-rust", rev = "6359764729e6a04e3ac933ac3ca09e7027d13fa5" }
-byok-runtime = { git = "https://github.com/aimpact-inc/byok-rust", rev = "6359764729e6a04e3ac933ac3ca09e7027d13fa5" }
-byok-store = { git = "https://github.com/aimpact-inc/byok-rust", rev = "6359764729e6a04e3ac933ac3ca09e7027d13fa5", features = ["files", "sqlite"] }
+byok-bot-collaboration = { git = "https://github.com/aimpact-inc/byok-rust", rev = "214a372d7b28fb41a967b8347609cc35c948422f" }
+byok-device = { git = "https://github.com/aimpact-inc/byok-rust", rev = "214a372d7b28fb41a967b8347609cc35c948422f" }
+byok-host = { git = "https://github.com/aimpact-inc/byok-rust", rev = "214a372d7b28fb41a967b8347609cc35c948422f" }
+byok-kernel = { git = "https://github.com/aimpact-inc/byok-rust", rev = "214a372d7b28fb41a967b8347609cc35c948422f" }
+byok-platform = { git = "https://github.com/aimpact-inc/byok-rust", rev = "214a372d7b28fb41a967b8347609cc35c948422f" }
+byok-runtime = { git = "https://github.com/aimpact-inc/byok-rust", rev = "214a372d7b28fb41a967b8347609cc35c948422f" }
+byok-store = { git = "https://github.com/aimpact-inc/byok-rust", rev = "214a372d7b28fb41a967b8347609cc35c948422f", features = ["files", "sqlite"] }
 bytes = "1"
 http = "1"
 http-body-util = "0.1"
@@ -70,7 +69,7 @@ tempfile = "3"
 [target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dev-dependencies]
 axum = { version="0.8",default-features=false,features=["http1","tokio"] }
 boki-relay = { path = "crates/boki-relay" }
-byok-relay-wire = { git = "https://github.com/aimpact-inc/byok-rust", rev = "6359764729e6a04e3ac933ac3ca09e7027d13fa5" }
+byok-relay-wire = { git = "https://github.com/aimpact-inc/byok-rust", rev = "214a372d7b28fb41a967b8347609cc35c948422f" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3.7"

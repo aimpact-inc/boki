@@ -235,15 +235,6 @@ pub enum AgentState {
     NonSubscription,
 }
 
-/// A local grant. The main role includes task access and requires a separate confirmation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum AgentAccess {
-    #[default]
-    Off,
-    Tasks,
-    MainAndTasks,
-}
-
 /// An agent on this computer that brings its own model.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalAgent {
@@ -254,10 +245,11 @@ pub struct LocalAgent {
     pub subscribed: bool,
     /// Nobody can keep it from what it would have to ask about.
     pub never_asks: bool,
-    /// It can be held to reading, as the main chat asks for.
+    /// It can be held to reading (used for untrusted outside input and nightly dreams).
     pub can_only_read: bool,
     pub effort: bool,
-    pub access: AgentAccess,
+    /// Whether the owner lets this agent run without asking (both main chat and tasks).
+    pub allowed: bool,
     pub can_resume: bool,
 }
 
@@ -275,12 +267,8 @@ impl LocalAgent {
         choice.strip_prefix(Self::PREFIX)
     }
 
-    pub fn can_lead(&self) -> bool {
-        self.can_only_read || self.access == AgentAccess::MainAndTasks
-    }
-
     /// Why it cannot take a turn. These are whole sentences that `said.*` has in every language.
-    pub fn refusal(&self, is_main: bool) -> Option<&'static str> {
+    pub fn refusal(&self) -> Option<&'static str> {
         match self.state {
             AgentState::DetectedOnly => Some("This installed agent has no Boki driver."),
             AgentState::Unknown => Some("Boki could not verify this agent’s login."),
@@ -288,11 +276,8 @@ impl LocalAgent {
             AgentState::SignedOut => Some("Sign in to this bot’s agent first."),
             AgentState::TooOld => Some("Update this bot’s agent first."),
             AgentState::Broken => Some("This bot’s agent doesn’t start on this computer."),
-            AgentState::Ready if is_main && !self.can_lead() => {
-                Some("Allow this agent as a main agent in Settings › Models.")
-            }
-            AgentState::Ready if !self.can_only_read && self.access == AgentAccess::Off => {
-                Some("Turn on this bot’s agent first, in Settings › Models.")
+            AgentState::Ready if self.never_asks && !self.allowed => {
+                Some("Let this bot’s agent work without asking first, in Settings › Models.")
             }
             AgentState::Ready => None,
         }
@@ -301,7 +286,7 @@ impl LocalAgent {
     /// Whether it works for a bot whose owner has chosen nothing and added no model. It has to be
     /// certain that it works, that it asks, and that nobody pays for each answer.
     pub fn works_unchosen(&self) -> bool {
-        self.can_only_read && self.subscribed && !self.never_asks && self.refusal(true).is_none()
+        self.can_only_read && self.subscribed && !self.never_asks && self.refusal().is_none()
     }
 }
 

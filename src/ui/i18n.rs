@@ -164,11 +164,26 @@ pub fn service_name(runtime: &str) -> SharedString {
         "codex" => "Codex".to_owned(),
         "gemini" => "Gemini".to_owned(),
         "pi" => "Pi".to_owned(),
-        #[cfg(not(any(target_os = "ios", target_os = "android")))]
-        other => oar::local::Agent::parse(other)
-            .map_or(other, |a| a.name())
-            .to_owned(),
-        #[cfg(any(target_os = "ios", target_os = "android"))]
+        "grok" => "Grok CLI".to_owned(),
+        "opencode" => "OpenCode".to_owned(),
+        "agy" | "antigravity" => "Antigravity CLI".to_owned(),
+        "cursor" => "Cursor CLI".to_owned(),
+        "dsh" => "DeepSeek Harness".to_owned(),
+        "hermes" => "Hermes".to_owned(),
+        "omp" => "Oh My Pi".to_owned(),
+        "qwen" => "Qwen Code".to_owned(),
+        "kimi" => "Kimi Code".to_owned(),
+        "copilot" => "GitHub Copilot CLI".to_owned(),
+        "codebuddy" => "CodeBuddy".to_owned(),
+        "kilo" => "Kilocode".to_owned(),
+        "mimo" => "MiMo Code".to_owned(),
+        "goose" => "Goose".to_owned(),
+        "kiro" => "Kiro CLI".to_owned(),
+        "auggie" => "Auggie".to_owned(),
+        "droid" => "Factory Droid".to_owned(),
+        "cline" => "Cline CLI".to_owned(),
+        "devin" => "Devin CLI".to_owned(),
+        "qoder-cn" | "qoder" => "Qoder CLI".to_owned(),
         other => other.to_owned(),
     })
 }
