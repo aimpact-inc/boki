@@ -87,8 +87,6 @@ struct Model {
     label: SharedString,
     /// It can answer in the chat itself.
     chats: bool,
-    /// It can work on tasks.
-    works: bool,
 }
 
 /// Which model answers for the bot of this chat, and which ones do its other work.
@@ -104,14 +102,12 @@ pub fn model_pick(nav: Nav) -> impl IntoElement {
                 name: p.name.clone(),
                 label: format!("{} · {}", p.name, p.model).into(),
                 chats: p.key_state != ProviderKeyState::Missing,
-                works: p.key_state != ProviderKeyState::Missing,
             });
             let local = s.agents.iter().map(|a| Model {
                 id: a.choice(),
                 name: service_name(&a.id),
                 label: service_name(&a.id),
                 chats: a.refusal(true).is_none(),
-                works: a.refusal(false).is_none(),
             });
             keyed.chain(local).collect::<Vec<_>>()
         });
@@ -168,7 +164,7 @@ pub fn model_pick(nav: Nav) -> impl IntoElement {
             picks: choices(
                 tasks,
                 tr("bots.sameModel"),
-                |p| p.works,
+                |p| p.chats,
                 |bot, provider| Control::SpecialistModel { bot, provider },
             ),
         });

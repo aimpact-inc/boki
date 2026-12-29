@@ -90,6 +90,7 @@ enum DesktopCmd {
         answer_limit: String,
     },
     RemoveProvider(String),
+    LookForAgents,
     LetAgentWorkWithoutAsking {
         id: String,
         may: bool,
@@ -774,6 +775,10 @@ impl StoreBackend for DesktopHostBackend {
         let _ = self.tx.send(DesktopCmd::RemoveProvider(name.to_owned()));
     }
 
+    fn look_for_agents(&self) {
+        let _ = self.tx.send(DesktopCmd::LookForAgents);
+    }
+
     fn let_agent_work_without_asking(&self, id: &str, may: bool) {
         let _ = self.tx.send(DesktopCmd::LetAgentWorkWithoutAsking {
             id: id.to_owned(),
@@ -1445,6 +1450,11 @@ fn attach_backend(store: BokiStore, ask: bool) {
                                     let _ = worker_upd.send(DesktopUpdate::Notice(Some(err.to_string())));
                                 }
                             },
+                            DesktopCmd::LookForAgents => {
+                                if let Err(err) = bridge.look_for_agents() {
+                                    log::warn!("agents: {err}");
+                                }
+                            }
                             DesktopCmd::LetAgentWorkWithoutAsking { id, may } => {
                                 let result = bridge.let_agent_work_without_asking(&id, may);
                                 let _ = worker_upd.send(DesktopUpdate::Notice(result.err().map(|e| e.to_string())));

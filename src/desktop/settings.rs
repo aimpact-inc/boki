@@ -528,6 +528,8 @@ fn login_panel(store: BokiStore) -> impl IntoElement {
 fn providers_page(store: BokiStore) -> impl IntoElement {
     let providers = computed(move || store.read(|s| s.providers.clone()));
     let agents = computed(move || store.read(|s| s.agents.clone()));
+    // One may have come since, or somebody has signed in to it.
+    store.look_for_agents();
     let adding = signal(false);
     let name = signal(SharedString::default());
     let protocol = signal(SharedString::from("openai-chat"));

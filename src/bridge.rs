@@ -1117,6 +1117,21 @@ impl BokiSeat {
         self.installation.lock().ok().and_then(|g| g.clone())
     }
 
+    /// Whether the owner has added a model, ready or not.
+    fn has_profiles(&self) -> Result<bool, StoreError> {
+        let rows = self.providers.list();
+        Ok(!rows
+            .map_err(|err| StoreError::Backend(Box::new(err)))?
+            .is_empty())
+    }
+
+    /// What the owner chose for the bot, whatever the turn is about.
+    async fn preferred(&self, bot: &BotId) -> Result<Option<String>, StoreError> {
+        let preferred = self.board.preferred(bot).await;
+        let preferred = preferred.map_err(|e| StoreError::Backend(e.into()))?;
+        Ok(preferred.and_then(|v| v.value))
+    }
+
     fn ready_profiles(&self) -> Result<Vec<StoredProviderProfile>, StoreError> {
         let rows = self
             .providers
@@ -1243,7 +1258,8 @@ impl BokiSeat {
         if let Some(name) = wanted {
             return Ok(Err(format!("This bot’s model isn’t available: {name}")));
         }
-        if self.prefers_local_agent {
+        // A model that cannot be used now is still what the owner wants to be answered with.
+        if self.prefers_local_agent && !self.has_profiles()? {
             let mut agents = self.agents().into_iter();
             if let Some(agent) = agents.find(LocalAgent::works_unchosen) {
                 return Ok(Ok(of_agent(agent)));
@@ -1418,8 +1434,14 @@ impl TurnProduct for BokiSeat {
             id: p.binding.profile_ref.as_str().to_owned(),
             note: Some(p.provider.model),
         });
-        let agents = self.agents().into_iter();
-        let agents = agents.filter(|agent| agent.refusal(false).is_none());
+        // The bot opens tasks with any of these, so it gets no agent that the owner has not let work.
+        let preferred = self.preferred(bot).await?;
+        let chosen = preferred.as_deref().and_then(LocalAgent::chosen);
+        let unchosen = self.prefers_local_agent && !self.has_profiles()?;
+        let agents = self.agents().into_iter().filter(|agent| {
+            let is_let = agent.without_asking || chosen == Some(&agent.id);
+            agent.refusal(false).is_none() && (is_let || unchosen && agent.works_unchosen())
+        });
         let agents = agents.map(|agent| BotModel {
             id: agent.choice(),
             note: agent.version,
@@ -2793,8 +2815,6 @@ struct RuntimeHandles {
     turns_pump: JoinHandle<()>,
     store_watcher: JoinHandle<()>,
     watched_runs: Arc<Mutex<HashMap<RunId, JoinHandle<()>>>>,
-    /// Looks for the agents of this computer.
-    agents: Option<JoinHandle<()>>,
     device: Option<DeviceHandles>,
 }
 
@@ -2840,6 +2860,8 @@ pub struct PersonalHostBridge {
     bootstrap_lock: tokio::sync::Mutex<()>,
     bootstrapped: AtomicBool,
     runtime_handles: Mutex<Option<RuntimeHandles>>,
+    /// The search for the agents of this computer.
+    looking: Mutex<Option<JoinHandle<()>>>,
     relay_active: AtomicBool,
     lan_direct_active: AtomicBool,
 }
@@ -3132,6 +3154,7 @@ impl PersonalHostBridge {
             bootstrap_lock: tokio::sync::Mutex::new(()),
             bootstrapped: AtomicBool::new(false),
             runtime_handles: Mutex::new(None),
+            looking: Mutex::new(None),
             relay_active: AtomicBool::new(false),
             lan_direct_active: AtomicBool::new(false),
         })
@@ -3140,6 +3163,18 @@ impl PersonalHostBridge {
     /// The owner decides at this computer whether the agent `id` works without asking. The next turn
     /// begins with it, and one that waits for it starts.
     pub fn let_agent_work_without_asking(&self, id: &str, may: bool) -> Result<(), BridgeError> {
+        // The switch is for agents that cannot ask. For another one it would take the questions away.
+        if may
+            && !self
+                .agents
+                .list()
+                .iter()
+                .any(|a| a.id == id && a.never_asks)
+        {
+            return Err(BridgeError::InvalidInput(format!(
+                "`{id}` does not need this"
+            )));
+        }
         self.agents.let_work_without_asking(id, may)?;
         self.retry_blocked();
         Ok(())
@@ -3154,8 +3189,16 @@ impl PersonalHostBridge {
         Ok(())
     }
 
-    /// Looks for the agents of this computer, beside all other work.
-    fn look_for_agents(&self) -> Result<JoinHandle<()>, BridgeError> {
+    /// Looks for the agents of this computer, beside all other work. Somebody can install one, or sign
+    /// in to it, while Boki runs.
+    pub fn look_for_agents(&self) -> Result<(), BridgeError> {
+        let Ok(mut looking) = self.looking.lock() else {
+            return Ok(());
+        };
+        let runs = looking.as_ref().is_some_and(|look| !look.is_finished());
+        if runs || !self.config.prefers_local_agent {
+            return Ok(());
+        }
         let candidates = self.account_candidates.lock();
         let candidates = candidates.map(|c| c.clone()).unwrap_or_default();
         let scratch = create_probe_dir(&self.device_dir)?;
@@ -3168,11 +3211,30 @@ impl PersonalHostBridge {
         let launch = place.launch(device_env::of_agents(std::env::vars_os()));
         let (agents, accounts) = (Arc::clone(&self.agents), Arc::clone(&self.accounts));
         let retry = self.blocked_turns();
-        Ok(tokio::spawn(async move {
+        *looking = Some(tokio::spawn(async move {
             let _scratch = scratch;
             agents.look(candidates, &accounts, &launch).await;
             retry();
-        }))
+        }));
+        Ok(())
+    }
+
+    /// Before a message that nothing can answer yet, as far as Boki knows.
+    async fn look_when_nothing_answers(&self, thread_id: &str) -> Result<(), BridgeError> {
+        let Ok(id) = ThreadId::new(thread_id) else {
+            return Ok(());
+        };
+        let views = &self.remote_handler.views;
+        let view = views
+            .thread(&self.seat.board.tenant, &self.owner_id, &id)
+            .await?;
+        let thread = &view.thread;
+        let preferred = self.seat.preferred(thread.bot()).await?;
+        let wanted = thread.provider().or(preferred.as_deref());
+        if self.agents.has_looked() && self.seat.seat(wanted, thread.is_main())?.is_err() {
+            self.look_for_agents()?;
+        }
+        Ok(())
     }
 
     /// Turns that had no place may have one now.
@@ -3264,10 +3326,10 @@ impl PersonalHostBridge {
             .map_err(|e| BridgeError::Bootstrap(e.to_string()))?;
         // 3. Embedded in-process `byok-device` runner unless disabled or auto-worker absent.
         let device = self.start_embedded_device().await?;
-        let agents = match device {
-            Some(_) if self.config.prefers_local_agent => Some(self.look_for_agents()?),
-            _ => None,
-        };
+        match device {
+            Some(_) => self.look_for_agents()?,
+            None => self.agents.none(),
+        }
 
         // 4. Spawn background `Turns::advance` pump + `store.listen_tenant` / `Live` watcher.
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -3282,7 +3344,6 @@ impl PersonalHostBridge {
                 turns_pump,
                 store_watcher,
                 watched_runs,
-                agents,
                 device,
             });
         }
@@ -3736,16 +3797,17 @@ impl PersonalHostBridge {
                 let _ = login.task.await;
             }
         }
+        let looking = self.looking.lock().ok().and_then(|mut look| look.take());
+        if let Some(looking) = looking {
+            looking.abort();
+            let _ = looking.await;
+        }
         let handles = self.runtime_handles.lock().ok().and_then(|mut g| g.take());
         self.disable_remote().await;
         if let Some(handles) = handles {
             let _ = handles.shutdown_tx.send(true);
             handles.turns_pump.abort();
             let _ = handles.turns_pump.await;
-            if let Some(agents) = handles.agents {
-                agents.abort();
-                let _ = agents.await;
-            }
             handles.store_watcher.abort();
             let _ = handles.store_watcher.await;
             let live_handles: Vec<JoinHandle<()>> = handles
@@ -4161,7 +4223,7 @@ impl PersonalHostBridge {
                     }
                 }
                 Ok(LoginOutcome::DefaultSignedIn(status)) => {
-                    agents.has_signed_in(&runtime_owned, &status);
+                    agents.says(&runtime_owned, &status);
                     if let Ok(mut quotas) = account_quotas.lock()
                         && let Some(entry) =
                             quotas.get_mut(&(runtime_owned.clone(), "default".to_owned()))
@@ -4323,6 +4385,10 @@ impl PersonalHostBridge {
         };
         if let Ok(mut map) = self.account_quotas.lock() {
             map.insert((runtime.to_owned(), key_id), quota.clone());
+        }
+        if account_opt.is_none() {
+            self.agents.says(runtime, &status);
+            self.retry_blocked();
         }
         Self::bump_desktop_changes(&self.desktop_changes_tx);
         Ok(quota)
@@ -4747,6 +4813,7 @@ impl PersonalHostBridge {
             .admission
             .try_read()
             .map_err(|_| BridgeError::Bootstrap("Maintenance in progress".into()))?;
+        self.look_when_nothing_answers(thread_id).await?;
         self.remote_handler
             .submit_owner_message_inner(thread_id, request_key, message_key, text, now_ms)
             .await
@@ -5013,20 +5080,19 @@ impl PersonalHostBridge {
             return Err(board::ChannelError::NotFound);
         }
         let chosen = match &action {
-            BoardAction::Manage(board::Control::SpecialistModel { provider, .. }) => {
-                provider.as_deref().map(|name| (name, false))
-            }
             BoardAction::Manage(
                 board::Control::Model { provider, .. }
+                | board::Control::SpecialistModel { provider, .. }
                 | board::Control::ChiefModel { provider, .. },
-            ) => provider.as_deref().map(|name| (name, true)),
+            ) => provider.as_deref(),
             BoardAction::Manage(board::Control::LeadModel { choice, .. }) => {
-                choice.as_ref().map(|c| (c.provider.as_str(), true))
+                choice.as_ref().map(|c| c.provider.as_str())
             }
             _ => None,
         };
-        if let Some((name, is_main)) = chosen
-            && self.seat.seat(Some(name), is_main)?.is_err()
+        // All of them work in a bot's chat, topics too.
+        if let Some(name) = chosen
+            && self.seat.seat(Some(name), true)?.is_err()
         {
             return Err(board::ChannelError::InvalidParams(
                 "Select an available provider".into(),

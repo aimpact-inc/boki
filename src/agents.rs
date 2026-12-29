@@ -121,19 +121,26 @@ impl LocalAgents {
         Ok(())
     }
 
-    /// Somebody has signed in to the agent `id` itself.
-    pub fn has_signed_in(&self, id: &str, status: &AccountStatus) {
-        let AccountStatus::SignedIn { subscription, .. } = status else {
-            return;
+    /// What the agent `id` now says of its own sign-in.
+    pub fn says(&self, id: &str, status: &AccountStatus) {
+        let (subscribed, state) = match status {
+            AccountStatus::SignedIn { subscription, .. } => (*subscription, AgentState::Ready),
+            AccountStatus::SignedOut { .. } => (false, AgentState::SignedOut),
+            AccountStatus::Unknown { .. } => return,
         };
-        let mut state = self.state();
-        let mut found = state.found.iter_mut().flatten();
-        if let Some(agent) = found.find(|agent| agent.id == id) {
-            agent.subscribed = *subscription;
-            if agent.state == AgentState::SignedOut {
-                agent.state = AgentState::Ready;
-            }
+        let mut all = self.state();
+        let mut found = all.found.iter_mut().flatten();
+        if let Some(agent) = found.find(|agent| agent.id == id)
+            && matches!(agent.state, AgentState::Ready | AgentState::SignedOut)
+        {
+            agent.subscribed = subscribed;
+            agent.state = state;
         }
+    }
+
+    /// Nothing on this computer can run an agent.
+    pub fn none(&self) {
+        self.state().found = Some(Vec::new());
     }
 
     /// Asks every agent that brings its own model whether it is here and signed in.
