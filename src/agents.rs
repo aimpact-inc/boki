@@ -31,6 +31,9 @@ const LOOK_WITHIN: Duration = Duration::from_secs(45);
 struct Stored {
     schema_version: u32,
     agents: BTreeSet<String>,
+    /// They ask, so they get no more than tasks.
+    #[serde(default)]
+    for_tasks: BTreeSet<String>,
 }
 
 pub struct LocalAgents {
@@ -43,8 +46,10 @@ pub struct LocalAgents {
 struct State {
     /// `None` until the first look has ended.
     found: Option<Vec<LocalAgent>>,
-    /// What the file holds.
+    /// The agents of the file that may work without asking.
     kept: BTreeSet<Executor>,
+    /// Those that may work on tasks, and ask.
+    for_tasks: BTreeSet<Executor>,
     /// Boki forgets these when it quits.
     until_quit: BTreeSet<Executor>,
 }
@@ -58,13 +63,14 @@ impl State {
 impl LocalAgents {
     pub fn open(device_dir: &Path) -> std::io::Result<Self> {
         let directory = Directory::open(device_dir)?;
-        let kept = read(&directory).unwrap_or_else(|error| {
-            // Without it every agent asks, so nothing is lost but a choice.
-            log::error!("{FILE} cannot be read, so every agent asks again: {error}");
-            BTreeSet::new()
+        let (kept, for_tasks) = read(&directory).unwrap_or_else(|error| {
+            // Without it no agent has a permission, so nothing is lost but a choice.
+            log::error!("{FILE} cannot be read, so every agent needs its switch again: {error}");
+            Default::default()
         });
         let state = State {
             kept,
+            for_tasks,
             ..State::default()
         };
         Ok(Self {
@@ -86,33 +92,53 @@ impl LocalAgents {
         let state = self.state();
         let mut agents = state.found.clone().unwrap_or_default();
         for agent in &mut agents {
-            agent.without_asking = state.kept.iter().any(|id| id.as_str() == agent.id);
+            let all = if agent.never_asks {
+                &state.kept
+            } else {
+                &state.for_tasks
+            };
+            agent.allowed = all.iter().any(|id| id.as_str() == agent.id);
         }
         agents
     }
 
-    /// The next turn begins with it.
-    pub fn let_work_without_asking(&self, id: &str, may: bool) -> std::io::Result<()> {
-        let id = Executor::new(id).map_err(std::io::Error::other)?;
+    /// Whether bots may give the agent tasks. One that never asks then works without asking. The next
+    /// turn begins with it. `false` when there is no such agent, or it needs no permission.
+    pub fn allow(&self, id: &str, may: bool) -> std::io::Result<bool> {
         let mut state = self.state();
-        let mut kept = state.kept.clone();
+        let (mut kept, mut for_tasks) = (state.kept.clone(), state.for_tasks.clone());
         if may {
-            kept.insert(id);
+            let mut found = state.found.iter().flatten();
+            let agent = found.find(|agent| agent.id == id && !agent.can_only_read);
+            let Some(agent) = agent else {
+                return Ok(false);
+            };
+            let all = if agent.never_asks {
+                &mut kept
+            } else {
+                &mut for_tasks
+            };
+            all.insert(Executor::new(id).map_err(std::io::Error::other)?);
         } else {
-            kept.remove(&id);
+            // Also when the agent is not found just now.
+            kept.retain(|kept| kept.as_str() != id);
+            for_tasks.retain(|kept| kept.as_str() != id);
         }
+        let names =
+            |all: &BTreeSet<Executor>| all.iter().map(|id| id.as_str().to_owned()).collect();
         let stored = Stored {
             schema_version: 1,
-            agents: kept.iter().map(|id| id.as_str().to_owned()).collect(),
+            agents: names(&kept),
+            for_tasks: names(&for_tasks),
         };
         let bytes = serde_json::to_vec(&stored)?;
         write_private_atomic(&self.directory, FILE, "boki-unattended-agents", &bytes)?;
-        state.kept = kept;
+        (state.kept, state.for_tasks) = (kept, for_tasks);
         self.consent.send_replace(state.consent());
-        Ok(())
+        Ok(true)
     }
 
-    /// As [`let_work_without_asking`](Self::let_work_without_asking), until Boki quits.
+    /// The agent works without asking until Boki quits.
     pub fn until_quit(&self, id: &str) -> std::io::Result<()> {
         let id = Executor::new(id).map_err(std::io::Error::other)?;
         let mut state = self.state();
@@ -176,7 +202,7 @@ async fn look_at(
         never_asks: can.only_without_asking,
         can_only_read: can.read_only,
         effort: can.effort,
-        without_asking: false,
+        allowed: false,
     };
     match timeout(LOOK_WITHIN, probe(&*candidate.runtime, launch.clone())).await {
         Ok(Ok(found)) => {
@@ -208,19 +234,21 @@ async fn look_at(
     Some(agent)
 }
 
-fn read(directory: &Directory) -> std::io::Result<BTreeSet<Executor>> {
+/// The agents that work without asking, and those that ask and work on tasks.
+fn read(directory: &Directory) -> std::io::Result<(BTreeSet<Executor>, BTreeSet<Executor>)> {
     let mut bytes = Vec::new();
     match directory.open_file(Path::new(FILE)) {
         Ok(file) => file.take(MOST_BYTES).read_to_end(&mut bytes)?,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Default::default()),
         Err(error) => return Err(error),
     };
     let stored: Stored = serde_json::from_slice(&bytes)?;
     if stored.schema_version != 1 {
         return Err(std::io::Error::other("another version wrote it"));
     }
-    let agents = stored.agents.iter().map(|id| Executor::new(id.as_str()));
-    agents
-        .collect::<Result<_, _>>()
-        .map_err(std::io::Error::other)
+    let ids = |names: BTreeSet<String>| {
+        let ids = names.iter().map(|id| Executor::new(id.as_str()));
+        ids.collect::<Result<_, _>>().map_err(std::io::Error::other)
+    };
+    Ok((ids(stored.agents)?, ids(stored.for_tasks)?))
 }

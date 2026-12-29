@@ -245,8 +245,8 @@ pub struct LocalAgent {
     /// It can be held to reading, as the main chat asks for.
     pub can_only_read: bool,
     pub effort: bool,
-    /// The owner lets it work without asking.
-    pub without_asking: bool,
+    /// The owner lets bots give it tasks. One that never asks then works without asking.
+    pub allowed: bool,
 }
 
 impl LocalAgent {
@@ -272,8 +272,8 @@ impl LocalAgent {
             AgentState::Ready if is_main && !self.can_only_read => {
                 Some("This bot’s agent can only work on tasks. Choose another one for the chat.")
             }
-            AgentState::Ready if self.never_asks && !self.without_asking => {
-                Some("Let this bot’s agent work without asking first, in Settings › Models.")
+            AgentState::Ready if !self.can_only_read && !self.allowed => {
+                Some("Turn on this bot’s agent first, in Settings › Models.")
             }
             AgentState::Ready => None,
         }

@@ -2193,7 +2193,7 @@ fn bot_with_a_plugin() -> BokiState {
         never_asks,
         can_only_read: !never_asks,
         effort: false,
-        without_asking: never_asks,
+        allowed: never_asks,
     };
     state.agents = vec![agent("claude", false), agent("opencode", true)];
     let url = "https://tables.example/mcp".to_owned();
@@ -2399,19 +2399,20 @@ fn message_boxes_are_as_high_with_a_microphone_as_without() -> Result<(), String
 }
 
 #[test]
-fn an_agent_that_never_asks_gets_its_switch_only_after_a_question() -> Result<(), String> {
+fn an_agent_that_cannot_only_read_has_a_switch_and_one_that_never_asks_a_question_too()
+-> Result<(), String> {
     use boki_app::store::{AgentState, DesktopTab, LocalAgent, StoreBackend};
     use std::sync::Mutex;
 
     static ALLOWED: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
     struct Allows(BokiStore);
     impl StoreBackend for Allows {
-        fn let_agent_work_without_asking(&self, id: &str, may: bool) {
+        fn allow_agent(&self, id: &str, may: bool) {
             ALLOWED.lock().expect("allowed").push((id.to_owned(), may));
             self.0.update(|s| {
                 let mut agents = s.agents.iter_mut();
                 if let Some(agent) = agents.find(|a| a.id == id) {
-                    agent.without_asking = may;
+                    agent.allowed = may;
                 }
             });
         }
@@ -2428,7 +2429,7 @@ fn an_agent_that_never_asks_gets_its_switch_only_after_a_question() -> Result<()
             never_asks,
             can_only_read: !never_asks,
             effort: false,
-            without_asking: false,
+            allowed: false,
         };
         let store = BokiStore::new_with_state(BokiState {
             desktop_tab: DesktopTab::Providers,
@@ -2436,6 +2437,10 @@ fn an_agent_that_never_asks_gets_its_switch_only_after_a_question() -> Result<()
                 agent("claude", AgentState::Ready, false),
                 agent("codex", AgentState::SignedOut, false),
                 agent("opencode", AgentState::Ready, true),
+                LocalAgent {
+                    can_only_read: false,
+                    ..agent("grok", AgentState::Ready, false)
+                },
             ],
             ..BokiState::default()
         });
@@ -2449,14 +2454,18 @@ fn an_agent_that_never_asks_gets_its_switch_only_after_a_question() -> Result<()
     app.wait_for("OpenCode")?;
     app.wait_for("Signed out")?;
     app.on_dialog(|_| DialogAnswer::Press("Cancel".into()));
-    app.press("id:desktop-agent-allow")?;
+    app.press("Work without asking")?;
     assert!(ALLOWED.lock().expect("allowed").is_empty());
     app.on_dialog(|_| DialogAnswer::Press("Allow".into()));
-    app.press("id:desktop-agent-allow")?;
-    app.press("id:desktop-agent-allow")?;
+    app.press("Work without asking")?;
+    app.press("Work without asking")?;
+    // No question comes for one that asks for itself.
+    app.on_dialog(|_| DialogAnswer::Press("Cancel".into()));
+    app.press("Work on tasks")?;
     let expected = [
         ("opencode".to_owned(), true),
         ("opencode".to_owned(), false),
+        ("grok".to_owned(), true),
     ];
     assert_eq!(*ALLOWED.lock().expect("allowed"), expected);
     Ok(())
