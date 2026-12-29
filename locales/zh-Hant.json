@@ -79,6 +79,7 @@
   "accounts.removeAsk": "移除「%{name}」？",
   "accounts.removeNote": "Boki 會在這台電腦上登出這個帳號。",
   "quota.none": "還沒查過用量",
+  "quota.dropped": "登入可能換過，請重新查詢用量",
   "quota.checking": "正在查詢用量…",
   "quota.readAt": "%{time} 查詢",
   "quota.readOld": "%{time} 查詢，可能已有變化",

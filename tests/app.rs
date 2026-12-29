@@ -2702,7 +2702,7 @@ fn desktop_accounts_interactive_login_and_quota_ui_flow() -> Result<(), String> 
     Ok(())
 }
 
-/// Seven accounts whose usage stands differently, and what time does to the figures.
+/// Accounts whose usage stands differently, and what time does to the figures.
 #[test]
 fn desktop_accounts_tell_the_states_of_usage_apart() -> Result<(), String> {
     use boki_app::quota::{
@@ -2750,7 +2750,11 @@ fn desktop_accounts_tell_the_states_of_usage_apart() -> Result<(), String> {
             supports_login: true,
             supports_quota_probe: true,
             quota_summary: None,
-            quota: QuotaState { checking, last },
+            quota: QuotaState {
+                checking,
+                last,
+                dropped: name == "changed",
+            },
         }
     }
     #[component]
@@ -2770,6 +2774,7 @@ fn desktop_accounts_tell_the_states_of_usage_apart() -> Result<(), String> {
                     false,
                 ),
                 account("never", None, false),
+                account("changed", None, false),
                 account("busy", None, true),
                 account("out", Some(Answer::SignInNeeded), false),
                 account("silent", Some(Answer::NotOffered), false),
@@ -2814,6 +2819,7 @@ fn desktop_accounts_tell_the_states_of_usage_apart() -> Result<(), String> {
         "Reset time not given",
         "88% used",
         "Usage not checked yet",
+        "Sign-in may have changed",
         "Checking usage…",
         "Sign in to see usage",
         "This sign-in doesn’t report usage",
@@ -2825,10 +2831,10 @@ fn desktop_accounts_tell_the_states_of_usage_apart() -> Result<(), String> {
     // Only the account that has such a window shows one.
     assert_eq!(count(&app, "1 week · whole account"), 1);
     assert_eq!(count(&app, "61% used"), 1);
-    assert_eq!(count(&app, "may have changed"), 0);
+    assert_eq!(count(&app, ", may have changed"), 0);
 
     app.run_for(Duration::from_secs(31 * 60))?;
-    assert_eq!(count(&app, "may have changed"), 1);
+    assert_eq!(count(&app, ", may have changed"), 1);
     assert_eq!(count(&app, "88% used"), 1);
 
     app.run_for(Duration::from_secs(10 * 60))?;

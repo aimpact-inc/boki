@@ -8,7 +8,7 @@ use nsh_core::time::unix_ms;
 
 use crate::quota::{Answer, CheckFailure, Kind, Length, QuotaState, Scope, Usage, Window};
 use crate::trf;
-use crate::ui::{StatusLook, caption, figure_line, row_below, say, status_glyph, tr, when_at};
+use crate::ui::{StatusLook, caption, figure_line, row_below, say_each, status_glyph, tr, when_at};
 
 /// How often the page looks at the clock. It asks no service.
 const TICK: Duration = Duration::from_secs(30);
@@ -64,7 +64,11 @@ fn freshness(state: QuotaState, usage: Option<Usage>, now: Signal<u64>) -> impl 
             return tr("quota.checking");
         }
         let Some(last) = &state.last else {
-            return tr("quota.none");
+            return tr(if state.dropped {
+                "quota.dropped"
+            } else {
+                "quota.none"
+            });
         };
         match (&last.answer, &usage) {
             (Answer::SignInNeeded, _) => tr("quota.signIn"),
@@ -121,11 +125,11 @@ fn window_name(window: &Window) -> SharedString {
         (Kind::Week, _) => tr("quota.week"),
         (_, Some(Length::Hours(count @ 2..))) => trf!("quota.hours", count = count),
         (_, Some(Length::Days(count @ 2..))) => trf!("quota.days", count = count),
-        _ => say(&window.label),
+        _ => say_each(&window.label),
     };
     match &window.scope {
         Scope::Account => trf!("quota.wholeAccount", window = length),
         Scope::Model(name) => trf!("quota.modelOnly", window = length, name = name),
-        Scope::NotStated => trf!("quota.noScope", window = say(&window.label)),
+        Scope::NotStated => trf!("quota.noScope", window = say_each(&window.label)),
     }
 }

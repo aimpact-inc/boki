@@ -1464,6 +1464,8 @@ fn attach_backend(store: BokiStore, ask: bool) {
                                         .probe_account_quota(&runtime, account_id.as_deref())
                                         .await
                                     {
+                                        // The account's row says it.
+                                        Err(BridgeError::SignInChanged) => {}
                                         Ok(_) => {
                                             let _ = upd_bg.send(DesktopUpdate::Notice(None));
                                         }

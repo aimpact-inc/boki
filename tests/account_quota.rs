@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use boki_app::bridge::{PersonalHostBridge, PersonalHostConfig, RuntimeSource};
-use boki_app::quota::{Answer, CheckFailure, Kind, QuotaState, Scope, SignIn, Usage};
+use boki_app::bridge::{BridgeError, PersonalHostBridge, PersonalHostConfig, RuntimeSource};
+use boki_app::quota::{Answer, CheckFailure, Kind, QuotaState, Scope, SignIn, Usage, Used, Window};
 use byok_device::runtimes::Candidate;
 use byok_kernel::{Executor, TenantId};
 use byok_runtime::{
@@ -203,6 +203,7 @@ async fn a_window_keeps_its_scope_and_what_is_missing_stays_unknown() {
     *service.usage.lock().unwrap() = Ok(told(vec![
         window("Current week (Opus)", model("Opus"), 0.88),
         window("Current week (OAuth apps)", None, 0.12),
+        window("Weekly", Some(AccountUsageScope::Account), 0.999_999),
         bare,
         window("Weekly", Some(AccountUsageScope::Account), f64::NAN),
         window("Weekly", Some(AccountUsageScope::Account), 1.2),
@@ -224,6 +225,7 @@ async fn a_window_keeps_its_scope_and_what_is_missing_stays_unknown() {
         [
             (Scope::Model("Opus".into()), Kind::Week, some("88"), true),
             (Scope::NotStated, Kind::Week, some("12"), true),
+            (Scope::Account, Kind::Week, some("99.9"), true),
             // Its name alone does not make it a week.
             (Scope::Account, Kind::Other, some("99.6"), false),
             (Scope::Account, Kind::Week, None, true),
@@ -321,6 +323,23 @@ async fn figures_go_with_the_sign_in_they_are_about() {
     *service.usage.lock().unwrap() = Err(());
     assert_eq!(figures(&check(&host).await), [""; 0]);
 
+    // The service already answers about somebody else than the CLI names.
+    *service.usage.lock().unwrap() = Ok(week(0.7));
+    assert_eq!(figures(&check(&host).await), ["70"]);
+    let AccountUsage::Available { windows, .. } = week(0.2) else {
+        unreachable!()
+    };
+    *service.usage.lock().unwrap() = Ok(AccountUsage::Available {
+        plan: None,
+        email: Some("mira@example.com".into()),
+        display_name: None,
+        rate_limited: false,
+        windows,
+        credits: None,
+    });
+    assert_eq!(figures(&check(&host).await), [""; 0]);
+    assert_eq!(shown(&host).await.0.last.unwrap().sign_in, SignIn::Unknown);
+
     // A sign-in in Boki, while a check about the one before still runs.
     *service.usage.lock().unwrap() = Ok(week(0.7));
     assert_eq!(figures(&check(&host).await), ["70"]);
@@ -336,8 +355,15 @@ async fn figures_go_with_the_sign_in_they_are_about() {
         .unwrap();
     assert_eq!(shown(&host).await.0.last, None);
     service.answers.add_permits(1);
-    assert!(late.await.unwrap().is_err());
-    assert_eq!(shown(&host).await.0, QuotaState::default());
+    assert!(matches!(
+        late.await.unwrap(),
+        Err(BridgeError::SignInChanged)
+    ));
+    let changed = QuotaState {
+        dropped: true,
+        ..QuotaState::default()
+    };
+    assert_eq!(shown(&host).await.0, changed);
 }
 
 /// Boki looks for agents by itself. It drops figures of somebody who is not signed in any more, and
@@ -365,4 +391,29 @@ async fn a_look_for_agents_that_sees_another_sign_in_drops_the_figures() {
     look().await;
     assert_eq!(shown(&host).await.0.last, None);
     host.shutdown().await;
+}
+
+/// The week is used up. That five hours start anew does not end it, the next week does.
+#[test]
+fn a_used_up_account_stays_so_until_that_window_starts_anew() {
+    const MINUTE: u64 = 60_000;
+    let window = |length_ms, used, resets_at| Window {
+        scope: Scope::Account,
+        label: String::new(),
+        length_ms: Some(length_ms),
+        used: Used::of_ratio(used),
+        resets_at: Some(resets_at),
+    };
+    let usage = Usage {
+        read_at: 0,
+        plan: None,
+        limited: true,
+        credits: None,
+        windows: vec![
+            window(WEEK_MS / 7 / 24 * 5, 0.3, 5 * MINUTE),
+            window(WEEK_MS, 1.0, 10 * MINUTE),
+        ],
+    };
+    assert!(usage.is_limited(6 * MINUTE));
+    assert!(!usage.is_limited(11 * MINUTE));
 }

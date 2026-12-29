@@ -23,6 +23,8 @@ pub struct QuotaState {
     pub checking: bool,
     /// `None` when nobody has asked since Boki started or since the sign-in changed.
     pub last: Option<Quota>,
+    /// There was an answer, and it went because the sign-in changed or may have.
+    pub dropped: bool,
 }
 
 /// How one check of one account ended.
@@ -124,11 +126,17 @@ pub enum Kind {
 pub struct Used(u16);
 
 impl Used {
+    const ALL: Self = Self(10_000);
+
     /// `None` for what is no part of a whole.
     pub fn of_ratio(ratio: f64) -> Option<Self> {
         (0.0..=1.0)
             .contains(&ratio)
-            .then(|| Self((ratio * 10_000.0).round() as u16))
+            .then(|| match (ratio * 10_000.0).round() as u16 {
+                // Only a full window reads as one.
+                10_000 if ratio < 1.0 => Self(9_999),
+                part => Self(part),
+            })
     }
 
     /// Such as `42` or `99.6`. It never rounds up to a full window.
@@ -178,9 +186,13 @@ impl Usage {
             .is_none_or(|age| age >= OLD_AFTER_MS)
     }
 
-    /// The service refused work, and nothing says that this is over.
+    /// The service refused work, and no window that could be the reason has started anew.
     pub fn is_limited(&self, now: u64) -> bool {
-        self.limited && !self.is_old(now) && !self.windows.iter().any(|w| w.has_reset(now))
+        let is_reason = |window: &&Window| {
+            window.used == Some(Used::ALL) && !matches!(window.scope, Scope::Model(_))
+        };
+        let mut reasons = self.windows.iter().filter(is_reason);
+        self.limited && !self.is_old(now) && !reasons.any(|window| window.has_reset(now))
     }
 }
 

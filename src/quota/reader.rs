@@ -29,6 +29,7 @@ struct Account {
     /// Open while a check runs.
     check: Option<watch::Receiver<()>>,
     last: Option<Quota>,
+    dropped: bool,
 }
 
 /// What the runtime said, as far as it got.
@@ -74,6 +75,7 @@ impl Readings {
         found.map_or_else(QuotaState::default, |account| QuotaState {
             checking: account.check.is_some(),
             last: account.last.clone(),
+            dropped: account.dropped,
         })
     }
 
@@ -83,7 +85,7 @@ impl Readings {
         let mut accounts = self.accounts();
         let account = accounts.entry(key).or_default();
         account.sign_ins += 1;
-        account.last = None;
+        account.dropped |= account.last.take().is_some();
     }
 
     /// Somebody else asked the runtime who is signed in. An answer about another sign-in goes.
@@ -139,6 +141,7 @@ impl Check<'_> {
             if account.sign_ins != self.sign_ins {
                 return None;
             }
+            account.dropped = false;
             let quota = quota(&self.key, heard, account.last.take(), now);
             account.last.insert(quota).clone()
         };
@@ -185,7 +188,8 @@ fn quota((runtime, account): &Key, heard: Heard, last: Option<Quota>, now: u64) 
             if let (Some(known), Some(told)) = (&known, &told)
                 && !known.eq_ignore_ascii_case(told)
             {
-                // Somebody else signed in between the two questions.
+                // Somebody else signed in between the two questions, so neither answer holds.
+                sign_in = SignIn::Unknown;
                 failed(CheckFailure::NoAnswer, &sign_in)
             } else {
                 if let (SignIn::In { who, .. }, None, Some(email)) = (&mut sign_in, known, told) {

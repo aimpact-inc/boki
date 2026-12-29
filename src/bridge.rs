@@ -868,6 +868,8 @@ pub enum BridgeError {
     RemoteMcp(#[from] RemoteError),
     #[error("invalid input: {0}")]
     InvalidInput(String),
+    #[error("the sign-in changed during the check")]
+    SignInChanged,
     #[error("collaboration error: {0}")]
     Collaboration(#[from] BotStoreError),
     #[error("store error: {0}")]
@@ -4501,9 +4503,7 @@ impl PersonalHostBridge {
                 || Self::bump_desktop_changes(&self.desktop_changes_tx),
             )
             .await
-            .ok_or_else(|| {
-                BridgeError::InvalidInput("the sign-in changed during the check".to_owned())
-            })?;
+            .ok_or(BridgeError::SignInChanged)?;
         Ok(HostAccountQuotaSnapshot {
             runtime: runtime.to_owned(),
             account_id: account_id.to_owned(),

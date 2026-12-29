@@ -30,7 +30,6 @@ fn checked(answer: Answer, checked_at: u64) -> QuotaState {
         },
     };
     QuotaState {
-        checking: false,
         last: Some(Quota {
             runtime: "claude".into(),
             account: "default".into(),
@@ -38,6 +37,7 @@ fn checked(answer: Answer, checked_at: u64) -> QuotaState {
             checked_at,
             answer,
         }),
+        ..QuotaState::default()
     }
 }
 
@@ -136,7 +136,15 @@ pub fn states() -> Vec<AccountRecord> {
             "Busy",
             QuotaState {
                 checking: true,
-                last: None,
+                ..QuotaState::default()
+            },
+        ),
+        (
+            "dropped",
+            "Changed",
+            QuotaState {
+                dropped: true,
+                ..QuotaState::default()
             },
         ),
         ("new", "New", QuotaState::default()),

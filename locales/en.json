@@ -79,6 +79,7 @@
   "accounts.removeAsk": "Remove %{name}?",
   "accounts.removeNote": "Boki signs out of this account on this computer.",
   "quota.none": "Usage not checked yet",
+  "quota.dropped": "Sign-in may have changed. Check usage again.",
   "quota.checking": "Checking usage…",
   "quota.readAt": "Checked %{time}",
   "quota.readOld": "Checked %{time}, may have changed",
