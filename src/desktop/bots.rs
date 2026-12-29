@@ -7,13 +7,17 @@ use nsh_design::toast_error;
 
 use super::nav::{Editor, Nav, ProfileTab, new_id};
 use super::{chat, thread_row};
-use crate::board::{Agent, BoardAction, Control, LeadModel, ThreadOp};
-use crate::store::{BokiStore, DesktopTab, LocalAgent, ProviderKeyState};
+use crate::board::{Agent, BoardAction, Control, LeadModel, ThreadInfo, ThreadOp};
+use crate::conversation::thread_name;
+use crate::store::{
+    BokiState, BokiStore, DesktopTab, LocalAgent, ProviderKeyState, ThreadKind, ThreadStatus,
+    ThreadSummary,
+};
 use crate::trf;
 use crate::ui::{
-    Line, MenuAction, Pick, bar_title, caption, confirm, form_dialog, form_field, held_dialog,
-    icon_btn, inset_bar, line_row, pick_btn, pick_btn_at, row_menu, say, service_name, text_area,
-    text_input, thread_line, tr, waiting_count,
+    Line, MenuAction, Pick, bar_title, caption, confirm, empty_pane, form_dialog, form_field,
+    held_dialog, icon_btn, inset_bar, line_row, pick_btn, pick_btn_at, row_menu, say, service_name,
+    status_glyph, text_area, text_input, thread_line, thread_look, tr, waiting_count,
 };
 
 /// A bot in the sidebar: its face, its name, and what it is doing.
@@ -251,168 +255,180 @@ pub fn model_pick(nav: Nav, test_id: &'static str, quiet: bool) -> impl IntoElem
     })
 }
 
-/// Everything else about this chat and its bot.
+/// What can be done with the thread `id`: its last answer read, its result put where it belongs.
+fn thread_actions(nav: Nav, id: &str, info: &ThreadInfo) -> Vec<MenuAction> {
+    let mut actions = Vec::new();
+    if let Some(turn) = info.last.clone() {
+        actions.push(MenuAction::new(
+            "thread-read",
+            "thread.read",
+            "check",
+            on_thread(nav, id, ThreadOp::Read(turn)),
+        ));
+    }
+    if let Some(turn) = &info.review {
+        for (name, key, icon, choice) in [
+            ("review-later", "thread.later", "clock", Choice::Later),
+            ("review-park", "thread.park", "inbox", Choice::Park),
+            ("review-resume", "thread.resume", "play", Choice::Resume),
+            ("review-close", "thread.done", "check-check", Choice::Close),
+        ] {
+            actions.push(MenuAction::new(
+                name,
+                key,
+                icon,
+                on_thread(nav, id, ThreadOp::Review(turn.clone(), choice)),
+            ));
+        }
+    }
+    actions
+}
+
+fn on_thread(nav: Nav, id: &str, op: ThreadOp) -> impl Fn() + 'static {
+    let thread = id.to_owned();
+    move || {
+        nav.manage(Control::Thread {
+            thread: thread.clone(),
+            op: op.clone(),
+        });
+    }
+}
+
+/// Everything else about a bot and its main chat.
 pub fn chat_menu(nav: Nav) -> impl IntoElement {
     let store = nav.store;
+    dynamic(move || {
+        let Some(bot) = nav.active() else {
+            return view().into_element();
+        };
+        let info = nav.board.with(|b| b.thread_info.get(&bot.main).cloned());
+        let held = move || nav.busy();
+        let mut actions = Vec::new();
+        if let Some(info) = info {
+            actions.extend(thread_actions(nav, &bot.main, &info));
+            let clear = std::rc::Rc::new(on_thread(nav, &bot.main, ThreadOp::Clear));
+            actions.push(MenuAction::new(
+                "thread-clear",
+                "thread.clear",
+                "eraser",
+                move || {
+                    let clear = clear.clone();
+                    confirm(
+                        tr("thread.clearAsk"),
+                        Some(tr("thread.clearNote")),
+                        tr("thread.clearDo"),
+                        move || clear(),
+                    );
+                },
+            ));
+        }
+        let (rests, leaves) = (bot.id.clone(), bot.clone());
+        let paused = bot.standing == Standing::Suspended;
+        actions.push(MenuAction::new(
+            "bot-memory",
+            "bots.memory",
+            "book-open",
+            move || nav.open_profile(ProfileTab::Memory),
+        ));
+        actions.push(MenuAction::new(
+            "bot-schedule",
+            "bots.schedule",
+            "calendar-clock",
+            move || store.set_desktop_tab(DesktopTab::Automation),
+        ));
+        actions.push(MenuAction::new(
+            "bot-edit",
+            "bots.edit",
+            "settings-2",
+            move || nav.open_profile(ProfileTab::Persona),
+        ));
+        actions.push(MenuAction::new(
+            "bot-pause",
+            if paused { "bots.resume" } else { "bots.pause" },
+            if paused { "play" } else { "pause" },
+            move || {
+                nav.act(BoardAction::Standing {
+                    id: rests.clone(),
+                    standing: if paused {
+                        Standing::Active
+                    } else {
+                        Standing::Suspended
+                    },
+                });
+            },
+        ));
+        actions.push(
+            MenuAction::new("bot-archive", "bots.archive", "archive", move || {
+                let id = leaves.id.clone();
+                confirm(
+                    trf!("bots.archiveAsk", name = &leaves.name),
+                    Some(tr("bots.archiveNote")),
+                    tr("bots.archiveDo"),
+                    move || {
+                        nav.leaving.set(Some(id.clone()));
+                        nav.act(BoardAction::Standing {
+                            id: id.clone(),
+                            standing: Standing::Archived,
+                        });
+                    },
+                );
+            })
+            .destructive(),
+        );
+        let actions = actions
+            .into_iter()
+            .map(|action| match action.id() {
+                "bot-edit" | "bot-memory" | "bot-schedule" => action,
+                _ => action.disabled(held),
+            })
+            .collect();
+        row_menu("thread-menu", move || tr("action.more"), actions).into_element()
+    })
+}
+
+/// What can be done with the chat on the right.
+fn side_menu(nav: Nav, at: Memo<SharedString>) -> impl IntoElement {
     let renaming = signal(None::<String>);
     let title = signal(SharedString::default());
     let rename_open = signal(false);
     view()
         .child(dynamic(move || {
-            let Some(bot) = nav.active() else {
+            let id = at.get();
+            let Some(info) = nav.board.with(|b| b.thread_info.get(id.as_ref()).cloned()) else {
                 return view().into_element();
             };
-            let thread = store.read(|s| s.active_thread_id.to_string());
-            let info = nav.board.with(|b| b.thread_info.get(&thread).cloned());
-            let main = thread == bot.main;
-            let held = move || nav.busy();
-            let on_thread = |op: ThreadOp| {
-                let thread = thread.clone();
+            let mut actions = thread_actions(nav, &id, &info);
+            let (named, now) = (id.to_string(), info.title.clone());
+            actions.push(MenuAction::new(
+                "thread-rename",
+                "thread.rename",
+                "pencil",
                 move || {
-                    nav.manage(Control::Thread {
-                        thread: thread.clone(),
-                        op: op.clone(),
-                    });
-                }
-            };
-            let mut actions = Vec::new();
-            if let Some(info) = info {
-                if let Some(turn) = info.last {
-                    actions.push(MenuAction::new(
-                        "thread-read",
-                        "thread.read",
-                        "check",
-                        on_thread(ThreadOp::Read(turn)),
-                    ));
-                }
-                if let Some(turn) = info.review {
-                    for (id, key, icon, choice) in [
-                        ("review-later", "thread.later", "clock", Choice::Later),
-                        ("review-park", "thread.park", "inbox", Choice::Park),
-                        ("review-resume", "thread.resume", "play", Choice::Resume),
-                        ("review-close", "thread.done", "check-check", Choice::Close),
-                    ] {
-                        actions.push(MenuAction::new(
-                            id,
-                            key,
-                            icon,
-                            on_thread(ThreadOp::Review(turn.clone(), choice)),
-                        ));
-                    }
-                }
-                if main {
-                    let clear = on_thread(ThreadOp::Clear);
-                    let clear = std::rc::Rc::new(clear);
-                    actions.push(MenuAction::new(
-                        "thread-clear",
-                        "thread.clear",
-                        "eraser",
-                        move || {
-                            let clear = clear.clone();
-                            confirm(
-                                tr("thread.clearAsk"),
-                                Some(tr("thread.clearNote")),
-                                tr("thread.clearDo"),
-                                move || clear(),
-                            );
-                        },
-                    ));
-                } else {
-                    let id = thread.clone();
-                    actions.push(MenuAction::new(
-                        "thread-rename",
-                        "thread.rename",
-                        "pencil",
-                        move || {
-                            title.set(store.read_untracked(|s| {
-                                s.threads
-                                    .iter()
-                                    .find(|t| t.id.as_ref() == id)
-                                    .map(|t| t.title.clone())
-                                    .unwrap_or_default()
-                            }));
-                            renaming.set(Some(id.clone()));
-                            rename_open.set(true);
-                        },
-                    ));
-                    actions.push(if info.open {
-                        MenuAction::new(
-                            "thread-close",
-                            "thread.close",
-                            "archive",
-                            on_thread(ThreadOp::Close),
-                        )
-                    } else {
-                        MenuAction::new(
-                            "thread-reopen",
-                            "thread.reopen",
-                            "rotate-ccw",
-                            on_thread(ThreadOp::Reopen),
-                        )
-                    });
-                }
-            }
-            let (rests, leaves) = (bot.id.clone(), bot.clone());
-            let paused = bot.standing == Standing::Suspended;
-            actions.push(MenuAction::new(
-                "bot-memory",
-                "bots.memory",
-                "book-open",
-                move || nav.open_profile(ProfileTab::Memory),
-            ));
-            actions.push(MenuAction::new(
-                "bot-schedule",
-                "bots.schedule",
-                "calendar-clock",
-                move || store.set_desktop_tab(DesktopTab::Automation),
-            ));
-            actions.push(MenuAction::new(
-                "bot-edit",
-                "bots.edit",
-                "settings-2",
-                move || nav.open_profile(ProfileTab::Persona),
-            ));
-            actions.push(MenuAction::new(
-                "bot-pause",
-                if paused { "bots.resume" } else { "bots.pause" },
-                if paused { "play" } else { "pause" },
-                move || {
-                    nav.act(BoardAction::Standing {
-                        id: rests.clone(),
-                        standing: if paused {
-                            Standing::Active
-                        } else {
-                            Standing::Suspended
-                        },
-                    });
+                    title.set(now.clone().into());
+                    renaming.set(Some(named.clone()));
+                    rename_open.set(true);
                 },
             ));
-            actions.push(
-                MenuAction::new("bot-archive", "bots.archive", "archive", move || {
-                    let id = leaves.id.clone();
-                    confirm(
-                        trf!("bots.archiveAsk", name = &leaves.name),
-                        Some(tr("bots.archiveNote")),
-                        tr("bots.archiveDo"),
-                        move || {
-                            nav.leaving.set(Some(id.clone()));
-                            nav.act(BoardAction::Standing {
-                                id: id.clone(),
-                                standing: Standing::Archived,
-                            });
-                        },
-                    );
-                })
-                .destructive(),
-            );
+            actions.push(if info.open {
+                MenuAction::new(
+                    "thread-close",
+                    "thread.close",
+                    "archive",
+                    on_thread(nav, &id, ThreadOp::Close),
+                )
+            } else {
+                MenuAction::new(
+                    "thread-reopen",
+                    "thread.reopen",
+                    "rotate-ccw",
+                    on_thread(nav, &id, ThreadOp::Reopen),
+                )
+            });
             let actions = actions
                 .into_iter()
-                .map(|action| match action.id() {
-                    "bot-edit" | "bot-memory" | "bot-schedule" => action,
-                    _ => action.disabled(held),
-                })
+                .map(|action| action.disabled(move || nav.busy()))
                 .collect();
-            row_menu("thread-menu", move || tr("action.more"), actions).into_element()
+            row_menu("side-menu", move || tr("action.more"), actions).into_element()
         }))
         .child(form_dialog(
             "rename-dialog",
@@ -702,35 +718,92 @@ pub fn chief_pick(nav: Nav, channel: Option<String>) -> impl IntoElement {
     })
 }
 
-/// The chats of this bot; or, beside a topic, the chat a bot worked on it in.
-pub fn chats_pane(nav: Nav, topic: bool) -> impl IntoElement {
-    let store = nav.store;
-    let close = icon_btn("inspector-close", "x", "action.close", false, move || {
-        nav.inspect.set(false);
-    });
-    if topic {
-        return view()
-            .flex_1()
-            .child(
-                inset_bar()
-                    .child(bar_title(move || {
-                        store.read(|s| s.speaker(&s.active_thread_id))
-                    }))
-                    .child(close),
-            )
-            .child(chat::chat_view(nav, true))
-            .into_element();
+/// The name of a chat where its bot is known: without the bot's own in front.
+fn own_name(state: &BokiState, thread: &ThreadSummary) -> SharedString {
+    if thread.kind == ThreadKind::Main {
+        return thread_name(state, thread);
     }
+    let info = state.board.thread_info.get(thread.id.as_ref());
+    info.map(|i| say(&i.title)).unwrap_or_default()
+}
+
+fn close_btn(nav: Nav) -> impl IntoElement {
+    icon_btn("inspector-close", "x", "action.close", false, move || {
+        nav.inspect.set(false);
+    })
+}
+
+/// One chat beside the main pane, with its own message box: another chat of the bot at hand, or
+/// beside a topic the bot's main one.
+pub fn side_chat(nav: Nav) -> impl IntoElement {
+    let store = nav.store;
+    let at = computed(move || nav.side_chat().unwrap_or_default());
+    let thread = computed(move || {
+        let at = at.get();
+        store.read(|s| s.threads.iter().find(|t| t.id == at).cloned())
+    });
+    let of_bot =
+        computed(move || thread.with(|t| t.as_ref().is_some_and(|t| t.kind != ThreadKind::Main)));
+    let look = computed(move || {
+        thread_look(thread.with(|t| t.as_ref().map_or(ThreadStatus::Idle, |t| t.status)))
+    });
+    view()
+        .test_id("side-chat")
+        .flex_1()
+        .child(
+            inset_bar()
+                .child(when(
+                    move || of_bot.get(),
+                    move || {
+                        icon_btn(
+                            "side-back",
+                            "chevron-left",
+                            "action.back",
+                            false,
+                            move || {
+                                store.update(|s| s.side_thread_id = None);
+                            },
+                        )
+                    },
+                ))
+                .child(bar_title(move || {
+                    thread.with(|t| {
+                        t.as_ref()
+                            .map(|t| store.read(|s| own_name(s, t)))
+                            .unwrap_or_default()
+                    })
+                }))
+                .child(when(
+                    move || !look.get().icon.is_empty(),
+                    move || {
+                        view()
+                            .test_id("side-status")
+                            .app_class("shrink-0 flex-row items-center gap-1.5 px-1")
+                            .child(status_glyph(move || look.get()))
+                            .child(caption(move || look.get().word()))
+                    },
+                ))
+                .child(when(move || of_bot.get(), move || side_menu(nav, at)))
+                .child(close_btn(nav)),
+        )
+        .child(chat::side_chat(nav, at))
+}
+
+/// The other chats of the bot at hand; its main one stands in the main pane.
+pub fn chats_pane(nav: Nav) -> impl IntoElement {
+    let store = nav.store;
     let threads = computed(move || {
         let bot = nav.active().map(|b| b.id);
         store.read(|s| {
             s.threads
                 .iter()
+                .filter(|t| t.kind != ThreadKind::Main)
                 .filter(|t| s.board.thread_bots.get(t.id.as_ref()) == bot.as_ref())
                 .cloned()
                 .collect::<Vec<_>>()
         })
     });
+    let none = computed(move || threads.with(Vec::is_empty));
     view()
         .flex_1()
         .child(
@@ -741,30 +814,32 @@ pub fn chats_pane(nav: Nav, topic: bool) -> impl IntoElement {
                         name = nav.active().map(|b| b.name).unwrap_or_default()
                     )
                 }))
-                .child(close),
+                .child(close_btn(nav)),
         )
-        .child(
-            list(
-                move || threads.with(Vec::len),
-                move |at| {
-                    let thread = computed(move || threads.with(|t| t.get(at.index()).cloned()));
-                    let selected = computed(move || {
-                        thread.with(|t| {
-                            t.as_ref()
-                                .is_some_and(|t| store.read(|s| s.active_thread_id == t.id))
-                        })
-                    });
-                    view()
-                        .app_class("px-2")
-                        .child(thread_row(nav, "thread-row", thread, selected))
-                },
-            )
-            .test_id("thread-list")
-            .key_at(move |i| threads.with(|t| t[i].id.clone()))
-            .estimated_item_size(px(54.0))
-            .row_gap(px(2.0))
-            .content_padding_y(px(8.0))
-            .flex_1(),
-        )
-        .into_element()
+        .child(dynamic(move || {
+            if none.get() {
+                return untracked(|| empty_pane("messages-square", "thread.none").into_element());
+            }
+            untracked(|| {
+                list(
+                    move || threads.with(Vec::len),
+                    move |at| {
+                        let thread = computed(move || threads.with(|t| t.get(at.index()).cloned()));
+                        view().app_class("px-2").child(thread_row(
+                            nav,
+                            "thread-row",
+                            thread,
+                            own_name,
+                        ))
+                    },
+                )
+                .test_id("thread-list")
+                .key_at(move |i| threads.with(|t| t[i].id.clone()))
+                .estimated_item_size(px(54.0))
+                .row_gap(px(2.0))
+                .content_padding_y(px(8.0))
+                .flex_1()
+                .into_element()
+            })
+        }))
 }

@@ -892,6 +892,147 @@ fn only_the_computer_offers_always_allow() -> Result<(), String> {
 }
 
 #[test]
+fn a_bots_other_chats_open_beside_its_main_one() -> Result<(), String> {
+    use boki_app::board::{Agent, Board, ThreadInfo};
+    #[component]
+    fn SideHarness() -> impl IntoElement {
+        ensure_boki_theme();
+        let bots = [("boki", "Boki"), ("ada", "Ada")];
+        let chat = |id: &str, bot: &str| (id.to_owned(), bot.to_owned());
+        let info = |id: &str, title: &str| {
+            let info = ThreadInfo {
+                title: title.to_owned(),
+                open: true,
+                model: None,
+                last: None,
+                review: None,
+            };
+            (id.to_owned(), info)
+        };
+        let mut trip = test_thread(
+            "Boki · Plan the trip",
+            ThreadKind::Task,
+            ThreadStatus::NeedsYou,
+        );
+        trip.id = "trip".into();
+        let mut notes = test_thread("Ada · Tidy the notes", ThreadKind::Task, ThreadStatus::Idle);
+        notes.id = "notes".into();
+        let store = BokiStore::new_with_state(BokiState {
+            tray_ready: true,
+            active_thread_id: "main-boki".into(),
+            threads: vec![
+                test_thread("main-boki", ThreadKind::Main, ThreadStatus::Idle),
+                test_thread("main-ada", ThreadKind::Main, ThreadStatus::Idle),
+                trip,
+                notes,
+            ],
+            pending_approvals: HashMap::from([(
+                "trip".into(),
+                test_pending_approval("approval-1", "turn-1"),
+            )]),
+            board: Board {
+                agents: bots
+                    .iter()
+                    .map(|(id, name)| Agent {
+                        id: (*id).into(),
+                        name: (*name).into(),
+                        main: format!("main-{id}"),
+                        standing: byok_bot_collaboration::rules::Standing::Active,
+                        mode: byok_bot_collaboration::rules::Mode::Auto,
+                        instructions: String::new(),
+                    })
+                    .collect(),
+                thread_bots: [
+                    chat("main-boki", "boki"),
+                    chat("main-ada", "ada"),
+                    chat("trip", "boki"),
+                    chat("notes", "ada"),
+                ]
+                .into(),
+                thread_info: [
+                    info("trip", "Plan the trip"),
+                    info("notes", "Tidy the notes"),
+                ]
+                .into(),
+                ..Board::default()
+            },
+            ..BokiState::default()
+        });
+        provide_context(store);
+        harness_window(move || {
+            view()
+                .flex_1()
+                .child(boki_app::desktop::desktop_shell())
+                .child(text(move || {
+                    store.read(|s| {
+                        let sent: Vec<_> = s
+                            .pending_requests
+                            .iter()
+                            .map(|r| format!("{}: {}", r.thread_id, r.text))
+                            .collect();
+                        SharedString::from(format!("sent [{}]", sent.join(", ")))
+                    })
+                }))
+                .into_element()
+        })
+    }
+
+    let gone = Duration::from_secs(1);
+    let mut app = start_harness::<SideHarness>(Os::MacOs, 1280.0);
+    app.wait_for("id:desktop-composer-input")?;
+    app.type_text("id:desktop-composer-input", "For the main chat")?;
+
+    // Only this bot's other chats are in the list, and one opens in the list's place.
+    app.press("id:inspector-toggle")?;
+    app.wait_for("id:thread-list")?;
+    assert!(!app.screen().shows("Tidy the notes"));
+    app.press("id:thread-row")?;
+    app.wait_for("id:side-composer-input")?;
+    assert!(app.screen().id("thread-list").is_err());
+
+    // The main chat stands where it was, with its own draft and without the other's question.
+    assert_eq!(
+        app.screen().input_text("id:desktop-composer-input")?,
+        Some("For the main chat")
+    );
+    app.wait_for("id:side-approval-bar")?;
+    assert!(app.screen().id("desktop-approval-bar").is_err());
+    app.press("id:side-approve-reject")?;
+    app.wait_for_gone("id:side-approval-bar", gone)?;
+
+    app.type_text("id:side-composer-input", "Leave on Friday")?;
+    app.press("id:side-send-btn")?;
+    app.wait_for("sent [trip: Leave on Friday]")?;
+    app.press("id:desktop-send-btn")?;
+    app.wait_for("sent [trip: Leave on Friday, main-boki: For the main chat]")?;
+
+    app.press("id:side-back")?;
+    app.wait_for("id:thread-list")?;
+    app.press("id:thread-row")?;
+    app.wait_for("id:side-chat")?;
+
+    // Closed and opened again, the chat is still there; another bot has its own.
+    app.press("id:inspector-close")?;
+    app.wait_for_gone("id:side-chat", gone)?;
+    app.press("id:inspector-toggle")?;
+    app.wait_for("id:side-chat")?;
+    app.press("Ada")?;
+    app.wait_for_gone("id:side-chat", gone)?;
+    app.wait_for("Tidy the notes")?;
+
+    // From anywhere else it opens beside the main chat of its bot.
+    app.press("id:shell-all")?;
+    app.wait_for("id:home-page")?;
+    app.press("Boki · Plan the trip")?;
+    app.wait_for("id:side-chat")?;
+    app.wait_for("Plan the trip")?;
+    app.wait_for("id:desktop-chat-view")?;
+    app.wait_for("For the main chat")?;
+    app.wait_for("Leave on Friday")?;
+    Ok(())
+}
+
+#[test]
 fn search_reaches_chats_and_settings_from_the_keyboard() -> Result<(), String> {
     #[component]
     fn SearchHarness() -> impl IntoElement {

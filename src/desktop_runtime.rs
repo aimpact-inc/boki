@@ -327,7 +327,11 @@ fn apply_host_snapshot_to_state(store: BokiStore, state: &mut BokiState, snap: H
     let next_active = if !prev_active.is_empty() && threads.iter().any(|t| t.id == prev_active) {
         prev_active
     } else {
-        threads.first().map(|t| t.id.clone()).unwrap_or_default()
+        threads
+            .iter()
+            .find(|t| t.kind == ThreadKind::Main)
+            .map(|t| t.id.clone())
+            .unwrap_or_default()
     };
 
     state.threads = threads;

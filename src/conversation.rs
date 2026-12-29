@@ -60,6 +60,8 @@ pub struct ChatIds {
 #[derive(Clone, Copy)]
 pub struct Conversation {
     store: BokiStore,
+    /// The thread it shows.
+    at: Memo<SharedString>,
     ids: ChatIds,
     mobile: bool,
     draft: Memo<SharedString>,
@@ -82,41 +84,37 @@ pub struct Conversation {
 }
 
 impl Conversation {
-    /// `held` is the layout's own reason to wait, on top of there being no thread.
-    pub fn new(store: BokiStore, ids: ChatIds, mobile: bool, held: Memo<bool>) -> Self {
+    /// Shows the thread `at`. `held` is the layout's own reason to wait, on top of there being no
+    /// thread.
+    pub fn new(
+        store: BokiStore,
+        at: Memo<SharedString>,
+        ids: ChatIds,
+        mobile: bool,
+        held: Memo<bool>,
+    ) -> Self {
         let thread = computed(move || {
-            store.read(|s| {
-                s.threads
-                    .iter()
-                    .find(|t| t.id == s.active_thread_id)
-                    .cloned()
-            })
+            let at = at.get();
+            store.read(|s| s.threads.iter().find(|t| t.id == at).cloned())
         });
         let name = computed(move || {
-            store.read(|s| {
-                s.threads
-                    .iter()
-                    .find(|t| t.id == s.active_thread_id)
-                    .map_or_else(|| "Boki".into(), |t| thread_name(s, t))
+            thread.with(|t| {
+                t.as_ref()
+                    .map_or_else(|| "Boki".into(), |t| store.read(|s| thread_name(s, t)))
             })
         });
-        let bot = computed(move || store.read(|s| s.bot_of(&s.active_thread_id)));
-        let messages = computed(move || store.read(|s| s.messages.index(&s.active_thread_id)));
+        let bot = computed(move || at.with(|at| store.read(|s| s.bot_of(at))));
+        let messages = computed(move || at.with(|at| store.read(|s| s.messages.index(at))));
         let draft = computed(move || {
-            store.read(|s| {
-                s.drafts
-                    .get(&s.active_thread_id)
-                    .cloned()
-                    .unwrap_or_default()
-            })
+            at.with(|at| store.read(|s| s.drafts.get(at).cloned()))
+                .unwrap_or_default()
         });
         let files = computed(move || {
-            store
-                .read(|s| s.attached.get(&s.active_thread_id).cloned())
+            at.with(|at| store.read(|s| s.attached.get(at).cloned()))
                 .unwrap_or_default()
         });
         let approval =
-            computed(move || store.read(|s| s.pending_approvals.get(&s.active_thread_id).cloned()));
+            computed(move || at.with(|at| store.read(|s| s.pending_approvals.get(at).cloned())));
         let greeting = computed(move || {
             if held.get() || approval.with(Option::is_some) || !messages.with(|m| m.is_empty()) {
                 return None;
@@ -145,6 +143,7 @@ impl Conversation {
         });
         Self {
             store,
+            at,
             ids,
             mobile,
             draft,
@@ -169,16 +168,17 @@ impl Conversation {
         self.held
     }
 
-    /// Writes `text` in the message box of the thread shown now.
+    /// Writes `text` in its message box.
     pub fn write(self, text: SharedString) {
+        let at = self.at.get_untracked();
         self.store.update(|s| {
-            s.drafts.insert(s.active_thread_id.clone(), text);
+            s.drafts.insert(at, text);
         });
     }
 
     /// Lets the owner pick files that go with the draft.
     pub fn attach(self) {
-        let thread = self.store.read_untracked(|s| s.active_thread_id.clone());
+        let thread = self.at.get_untracked();
         let picked = FileDialog::new().open_files();
         spawn(async move {
             if let Ok(paths) = picked.await {
@@ -225,9 +225,9 @@ impl Conversation {
                                 .disabled(self.copying)
                                 .on_close(move |_: &()| {
                                     let path = path.get_untracked();
+                                    let at = self.at.get_untracked();
                                     self.store.update(|s| {
-                                        if let Some(files) = s.attached.get_mut(&s.active_thread_id)
-                                        {
+                                        if let Some(files) = s.attached.get_mut(&at) {
                                             files.retain(|f| *f != path);
                                         }
                                     });
@@ -241,7 +241,7 @@ impl Conversation {
 
     fn send(self) {
         let store = self.store;
-        let thread = store.read_untracked(|s| s.active_thread_id.clone());
+        let thread = self.at.get_untracked();
         let words = self.draft.get_untracked();
         let files = self.files.get_untracked();
         if files.is_empty() {
@@ -369,10 +369,11 @@ impl Conversation {
                 let message = computed(move || {
                     messages.with(|list| {
                         let (index, key) = list.get(at.index())?;
+                        let shown = self.at.get();
                         store.read(|s| {
                             s.messages
                                 .get(*index)
-                                .filter(|m| m.key.0 == *key && m.thread_id == s.active_thread_id)
+                                .filter(|m| m.key.0 == *key && m.thread_id == shown)
                                 .cloned()
                         })
                     })
@@ -496,7 +497,7 @@ impl Conversation {
     fn question(self, ask: PendingApproval) -> impl IntoElement {
         let store = self.store;
         let mobile = self.mobile;
-        let thread_id = store.read_untracked(|s| s.active_thread_id.clone());
+        let thread_id = self.at.get_untracked();
         let answered = computed(move || {
             self.held.get() || (mobile && store.read(|s| s.approval_in_flight.is_some()))
         });
@@ -580,7 +581,7 @@ impl Conversation {
             Composer {
                 ids: self.ids.composer,
                 placeholder: computed(move || {
-                    let name = store.read(|s| s.speaker(&s.active_thread_id));
+                    let name = self.at.with(|at| store.read(|s| s.speaker(at)));
                     trf!("chat.placeholder", name = name)
                 }),
                 draft: self.draft,

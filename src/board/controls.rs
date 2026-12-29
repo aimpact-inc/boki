@@ -117,6 +117,8 @@ pub struct DeliveryRow {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThreadInfo {
+    /// What the owner called it, for where its bot is known; elsewhere the name of the bot leads.
+    pub title: String,
     pub open: bool,
     pub model: Option<String>,
     pub last: Option<TurnId>,

@@ -28,7 +28,7 @@ use crate::board::reports::surface::Surface;
 use crate::board::reports::{Change, Data, Draft, Report};
 use crate::connectors::documents::{self, Format};
 use crate::connectors::{Provider, State};
-use crate::store::{BokiStore, ThreadStatus};
+use crate::store::{BokiStore, MessageItem, ThreadStatus};
 use crate::trf;
 use crate::ui::{
     Line, bar_title, btn, caption, empty_pane, form_dialog, form_field, icon_btn, icon_tile,
@@ -73,13 +73,10 @@ impl Desk {
                 None
             }),
             chips: computed(move || {
-                let thread = tid.get();
                 let mut chips = Chips::new();
                 documents.with(|rows| {
                     for row in rows {
-                        if row.thread == thread.as_ref()
-                            && let Some(key) = &row.origin
-                        {
+                        if let Some(key) = &row.origin {
                             chips.entry(key.clone()).or_default().push(row.clone());
                         }
                     }
@@ -141,16 +138,10 @@ impl Desk {
         if let Some(waiting) = self.waiting.get_untracked() {
             self.waiting.set(None);
             if id == Some(&waiting) {
-                let active = self.work.with(|doc| {
-                    doc.as_ref().is_some_and(|r| {
-                        self.store
-                            .read_untracked(|state| state.active_thread_id.as_ref() == r.thread)
-                    })
-                });
                 self.work.replace(None);
                 self.session.replace(None);
                 self.reopen.set(false);
-                if active && self.editing() {
+                if self.editing() {
                     self.show(waiting);
                 }
             }
@@ -208,14 +199,11 @@ impl Desk {
         self.reopen.set(true);
         self.screen.set(Some(Screen::Editor));
     }
-    fn create(self, origin: Option<String>, markdown: String) {
+    fn create(self, thread: String, origin: Option<String>, markdown: String) {
         let Ok(id) = super::nav::new_id("report") else {
             toast_error(tr("reports.cantOpen"));
             return;
         };
-        let thread = self
-            .store
-            .read_untracked(|s| s.active_thread_id.to_string());
         self.edit(Report {
             layout: None,
             id,
@@ -278,13 +266,14 @@ impl Desk {
         let Some(doc) = self.work.with(|v| v.clone()) else {
             return;
         };
-        if self
-            .store
-            .read_untracked(|s| s.active_thread_id.as_ref() == doc.thread)
-        {
+        let (here, main) = self.store.read_untracked(|s| {
+            let main = s.main_of(&doc.thread).unwrap_or(&doc.thread);
+            (s.active_thread_id.as_ref() == main, main.to_owned())
+        });
+        if here {
             self.screen.set(Some(Screen::Editor))
         } else {
-            self.store.select_thread(&doc.thread);
+            self.store.select_thread(&main);
             self.owner.run(|| {
                 spawn(async move {
                     next_frame().await;
@@ -341,14 +330,25 @@ pub fn chips(key: Memo<String>) -> impl IntoElement {
 }
 
 /// Makes a report from an answer.
-pub fn create_btn(key: Memo<String>, words: Memo<SharedString>) -> impl IntoElement {
+pub fn create_btn(
+    message: Memo<Option<MessageItem>>,
+    words: Memo<SharedString>,
+) -> impl IntoElement {
     let desk = use_context::<Desk>().expect("desktop report scope");
     icon_btn(
         "report-from-reply",
         "file-plus-2",
         "reports.fromReply",
         false,
-        move || desk.create(Some(key.get_untracked()), words.get_untracked().to_string()),
+        move || {
+            if let Some(message) = message.get_untracked() {
+                desk.create(
+                    message.thread_id.to_string(),
+                    Some(message.key.as_str().to_owned()),
+                    words.get_untracked().to_string(),
+                );
+            }
+        },
     )
 }
 
@@ -421,7 +421,10 @@ fn library(nav: Nav) -> impl IntoElement {
         })
     });
     let none = computed(move || reports.with(Vec::is_empty));
-    let new = move || desk.create(None, String::new());
+    let new = move || {
+        let thread = nav.store.read_untracked(|s| s.active_thread_id.to_string());
+        desk.create(thread, None, String::new());
+    };
     view()
         .app_class("flex-1")
         .child(

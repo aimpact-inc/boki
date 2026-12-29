@@ -17,6 +17,10 @@ struct Session {
 #[derive(Clone, Copy)]
 pub(crate) struct Voice {
     store: BokiStore,
+    /// The thread whose message box it writes in.
+    at: Memo<SharedString>,
+    /// The one that listens in this window.
+    slot: Option<Stored<Option<Voice>>>,
     owner: Owner,
     current: Stored<Option<Session>>,
     generation: Signal<u64>,
@@ -27,10 +31,12 @@ pub(crate) struct Voice {
 }
 
 impl Voice {
-    pub fn new(store: BokiStore) -> Self {
+    pub fn new(store: BokiStore, at: Memo<SharedString>) -> Self {
         let available = signal(false);
         let voice = Self {
             store,
+            at,
+            slot: use_context(),
             owner: Owner::current(),
             current: stored(None),
             generation: signal(0),
@@ -42,12 +48,8 @@ impl Voice {
         if nsh_core::element::access().is_none_or(|a| a.allows_speech()) {
             spawn(async move { available.set(speech::available().await) });
         }
-        if let Some(slot) = use_context::<Stored<Option<Voice>>>() {
-            slot.replace(Some(voice));
-        }
-        let thread = computed(move || store.read(|s| s.active_thread_id.clone()));
         effect(move || {
-            let id = thread.get();
+            let id = at.get();
             if voice
                 .current
                 .with(|s| s.as_ref().is_some_and(|s| s.thread != id))
@@ -87,15 +89,14 @@ impl Voice {
         if self.listening.get_untracked() {
             return;
         }
-        let (thread, original) = self.store.read_untracked(|s| {
-            (
-                s.active_thread_id.clone(),
-                s.drafts
-                    .get(&s.active_thread_id)
-                    .cloned()
-                    .unwrap_or_default(),
-            )
-        });
+        if let Some(other) = self.slot.and_then(|slot| slot.replace(Some(self))) {
+            other.hide();
+        }
+        let thread = self.at.get_untracked();
+        let original = self
+            .store
+            .read_untracked(|s| s.drafts.get(&thread).cloned())
+            .unwrap_or_default();
         let space = original.chars().next_back().is_some_and(|c| {
             !c.is_whitespace() && !matches!(c,'\u{3000}'..='\u{9fff}'|'\u{ff00}'..='\u{ffef}')
         });
@@ -130,7 +131,7 @@ impl Voice {
                         match value{
                             Some(SpeechEvent::Start)=>started=Some(std::time::Instant::now()),
                             Some(SpeechEvent::Result{text,..})=>{
-                                if !text.is_empty() && self.store.read_untracked(|s|s.active_thread_id==thread){
+                                if !text.is_empty() && self.at.get_untracked()==thread{
                                     self.store.update(|s|{s.drafts.insert(thread.clone(),format!("{lead}{text}").into());});
                                 }
                             },

@@ -33,23 +33,66 @@ const IDS: ChatIds = ChatIds {
     },
 };
 
-/// The chat shown now. `aside`: beside a topic, where its own bar already stands.
-pub fn chat_view(nav: Nav, aside: bool) -> impl IntoElement {
-    let store = nav.store;
-    let locked = computed(move || store.read(|s| s.maintenance_lock.blocks_mutations()));
-    let chat = Conversation::new(store, IDS, false, locked);
-    let voice = voice::Voice::new(store);
-    let next = Suggestion::new(store, chat, voice);
+/// The same for the chat on the right, which shows at the same time.
+const SIDE_IDS: ChatIds = ChatIds {
+    messages: "side-message-list",
+    approval: "side-approval-bar",
+    approve_once: "side-approve-once",
+    reject: "side-approve-reject",
+    always_allow: "side-approve-always-allow",
+    choice: "side-approve-choice",
+    progress: "side-todo-progress",
+    runtime: "side-runtime-chip",
+    composer: ComposerIds {
+        input: "side-composer-input",
+        send: "side-send-btn",
+        stop: "side-cancel-turn-btn",
+    },
+};
+
+/// The main chat of the bot at hand, under its toolbar.
+pub fn main_chat(nav: Nav) -> impl IntoElement {
+    let at = computed(move || nav.store.read(|s| s.active_thread_id.clone()));
+    let chat = conversation(nav, at, IDS);
     view()
         .test_id("desktop-chat-view")
         .flex_1()
-        .child((!aside).then(|| toolbar(nav, chat).into_element()))
+        .child(toolbar(nav, chat))
+        .child(chat_view(nav, at, chat, onboarding(nav.store)))
+}
+
+/// The chat `at` on the right, under a bar of its own.
+pub fn side_chat(nav: Nav, at: Memo<SharedString>) -> impl IntoElement {
+    chat_view(nav, at, conversation(nav, at, SIDE_IDS), view())
+}
+
+fn locked(store: BokiStore) -> Memo<bool> {
+    computed(move || store.read(|s| s.maintenance_lock.blocks_mutations()))
+}
+
+fn conversation(nav: Nav, at: Memo<SharedString>, ids: ChatIds) -> Conversation {
+    Conversation::new(nav.store, at, ids, false, locked(nav.store))
+}
+
+/// Messages and the message box, with `first` over it.
+fn chat_view(
+    nav: Nav,
+    at: Memo<SharedString>,
+    chat: Conversation,
+    first: impl IntoElement,
+) -> impl IntoElement {
+    let store = nav.store;
+    let locked = chat.held();
+    let voice = voice::Voice::new(store, at);
+    let next = Suggestion::new(store, at, chat, voice);
+    view()
+        .flex_1()
         .child(chat.messages(Some(std::rc::Rc::new(message_foot))))
         .child(
             view()
                 .app_class("w-full max-w-3xl self-center gap-3 px-6 pb-5")
-                .child(onboarding(store))
-                .child(latest_result(nav))
+                .child(first)
+                .child(latest_result(nav, at))
                 .child(updating(store, locked))
                 .child(
                     view()
@@ -170,7 +213,7 @@ fn message_foot(message: Memo<Option<MessageItem>>, words: Memo<SharedString>) -
                 .app_class("-ml-2 flex-row items-center")
                 // These hold a state of their own, such as an open menu: it goes with the message.
                 .child(dynamic(move || copy_icon("message-copy", words.get())))
-                .child(reports::create_btn(key, words))
+                .child(reports::create_btn(message, words))
                 .child(dynamic(move || {
                     let identity = message.with(|m| {
                         m.as_ref().map(|m| {
@@ -235,10 +278,9 @@ fn onboarding(store: BokiStore) -> impl IntoElement {
 }
 
 /// The newest result in the channels this bot sums up. It shows at once, before the bot gets to it.
-fn latest_result(nav: Nav) -> impl IntoElement {
-    let store = nav.store;
+fn latest_result(nav: Nav, at: Memo<SharedString>) -> impl IntoElement {
     let latest = computed(move || {
-        let thread = store.read(|s| s.active_thread_id.clone());
+        let thread = at.get();
         nav.board.with(|board| {
             let bot = board.agents.iter().find(|a| a.main == thread.as_ref())?;
             let (topic, post) = board
@@ -349,11 +391,17 @@ struct Suggestion {
 }
 
 impl Suggestion {
-    fn new(store: BokiStore, chat: Conversation, voice: voice::Voice) -> Self {
+    fn new(
+        store: BokiStore,
+        at: Memo<SharedString>,
+        chat: Conversation,
+        voice: voice::Voice,
+    ) -> Self {
         let done = signal(None::<MessageKey>);
         let answer = computed(move || {
+            let at = at.get();
             store.read(|s| {
-                let index = s.messages.index(&s.active_thread_id);
+                let index = s.messages.index(&at);
                 let last = s.messages.get(index.last()?.0)?;
                 (last.author == MessageAuthor::Assistant)
                     .then(|| (last.key.clone(), last.text.clone()))
@@ -368,9 +416,10 @@ impl Suggestion {
             {
                 return None;
             }
+            let at = at.get();
             let on_the_way = store.read(|s| {
                 s.pending_requests.iter().any(|r| {
-                    r.thread_id == s.active_thread_id
+                    r.thread_id == at
                         && matches!(
                             r.status,
                             PendingRequestStatus::InFlight | PendingRequestStatus::Retrying
