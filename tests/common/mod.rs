@@ -76,6 +76,7 @@ pub fn task_agent(harness_id: &str) -> Candidate {
     runtime.descriptor.tool_gate = false;
     runtime.descriptor.file_scope = false;
     runtime.descriptor.read_only = false;
+    runtime.status = Some(Arc::new(true.into()));
     Candidate {
         runtime: Arc::new(runtime),
         executable: None,
@@ -304,7 +305,7 @@ impl Runtime for GatedRuntime {
         Ok(
             match self.status.as_ref().map(|is| is.load(Ordering::SeqCst)) {
                 Some(true) => AccountStatus::SignedIn {
-                    subscription: true,
+                    subscription: self.descriptor.subscription,
                     identity: None,
                 },
                 Some(false) => AccountStatus::SignedOut { reason: None },

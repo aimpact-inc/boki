@@ -1188,6 +1188,12 @@ impl BokiSeat {
             effort: agent.effort,
         };
         if let Some(id) = wanted.and_then(LocalAgent::chosen) {
+            if id == LocalAgent::RETIRED_CURSOR {
+                return Ok(Err(
+                    "This agent was retired. Select Grok Build or another model for this bot."
+                        .into(),
+                ));
+            }
             let Some(agent) = self.agents.list().into_iter().find(|a| a.id == id) else {
                 let why = if self.agents.has_looked() {
                     "This bot’s agent isn’t on this computer any more."

@@ -7,6 +7,10 @@ import sys
 from urllib.parse import urlsplit
 
 agent = Path(sys.argv[0]).name
+if agent == "grok" and sys.argv[1:] == ["models"]:
+    status = Path(sys.argv[0]).with_suffix(".status")
+    print(status.read_text() if status.is_file() else "You are logged in with grok.com.")
+    sys.exit(0)
 if "--version" in sys.argv:
     print({"opencode": "opencode v2.6.7", "grok": "grok 1.0.122"}.get(agent, "1.6.5"))
     sys.exit(0)

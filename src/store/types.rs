@@ -256,6 +256,8 @@ pub struct LocalAgent {
 impl LocalAgent {
     /// Tells an agent from the profile of a model, whose name never has a colon.
     const PREFIX: &str = "agent:";
+    pub(crate) const RETIRED_CURSOR: &str = "cursor";
+    pub(crate) const GROK_BUILD: &str = "grok";
 
     /// How a Bot names this agent where it otherwise names a model.
     pub fn choice(&self) -> String {
@@ -273,6 +275,9 @@ impl LocalAgent {
             AgentState::DetectedOnly => Some("This installed agent has no Boki driver."),
             AgentState::Unknown => Some("Boki could not verify this agent’s login."),
             AgentState::NonSubscription => Some("This agent is not using a subscription."),
+            AgentState::SignedOut if self.id == Self::GROK_BUILD => {
+                Some("Run grok login in Terminal, then scan again in Settings › Models.")
+            }
             AgentState::SignedOut => Some("Sign in to this bot’s agent first."),
             AgentState::TooOld => Some("Update this bot’s agent first."),
             AgentState::Broken => Some("This bot’s agent doesn’t start on this computer."),

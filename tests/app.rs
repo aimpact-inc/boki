@@ -2511,7 +2511,8 @@ fn desktop_grants_the_main_role_only_after_confirmation() -> Result<(), String> 
     app.wait_for("id:desktop-providers-panel")?;
     app.wait_for("OpenCode")?;
     app.wait_for("Signed out")?;
-    app.wait_for("Uses its own permissions")?;
+    app.wait_for("Grok Build")?;
+    app.wait_for("Signed in · Uses its own permissions")?;
     assert!(app.press("id:desktop-agent-allow >> nth=1").is_err());
     app.on_dialog(|_| DialogAnswer::Press("Cancel".into()));
     app.press("id:desktop-agent-allow")?;

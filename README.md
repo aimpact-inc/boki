@@ -6,7 +6,9 @@ Boki（波奇）是基于 [byok-rust](https://github.com/aimpact-inc/byok-rust) 
 
 从左侧 **+** 创建独立 Bot，在 **Channels** 新建频道，点击 **@** 选择 Lead 与专家。可在 **All bots** 指派 Chief、查看待办。详见[协作与复验](docs/research/bot-collaboration.md)。
 
-Boki 可以直接用按自身权限规则运行的 Claude Code、Codex 和 Grok 主持 Bot 对话或执行委派任务，无需额外开关。OpenCode、Antigravity CLI、Cursor CLI、DeepSeek Harness、Hermes 和 Oh My Pi 不会事先询问，在 **设置 → 模型** 中提供一个开关（确认一次后同时允许主对话和任务，关闭则同时撤销）。更改从下一轮生效。
+Boki 可以直接用按自身权限规则运行的 Claude Code、Codex 和 Grok Build 主持 Bot 对话或执行委派任务，无需额外开关。OpenCode、Antigravity CLI、DeepSeek Harness、Hermes 和 Oh My Pi 不会事先询问，在 **设置 → 模型** 中提供一个开关（确认一次后同时允许主对话和任务，关闭则同时撤销）。更改从下一轮生效。
+
+Grok Build 使用本机的 `grok` 命令。Boki 通过 Worker 查询它报告的登录状态，登录成功不代表有付费订阅。未登录时在终端运行 `grok login`，然后到 **设置 → 模型** 重新检测。旧版单独选择 Cursor 的 Bot 需要重新选定主模型或任务执行器，原有授权不会转给 Grok Build。
 
 主对话和任务使用统一边界：主 Agent 可以直接调用工具，也可以委派子任务并接收结果。**任务执行器** 可指定另一位 Agent 或让 Bot 自行选择。来自外部的输入与夜间记忆整理仍保持只读；Boki 接入的外部工具仍需逐次批准。登录、模型和费用取决于本机 CLI 设置，检测到安装不代表已登录。
 
@@ -15,7 +17,7 @@ Boki 可以直接用按自身权限规则运行的 Claude Code、Codex 和 Grok 
 ## 架构与工作区
 
 - **`boki-app`（根目录）**：共享 UI、状态存储、四种任务动效和六种波奇贴纸、`PersonalHostBridge`（桌面端进程内 SQLite Host，默认 `0` TCP 端口）与移动远程客户端。
-- **`crates/boki-remote`**：13 方法 `PHONE_REMOTE_METHODS` 契约与出站净化（`phone_sanitize`），接到 SDK 的 `PhoneBridge`。配对、监听、吊销、中继连接与 LAN Direct 由 SDK 的 [`byok-remote`](https://github.com/aimpact-inc/byok-rust/blob/7fffcb1d994908befcd5035fea211b0a58c58c60/docs/adr/0026-remote-crates.md) 提供。
+- **`crates/boki-remote`**：13 方法 `PHONE_REMOTE_METHODS` 契约与出站净化（`phone_sanitize`），接到 SDK 的 `PhoneBridge`。配对、监听、吊销、中继连接与 LAN Direct 由 SDK 的 [`byok-remote`](https://github.com/aimpact-inc/byok-rust/blob/b25603e0a12913a1821ff04f5d82a4275fcd8223/docs/adr/0026-remote-crates.md) 提供。
 - **`crates/boki-worker`**：独立 Worker 二进制，拉起经 `codeSha256` 校验的 `pi-runtime` `v0.1.5` 及其他 CLI runtime。
 - **`crates/boki-relay` & `workers/boki-relay`**：可选的不存明文加密转发中继（Rust 服务端与 Cloudflare Workers + Durable Objects 版本）。
 

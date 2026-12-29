@@ -5481,6 +5481,7 @@ async fn installed_agents_answer_without_a_model_and_one_for_tasks_waits_for_its
                     common::installed_agent("codex", false, false),
                     common::installed_agent("claude", true, false),
                     common::task_agent("grok"),
+                    common::task_agent("cursor"),
                 ]),
             ),
         )
@@ -5519,6 +5520,8 @@ async fn installed_agents_answer_without_a_model_and_one_for_tasks_waits_for_its
     assert!(host.board_action(model("agent:codex")).await.is_err());
     assert!(host.allow_agent("claude", true).is_err());
     assert!(host.allow_agent("grok", true).is_err());
+    assert!(host.board_action(model("agent:cursor")).await.is_err());
+    assert!(!agents.iter().find(|a| a.id == "grok").unwrap().subscribed);
     assert!(host.board_action(model("agent:opencode")).await.is_err());
     host.allow_agent("opencode", true).unwrap();
     host.board_action(model("agent:opencode")).await.unwrap();
@@ -5733,7 +5736,7 @@ async fn attach_tables(host: &PersonalHostBridge, root: &std::path::Path) -> Moc
 }
 
 #[cfg(unix)]
-const TASK_DRIVERS: [&str; 7] = ["cursor", "dsh", "hermes", "omp", "grok", "opencode", "agy"];
+const TASK_DRIVERS: [&str; 6] = ["dsh", "hermes", "omp", "grok", "opencode", "agy"];
 
 #[cfg(unix)]
 async fn local_drivers(root: &std::path::Path) -> Vec<byok_device::runtimes::Candidate> {
@@ -5761,6 +5764,66 @@ async fn local_drivers(root: &std::path::Path) -> Vec<byok_device::runtimes::Can
     }
     assert_eq!(candidates.len(), ids.len());
     candidates
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grok_build_requires_verified_login_on_discovery_and_rescan() {
+    use boki_app::board::{BoardAction::Manage, Control};
+    use boki_app::store::AgentState;
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let status = root.join("grok.status");
+    std::fs::write(
+        &status,
+        "You are not authenticated.\nDefault model: grok-4.6",
+    )
+    .unwrap();
+    let mut runtimes = local_drivers(&root).await;
+    runtimes.retain(|candidate| candidate.runtime.descriptor().id.as_str() == "grok");
+    let host = open_real_host(
+        PersonalHostConfig::new(
+            &root,
+            "boki-desktop",
+            TenantId::new("tenant-grok-login").unwrap(),
+        )
+        .with_runtime_source(RuntimeSource::Candidates(runtimes)),
+    );
+    host.bootstrap_host().await.unwrap();
+    for (response, state) in [
+        (None, AgentState::SignedOut),
+        (Some("You are logged in with grok.com."), AgentState::Ready),
+        (Some("Default model: grok-4.7"), AgentState::Unknown),
+    ] {
+        if let Some(value) = response {
+            std::fs::write(&status, value).unwrap();
+            host.look_for_agents().unwrap();
+        }
+        let agent = until(&host, 30, |s| {
+            s.agents
+                .iter()
+                .find(|a| a.id == "grok" && a.state == state)
+                .cloned()
+        })
+        .await;
+        assert!(!agent.subscribed && !agent.works_unchosen());
+        for selection in [
+            Control::Model {
+                bot: "boki".into(),
+                provider: Some("agent:grok".into()),
+            },
+            Control::TaskModel {
+                bot: "boki".into(),
+                provider: Some("agent:grok".into()),
+            },
+        ] {
+            assert_eq!(
+                host.board_action(Manage(selection)).await.is_ok(),
+                state == AgentState::Ready
+            );
+        }
+    }
+    host.shutdown().await;
 }
 
 #[cfg(unix)]
