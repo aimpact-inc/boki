@@ -9,7 +9,7 @@ description = "Boki's screens with made-up data, for looking at"
 boki-app = { path = ".." }
 nsh-base = { version = "0.11.1", default-features = false }
 nsh-core = "0.11.1"
-byok-bot-collaboration = { git = "https://github.com/aimpact-inc/byok-rust", rev = "7fffcb1d994908befcd5035fea211b0a58c58c60" }
+byok-bot-collaboration = { git = "https://github.com/aimpact-inc/byok-rust", rev = "e41adf55705a5fa72b69da00271436309a6c374e" }
 serde = "1"
 serde_json = "1"
 

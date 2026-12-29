@@ -5733,7 +5733,7 @@ async fn attach_tables(host: &PersonalHostBridge, root: &std::path::Path) -> Moc
 }
 
 #[cfg(unix)]
-const TASK_DRIVERS: [&str; 7] = ["cursor", "dsh", "hermes", "omp", "grok", "opencode", "agy"];
+const TASK_DRIVERS: [&str; 6] = ["dsh", "hermes", "omp", "grok", "opencode", "agy"];
 
 #[cfg(unix)]
 async fn local_drivers(root: &std::path::Path) -> Vec<byok_device::runtimes::Candidate> {

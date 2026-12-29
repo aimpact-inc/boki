@@ -50,7 +50,11 @@ mod smoke {
 
         assert!(by_id.contains_key("codex"), "missing codex descriptor");
         assert!(by_id.contains_key("claude"), "missing claude descriptor");
-        for id in ["grok", "opencode", "agy", "cursor", "dsh", "hermes", "omp"] {
+        assert!(
+            !by_id.contains_key("cursor"),
+            "cursor driver should be removed"
+        );
+        for id in ["grok", "opencode", "agy", "dsh", "hermes", "omp"] {
             let driver = by_id.get(id).expect("missing task driver").descriptor();
             assert!(driver.mcp_servers && !driver.read_only, "{id}");
         }
@@ -95,10 +99,7 @@ mod smoke {
         let program = PathBuf::from(env!("CARGO_BIN_EXE_boki-worker"));
         let env = byok_device::environment::of_agents(std::env::vars_os());
         for runtime in root.workers(program).runtimes(env.clone()).await.unwrap() {
-            if !matches!(
-                runtime.descriptor().id.as_str(),
-                "cursor" | "dsh" | "hermes" | "omp"
-            ) {
+            if !matches!(runtime.descriptor().id.as_str(), "dsh" | "hermes" | "omp") {
                 continue;
             }
             let mut launch = place.launch(env.clone());
