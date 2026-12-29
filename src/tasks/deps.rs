@@ -123,6 +123,20 @@ impl Dependencies {
         self.publish(answer)
     }
 
+    /// A read may reuse the latest observation. Commands always recheck both providers.
+    pub(crate) async fn readable(&self) -> Result<Ready, TaskError> {
+        if self
+            .checked
+            .lock()
+            .await
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(15))
+            && let CodeAccess::Ready(ready) = &*self.state.borrow()
+        {
+            return Ok(ready.clone());
+        }
+        self.require().await
+    }
+
     pub async fn require(&self) -> Result<Ready, TaskError> {
         match self.refresh().await {
             CodeAccess::Ready(ready) => Ok(ready),
