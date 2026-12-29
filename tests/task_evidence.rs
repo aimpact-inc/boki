@@ -1330,6 +1330,9 @@ async fn a_full_record_still_takes_what_stops_a_delivery() {
     let verdict = desk.verdict().await;
     assert_eq!(verdict.steps, []);
     assert!(verdict.missing.contains(&Missing::RecordFull));
+    desk.fill(&one, 99).await;
+    let late = HostStep::Report(check(&one, 100, Outcome::Failed));
+    assert!(refused(desk.host(late).await));
 }
 
 #[tokio::test]
