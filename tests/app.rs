@@ -2833,7 +2833,7 @@ fn desktop_accounts_tell_the_states_of_usage_apart() -> Result<(), String> {
 
     app.run_for(Duration::from_secs(10 * 60))?;
     assert_eq!(count(&app, "88% used"), 0);
-    assert_eq!(count(&app, "check again"), 1);
+    assert_eq!(count(&app, "Check again"), 1);
     assert_eq!(count(&app, "61% used"), 1);
     Ok(())
 }

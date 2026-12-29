@@ -102,7 +102,7 @@ fn window_line(window: Window, now: Signal<u64>) -> impl IntoElement {
         move || window_name(&named),
         move || match used {
             // The figure is of the window before.
-            _ if has_reset.get() => SharedString::default(),
+            _ if has_reset.get() => tr("quota.again"),
             Some(used) => trf!("quota.used", percent = used.percent()),
             None => tr("quota.noFigure"),
         },
