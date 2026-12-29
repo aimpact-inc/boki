@@ -88,6 +88,7 @@ enum DesktopCmd {
     ListProviderModels(ProviderDraft, Zeroizing<String>, u64),
     RemoveProvider(String),
     LookForAgents,
+    ReadChats(Vec<String>),
     AllowAgent {
         id: String,
         may: bool,
@@ -780,6 +781,10 @@ impl StoreBackend for DesktopHostBackend {
         let _ = self.tx.send(DesktopCmd::RemoveProvider(name.to_owned()));
     }
 
+    fn read_chats(&self, threads: Vec<String>) {
+        let _ = self.tx.send(DesktopCmd::ReadChats(threads));
+    }
+
     fn look_for_agents(&self) {
         let _ = self.tx.send(DesktopCmd::LookForAgents);
     }
@@ -1119,7 +1124,7 @@ fn attach_backend(store: BokiStore, ask: bool) {
                         };
                         use crate::store::MaintenanceLockState as Lock;
                         if maintenance.is_some() && !matches!(cmd,DesktopCmd::Shutdown(_)|DesktopCmd::Maintenance(_)|DesktopCmd::Suggestions(_)){
-                            if matches!(cmd, DesktopCmd::LookForAgents) {
+                            if matches!(cmd, DesktopCmd::LookForAgents | DesktopCmd::ReadChats(_)) {
                                 continue;
                             }
                             let notice="Boki is updating. Try again in a moment.";
@@ -1461,6 +1466,15 @@ fn attach_backend(store: BokiStore, ask: bool) {
                                     let found = looked_up("models", bridge.provider_models(&draft, &key).await);
                                     let _ = updates.send(DesktopUpdate::ProviderModels(ticket, found));
                                 });
+                            }
+                            DesktopCmd::ReadChats(threads) => {
+                                for thread in threads {
+                                    if let Err(err) = bridge.read_chat(&thread).await {
+                                        log::warn!("inbox: {err}");
+                                    }
+                                }
+                                // What changed comes as any change of the Host's data does.
+                                continue;
                             }
                             DesktopCmd::LookForAgents => {
                                 if let Err(err) = bridge.look_for_agents() {

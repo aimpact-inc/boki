@@ -595,6 +595,19 @@ mod notices {
         entry("thread-main", Subject::Answer { turn }, OutboxState::Open)
     }
 
+    /// The Host's part: an answer in a chat that was read waits no more.
+    struct Host(BokiStore);
+
+    impl boki_app::store::StoreBackend for Host {
+        fn read_chats(&self, threads: Vec<String>) {
+            self.0.update(|s| {
+                s.board
+                    .inbox
+                    .retain(|item| !threads.iter().any(|t| t == item.thread.as_str()));
+            });
+        }
+    }
+
     /// The window on its Home page. What happens to it comes from outside, as an event of its
     /// name: a hidden window has no buttons.
     fn window(ready: bool) -> impl IntoElement {
@@ -618,6 +631,7 @@ mod notices {
             },
             ..chat_state()
         });
+        store.attach_backend(std::rc::Rc::new(Host(store)));
         provide_context(store);
         harness_window(move || {
             boki_app::desktop::notices::install(store);
@@ -631,7 +645,10 @@ mod notices {
             ];
             for (name, item) in changes {
                 on_host_event(name, move |_| {
-                    store.update(|s| s.inbox_changes.push(item()));
+                    store.update(|s| {
+                        s.inbox_changes.push(item());
+                        s.board.inbox.push(item());
+                    });
                 });
             }
             boki_app::desktop::desktop_shell().into_element()
@@ -775,6 +792,28 @@ mod notices {
             ],
         )?;
         assert_eq!(sent(&mut app), [NotificationCommand::Close(TASK.into())]);
+        Ok(())
+    }
+
+    #[test]
+    fn an_answer_waits_on_home_until_its_chat_is_read() -> Result<(), String> {
+        let gone = Duration::from_secs(1);
+        let mut app = start::<Ready>()?;
+        happens(&mut app, "answers")?;
+        app.wait_for("id:waiting-row")?;
+        app.press("id:conv-bot")?;
+        app.wait_for("id:desktop-chat-view")?;
+        app.press("id:shell-all")?;
+        app.wait_for("id:home-page")?;
+        app.wait_for_gone("id:waiting-row", gone)?;
+
+        // One that comes into the chat they look at is read at once.
+        app.press("id:conv-bot")?;
+        app.wait_for("id:desktop-chat-view")?;
+        happens(&mut app, "answers")?;
+        app.press("id:shell-all")?;
+        app.wait_for("id:home-page")?;
+        app.wait_for_gone("id:waiting-row", gone)?;
         Ok(())
     }
 

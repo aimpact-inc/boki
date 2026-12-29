@@ -1,4 +1,5 @@
-//! System notifications: a bot needs the owner, or has finished, while they are elsewhere.
+//! What the owner is told of: a system notification where a bot needs them or has finished while
+//! they are elsewhere, and what counts as read once they look at the chat.
 
 use std::collections::HashMap;
 
@@ -25,6 +26,8 @@ struct Notices {
     here: Memo<bool>,
     /// The conversation of the notification they pressed, until it opens.
     pressed: Signal<Option<String>>,
+    /// Counts what came while they had the window in front.
+    came: Signal<u64>,
 }
 
 /// Runs in the content of the main window, which stays there while the window is hidden. A
@@ -33,6 +36,7 @@ pub fn install(store: BokiStore) {
     let window = current_window();
     let told: Told = stored(HashMap::new());
     let pressed = signal(None);
+    let came = signal(0);
     let here = {
         let window = window.clone();
         computed(move || window.state().is_some_and(|w| w.visible && w.focused))
@@ -41,6 +45,7 @@ pub fn install(store: BokiStore) {
         told,
         here,
         pressed,
+        came,
     });
 
     // An effect ends what it started when it runs again; a notification may still wait then for
@@ -61,7 +66,9 @@ pub fn install(store: BokiStore) {
                         told.with(|t| t.remove(&thread));
                         close_notification(thread);
                     }
-                } else if !here.get() {
+                } else if here.get() {
+                    came.update(|n| *n += 1);
+                } else {
                     told.with(|t| t.insert(thread, item.subject.clone()));
                     owner.run(|| spawn(tell(store, told, item)));
                 }
@@ -77,12 +84,13 @@ pub fn install(store: BokiStore) {
     });
 }
 
-/// Opens what the owner pressed, and takes back the notification of each chat they look at.
+/// Opens what the owner pressed. A chat they look at is read, and its notification goes.
 pub(super) fn follow(nav: Nav) {
     let Some(Notices {
         told,
         here,
         pressed,
+        came,
     }) = use_context::<Notices>()
     else {
         return;
@@ -112,6 +120,14 @@ pub(super) fn follow(nav: Nav) {
             .flatten()
             .map(|id| id.to_string());
         main.into_iter().chain(side).collect()
+    });
+    let updating = computed(move || store.read(|s| s.maintenance_lock.blocks_mutations()));
+    effect(move || {
+        came.get();
+        let shown = shown.get();
+        if !shown.is_empty() && !updating.get() {
+            untracked(|| store.read_chats(shown));
+        }
     });
     effect(move || {
         for thread in shown.get() {

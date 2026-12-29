@@ -105,7 +105,6 @@ fn waiting_row(nav: Nav, item: OutboxItem) -> impl IntoElement {
         Subject::Answer { .. } | Subject::Failed { .. }
     );
     let subject = item.subject;
-    let seen = subject.clone();
     row()
         .test_id("waiting-row")
         .child(face(SharedString::from(item.bot.to_string()), false))
@@ -129,15 +128,7 @@ fn waiting_row(nav: Nav, item: OutboxItem) -> impl IntoElement {
             move || tr("action.open"),
             ButtonVariant::Outline,
             false,
-            move || {
-                if closes {
-                    nav.act(BoardAction::Acknowledge {
-                        subject: seen.clone(),
-                        resolve: false,
-                    });
-                }
-                nav.open_chat(&thread);
-            },
+            move || nav.open_chat(&thread),
         ))
 }
 
