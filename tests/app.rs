@@ -1315,6 +1315,7 @@ fn device_subsystems_round_trip_and_restart_persistence() -> Result<(), String> 
             usage_probe: false,
         }),
         prepare_input: false,
+        only_without_asking: false,
     };
 
     let open_bridge =
@@ -2214,6 +2215,17 @@ fn bot_with_a_plugin() -> BokiState {
         enabled: true,
         answer_limit: None,
     }];
+    let agent = |id: &str, never_asks| boki_app::store::LocalAgent {
+        id: id.into(),
+        version: None,
+        state: boki_app::store::AgentState::Ready,
+        subscribed: !never_asks,
+        never_asks,
+        can_only_read: !never_asks,
+        effort: false,
+        without_asking: never_asks,
+    };
+    state.agents = vec![agent("claude", false), agent("opencode", true)];
     let url = "https://tables.example/mcp".to_owned();
     let mut board = Board {
         agents: vec![Agent {
@@ -2279,11 +2291,22 @@ fn a_bot_has_models_for_its_other_work_and_reports_take_plugin_data() -> Result<
     }
     let mut app = start_harness::<PluginHarness>(desktop_os(), 1280.0);
     app.wait_for("id:bot-model")?;
+    app.wait_for("Auto · Claude")?;
     app.press("id:thread-menu")?;
     app.press("id:bot-memory")?;
     app.wait_for("id:boki-scene-search")?;
     app.press("id:memory-close")?;
     app.wait_for_gone("id:boki-scene-search", Duration::from_secs(1))?;
+    app.press("id:bot-model")?;
+    app.press("text:Claude")?;
+    assert_eq!(
+        ASKED.lock().unwrap().pop(),
+        Some(BoardAction::Manage(Control::Model {
+            bot: "boki".into(),
+            provider: Some("agent:claude".into()),
+        }))
+    );
+    app.press("id:answered")?;
     app.press("id:bot-model")?;
     app.press("id:bot-model-tasks")?;
     app.wait_for("text:Same model")?;
@@ -2408,5 +2431,123 @@ fn message_boxes_are_as_high_with_a_microphone_as_without() -> Result<(), String
             .y)
     };
     assert_eq!(top("id:plain")?, top("id:spoken")?);
+    Ok(())
+}
+
+#[test]
+fn an_agent_that_never_asks_gets_its_switch_only_after_a_question() -> Result<(), String> {
+    use boki_app::store::{AgentState, DesktopTab, LocalAgent, StoreBackend};
+    use std::sync::Mutex;
+
+    static ALLOWED: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
+    struct Allows(BokiStore);
+    impl StoreBackend for Allows {
+        fn let_agent_work_without_asking(&self, id: &str, may: bool) {
+            ALLOWED.lock().expect("allowed").push((id.to_owned(), may));
+            self.0.update(|s| {
+                let mut agents = s.agents.iter_mut();
+                if let Some(agent) = agents.find(|a| a.id == id) {
+                    agent.without_asking = may;
+                }
+            });
+        }
+    }
+
+    #[component]
+    fn AgentsHarness() -> impl IntoElement {
+        ensure_boki_theme();
+        let agent = |id: &str, state, never_asks| LocalAgent {
+            id: id.into(),
+            version: Some("1.2.3".into()),
+            state,
+            subscribed: !never_asks,
+            never_asks,
+            can_only_read: !never_asks,
+            effort: false,
+            without_asking: false,
+        };
+        let store = BokiStore::new_with_state(BokiState {
+            desktop_tab: DesktopTab::Providers,
+            agents: vec![
+                agent("claude", AgentState::Ready, false),
+                agent("codex", AgentState::SignedOut, false),
+                agent("opencode", AgentState::Ready, true),
+                agent("cursor", AgentState::DetectedOnly, false),
+                agent("kimi", AgentState::Unknown, false),
+                agent("gemini", AgentState::NonSubscription, false),
+            ],
+            ..BokiState::default()
+        });
+        store.attach_backend(std::rc::Rc::new(Allows(store)));
+        provide_context(store);
+        harness_window(|| boki_app::desktop::desktop_shell().into_element())
+    }
+
+    let mut app = start_harness::<AgentsHarness>(Os::MacOs, 1100.0);
+    app.wait_for("id:desktop-providers-panel")?;
+    app.wait_for("OpenCode")?;
+    app.wait_for("Signed out")?;
+    app.wait_for("Signed in · Subscription")?;
+    app.wait_for("Installed only")?;
+    app.wait_for("Could not verify login")?;
+    app.wait_for("Signed in · No active subscription detected")?;
+    app.on_dialog(|_| DialogAnswer::Press("Cancel".into()));
+    app.press("id:desktop-agent-allow")?;
+    assert!(ALLOWED.lock().expect("allowed").is_empty());
+    app.on_dialog(|_| DialogAnswer::Press("Allow".into()));
+    app.press("id:desktop-agent-allow")?;
+    app.press("id:desktop-agent-allow")?;
+    let expected = [
+        ("opencode".to_owned(), true),
+        ("opencode".to_owned(), false),
+    ];
+    assert_eq!(*ALLOWED.lock().expect("allowed"), expected);
+    Ok(())
+}
+
+/// The whole window with a Host of its own, in a folder of its own. `BOKI_WORKER_BIN` names the worker.
+#[test]
+#[ignore = "talks to a real agent that is installed and signed in"]
+fn a_new_boki_answers_with_an_installed_agent() -> Result<(), String> {
+    #[component]
+    fn Whole() -> impl IntoElement {
+        ensure_boki_theme();
+        let store = BokiStore::new_with_state(BokiState::new_desktop_initializing());
+        provide_context(store);
+        boki_app::desktop_runtime::attach_desktop_backend(store);
+        nsh_core::element::desktop::window()
+            .id("main")
+            .content(boki_app::desktop::desktop_shell)
+    }
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(Points(1200.0), Points(780.0)),
+        environment: Environment {
+            os: Os::MacOs,
+            ..Environment::default()
+        },
+        ..EngineConfig::new(Root::of::<Whole>())
+    })
+    .map_err(|e| e.to_string())?;
+    let long = Duration::from_secs(90);
+    app.wait_for_within("id:desktop-tray-badge >> text:Ready", long)?;
+    app.type_text(
+        "id:desktop-composer-input",
+        "What is 17 times 3? Reply with only the number.",
+    )?;
+    app.press("id:desktop-send-btn")?;
+    app.wait_for_within("id:desktop-message-list >> text:51", long)?;
+    app.press("id:open-settings")?;
+    app.press("id:nav-tab-accounts")?;
+    app.wait_for_within("Signed in · Subscription", long)?;
+    let accounts = app.screen().count("text:Signed in · Subscription")?;
+    app.press("id:nav-tab-providers")?;
+    app.wait_for_within("Signed in · Subscription", long)?;
+    app.press("id:agents-refresh")?;
+    app.wait_for_within("Signed in · Subscription", long)?;
+    assert_eq!(
+        app.screen().count("text:Signed in · Subscription")?,
+        accounts
+    );
+    eprintln!("local subscriptions verified in Accounts and Models: {accounts}");
     Ok(())
 }

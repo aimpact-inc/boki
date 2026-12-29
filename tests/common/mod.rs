@@ -6,8 +6,9 @@ use async_trait::async_trait;
 use byok_device::runtimes::Candidate;
 use byok_kernel::Executor;
 use byok_runtime::{
-    Control, ControlError, Descriptor, Event, Found, Launch, OpenError, Runtime, Session,
-    SessionRef, StillRunning, ToolCall, ToolGate, ToolText, TurnEnd, UserInput, Verdict,
+    AccountConfig, AccountStatus, Control, ControlError, Descriptor, Event, Found, Launch,
+    OpenError, Runtime, Session, SessionRef, StillRunning, ToolCall, ToolGate, ToolText, TurnEnd,
+    UserInput, Verdict,
 };
 use byok_wire::v9::offer::ExecutionTarget;
 use byok_wire::v9::{MessageType, Payload};
@@ -25,6 +26,8 @@ use tokio::sync::{mpsc, oneshot};
 #[derive(Debug)]
 pub struct GatedRuntime {
     descriptor: Descriptor,
+    /// Whether somebody is signed in, when it can say so.
+    status: Option<bool>,
 }
 
 impl GatedRuntime {
@@ -50,8 +53,35 @@ impl GatedRuntime {
                 search_capability: None,
                 accounts: None,
                 prepare_input: false,
+                only_without_asking: false,
             },
+            status: None,
         }
+    }
+}
+
+/// An agent that a person has installed: it brings its own model and has no tool gate.
+#[allow(dead_code)]
+pub fn installed_agent(harness_id: &str, signed_in: bool, never_asks: bool) -> Candidate {
+    let mut runtime = GatedRuntime::new(harness_id);
+    runtime.descriptor.tool_gate = false;
+    runtime.descriptor.file_scope = false;
+    runtime.descriptor.read_only = !never_asks;
+    runtime.descriptor.only_without_asking = never_asks;
+    if !never_asks {
+        runtime.descriptor.subscription = true;
+        runtime.descriptor.accounts = Some(AccountConfig {
+            config_dir_env: "GATED_HOME".into(),
+            keychain_service_prefix: None,
+            login_args: vec!["login".into()],
+            login_origins: Vec::new(),
+            usage_probe: false,
+        });
+        runtime.status = Some(signed_in);
+    }
+    Candidate {
+        runtime: Arc::new(runtime),
+        executable: None,
     }
 }
 
@@ -184,7 +214,21 @@ impl Runtime for GatedRuntime {
         })
     }
 
+    async fn account_status(&self, _launch: Launch) -> Result<AccountStatus, OpenError> {
+        Ok(match self.status {
+            Some(true) => AccountStatus::SignedIn {
+                subscription: true,
+                identity: None,
+            },
+            Some(false) => AccountStatus::SignedOut { reason: None },
+            None => AccountStatus::Unknown { reason: None },
+        })
+    }
+
     async fn start(&self, launch: Launch) -> Result<Session, OpenError> {
+        if self.descriptor.subscription && (!launch.subscription || launch.provider_key.is_some()) {
+            return Err(OpenError::Missing("subscription".into()));
+        }
         let (tx, events) = mpsc::channel(32);
         let state = Arc::new(GatedControlState {
             turn: Mutex::new(TurnState::Idle(tx)),

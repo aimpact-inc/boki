@@ -7,15 +7,16 @@ use nsh_design::{BadgeVariant, spinner};
 use super::abilities::{bots_pick, lost_tools};
 use crate::corgi::{CORGI_DISPLAY_PT, Scene, corgi_portrait, pet_boki};
 use crate::store::{
-    AccountLoginUiState, AccountRecord, BokiStore, DesktopTab, MaintenanceLockState,
-    McpServerRecord, PluginRecord, ProviderKeyState, ProviderRecord, SkillRecord,
+    AccountLoginUiState, AccountRecord, AgentState, BokiStore, DesktopTab, LocalAgent,
+    MaintenanceLockState, McpServerRecord, PluginRecord, ProviderKeyState, ProviderRecord,
+    SkillRecord,
 };
 use crate::trf;
 use crate::ui::{
     MenuAction, badge_text, caption, choice_input, confirm, copy_btn, empty, folder_input,
     form_dialog, form_field, heading, icon_tile, label_strong, may_open, notice, open_link, page,
     panel, primary_btn, quiet_btn, row, row_menu, row_text, rows, say, say_each, secret_input,
-    section_with, service_name, text_input, tr,
+    section_with, service_name, text_input, toggle, tr,
 };
 
 /// The settings page of `tab`.
@@ -257,7 +258,15 @@ fn account_row(
     );
     let detail = move || {
         let who = if is_default {
-            tr("accounts.default")
+            store.read(|s| {
+                if s.looking_for_agents {
+                    return tr("agents.scanning");
+                }
+                s.agents
+                    .iter()
+                    .find(|a| a.id == runtime.as_ref())
+                    .map_or_else(|| tr("accounts.default"), |a| tr(agent_label(a)))
+            })
         } else {
             SharedString::from(format!("{} · {identity}", service_name(&runtime)))
         };
@@ -526,6 +535,9 @@ fn login_panel(store: BokiStore) -> impl IntoElement {
 
 fn providers_page(store: BokiStore) -> impl IntoElement {
     let providers = computed(move || store.read(|s| s.providers.clone()));
+    let agents = computed(move || store.read(|s| s.agents.clone()));
+    let has_local =
+        computed(move || agents.with(|rows| rows.iter().any(LocalAgent::works_unchosen)));
     let adding = signal(false);
     let name = signal(SharedString::default());
     let protocol = signal(SharedString::from("openai-chat"));
@@ -547,14 +559,47 @@ fn providers_page(store: BokiStore) -> impl IntoElement {
     page(
         "desktop-providers-panel",
         "nav.providers",
-        when(move || providers.with(|p| !p.is_empty()), add_button),
+        when(
+            move || has_local.get() || providers.with(|p| !p.is_empty()),
+            add_button,
+        ),
         view()
             .app_class("gap-4")
             .child(trouble(store))
+            .child(section_with(
+                "agents.title",
+                quiet_btn(
+                    "agents-refresh",
+                    || tr("agents.refresh"),
+                    move || store.read(|s| s.looking_for_agents),
+                    move || store.refresh_local_agents(),
+                ),
+                dynamic(move || {
+                    let agents = agents.get();
+                    if agents.is_empty() {
+                        let key = if store.read(|s| s.looking_for_agents) {
+                            "agents.scanning"
+                        } else {
+                            "agents.empty"
+                        };
+                        return caption(move || tr(key)).into_element();
+                    }
+                    untracked(move || {
+                        rows()
+                            .children(agents.into_iter().map(|a| agent_row(store, a)))
+                            .into_element()
+                    })
+                }),
+            ))
             .child(list_or_empty(
                 providers,
                 move |provider| provider_row(store, provider),
-                move || empty("cpu", "providers.empty", add_button()),
+                move || {
+                    when(
+                        move || !has_local.get(),
+                        move || empty("cpu", "providers.empty", add_button()),
+                    )
+                },
             ))
             .child(form_dialog(
                 "desktop-provider-dialog",
@@ -639,6 +684,63 @@ fn providers_page(store: BokiStore) -> impl IntoElement {
                     )),
             )),
     )
+}
+
+fn agent_label(agent: &LocalAgent) -> &'static str {
+    match agent.state {
+        AgentState::DetectedOnly => "agents.detected",
+        AgentState::Unknown => "agents.unknown",
+        AgentState::NonSubscription => "agents.nonSubscription",
+        AgentState::Ready if agent.subscribed => "agents.subscription",
+        AgentState::Ready if agent.never_asks => "agents.neverAsks",
+        AgentState::Ready => "agents.ownRules",
+        AgentState::SignedOut => "agents.signedOut",
+        AgentState::TooOld => "agents.tooOld",
+        AgentState::Broken => "agents.broken",
+    }
+}
+
+fn agent_row(store: BokiStore, agent: LocalAgent) -> impl IntoElement {
+    let name = service_name(&agent.id);
+    let label = agent_label(&agent);
+    let version = agent.version.unwrap_or_default();
+    let (state, never_asks, allowed) = (agent.state, agent.never_asks, agent.without_asking);
+    let ask = trf!("agents.allowAsk", name = name);
+    let id = agent.id;
+    row()
+        .test_id("desktop-agent-row")
+        .child(icon_tile("square-terminal"))
+        .child(row_text(name, version))
+        .child(badge_text(
+            "desktop-agent-state",
+            if matches!(state, AgentState::Ready | AgentState::DetectedOnly) {
+                BadgeVariant::Secondary
+            } else {
+                BadgeVariant::Warning
+            },
+            move || tr(label),
+        ))
+        .when(never_asks && state == AgentState::Ready, |el| {
+            el.child(toggle(
+                "desktop-agent-allow",
+                "agents.allow",
+                allowed,
+                false,
+                move |may| {
+                    let id = id.clone();
+                    if !may {
+                        store.let_agent_work_without_asking(&id, false);
+                        return;
+                    }
+                    confirm(
+                        ask.clone(),
+                        Some(tr("agents.allowNote")),
+                        tr("agents.allowDo"),
+                        move || store.let_agent_work_without_asking(&id, true),
+                    );
+                },
+            ))
+        })
 }
 
 fn provider_row(store: BokiStore, provider: ProviderRecord) -> impl IntoElement {

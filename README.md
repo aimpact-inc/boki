@@ -8,11 +8,19 @@ Boki（波奇）是基于 [byok-rust](https://github.com/aimpact-inc/byok-rust) 
 
 打开对话顶栏的模型菜单可以为当前 Bot 选择默认模型。线程菜单提供记忆搜索、观察模式与上下文操作。设置中的 **Routines** 管理定时任务和夜间记忆整理。按 Cmd/Ctrl + K 可搜索 Bot、频道、话题及线程。见[原版页面与 Rust 对照](docs/research/desktop-parity.md)。
 
+## 本机 Agent
+
+桌面端启动时通过 OAR-RS 检测已安装的 CLI。打开「设置 → 模型」可查看状态，终端登录或切换账号后点「重新检测」。标记为「仅检测到」的 CLI 没有对应的 Boki 执行驱动，不会进入模型菜单。
+
+在聊天的模型菜单选择 Codex 或 Claude，Boki 使用该 CLI 已登录的订阅，沿用 CLI 自己的模型设置。未明确指定模型时优先选择已确认可用的本机订阅，按 Worker 顺序先 Codex 后 Claude。没有可用订阅时，默认模型仍可使用已配置的服务。明确选择的 Agent 不可用时会提示原因，不会改用 API Key。Boki 不会导入 CLI 的令牌。
+
+Agent 自带的工具遵循各自的权限设置，Boki 提供的工具仍需授权。不能事先询问的 Agent 默认关闭，只能由本机用户逐个允许。
+
 ## 架构与工作区
 
 - **`boki-app`（根目录）**：共享 UI、状态存储、四种任务动效和六种波奇贴纸、`PersonalHostBridge`（桌面端进程内 SQLite Host，默认 `0` TCP 端口）与移动远程客户端。
-- **`crates/boki-remote`**：13 方法 `PHONE_REMOTE_METHODS` 契约与出站净化（`phone_sanitize`），接到 SDK 的 `PhoneBridge`。配对、监听、吊销、中继连接与 LAN Direct 由 SDK 的 [`byok-remote`](https://github.com/aimpact-inc/byok-rust/blob/cad5e3ccc4a45b931c2409ee554766c313c94826/docs/adr/0026-remote-crates.md) 提供。
-- **`crates/boki-worker`**：独立 Worker 二进制，拉起经 `codeSha256` 校验的 `pi-runtime` `v0.1.4` 及其他 CLI runtime。
+- **`crates/boki-remote`**：13 方法 `PHONE_REMOTE_METHODS` 契约与出站净化（`phone_sanitize`），接到 SDK 的 `PhoneBridge`。配对、监听、吊销、中继连接与 LAN Direct 由 SDK 的 [`byok-remote`](https://github.com/aimpact-inc/byok-rust/blob/fd1b71e618ebbf0d137bd8a562ee96dce5a47771/docs/adr/0026-remote-crates.md) 提供。
+- **`crates/boki-worker`**：独立 Worker 二进制，拉起经 `codeSha256` 校验的 `pi-runtime` `v0.1.5` 及其他 CLI runtime。
 - **`crates/boki-relay` & `workers/boki-relay`**：可选的不存明文加密转发中继（Rust 服务端与 Cloudflare Workers + Durable Objects 版本）。
 
 [公版方案与 P0–P5 验收](docs/plan.md) · [能力矩阵](docs/research/p0-capability-baseline.md)
