@@ -84,6 +84,9 @@ pub struct Nav {
     pub post_id: Signal<Option<String>>,
     pub tag: Signal<Option<String>>,
     pub archived: Signal<bool>,
+    /// Only where `hc` is on this computer.
+    #[cfg(target_os = "macos")]
+    pub code: Option<crate::code::CodeStore>,
 }
 
 impl Nav {

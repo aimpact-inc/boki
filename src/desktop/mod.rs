@@ -9,6 +9,8 @@ mod bots;
 pub(crate) mod browser;
 mod channels;
 mod chat;
+#[cfg(target_os = "macos")]
+mod code;
 mod general;
 mod home;
 mod messaging;
@@ -72,7 +74,24 @@ pub fn desktop_shell() -> impl IntoElement {
         post_id: signal(None),
         tag: signal(None),
         archived: signal(false),
+        #[cfg(target_os = "macos")]
+        code: use_context(),
     };
+    #[cfg(target_os = "macos")]
+    if let Some(code) = nav.code {
+        effect(move || {
+            let tab = tab.get();
+            untracked(|| code.visit(tab));
+        });
+        // NSH takes every Command+C for a copy, which a text field or a terminal would keep.
+        let anywhere = KeyOptions {
+            when: nsh_core::keymap::When::Always,
+            ..KeyOptions::default()
+        };
+        on_key_with("mod+shift+c", anywhere, move |_| {
+            code.switch(store, tab.get_untracked() != DesktopTab::Code);
+        });
+    }
     crate::ui::nav::install_portraits(nav.board);
     follow_receipts(nav);
     notices::follow(nav);
@@ -168,7 +187,7 @@ fn follow_receipts(nav: Nav) {
 }
 
 fn panes(nav: Nav, tab: Memo<DesktopTab>) -> impl IntoElement {
-    let in_settings = computed(move || !matches!(tab.get(), DesktopTab::Chat | DesktopTab::Team));
+    let in_settings = computed(move || tab.get().in_settings());
     resizable_panel_group()
         .test_id("desktop-panes")
         .direction(ResizableDirection::Horizontal)
@@ -190,7 +209,7 @@ fn panes(nav: Nav, tab: Memo<DesktopTab>) -> impl IntoElement {
                             .child(sidebar_top())
                             .child(dynamic(move || {
                                 if in_settings.get() {
-                                    untracked(|| settings_sidebar(nav.store).into_element())
+                                    untracked(|| settings_sidebar(nav).into_element())
                                 } else {
                                     untracked(|| main_sidebar(nav).into_element())
                                 }
@@ -239,6 +258,11 @@ fn main_pane(nav: Nav, tab: Memo<DesktopTab>) -> impl IntoElement {
                 DesktopTab::Abilities => abilities::abilities_page(store).into_element(),
                 DesktopTab::Automation => automation::automation_page(nav).into_element(),
                 DesktopTab::Remote => phones::phones_page(store).into_element(),
+                #[cfg(target_os = "macos")]
+                DesktopTab::Code => match nav.code {
+                    Some(code) => code::code_page(nav, code).into_element(),
+                    None => view().into_element(),
+                },
                 other => settings::settings_page(store, other).into_element(),
             })
         }))
@@ -310,8 +334,29 @@ fn stopped_page(store: BokiStore) -> impl IntoElement {
 
 /// Bots and channels, home over them, and what the computer is doing at the foot.
 fn main_sidebar(nav: Nav) -> impl IntoElement {
+    #[cfg(target_os = "macos")]
+    if let Some(code) = nav.code {
+        let in_code = computed(move || nav.store.read(|s| s.desktop_tab == DesktopTab::Code));
+        return view()
+            .flex_1()
+            .child(code::mode_switch(nav, code))
+            .child(dynamic(move || {
+                if in_code.get() {
+                    untracked(|| code::session_list(code).into_element())
+                } else {
+                    untracked(|| bot_sidebar(nav).into_element())
+                }
+            }))
+            .child(sidebar_foot(nav.store));
+    }
+    view()
+        .flex_1()
+        .child(bot_sidebar(nav))
+        .child(sidebar_foot(nav.store))
+}
+
+fn bot_sidebar(nav: Nav) -> impl IntoElement {
     let store = nav.store;
-    let ready = computed(move || store.read(|s| s.tray_ready));
     let at_home = computed(move || {
         store.read(|s| s.desktop_tab == DesktopTab::Team) && nav.channel.with(Option::is_none)
     });
@@ -361,33 +406,35 @@ fn main_sidebar(nav: Nav) -> impl IntoElement {
                 )
                 .child(channels::channel_list(nav)),
         )
-        .child(
-            sidebar_footer().child(
-                view()
-                    .app_class("flex-row items-center gap-1 pl-2")
-                    .child(host_status("desktop-tray-badge", ready, move || {
-                        let (ready, reachable) = store.read(|s| {
-                            (
-                                s.tray_ready,
-                                s.host_port_count > 0
-                                    || matches!(s.relay_state, RelayUiState::Connected { .. }),
-                            )
-                        });
-                        tr(match (ready, reachable) {
-                            (false, _) => "host.starting",
-                            (true, true) => "host.phone",
-                            (true, false) => "host.ready",
-                        })
-                    }))
-                    .child(icon_btn(
-                        "open-settings",
-                        "settings",
-                        "nav.settings",
-                        false,
-                        move || store.set_desktop_tab(DesktopTab::General),
-                    )),
-            ),
-        )
+}
+
+fn sidebar_foot(store: BokiStore) -> impl IntoElement {
+    let ready = computed(move || store.read(|s| s.tray_ready));
+    sidebar_footer().child(
+        view()
+            .app_class("flex-row items-center gap-1 pl-2")
+            .child(host_status("desktop-tray-badge", ready, move || {
+                let (ready, reachable) = store.read(|s| {
+                    (
+                        s.tray_ready,
+                        s.host_port_count > 0
+                            || matches!(s.relay_state, RelayUiState::Connected { .. }),
+                    )
+                });
+                tr(match (ready, reachable) {
+                    (false, _) => "host.starting",
+                    (true, true) => "host.phone",
+                    (true, false) => "host.ready",
+                })
+            }))
+            .child(icon_btn(
+                "open-settings",
+                "settings",
+                "nav.settings",
+                false,
+                move || store.set_desktop_tab(DesktopTab::General),
+            )),
+    )
 }
 
 struct Place {
@@ -509,7 +556,8 @@ const PAGES: [&[Place]; 5] = [
     )],
 ];
 
-fn settings_sidebar(store: BokiStore) -> impl IntoElement {
+fn settings_sidebar(nav: Nav) -> impl IntoElement {
+    let store = nav.store;
     view()
         .flex_1()
         .child(sidebar_header().child(sidebar_menu().child(nav_row(
@@ -517,7 +565,13 @@ fn settings_sidebar(store: BokiStore) -> impl IntoElement {
             "arrow-left",
             "nav.back",
             computed(|| false),
-            move || store.set_desktop_tab(DesktopTab::Chat),
+            move || {
+                #[cfg(target_os = "macos")]
+                if nav.code.is_some_and(|code| code.was_last()) {
+                    return store.set_desktop_tab(DesktopTab::Code);
+                }
+                store.set_desktop_tab(DesktopTab::Chat);
+            },
         ))))
         .child(sidebar_content().children(PAGES.map(move |pages| {
             sidebar_group()

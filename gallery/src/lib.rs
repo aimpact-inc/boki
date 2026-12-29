@@ -8,6 +8,8 @@ use std::collections::HashMap;
 
 mod board;
 
+#[cfg(target_os = "macos")]
+use boki_app::code::{CodeState, CodeStore};
 use boki_app::connectors::{Problem, Provider, State};
 use boki_app::shell::shell;
 use boki_app::store::{
@@ -36,7 +38,7 @@ fn native(registry: &mut Registry) {
 const LOCALES: [&str; 3] = ["en", "zh-Hans", "zh-Hant"];
 
 /// The scenes, in the order F2 shows them.
-const SCENES: [fn(&mut BokiState); 24] = [
+const SCENES: [fn(&mut BokiState); 25] = [
     |_| {},
     |s| s.side_thread_id = Some("trip".into()),
     |s| s.side_thread_id = Some("invoice".into()),
@@ -122,6 +124,10 @@ const SCENES: [fn(&mut BokiState); 24] = [
         )
     },
     |s| *s = BokiState::new_mobile_unpaired(),
+    #[cfg(target_os = "macos")]
+    |s| s.desktop_tab = DesktopTab::Code,
+    #[cfg(not(target_os = "macos"))]
+    |_| {},
 ];
 
 #[component]
@@ -161,6 +167,8 @@ pub fn Gallery() -> impl IntoElement {
                     let store = BokiStore::new_with_state(state);
                     store.progress.set(progress());
                     provide_context(store);
+                    #[cfg(target_os = "macos")]
+                    provide_context(coding());
                     shell().into_element()
                 })
             }))
@@ -546,4 +554,54 @@ fn full() -> BokiState {
         }
     }
     state
+}
+
+/// Coding agents in every state, in two folders of one name; or, with `BOKI_HC_SOCKET`, the ones that run
+/// there, to try a terminal without a Host.
+#[cfg(target_os = "macos")]
+fn coding() -> CodeStore {
+    if let Some(socket) = boki_app::code::socket(false) {
+        return CodeStore::follow(socket);
+    }
+    let terminal = |(n, folder, app, state, title): (u64, &str, &str, &str, &str)| {
+        serde_json::from_value(serde_json::json!({
+            "address": format!("t{n}"), "state": "live", "cwd": folder, "created_ms": n,
+            "title": title, "status": {"app": app, "state": state}, "status_ms": n,
+        }))
+        .expect("a terminal")
+    };
+    let terminals = [
+        (
+            1,
+            "/work/shop/web",
+            "claude-code",
+            "working",
+            "Fix the checkout form",
+        ),
+        (
+            2,
+            "/work/shop/web",
+            "codex",
+            "blocked",
+            "Move the tests to the new runner",
+        ),
+        (3, "/work/shop/web", "claude-code", "done", "价格表的单位"),
+        (4, "/work/blog/web", "pi", "idle", ""),
+        (
+            5,
+            "/work/notes",
+            "antigravity",
+            "error",
+            "Import the old notes",
+        ),
+        (
+            6,
+            "/work/notes",
+            "codex",
+            "thinking",
+            "A state from tomorrow",
+        ),
+    ]
+    .map(terminal);
+    CodeStore::new(CodeState::ready(&terminals))
 }

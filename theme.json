@@ -39,7 +39,9 @@
       "sidebar-ring": "var(--link)",
       "chart-1": "var(--link)",
       "switch-thumb": "#ffffff",
-      "scrim": "#00000080"
+      "scrim": "#00000080",
+      "terminal": "#1c1816",
+      "terminal-foreground": "#f3eeea"
     },
     "light": {
       "background": "#ffffff",

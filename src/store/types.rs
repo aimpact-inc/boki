@@ -558,9 +558,22 @@ pub enum DesktopTab {
     Mcp,
     Remote,
     Updates,
+    /// The coding agents in the user's own terminals.
+    #[cfg(target_os = "macos")]
+    Code,
 }
 
 impl DesktopTab {
+    /// Whether the page belongs to the settings, with their own sidebar and nothing beside it.
+    pub const fn in_settings(self) -> bool {
+        match self {
+            Self::Chat | Self::Team => false,
+            #[cfg(target_os = "macos")]
+            Self::Code => false,
+            _ => true,
+        }
+    }
+
     pub const ALL: [Self; 15] = [
         Self::Chat,
         Self::Team,
@@ -596,6 +609,8 @@ impl DesktopTab {
             Self::Mcp => "mcp",
             Self::Remote => "remote",
             Self::Updates => "updates",
+            #[cfg(target_os = "macos")]
+            Self::Code => "code",
         }
     }
 
@@ -616,6 +631,8 @@ impl DesktopTab {
             Self::Mcp => "plug",
             Self::Remote => "link-2",
             Self::Updates => "download",
+            #[cfg(target_os = "macos")]
+            Self::Code => "square-terminal",
         }
     }
 }

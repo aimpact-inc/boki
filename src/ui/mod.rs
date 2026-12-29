@@ -13,6 +13,8 @@ pub mod prose;
 pub mod qr;
 pub mod status;
 pub mod surface;
+#[cfg(target_os = "macos")]
+pub mod terminal;
 pub mod theme;
 pub mod typography;
 
@@ -42,6 +44,8 @@ pub use surface::{
     inset, inset_bar, notice, page, panel, row, row_open, row_state, row_text, rows, section,
     section_with, title_strip, window_title_bar,
 };
+#[cfg(target_os = "macos")]
+pub use terminal::{terminal_colors, terminal_screen};
 pub use theme::{
     MOBILE_BREAKPOINT_PT, MOBILE_TOUCH_MIN_PT, ensure_boki_theme, is_compact_layout,
     is_mobile_platform, ui_font_class,
