@@ -694,6 +694,8 @@ fn agent_label(agent: &LocalAgent) -> &'static str {
         AgentState::DetectedOnly => "agents.detected",
         AgentState::Unknown => "agents.unknown",
         AgentState::NonSubscription => "agents.nonSubscription",
+        AgentState::Ready if agent.id == LocalAgent::GROK_BUILD => "agents.grokSignedIn",
+        AgentState::SignedOut if agent.id == LocalAgent::GROK_BUILD => "agents.grokSignedOut",
         AgentState::Ready if agent.subscribed => "agents.subscription",
         AgentState::Ready if agent.never_asks => "agents.neverAsks",
         AgentState::Ready => "agents.ownRules",

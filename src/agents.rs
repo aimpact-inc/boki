@@ -162,13 +162,17 @@ impl LocalAgents {
     ) {
         let looks = candidates
             .into_iter()
-            .filter(|candidate| !candidate.runtime.descriptor().provider)
+            .filter(|candidate| {
+                let driver = candidate.runtime.descriptor();
+                !driver.provider && driver.id.as_str() != LocalAgent::RETIRED_CURSOR
+            })
             .map(|candidate| look_at(candidate, accounts, launch.clone()));
         let found = futures_util::future::join_all(looks).await;
         let mut found: Vec<_> = found.into_iter().flatten().collect();
         for profile in detected {
             let id = profile.id.as_str();
-            if !found.iter().any(|agent| agent.id == id) {
+            // Worker inventory also includes installed CLIs that have no driver.
+            if id != LocalAgent::RETIRED_CURSOR && !found.iter().any(|agent| agent.id == id) {
                 found.push(LocalAgent {
                     id: id.to_owned(),
                     version: None,
@@ -229,7 +233,8 @@ async fn look_at(
             return Some(agent);
         }
     }
-    if can.accounts.is_some() {
+    // Grok Build verifies its own sign-in but does not support managed accounts.
+    if can.accounts.is_some() || agent.id == LocalAgent::GROK_BUILD {
         let status = accounts.probe_status(&*candidate.runtime, None, launch);
         match timeout(LOOK_WITHIN, status).await {
             Ok(Ok(status)) => set_status(&mut agent, &status),
@@ -262,6 +267,7 @@ fn set_status(agent: &mut LocalAgent, status: &AccountStatus) {
         return;
     }
     agent.state = match status {
+        AccountStatus::SignedIn { .. } if agent.id == LocalAgent::GROK_BUILD => AgentState::Ready,
         AccountStatus::SignedIn {
             subscription: true, ..
         } => AgentState::Ready,
@@ -272,7 +278,13 @@ fn set_status(agent: &mut LocalAgent, status: &AccountStatus) {
         AccountStatus::SignedOut { .. } => AgentState::SignedOut,
         AccountStatus::Unknown { .. } => AgentState::Unknown,
     };
-    agent.subscribed = agent.state == AgentState::Ready;
+    agent.subscribed = matches!(
+        status,
+        AccountStatus::SignedIn {
+            subscription: true,
+            ..
+        }
+    );
 }
 
 // DeviceDefault preserves the CLI's own model. The worker must still recheck the

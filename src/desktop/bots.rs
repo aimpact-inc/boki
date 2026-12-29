@@ -158,9 +158,13 @@ pub fn model_pick(nav: Nav) -> impl IntoElement {
                        first: SharedString,
                        set: fn(String, Option<String>) -> Control| {
             let id = bot.id.clone();
-            let mut picks = vec![Pick::choice(first, now.is_none(), move || {
+            let mut picks = Vec::new();
+            if now.as_deref().and_then(LocalAgent::chosen) == Some(LocalAgent::RETIRED_CURSOR) {
+                picks.push(Pick::Title(tr("agents.selectAgain")));
+            }
+            picks.push(Pick::choice(first, now.is_none(), move || {
                 nav.manage(set(id.clone(), None));
-            })];
+            }));
             picks.extend(models.iter().map(|p| {
                 let (id, name) = (bot.id.clone(), p.id.clone());
                 Pick::choice(
