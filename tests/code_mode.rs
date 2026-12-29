@@ -11,7 +11,7 @@ use std::thread;
 use std::time::Duration;
 
 use boki_app::code::CodeStore;
-use boki_app::code::install::{HcStore, Setup};
+use boki_app::code::install::{Env, Found, HcStore, Setup};
 use boki_app::desktop::desktop_shell;
 use boki_app::store::{BokiState, BokiStore, DesktopTab};
 use boki_app::ui::ensure_boki_theme;
@@ -212,6 +212,8 @@ fn read_frame(from: &mut impl std::io::Read) -> Option<(u8, Vec<u8>)> {
 static SOCKET: Mutex<Option<PathBuf>> = Mutex::new(None);
 /// Where it looks for `hc`, and its data. Never this computer's own.
 static SETUP: Mutex<Option<(Setup, PathBuf)>> = Mutex::new(None);
+/// What the login shell says, none where it does not.
+static SHELL: Mutex<Option<Env>> = Mutex::new(None);
 static TURN: Mutex<()> = Mutex::new(());
 
 #[component]
@@ -222,12 +224,12 @@ fn Window() -> impl IntoElement {
         desktop_tab: DesktopTab::Team,
         ..BokiState::default()
     }));
-    if let Some(socket) = SOCKET.lock().unwrap().clone() {
-        let code = CodeStore::follow(socket);
+    if let Some((setup, data)) = SETUP.lock().unwrap().clone() {
+        let code = CodeStore::follow(setup.socket());
         provide_context(code);
-        if let Some((setup, data)) = SETUP.lock().unwrap().clone() {
-            provide_context(HcStore::follow(setup, data, code));
-        }
+        provide_context(HcStore::follow(setup, data, code));
+    } else if let Some(socket) = SOCKET.lock().unwrap().clone() {
+        provide_context(CodeStore::follow(socket));
     }
     nsh_core::element::desktop::window()
         .id("main")
@@ -882,6 +884,7 @@ fn each_side_is_found_as_it_was_left() -> Result<(), String> {
 fn without_a_core_there_is_no_code_mode() -> Result<(), String> {
     let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
     *SOCKET.lock().unwrap() = None;
+    *SETUP.lock().unwrap() = None;
     let mut app = start();
     app.wait_for("id:home-page")?;
     assert!(app.screen().id("mode-code").is_err());
@@ -907,15 +910,14 @@ impl Home {
         if let Some(copy) = &copy {
             program(&copy.join("Contents/MacOS/herdr-core"), "9.9.9");
         }
-        let socket = dir.path().join("hc.sock");
-        *SOCKET.lock().unwrap() = Some(socket.clone());
+        says(&[("PATH", "")]);
         *SETUP.lock().unwrap() = Some((
             Setup {
                 home,
-                socket,
+                root: dir.path().join("root"),
                 copy,
-                folders: Vec::new(),
-                shell_path: || None,
+                own: Env::new(),
+                shell: || SHELL.lock().unwrap().clone(),
             },
             dir.path().join("data"),
         ));
@@ -934,6 +936,12 @@ impl Home {
         app.wait_for("id:hc-row")?;
         Ok(app)
     }
+}
+
+/// The login shell answers with these.
+fn says(set: &[(&str, &str)]) {
+    let set = set.iter().map(|(name, value)| (name.into(), value.into()));
+    *SHELL.lock().unwrap() = Some(set.collect());
 }
 
 /// An `hc` that writes down what it is asked.
@@ -995,6 +1003,173 @@ fn a_build_without_a_copy_says_so_and_code_leads_there() -> Result<(), String> {
     Ok(())
 }
 
+#[test]
+fn a_shell_that_says_nothing_leaves_the_install_to_the_user_until_it_does() -> Result<(), String> {
+    let home = Home::new(true);
+    let damaged = "Boki’s own copy is damaged. Install Boki again.";
+    *SHELL.lock().unwrap() = None;
+    let mut app = home.settings()?;
+    app.wait_for_within("text:/^Boki couldn’t read your shell settings/", FIRST_RUN)?;
+    app.screen().id("hc-install")?;
+    assert!(!home.dir.path().join("data").exists());
+    drop(app);
+    // The one try of its own, here with a copy that cannot be installed.
+    says(&[("PATH", "")]);
+    let mut app = home.settings()?;
+    app.wait_for_within(damaged, FIRST_RUN)?;
+    Ok(())
+}
+
+#[test]
+fn a_link_to_a_disk_that_is_away_is_not_replaced() -> Result<(), String> {
+    let home = Home::new(true);
+    let link = home.dir.path().join("home/.local/bin/herdr-core");
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink("/Volumes/away/herdr-core", &link).unwrap();
+    let mut app = home.settings()?;
+    app.wait_for_within(
+        &format!(
+            "The link {} leads to nothing. Connect the disk it is on, or delete the link to install it again.",
+            link.display()
+        ),
+        FIRST_RUN,
+    )?;
+    assert!(app.screen().id("hc-install").is_err());
+    assert!(link.is_symlink());
+    Ok(())
+}
+
+#[test]
+fn code_follows_the_core_that_the_users_terminals_have() -> Result<(), String> {
+    let home = Home::new(true);
+    let state = home.dir.path().join("state");
+    let socket = state.join("herdr-core/default/default.sock");
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let _core = Fake::start(&socket, Vec::new());
+    says(&[("PATH", ""), ("XDG_STATE_HOME", state.to_str().unwrap())]);
+    let mut app = start();
+    app.wait_for("id:home-page")?;
+    app.press("id:mode-code")?;
+    app.wait_for_within("No coding agent is running", FIRST_RUN)?;
+    Ok(())
+}
+
+/// ADR-0008, point 3: whatever is here is found, so that nothing is installed in front of it.
+#[test]
+fn an_hc_is_found_wherever_the_user_keeps_it() {
+    let look = |prepare: &dyn Fn(&Path)| {
+        let home = Home::new(true);
+        let at = home.dir.path().to_owned();
+        prepare(&at);
+        let setup = SETUP.lock().unwrap().clone().unwrap().0;
+        (setup.look().found, at)
+    };
+    let found = |place: &str, name: Option<&str>| {
+        let (found, at) = look(&|at| {
+            program(&at.join(place), "1");
+            if let Some(name) = name {
+                says(&[("PATH", ""), (name, at.join("own").to_str().unwrap())]);
+            }
+        });
+        assert_eq!(found, Found::Program(at.join(place)));
+    };
+    for folder in [
+        "home/.local/bin",
+        "home/.nix-profile/bin",
+        "home/.local/share/mise/shims",
+        "home/.cargo/bin",
+        "home/bin",
+        "root/opt/homebrew/bin",
+        "root/opt/local/bin",
+        "root/usr/local/bin",
+        "root/run/current-system/sw/bin",
+        "root/nix/var/nix/profiles/default/bin",
+        "home/.local/share/herdr-core/current/Contents/MacOS",
+        "home/.local/share/herdr-core/active/Herdr Core.app/Contents/MacOS",
+        "home/.local/share/herdr-core/Herdr Core.app/Contents/MacOS",
+    ] {
+        found(&format!("{folder}/herdr-core"), None);
+    }
+    for name in ["PATH", "HC_INSTALL_DIR"] {
+        found("own/herdr-core", Some(name));
+    }
+
+    // The `PATH` that Boki itself has, for a shell that says nothing.
+    let (own, at) = look(&|at| {
+        program(&at.join("own/herdr-core"), "1");
+        *SHELL.lock().unwrap() = None;
+        let mut setup = SETUP.lock().unwrap();
+        let own = &mut setup.as_mut().unwrap().0.own;
+        own.insert("PATH".into(), at.join("own").into());
+    });
+    assert_eq!(own, Found::Program(at.join("own/herdr-core")));
+
+    let link = |place: &'static str, to: &'static str| {
+        look(&move |at| {
+            let link = at.join(place);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(at.join(to), link).unwrap();
+        })
+    };
+    // The short name alone, as the link that Herdr makes and as somebody else's program.
+    let kept = |name: &'static str| {
+        look(&move |at| {
+            program(&at.join("kept").join(name), "1");
+            std::fs::create_dir_all(at.join("home/bin")).unwrap();
+            std::os::unix::fs::symlink(at.join("kept").join(name), at.join("home/bin/hc")).unwrap();
+        })
+        .0
+    };
+    assert!(matches!(kept("herdr-core"), Found::Program(_)));
+    assert_eq!(kept("herbstclient"), Found::Nothing);
+    for place in [
+        "home/.local/bin/herdr-core",
+        "home/bin/hc",
+        "root/opt/homebrew/bin/herdr-core",
+        "home/.local/share/herdr-core",
+        "home/.local/share/herdr-core/current",
+    ] {
+        let (found, at) = link(place, "away/herdr-core");
+        assert_eq!(found, Found::Broken(at.join(place)));
+    }
+
+    // A core that answers: where it listens by itself, and where the shell or the core says.
+    let state = "home/.local/state/herdr-core/default";
+    for (socket, name) in [
+        (format!("{state}/default.sock"), None),
+        (
+            "s/herdr-core/default/default.sock".into(),
+            Some("XDG_STATE_HOME"),
+        ),
+        ("s/herdr-core/default.sock".into(), Some("XDG_RUNTIME_DIR")),
+        ("s".into(), Some("HC_SOCKET")),
+        ("told.sock".into(), None),
+    ] {
+        let (found, _) = look(&|at| {
+            let path = at.join(&socket);
+            for folder in [path.parent().unwrap(), &at.join(state)] {
+                std::fs::create_dir_all(folder).unwrap();
+            }
+            // One that ran before leaves its name behind.
+            std::fs::write(
+                at.join(state).join("core.lock"),
+                at.join("told.sock").to_str().unwrap(),
+            )
+            .unwrap();
+            if let Some(name) = name {
+                says(&[("PATH", ""), (name, at.join("s").to_str().unwrap())]);
+            }
+            Fake::start(&path, Vec::new());
+        });
+        assert_eq!(found, Found::Running, "{socket}");
+    }
+
+    let (found, _) = look(&|_| {});
+    assert_eq!(found, Found::Nothing);
+    let (found, _) = look(&|_| *SHELL.lock().unwrap() = None);
+    assert_eq!(found, Found::Unknown);
+}
+
 /// The real thing in a home of its own: no `hc`, the install by itself, a core, and a second start
 /// that changes nothing. It installs into `$HOME`, so it runs only by hand, see ADR-0008.
 #[test]
@@ -1007,10 +1182,9 @@ fn the_bundled_hc_runs_the_terminals() -> Result<(), String> {
         assert!(own.starts_with("/tmp") || own.starts_with("/private/tmp"));
     }
     assert!(std::env::var_os("HC_SOCKET").is_none());
-    let socket = state.join("herdr-core/default/default.sock");
-    let mut setup = Setup::here(socket.clone()).expect("a home");
+    let mut setup = Setup::here().expect("a home");
+    assert!(setup.socket().starts_with(&state));
     setup.copy = Some(var("BOKI_HC_APP"));
-    *SOCKET.lock().unwrap() = Some(socket);
     *SETUP.lock().unwrap() = Some((setup, home.join("data")));
 
     let mut app = start();

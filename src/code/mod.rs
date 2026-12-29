@@ -273,33 +273,21 @@ pub fn last(path: &str, parts: usize) -> String {
     }
 }
 
-/// Where `hc` listens, or will once it is installed.
+/// Where the `hc` of a test listens.
 ///
 /// Without a data directory Boki is a headless test, which must not find the user's own terminals: it
 /// sees some only when told where they are. `HC_SOCKET` does not tell it, because `hc` sets that one
 /// in every terminal it starts, also in one that runs the tests.
-pub fn socket(installed: bool) -> Option<PathBuf> {
-    let set = |name| {
-        std::env::var_os(name)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    };
-    let socket = if installed {
-        set("HC_SOCKET").or_else(|| {
-            let state = set("XDG_STATE_HOME")
-                .or_else(|| Some(std::env::home_dir()?.join(".local/state")))?;
-            Some(state.join("herdr-core/default/default.sock"))
-        })
-    } else {
-        set("BOKI_HC_SOCKET")
-    }?;
-    (installed || socket.parent()?.is_dir()).then_some(socket)
+pub fn socket() -> Option<PathBuf> {
+    let socket = PathBuf::from(std::env::var_os("BOKI_HC_SOCKET").filter(|v| !v.is_empty())?);
+    socket.parent()?.is_dir().then_some(socket)
 }
 
 /// Keeps `state` at what runs in the `hc` behind `socket`, until nobody looks.
-async fn follow(socket: PathBuf, state: watch::Sender<CodeState>, again: Arc<Notify>) {
+async fn follow(at: watch::Receiver<PathBuf>, state: watch::Sender<CodeState>, again: Arc<Notify>) {
     let mut wait = FIRST_WAIT;
     loop {
+        let socket = at.borrow().clone();
         let fault = tokio::select! {
             () = state.closed() => return,
             fault = read(&socket, &state, &mut wait) => fault,
@@ -388,7 +376,7 @@ fn apply(terminals: &mut [Terminal], event: Event) -> Option<bool> {
 }
 
 struct Wire {
-    socket: PathBuf,
+    socket: watch::Sender<PathBuf>,
     state: watch::Receiver<CodeState>,
     again: Arc<Notify>,
 }
@@ -444,14 +432,15 @@ impl CodeStore {
         let store = Self::new(CodeState::default());
         let (tell, mut state) = watch::channel(CodeState::default());
         let again = Arc::new(Notify::new());
+        let (socket, at) = watch::channel(socket);
         store.wire.replace(Some(Rc::new(Wire {
-            socket: socket.clone(),
+            socket,
             state: state.clone(),
             again: again.clone(),
         })));
         spawn(async move {
             // The task ends once every receiver is gone.
-            let _task = background(follow(socket, tell, again));
+            let _task = background(follow(at, tell, again));
             while state.changed().await.is_ok() {
                 let next = state.borrow_and_update().clone();
                 store.state.set(next);
@@ -623,11 +612,21 @@ impl CodeStore {
         }
     }
 
+    /// Follows the core that listens at `socket` from now on.
+    fn at(self, socket: PathBuf) {
+        if let Some(wire) = self.wire.get()
+            && *wire.socket.borrow() != socket
+        {
+            wire.socket.send_replace(socket);
+            self.try_again();
+        }
+    }
+
     /// The socket, and a wait for the session to be there; none once Code mode has ended.
     pub(crate) async fn running(self, id: &Id) -> Option<PathBuf> {
         let wire = self.wire.get()?;
         let mut state = wire.state.clone();
         state.wait_for(|s| s.session(id).is_some()).await.ok()?;
-        Some(wire.socket.clone())
+        Some(wire.socket.borrow().clone())
     }
 }

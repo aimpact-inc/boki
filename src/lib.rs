@@ -65,14 +65,14 @@ fn provide_runtime_store() -> BokiStore {
             provide_context(store);
             desktop_runtime::attach_desktop_backend(store);
             #[cfg(target_os = "macos")]
-            if let Some(socket) = code::socket(data_dir().is_some()) {
-                let code = code::CodeStore::follow(socket.clone());
-                provide_context(code);
-                if let Some(data) = data_dir()
-                    && let Some(setup) = code::install::Setup::here(socket)
-                {
+            if let Some(data) = data_dir() {
+                if let Some(setup) = code::install::Setup::here() {
+                    let code = code::CodeStore::follow(setup.socket());
+                    provide_context(code);
                     provide_context(code::install::HcStore::follow(setup, data, code));
                 }
+            } else if let Some(socket) = code::socket() {
+                provide_context(code::CodeStore::follow(socket));
             }
             store
         }

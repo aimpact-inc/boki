@@ -8,6 +8,7 @@ use nsh_design::{ButtonVariant, spinner};
 use crate::code::install::{HcState, HcStore, Step, Trouble};
 use crate::code::{CodeStore, Link};
 use crate::store::{BokiStore, DesktopTab};
+use crate::trf;
 use crate::ui::{
     StatusLook, btn, caption, copy_btn, empty, icon_tile, quiet_btn, row, row_state, rows, section,
     tr,
@@ -33,10 +34,17 @@ fn standing(hc: &HcState, link: Link) -> (StatusLook, &'static str, Option<Act>)
         (Step::Starting, _) => (Look::BUSY, "hc.starting", None),
         // What answers is there, wherever it is from.
         (_, Link::Ready) => (Look::GOOD, "hc.running", None),
+        (_, Link::Outdated) if hc.managed => (Look::ATTENTION, "hc.managed", None),
         (_, Link::Outdated) => (Look::ATTENTION, "hc.unsupported", Some(Act::Update)),
         (Step::Looking, _) => (Look::BUSY, "hc.looking", None),
         (Step::Missing, _) if hc.copy => (Look::ATTENTION, "hc.missing", Some(Act::Install)),
         (Step::Missing, _) => (Look::ATTENTION, "hc.noCopy", None),
+        (Step::Unknown, _) => (
+            Look::ATTENTION,
+            "hc.unknown",
+            hc.copy.then_some(Act::Install),
+        ),
+        (Step::Broken, _) => (Look::ATTENTION, "hc.broken", None),
         // Another try would find the same copy.
         (Step::Failed(Trouble::Damaged), _) => (Look::ATTENTION, "hc.damaged", None),
         (Step::Failed(Trouble::NotInstalled), _) => {
@@ -47,6 +55,14 @@ fn standing(hc: &HcState, link: Link) -> (StatusLook, &'static str, Option<Act>)
         }
         (Step::Installed, Link::Connecting) => (Look::BUSY, "hc.connecting", None),
         (Step::Installed, Link::Down) => (Look::QUIET, "hc.stopped", Some(Act::Start)),
+    }
+}
+
+/// The word, with the link that leads to nothing where there is one.
+fn words(hc: &HcState, key: &'static str) -> SharedString {
+    match &hc.broken {
+        Some(link) if key == "hc.broken" => trf!(key, link = link.display().to_string()),
+        _ => tr(key),
     }
 }
 
@@ -85,7 +101,7 @@ pub fn terminals_section() -> impl IntoElement {
                             NAME,
                             move || now.get().0,
                             move || {
-                                let words = tr(now.get().1);
+                                let words = hc.read(|s| words(s, now.get().1));
                                 match hc.read(|s| s.version.clone()) {
                                     Some(version) => format!("hc {version} · {words}").into(),
                                     None => words,
@@ -128,12 +144,14 @@ pub fn not_running(store: BokiStore, hc: HcStore) -> impl IntoElement {
         Busy,
         Stopped,
         /// The settings tell why, and what helps.
+        Unclear,
         Missing,
     }
     let shown = computed(move || {
         hc.read(|s| match s.step {
             Step::Looking | Step::Installing | Step::Starting => Shown::Busy,
             Step::Installed | Step::Failed(Trouble::NotStarted) => Shown::Stopped,
+            Step::Unknown | Step::Broken => Shown::Unclear,
             Step::Missing | Step::Failed(_) => Shown::Missing,
         })
     });
@@ -161,9 +179,13 @@ pub fn not_running(store: BokiStore, hc: HcStore) -> impl IntoElement {
                     )),
             )
             .into_element(),
-            Shown::Missing => empty(
+            Shown::Unclear | Shown::Missing => empty(
                 "square-terminal",
-                "code.missing",
+                if shown == Shown::Missing {
+                    "code.missing"
+                } else {
+                    "code.down"
+                },
                 quiet_btn(
                     "code-to-settings",
                     || tr("code.setUp"),

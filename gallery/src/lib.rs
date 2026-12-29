@@ -146,7 +146,9 @@ pub fn Gallery() -> impl IntoElement {
     #[cfg(target_os = "macos")]
     let hc = signal(0usize);
     #[cfg(target_os = "macos")]
-    on_key("f6", move |_| hc.set((hc.get_untracked() + 1) % HC.len()));
+    on_key("f6", move |_| {
+        hc.set((hc.get_untracked() + 1) % hc_states().len())
+    });
     let step = move |by: usize| scene.set((scene.get_untracked() + by) % SCENES.len());
     on_key("f2", move |_| step(1));
     on_key("shift+f2", move |_| step(SCENES.len() - 1));
@@ -173,7 +175,7 @@ pub fn Gallery() -> impl IntoElement {
             view().flex_1().child(dynamic(move || {
                 let at = scene.get();
                 #[cfg(target_os = "macos")]
-                let (step, link, version, copy) = HC[hc.get()];
+                let (state_of_hc, link) = hc_states().swap_remove(hc.get());
                 untracked(move || {
                     let mut state = full();
                     SCENES[at](&mut state);
@@ -188,11 +190,7 @@ pub fn Gallery() -> impl IntoElement {
                         } else {
                             link
                         }));
-                        provide_context(HcStore::new(HcState {
-                            step,
-                            version: version.map(str::to_owned),
-                            copy,
-                        }));
+                        provide_context(HcStore::new(state_of_hc));
                     }
                     shell().into_element()
                 })
@@ -583,25 +581,55 @@ fn full() -> BokiState {
 
 /// `hc` as it can be, in the order F6 shows it.
 #[cfg(target_os = "macos")]
-const HC: [(Step, Link, Option<&str>, bool); 12] = [
-    (Step::Installed, Link::Ready, Some("0.1.23"), true),
-    (Step::Installed, Link::Down, Some("0.1.23"), true),
-    (Step::Missing, Link::Down, None, true),
-    (Step::Missing, Link::Down, None, false),
-    (Step::Looking, Link::Down, None, true),
-    (Step::Installing, Link::Down, None, true),
-    (Step::Starting, Link::Down, Some("0.1.23"), true),
-    (Step::Installed, Link::Connecting, Some("0.1.23"), true),
-    (Step::Installed, Link::Outdated, Some("0.0.9"), true),
-    (Step::Failed(Trouble::Damaged), Link::Down, None, true),
-    (Step::Failed(Trouble::NotInstalled), Link::Down, None, true),
-    (
-        Step::Failed(Trouble::NotStarted),
-        Link::Down,
-        Some("0.1.23"),
-        true,
-    ),
-];
+fn hc_states() -> Vec<(HcState, Link)> {
+    let none = |step| HcState {
+        step,
+        copy: true,
+        ..HcState::default()
+    };
+    let some = |step, version: &str| HcState {
+        version: Some(version.into()),
+        ..none(step)
+    };
+    vec![
+        (some(Step::Installed, "0.1.23"), Link::Ready),
+        (some(Step::Installed, "0.1.23"), Link::Down),
+        (none(Step::Missing), Link::Down),
+        (
+            HcState {
+                step: Step::Missing,
+                ..HcState::default()
+            },
+            Link::Down,
+        ),
+        (none(Step::Unknown), Link::Down),
+        (
+            HcState {
+                broken: Some("/Users/may/.local/bin/herdr-core".into()),
+                ..none(Step::Broken)
+            },
+            Link::Down,
+        ),
+        (none(Step::Looking), Link::Down),
+        (none(Step::Installing), Link::Down),
+        (some(Step::Starting, "0.1.23"), Link::Down),
+        (some(Step::Installed, "0.1.23"), Link::Connecting),
+        (some(Step::Installed, "0.0.9"), Link::Outdated),
+        (
+            HcState {
+                managed: true,
+                ..some(Step::Installed, "0.0.9")
+            },
+            Link::Outdated,
+        ),
+        (none(Step::Failed(Trouble::Damaged)), Link::Down),
+        (none(Step::Failed(Trouble::NotInstalled)), Link::Down),
+        (
+            some(Step::Failed(Trouble::NotStarted), "0.1.23"),
+            Link::Down,
+        ),
+    ]
+}
 
 /// Coding agents in every state, in more projects than the filter has room for, two of them of one
 /// name, and in a worktree; or, with `BOKI_HC_SOCKET`, the ones that run there, to try a terminal
@@ -614,7 +642,7 @@ fn coding(link: Link) -> CodeStore {
             sessions: Vec::new(),
         });
     }
-    if let Some(socket) = boki_app::code::socket(false) {
+    if let Some(socket) = boki_app::code::socket() {
         return CodeStore::follow(socket);
     }
     let now = std::time::SystemTime::now()
