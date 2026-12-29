@@ -1112,6 +1112,9 @@ fn attach_backend(store: BokiStore, ask: bool) {
                         };
                         use crate::store::MaintenanceLockState as Lock;
                         if maintenance.is_some() && !matches!(cmd,DesktopCmd::Shutdown(_)|DesktopCmd::Maintenance(_)|DesktopCmd::Suggestions(_)){
+                            if matches!(cmd, DesktopCmd::LookForAgents) {
+                                continue;
+                            }
                             let notice="Boki is updating. Try again in a moment.";
                             let response=match cmd{
                                 DesktopCmd::Board(_)=>DesktopUpdate::Board(Err(notice.to_owned())),

@@ -3231,8 +3231,12 @@ impl PersonalHostBridge {
         let thread = &view.thread;
         let preferred = self.seat.preferred(thread.bot()).await?;
         let wanted = thread.provider().or(preferred.as_deref());
-        if self.agents.has_looked() && self.seat.seat(wanted, thread.is_main())?.is_err() {
-            self.look_for_agents()?;
+        if self.agents.has_looked()
+            && self.seat.seat(wanted, thread.is_main())?.is_err()
+            && let Err(err) = self.look_for_agents()
+        {
+            // The message counts more than the search.
+            log::warn!("agents: {err}");
         }
         Ok(())
     }
