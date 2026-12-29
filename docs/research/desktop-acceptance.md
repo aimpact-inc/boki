@@ -4,7 +4,7 @@
 
 ## P1　同进程执行和恢复
 
-1. 本版本的 [SDK 集成提交](https://github.com/aimpact-inc/byok-rust/commit/7fffcb1d994908befcd5035fea211b0a58c58c60) 包含 Windows 监听断言、进度定时器修复和手机通道。在该提交运行 `cargo test --locked -p byok-host --test in_process`。Windows 的监听检查依赖 PowerShell 和 Get-NetTCPConnection，macOS 依赖 lsof，Linux 从 /proc 读取套接字。记录平台与测试数。
+1. 本版本的 [SDK 集成提交](https://github.com/aimpact-inc/byok-rust/commit/e41adf55705a5fa72b69da00271436309a6c374e) 包含 Windows 监听断言、进度定时器修复和手机通道。在该提交运行 `cargo test --locked -p byok-host --test in_process`。Windows 的监听检查依赖 PowerShell 和 Get-NetTCPConnection，macOS 依赖 lsof，Linux 从 /proc 读取套接字。记录平台与测试数。
 2. 在 Boki 运行下列命令。Pi 路径来自本机对应平台的 [固定清单](../../scripts/pi-runtime-manifest.json)，必须包含原始可执行文件。按版本和平台核对压缩包及可执行文件 SHA-256。Unix 安装 lsof，Windows 使用系统 PowerShell。缺少工具时监听验收不能通过。
 3. 用同一进程的系统监听记录核对默认关闭、显式打开远程和关闭远程，数量依次为 0、1、0。不要把测试用的模型服务监听算作 Host。隔离运行涉及端口和进程清点的测试，避免与另一个进程复用相同的 Worker 路径。
 

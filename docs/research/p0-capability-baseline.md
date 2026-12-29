@@ -1,6 +1,6 @@
 # P0 能力基线与缺口矩阵
 
-产品验收按 [P0–P5 方案](../plan.md) 进行。下表区分继承、简化淘汰和新增。行为参考取自 [TS 桌面和手机示例](https://github.com/aimpact-inc/byok-sdk/tree/b6a75d6db91fcbbec43e65447ea2504815466bdd/examples)，SDK 公开面以 [Cargo.lock](../../Cargo.lock) 对应的 [api.tsv](https://github.com/aimpact-inc/byok-rust/blob/7fffcb1d994908befcd5035fea211b0a58c58c60/api.tsv) 为准。Boki 初始取样提交为 `9c4c237`，应用锁定 SDK 提交 `19e58f9b`，即收进手机通道的主线。
+产品验收按 [P0–P5 方案](../plan.md) 进行。下表区分继承、简化淘汰和新增。行为参考取自 [TS 桌面和手机示例](https://github.com/aimpact-inc/byok-sdk/tree/b6a75d6db91fcbbec43e65447ea2504815466bdd/examples)，SDK 公开面以 [Cargo.lock](../../Cargo.lock) 对应的 [api.tsv](https://github.com/aimpact-inc/byok-rust/blob/e41adf55705a5fa72b69da00271436309a6c374e/api.tsv) 为准。Boki 初始取样提交为 `9c4c237`，应用锁定 SDK 提交 `19e58f9b`，即收进手机通道的主线。
 
 ## 1. 产品行为与归属
 
@@ -77,8 +77,8 @@ SDK `19e58f9b` 已导出下列接口。升级依赖时直接核对新提交的 `
 | P1 | `Client::in_process`、`Identity::open_with_client`、`App::handle` | [真实进程验收](../../tests/e2e_bridge.rs) 使用临时目录、真实 Worker 和固定 Pi。模拟模型不证明外部厂商服务可用。 |
 | P2 | `Accounts::open`、`Providers`、`Workers` | 账号探测测试与真实用户登录、跨平台打包分别记录。 |
 | P3 | `Settings::live_snapshot_bytes`、`App::watch`、`Runs::pending_approval`、`Runs::decide_approval` | 进程内重连和持久化审批分别验证。Host 重启不恢复内存进度。 |
-| P4 | `byok_remote`、`byok_wire::direct_channel` | [手机合约](../../crates/boki-remote/src/contract.rs)、[响应过滤](../../crates/boki-remote/src/sanitize.rs)、[接到 SDK 的边界](../../crates/boki-remote/src/bridge.rs)。撤销和监听由 [SDK 测试](https://github.com/aimpact-inc/byok-rust/blob/7fffcb1d994908befcd5035fea211b0a58c58c60/crates/byok-remote/tests/host.rs) 验收。外部隧道测试未配置时会直接返回，必须另留真机证据。 |
-| P5 | `byok_remote` 的中继连接和直连、`byok_relay_wire`。中继服务端仍在本仓 | [Rust 服务测试](../../crates/boki-relay/tests/relay_server.rs)、[经过真实中继的连接](../../crates/boki-remote/tests/p5_relay_and_direct.rs)、[切换与撤销](../../tests/e2e_bridge.rs)、[SDK 的调度](https://github.com/aimpact-inc/byok-rust/blob/7fffcb1d994908befcd5035fea211b0a58c58c60/crates/byok-remote/src/scheduler.rs)、[Workers 测试](../../workers/boki-relay/test/relay.spec.ts)。桌面当前需要手填地址，官方入口与实际推送另验。本地测试不证明公网部署或推送到达。 |
+| P4 | `byok_remote`、`byok_wire::direct_channel` | [手机合约](../../crates/boki-remote/src/contract.rs)、[响应过滤](../../crates/boki-remote/src/sanitize.rs)、[接到 SDK 的边界](../../crates/boki-remote/src/bridge.rs)。撤销和监听由 [SDK 测试](https://github.com/aimpact-inc/byok-rust/blob/e41adf55705a5fa72b69da00271436309a6c374e/crates/byok-remote/tests/host.rs) 验收。外部隧道测试未配置时会直接返回，必须另留真机证据。 |
+| P5 | `byok_remote` 的中继连接和直连、`byok_relay_wire`。中继服务端仍在本仓 | [Rust 服务测试](../../crates/boki-relay/tests/relay_server.rs)、[经过真实中继的连接](../../crates/boki-remote/tests/p5_relay_and_direct.rs)、[切换与撤销](../../tests/e2e_bridge.rs)、[SDK 的调度](https://github.com/aimpact-inc/byok-rust/blob/e41adf55705a5fa72b69da00271436309a6c374e/crates/byok-remote/src/scheduler.rs)、[Workers 测试](../../workers/boki-relay/test/relay.spec.ts)。桌面当前需要手填地址，官方入口与实际推送另验。本地测试不证明公网部署或推送到达。 |
 
 ## 5. Boki 柯基 4 态任务映射（`brand/boki`）
 
