@@ -11,11 +11,12 @@ mod board;
 use boki_app::shell::shell;
 use boki_app::store::{
     AccountLoginUiState, AccountRecord, AgentState, ApprovalChoice, ApprovalTier, BokiState,
-    BokiStore, DesktopTab, HostStopped, LiveStep, LocalAgent, MaintenanceLockState,
+    BokiStore, DesktopTab, HostStopped, LiveStep, LocalAgent, Lookup, MaintenanceLockState,
     McpAllowlistEntry, McpServerRecord, MemoryView, MessageAuthor, MessageItem, MessageKey,
     MobileConnectionState, MobileScreen, NeedsYouReason, PairedPhone, PairingInfo, PendingApproval,
-    PluginRecord, Progress, ProviderKeyState, ProviderRecord, RelayUiState, SkillRecord, StartHelp,
-    ThreadKind, ThreadStatus, ThreadSummary, TodoItem, TurnId,
+    PluginRecord, Progress, ProviderAccess, ProviderKeyState, ProviderPreset, ProviderRecord,
+    ProviderRoute, RelayUiState, SkillRecord, StartHelp, ThreadKind, ThreadStatus, ThreadSummary,
+    TodoItem, TurnId,
 };
 use boki_app::ui::{ensure_boki_theme, window_title_bar};
 use nsh_core::desktop::WindowAttributes;
@@ -380,6 +381,27 @@ fn full() -> BokiState {
             answer_limit: None,
         })
         .to_vec(),
+        provider_presets: Lookup::Ready(
+            [
+                ("Northwind AI", None, ProviderAccess::Api),
+                ("Example Cloud Model Studio", None, ProviderAccess::Api),
+                ("示例开放平台", None, ProviderAccess::Api),
+                ("Northwind Coding Plan", Some("coding"), ProviderAccess::Api),
+                ("Relay on this Mac", None, ProviderAccess::Gateway),
+                ("Shelf", None, ProviderAccess::Local),
+            ]
+            .map(|(name, plan, access)| ProviderPreset {
+                vendor: "example".into(),
+                plan: plan.map(Into::into),
+                name: name.into(),
+                access,
+                routes: vec![ProviderRoute {
+                    protocol: "openai-chat",
+                    base_url: "https://models.example/v1".into(),
+                }],
+            })
+            .to_vec(),
+        ),
         agents: [
             ("claude", "2.1.358 (Claude Code)", AgentState::Ready, false),
             ("codex", "codex-cli 0.180.0", AgentState::SignedOut, false),

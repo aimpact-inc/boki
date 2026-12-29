@@ -12,6 +12,7 @@ mod chat;
 mod general;
 mod home;
 mod messaging;
+mod models;
 mod nav;
 mod phones;
 mod profile;

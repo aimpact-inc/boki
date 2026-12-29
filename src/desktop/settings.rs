@@ -5,6 +5,7 @@ use nsh_core::prelude::*;
 use nsh_design::{BadgeVariant, spinner};
 
 use super::abilities::{bots_pick, lost_tools};
+use super::models::add_model_page;
 use crate::corgi::{CORGI_DISPLAY_PT, Scene, corgi_portrait, pet_boki};
 use crate::store::{
     AccountLoginUiState, AccountRecord, AgentState, BokiStore, DesktopTab, LocalAgent,
@@ -76,7 +77,7 @@ pub(super) fn host_of(url: &str) -> SharedString {
     SharedString::from(rest.split('/').next().unwrap_or(rest).to_owned())
 }
 
-fn blank(value: Signal<SharedString>) -> bool {
+pub(super) fn blank(value: Signal<SharedString>) -> bool {
     value.with(|v| v.trim().is_empty())
 }
 
@@ -537,37 +538,29 @@ fn login_panel(store: BokiStore) -> impl IntoElement {
 
 fn providers_page(store: BokiStore) -> impl IntoElement {
     store.look_for_agents();
+    let adding = signal(false);
+    dynamic(move || {
+        let adds = adding.get();
+        untracked(move || {
+            if adds {
+                add_model_page(store, adding).into_element()
+            } else {
+                models_page(store, adding).into_element()
+            }
+        })
+    })
+}
+
+/// Two ways to a model: an agent that is signed in on this computer, or a service and its key.
+fn models_page(store: BokiStore, adding: Signal<bool>) -> impl IntoElement {
     let providers = computed(move || store.read(|s| s.providers.clone()));
     let agents = computed(move || store.read(|s| s.agents.clone()));
-    let has_local =
-        computed(move || agents.with(|rows| rows.iter().any(LocalAgent::works_unchosen)));
-    let adding = signal(false);
-    let name = signal(SharedString::default());
-    let protocol = signal(SharedString::from("openai-chat"));
-    let url = signal(SharedString::default());
-    let model = signal(SharedString::default());
-    let limit = signal(SharedString::default());
-    let key = signal(SharedString::default());
-    let add_button = move || {
-        primary_btn(
-            "desktop-provider-add-btn",
-            move || tr("providers.add"),
-            false,
-            move || {
-                clear(&[name, url, model, limit, key]);
-                adding.set(true);
-            },
-        )
-    };
     page(
         "desktop-providers-panel",
         "nav.providers",
-        when(
-            move || has_local.get() || providers.with(|p| !p.is_empty()),
-            add_button,
-        ),
+        view(),
         view()
-            .app_class("gap-4")
+            .app_class("gap-8")
             .child(trouble(store))
             .child(section_with(
                 "agents.title",
@@ -577,113 +570,41 @@ fn providers_page(store: BokiStore) -> impl IntoElement {
                     move || store.read(|s| s.looking_for_agents),
                     move || store.look_for_agents(),
                 ),
-                dynamic(move || {
-                    let agents = agents.get();
-                    if agents.is_empty() {
-                        let key = if store.read(|s| s.looking_for_agents) {
-                            "agents.scanning"
-                        } else {
-                            "agents.empty"
-                        };
-                        return caption(move || tr(key)).into_element();
-                    }
-                    untracked(move || {
-                        rows()
-                            .children(agents.into_iter().map(|a| agent_row(store, a)))
-                            .into_element()
-                    })
-                }),
-            ))
-            .child(list_or_empty(
-                providers,
-                move |provider| provider_row(store, provider),
-                move || {
-                    when(
-                        move || !has_local.get(),
-                        move || empty("cpu", "providers.empty", add_button()),
-                    )
-                },
-            ))
-            .child(form_dialog(
-                "desktop-provider-dialog",
-                "providers.add",
-                adding,
-                ("desktop-provider-save-btn", "action.save"),
-                move || blank(name) || blank(url) || blank(model),
-                move || {
-                    // The key leaves the form before anything else can read it.
-                    let secret = key.get_untracked();
-                    clear(&[key]);
-                    store.save_provider(
-                        &name.get_untracked(),
-                        &protocol.get_untracked(),
-                        &url.get_untracked(),
-                        &model.get_untracked(),
-                        &secret,
-                        &limit.get_untracked(),
-                    );
-                },
                 view()
-                    .app_class("gap-4")
-                    .child(form_field(
-                        "providers.name",
-                        text_input(
-                            "desktop-provider-name-input",
-                            "providers.name",
-                            "work",
-                            true,
-                            name,
-                        ),
-                    ))
-                    .child(form_field(
-                        "providers.kind",
-                        choice_input(
-                            "desktop-provider-protocol",
-                            "providers.kind",
-                            [
-                                ("openai-chat", "OpenAI Chat"),
-                                ("openai-responses", "OpenAI Responses"),
-                                ("anthropic-messages", "Anthropic"),
-                                ("google-generative-ai", "Google AI"),
-                            ]
-                            .map(|(id, label)| (id.into(), label.into()))
-                            .to_vec(),
-                            protocol,
-                        ),
-                    ))
-                    .child(form_field(
-                        "providers.url",
-                        text_input(
-                            "desktop-provider-url-input",
-                            "providers.url",
-                            "https://",
-                            true,
-                            url,
-                        ),
-                    ))
-                    .child(form_field(
-                        "providers.model",
-                        text_input(
-                            "desktop-provider-model-input",
-                            "providers.model",
-                            "",
-                            true,
-                            model,
-                        ),
-                    ))
-                    .child(form_field(
-                        "providers.limit",
-                        text_input(
-                            "desktop-provider-limit-input",
-                            "providers.limit",
-                            "256–32768",
-                            true,
-                            limit,
-                        ),
-                    ))
-                    .child(form_field(
-                        "providers.key",
-                        secret_input("desktop-provider-key-input", "providers.key", key),
+                    .app_class("gap-3")
+                    .child(caption(|| tr("agents.note")))
+                    .child(dynamic(move || {
+                        let agents = agents.get();
+                        if agents.is_empty() {
+                            let key = if store.read(|s| s.looking_for_agents) {
+                                "agents.scanning"
+                            } else {
+                                "agents.empty"
+                            };
+                            return caption(move || tr(key)).into_element();
+                        }
+                        untracked(move || {
+                            rows()
+                                .children(agents.into_iter().map(|a| agent_row(store, a)))
+                                .into_element()
+                        })
+                    })),
+            ))
+            .child(section_with(
+                "providers.title",
+                primary_btn(
+                    "desktop-provider-add-btn",
+                    || tr("providers.add"),
+                    false,
+                    move || adding.set(true),
+                ),
+                view()
+                    .app_class("gap-3")
+                    .child(caption(|| tr("providers.note")))
+                    .child(list_or_empty(
+                        providers,
+                        move |provider| provider_row(store, provider),
+                        view,
                     )),
             )),
     )
