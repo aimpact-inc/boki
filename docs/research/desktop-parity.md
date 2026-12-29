@@ -12,7 +12,7 @@ AiphaBee 的 [UPSTREAM.json](https://github.com/aimpact-inc/aiphabee/blob/ec0546
 | groups/GroupList、GroupDialog、GroupScreen、TopicBudget | [channels.rs](../../src/desktop/channels.rs)、[协作说明](bot-collaboration.md) | 按显示名选择收件人、话题相似度、标签、改派、独立核验、来源跳转与预算。Lead 的最终摘要与发布标记同事务写入。 |
 | threads/Routines、settings/DreamingForm | [controls.rs](../../src/board/controls.rs)、[automation.rs](../../src/desktop/automation.rs) | 使用 SDK Routines、Dreaming、Nightly 和 Host 调度。界面可创建每日任务，暂停、恢复、结束，按 Bot 启停夜间记忆整理。关闭后 SDK 仍可保留上次时间，开关读取 is_enabled。周/月表达式和单独的夜间模型未提供专页。 |
 | settings/DevicePanel、StandingRules | [automation.rs](../../src/desktop/automation.rs) | 设备状态、已配置能力、撤销长期规则。Remote listeners 只统计远程接入的 loopback 与 LAN 监听，工具网关可能另外监听。 |
-| settings/ProvidersSection、AccountSection、SkillsPanel、McpPanel | [settings.rs](../../src/desktop/settings.rs) | 沿用账号、模型、Skills 和 Plugins 管理。用户选择某 Bot 的 MCP 服务器后才能进入任务候选，继续受原有 URL 绑定和工具许可约束。已移除或改址的绑定需要显式断开。 |
+| settings/ProvidersSection、AccountSection、SkillsPanel、McpPanel | [settings.rs](../../src/desktop/settings.rs)、[tools.rs](../../src/desktop/tools.rs) | 沿用账号、模型、Skills 和 Plugins 管理。用户选择某 Bot 的 MCP 服务器后才能进入任务候选，继续受原有 URL 绑定和工具许可约束。已移除或改址的绑定需要显式断开。 |
 | settings/MobileRemoteSection | [phones.rs](../../src/desktop/phones.rs) | 延续二维码配对、撤销、Relay 和直连控制。真机与外部隧道另验。 |
 | settings/UpdateSettings、UpdateFailure | [updates.rs](../../src/updates.rs) | 无签名来源时关闭更新。已配置版本使用 SDK HTTP 客户端和 nsh-updater，人工触发、校验、暂存及重启。实际发行源、自动下载和生产签名不在本地验收中。 |
 

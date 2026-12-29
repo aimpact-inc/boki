@@ -12,7 +12,7 @@ use boki_app::corgi::{
 };
 use boki_app::store::{
     ApprovalChoice, ApprovalTier, BokiState, BokiStore, DesktopTab, HostReceipt,
-    MaintenanceLockState, MessageAuthor, MessageKey, MobileConnectionState, MobileScreen,
+    MaintenanceLockState, McpOwner, MessageAuthor, MessageKey, MobileConnectionState, MobileScreen,
     NeedsYouReason, PendingApproval, PendingRequestStatus, RETRY_WATCHDOG_MS, ReceiptReply,
     RelayUiState, RequestKey, ThreadKind, ThreadStatus, ThreadSummary, TurnId,
 };
@@ -2019,6 +2019,10 @@ fn device_subsystems_round_trip_and_restart_persistence() -> Result<(), String> 
             .iter()
             .any(|s| s.name == "docs" && s.has_secret)
     );
+    assert!(snap1.mcp_servers.iter().any(|s| {
+        s.url == "https://plugin-docs.example/mcp"
+            && s.owner == McpOwner::Plugin("sample-plugin".into())
+    }));
     assert!(
         snap1
             .mcp_allowlist
@@ -2189,6 +2193,83 @@ fn device_subsystems_round_trip_and_restart_persistence() -> Result<(), String> 
     Ok(())
 }
 
+/// An MCP server on this computer with one tool, for whoever has the token.
+struct McpServer {
+    url: String,
+    stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl McpServer {
+    fn start(token: &str) -> Self {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (gone, bearer) = (stopped.clone(), format!("Bearer {token}"));
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let (mut length, mut allowed) = (0, false);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) < 3 {
+                        break;
+                    }
+                    if let Some((name, value)) = line.trim().split_once(": ") {
+                        match name.to_ascii_lowercase().as_str() {
+                            "content-length" => length = value.parse().unwrap(),
+                            "authorization" => allowed = value == bearer,
+                            _ => {}
+                        }
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let ask: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                let result = match ask["method"].as_str() {
+                    Some("initialize") => serde_json::json!({
+                        "protocolVersion": ask["params"]["protocolVersion"],
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "docs", "version": "1"},
+                    }),
+                    _ => serde_json::json!({"tools": [{
+                        "name": "search_docs",
+                        "description": "Finds pages",
+                        "inputSchema": {"type": "object"},
+                    }]}),
+                };
+                let status = if gone.load(std::sync::atomic::Ordering::SeqCst) {
+                    "503 Service Unavailable"
+                } else if allowed {
+                    "200 OK"
+                } else {
+                    "401 Unauthorized"
+                };
+                let answer =
+                    serde_json::json!({"jsonrpc": "2.0", "id": ask["id"], "result": result})
+                        .to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                    answer.len()
+                );
+            }
+        });
+        Self { url, stopped }
+    }
+
+    fn stop(&self) {
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn start_again(&self) {
+        self.stopped
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 #[test]
 fn desktop_workbench_device_panels_end_to_end() -> Result<(), String> {
     let tmp = tempfile::TempDir::new().map_err(|e| e.to_string())?;
@@ -2208,9 +2289,21 @@ fn desktop_workbench_device_panels_end_to_end() -> Result<(), String> {
 
     // Messaging: Feishu needs its account first, and there is a way to it.
     app.press("id:nav-tab-messaging")?;
-    app.press("id:messaging-add")?;
-    app.wait_for("id:messaging-dialog")?;
+    app.press("id:messaging-tab-dingtalk")?;
+    app.wait_for("id:messaging-enable")?;
     assert!(!app.screen().enabled("id:messaging-enable")?);
+    app.type_text("id:messaging-account", "ding-app")?;
+    app.type_text("id:messaging-secret", "ding-secret")?;
+    app.type_text("id:messaging-address", "staff-1")?;
+    assert!(app.screen().enabled("id:messaging-enable")?);
+    app.press("id:messaging-tab-feishu")?;
+    app.wait_for("id:messaging-needs-account")?;
+    assert!(app.screen().id("messaging-enable").is_err());
+    // A look at another service loses nothing.
+    app.press("id:messaging-tab-dingtalk")?;
+    app.wait_for("id:messaging-enable")?;
+    assert!(app.screen().enabled("id:messaging-enable")?);
+    app.press("id:messaging-tab-feishu")?;
     app.press("id:messaging-connect-account")?;
     app.wait_for("id:connector-services")?;
 
@@ -2282,24 +2375,69 @@ fn desktop_workbench_device_panels_end_to_end() -> Result<(), String> {
     let shown = app.screen().texts().join("\n");
     assert!(shown.contains("0.9.0"), "{shown}");
 
-    // Connections: add a server, then always allow one of its tools.
+    // Tools: a server that wants a token says so, and shows what it has once it got one.
+    let soon = Duration::from_secs(10);
+    let server = McpServer::start("good-token");
     app.press("id:nav-tab-mcp")?;
+    app.press("id:desktop-mcp-new-btn")?;
+    app.type_text("id:desktop-mcp-name-input", "docs")?;
+    app.type_text("id:desktop-mcp-url-input", &server.url)?;
+    app.press("id:desktop-mcp-add-btn")?;
+    app.wait_for_within("It needs a valid token or sign-in", soon)?;
+    app.press("id:desktop-mcp-token-btn")?;
+    app.type_text("id:desktop-mcp-new-token-input", "good-token")?;
+    app.press("id:desktop-mcp-token-save-btn")?;
+    // What was just added is open.
+    app.wait_for_within("Finds pages", soon)?;
+    app.press("id:desktop-mcp-allow-switch")?;
+    app.press("id:nav-tab-abilities")?;
+    app.wait_for_within("id:desktop-mcp-allowlist-entry", soon)?;
+    app.wait_for("search_docs")?;
+    assert!(!app.screen().shows("Boki asks before every step"));
+
+    // While the server is away, what it may do can still be taken back.
+    server.stop();
+    app.press("id:nav-tab-mcp")?;
+    app.press("label:More docs")?;
+    app.press("id:desktop-mcp-check-btn")?;
+    app.wait_for_within("Can’t reach it right now", soon)?;
+    app.press("id:desktop-mcp-tools")?;
+    app.wait_for("search_docs")?;
+    app.press("id:desktop-mcp-allow-switch")?;
+    app.wait_for_gone("search_docs", soon)?;
+
+    // A name stands for one server.
     app.press("id:desktop-mcp-new-btn")?;
     app.type_text("id:desktop-mcp-name-input", "docs")?;
     app.type_text("id:desktop-mcp-url-input", "https://mcp.example/mcp")?;
     app.press("id:desktop-mcp-add-btn")?;
-    app.wait_for_within("mcp.example", Duration::from_secs(5))?;
-    app.press("id:desktop-mcp-allow-open-btn")?;
-    app.type_text("id:desktop-mcp-allow-tool-input", "search_docs")?;
-    app.press("id:desktop-mcp-allow-btn")?;
-    app.wait_for_within("id:desktop-mcp-allowlist-entry", Duration::from_secs(5))?;
-    app.wait_for("search_docs")?;
+    app.wait_for_within("Another tool already has this name.", soon)?;
+    app.press("id:dialog-cancel")?;
 
     // Removing asks first.
     app.on_dialog(|_| DialogAnswer::Press("Disconnect".into()));
     app.press("label:More docs")?;
     app.press("id:desktop-mcp-remove-btn")?;
     app.wait_for_gone("label:More docs", Duration::from_secs(5))?;
+
+    // What was found out about it went with it: added again, it is asked again.
+    server.start_again();
+    app.press("id:desktop-mcp-new-btn")?;
+    app.type_text("id:desktop-mcp-name-input", "docs")?;
+    app.type_text("id:desktop-mcp-url-input", &server.url)?;
+    app.type_text("id:desktop-mcp-token-input", "good-token")?;
+    app.press("id:desktop-mcp-add-btn")?;
+    app.wait_for_within("Finds pages", soon)?;
+
+    // Whoever comes back to the page sees how things are now.
+    server.stop();
+    app.press("label:More docs")?;
+    app.press("id:desktop-mcp-check-btn")?;
+    app.wait_for_within("Can’t reach it right now", soon)?;
+    server.start_again();
+    app.press("id:nav-tab-abilities")?;
+    app.press("id:nav-tab-mcp")?;
+    app.wait_for_within("1 tool", soon)?;
 
     Ok(())
 }
@@ -2974,6 +3112,7 @@ fn a_bot_is_changed_beside_its_chat_and_a_switch_keeps_what_is_being_written() -
             id: "docs".into(),
             name: "Team docs".into(),
             url: "https://docs.example/mcp".into(),
+            owner: Default::default(),
             auth_summary: "bearer".into(),
             has_secret: false,
             enabled: true,

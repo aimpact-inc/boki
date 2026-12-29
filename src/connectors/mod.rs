@@ -19,8 +19,8 @@ use tokio::sync::{mpsc, watch};
 type Result<T> = std::result::Result<T, Problem>;
 type Updates = watch::Sender<State>;
 pub(crate) static FEISHU: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-const NOTION: &str = "notion";
-const NOTION_URL: &str = "https://mcp.notion.com/mcp";
+pub(crate) const NOTION: &str = "notion";
+pub(crate) const NOTION_URL: &str = "https://mcp.notion.com/mcp";
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Provider {
@@ -78,6 +78,10 @@ impl Provider {
             self,
             Self::Feishu | Self::DingTalk | Self::Google | Self::OneDrive | Self::Notion
         )
+    }
+    /// Its account has a name that people know, not an ID.
+    pub fn names_account(self) -> bool {
+        self.cloud()
     }
     pub fn device_code(self) -> bool {
         matches!(self, Self::Feishu | Self::DingTalk)
@@ -147,6 +151,9 @@ impl std::fmt::Debug for State {
     }
 }
 impl State {
+    pub fn unchecked(&self) -> bool {
+        matches!(self, State::Unchecked)
+    }
     pub fn busy(&self) -> bool {
         matches!(self, State::Busy | State::SigningIn | State::Challenge(_))
     }
@@ -366,7 +373,7 @@ impl Service {
         root: PathBuf,
         browsers: Browsers,
     ) -> Self {
-        let (tx, mut requests) = mpsc::channel::<(Provider, Action)>(8);
+        let (tx, mut requests) = mpsc::channel::<(Provider, Action)>(16);
         // Resume only installations that have saved document links. Check never
         // initiates an interactive login or installs an external command.
         if root.join("host/document-links").is_dir() {

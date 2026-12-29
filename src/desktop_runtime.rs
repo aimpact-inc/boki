@@ -23,12 +23,12 @@ use crate::bridge::{
 use crate::desktop::browser::host::Browsers;
 use crate::startup_keys::{Ask, StartupKeys, request_access};
 use crate::store::{
-    AccountLoginUiState, AccountRecord, ApprovalChoice, ApprovalTier, BokiState, BokiStore,
-    HostReceipt, HostStopped, LiveStep, Lookup, McpAllowlistEntry, McpServerRecord, MessageAuthor,
-    MessageItem, MessageKey, NeedsYouReason, PairedPhone, PendingApproval, PendingRequestStatus,
-    PluginRecord, ProviderDraft, ProviderModel, ProviderPreset, ProviderRecord, ReceiptReply,
-    RelayUiState, RequestKey, SkillRecord, StartHelp, StoreBackend, ThreadKind, ThreadStatus,
-    ThreadSummary, TodoItem, TurnId,
+    AccountLoginUiState, AccountRecord, ApprovalChoice, ApprovalTier, BokiState, BokiStore, Done,
+    HostReceipt, HostStopped, LiveStep, Lookup, McpAllowlistEntry, McpProblem, McpServerRecord,
+    McpState, MessageAuthor, MessageItem, MessageKey, NeedsYouReason, PairedPhone, PendingApproval,
+    PendingRequestStatus, PluginRecord, ProviderDraft, ProviderModel, ProviderPreset,
+    ProviderRecord, ReceiptReply, RelayUiState, RequestKey, SkillRecord, StartHelp, StoreBackend,
+    ThreadKind, ThreadStatus, ThreadSummary, TodoItem, TurnId,
 };
 
 struct TempRootGuard(PathBuf);
@@ -104,7 +104,10 @@ enum DesktopCmd {
         name: String,
         url: String,
         bearer_token: Option<Zeroizing<String>>,
+        done: Done,
     },
+    SetMcpToken(String, Zeroizing<String>, Done),
+    ListMcpTools(String, u64),
     RemoveRemoteMcp(String),
     AllowMcpTool {
         server_url: String,
@@ -149,6 +152,7 @@ enum DesktopUpdate {
     Notice(Option<String>),
     ProviderPresets(Lookup<Vec<ProviderPreset>>),
     ProviderModels(u64, Lookup<Vec<ProviderModel>>),
+    McpTools(u64, McpState),
     AlwaysAllowEnabled,
 }
 
@@ -517,6 +521,7 @@ fn apply_host_snapshot_to_state(store: BokiStore, state: &mut BokiState, snap: H
                 id: SharedString::from(srv.id),
                 name: SharedString::from(srv.name),
                 url,
+                owner: srv.owner,
                 auth_summary: SharedString::from(srv.auth_summary),
                 has_secret: srv.has_secret,
                 enabled: true,
@@ -525,6 +530,10 @@ fn apply_host_snapshot_to_state(store: BokiStore, state: &mut BokiState, snap: H
             }
         })
         .collect();
+    let servers = &state.mcp_servers;
+    state
+        .mcp_looks
+        .retain(|id, look| servers.iter().any(|m| m.id == *id && m.url == look.url));
     state.mcp_allowlist = mcp_allowlist;
 }
 
@@ -815,14 +824,28 @@ impl StoreBackend for DesktopHostBackend {
         let _ = self.tx.send(DesktopCmd::RemovePlugin(name.to_owned()));
     }
 
-    fn add_remote_mcp(&self, name: &str, url: &str, bearer_token: Option<&str>) {
+    fn add_remote_mcp(&self, name: &str, url: &str, bearer_token: Option<&str>, done: Done) {
         let _ = self.tx.send(DesktopCmd::AddRemoteMcp {
             name: name.to_owned(),
             url: url.to_owned(),
             bearer_token: bearer_token
                 .filter(|t| !t.trim().is_empty())
                 .map(|t| Zeroizing::new(t.to_owned())),
+            done,
         });
+    }
+
+    fn set_mcp_token(&self, id: &str, token: &str, done: Done) {
+        let token = Zeroizing::new(token.to_owned());
+        let _ = self
+            .tx
+            .send(DesktopCmd::SetMcpToken(id.to_owned(), token, done));
+    }
+
+    fn list_mcp_tools(&self, id: &str, ticket: u64) {
+        let _ = self
+            .tx
+            .send(DesktopCmd::ListMcpTools(id.to_owned(), ticket));
     }
 
     fn remove_remote_mcp(&self, name: &str) {
@@ -1134,6 +1157,11 @@ fn attach_backend(store: BokiStore, ask: bool) {
                                 DesktopCmd::Memory(bot,query)=>DesktopUpdate::Memory(crate::store::MemoryView{bot,query,result:Some(Err(notice.into()))}),
                                 DesktopCmd::ListProviderPresets=>DesktopUpdate::ProviderPresets(Lookup::Failed),
                                 DesktopCmd::ListProviderModels(_,_,ticket)=>DesktopUpdate::ProviderModels(ticket,Lookup::Failed),
+                                DesktopCmd::ListMcpTools(_,ticket)=>DesktopUpdate::McpTools(ticket,McpState::Failed(McpProblem::Other)),
+                                DesktopCmd::AddRemoteMcp{done,..}|DesktopCmd::SetMcpToken(_,_,done)=>{
+                                    let _=done.send(Err(notice.into()));
+                                    continue;
+                                }
                                 _=>DesktopUpdate::Notice(Some(notice.into())),
                             };
                             let _=worker_upd.send(response);
@@ -1543,16 +1571,23 @@ fn attach_backend(store: BokiStore, ask: bool) {
                                 name,
                                 url,
                                 bearer_token,
+                                done,
                             } => {
                                 let token_ref = bearer_token.as_deref().map(String::as_str);
-                                match bridge.add_remote_mcp(&name, &url, token_ref) {
-                                    Ok(()) => {
-                                        let _ = worker_upd.send(DesktopUpdate::Notice(None));
-                                    }
-                                    Err(err) => {
-                                        let _ = worker_upd.send(DesktopUpdate::Notice(Some(err.to_string())));
-                                    }
-                                }
+                                let result = bridge.add_remote_mcp(&name, &url, token_ref);
+                                let _ = done.send(result.map_err(|e| crate::bridge::mcp_refusal(&e)));
+                            }
+                            DesktopCmd::SetMcpToken(id, token, done) => {
+                                let result = bridge.set_mcp_token(&id, &token);
+                                let _ = done.send(result.map_err(|e| crate::bridge::mcp_refusal(&e)));
+                            }
+                            DesktopCmd::ListMcpTools(id, ticket) => {
+                                let (bridge, updates) = (Arc::clone(&bridge), worker_upd.clone());
+                                tokio::spawn(async move {
+                                    let found = bridge.mcp_tools(&id).await;
+                                    let found = found.map_or_else(McpState::Failed, McpState::Ready);
+                                    let _ = updates.send(DesktopUpdate::McpTools(ticket, found));
+                                });
                             }
                             DesktopCmd::RemoveRemoteMcp(name) => {
                                 match bridge.remove_remote_mcp(&name) {
@@ -1779,6 +1814,7 @@ fn attach_backend(store: BokiStore, ask: bool) {
                 DesktopUpdate::Stopped(why) => store.update(|s| {
                     s.tray_ready = false;
                     s.board_busy = false;
+                    s.mcp_looks.clear();
                     s.maintenance_lock = crate::store::MaintenanceLockState::Unlocked;
                     s.host_stopped = Some(why);
                 }),
@@ -1830,6 +1866,11 @@ fn attach_backend(store: BokiStore, ask: bool) {
                 DesktopUpdate::ProviderModels(ticket, found) => store.update(|s| {
                     if s.provider_models_ticket == ticket {
                         s.provider_models = found;
+                    }
+                }),
+                DesktopUpdate::McpTools(ticket, found) => store.update(|s| {
+                    if let Some(look) = s.mcp_looks.values_mut().find(|l| l.ticket == ticket) {
+                        look.state = found;
                     }
                 }),
                 DesktopUpdate::AlwaysAllowEnabled => {

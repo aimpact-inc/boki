@@ -675,14 +675,9 @@ fn editor_form(nav: Nav, editor: Editor) -> impl IntoElement {
     )
 }
 
-/// Which bot a page is about: the one of the chat shown last, until another is picked.
-pub fn bot_pick(
-    test_id: &'static str,
-    store: BokiStore,
-    changed: impl Fn() + Copy + 'static,
-) -> (Memo<Option<Agent>>, impl IntoElement) {
-    let picked = signal(None::<String>);
-    let bot = computed(move || {
+/// Which bot a page is about: the one of the chat shown last, until another is `picked`.
+pub fn bot_at_hand(store: BokiStore, picked: Signal<Option<String>>) -> Memo<Option<Agent>> {
+    computed(move || {
         store.read(|s| {
             let mut active = super::nav::active_bots(&s.board);
             if let Some(id) = picked.get() {
@@ -693,34 +688,37 @@ pub fn bot_pick(
                 .or_else(|| active.next())
                 .cloned()
         })
-    });
-    (
-        bot,
-        dynamic(move || {
-            let now = bot.get();
-            let picks = store.read(|s| {
-                super::nav::active_bots(&s.board)
-                    .map(|a| {
-                        let id = a.id.clone();
-                        Pick::choice(
-                            a.name.clone(),
-                            now.as_ref().is_some_and(|n| n.id == a.id),
-                            move || {
-                                picked.set(Some(id.clone()));
-                                changed();
-                            },
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            });
-            pick_btn(
-                test_id,
-                false,
-                now.map_or_else(|| tr("bots.choose"), |b| b.name.into()),
-                picks,
-            )
-        }),
-    )
+    })
+}
+
+/// Picks another bot for [`bot_at_hand`].
+pub fn bot_pick(
+    test_id: &'static str,
+    store: BokiStore,
+    bot: Memo<Option<Agent>>,
+    picked: Signal<Option<String>>,
+) -> impl IntoElement {
+    dynamic(move || {
+        let now = bot.get();
+        let picks = store.read(|s| {
+            super::nav::active_bots(&s.board)
+                .map(|a| {
+                    let id = a.id.clone();
+                    Pick::choice(
+                        a.name.clone(),
+                        now.as_ref().is_some_and(|n| n.id == a.id),
+                        move || picked.set(Some(id.clone())),
+                    )
+                })
+                .collect::<Vec<_>>()
+        });
+        pick_btn(
+            test_id,
+            false,
+            now.map_or_else(|| tr("bots.choose"), |b| b.name.into()),
+            picks,
+        )
+    })
 }
 
 /// Which bot sums up a channel, or every channel, for the owner.

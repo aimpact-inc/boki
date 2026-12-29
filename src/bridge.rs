@@ -109,8 +109,8 @@ use zeroize::Zeroizing;
 use crate::agents::LocalAgents;
 use crate::board::{self, Agent, Board, BoardAction, ChannelsStore, Coordinator};
 use crate::store::{
-    AgentChoice, AgentState, LocalAgent, ProviderAccess, ProviderDraft, ProviderKeyState,
-    ProviderModel, ProviderPreset, ProviderRoute,
+    AgentChoice, AgentState, LocalAgent, McpOwner, McpProblem, McpTool, ProviderAccess,
+    ProviderDraft, ProviderKeyState, ProviderModel, ProviderPreset, ProviderRoute,
 };
 use byok_bot_collaboration::rules::{Audience, Standing};
 use byok_device::{
@@ -1057,6 +1057,7 @@ pub struct HostMcpServerSnapshot {
     pub id: String,
     pub name: String,
     pub url: String,
+    pub owner: McpOwner,
     pub auth_summary: String,
     pub has_secret: bool,
 }
@@ -4723,7 +4724,8 @@ impl PersonalHostBridge {
         Ok(removed)
     }
 
-    /// Registers or updates a remote `streamable-http` MCP server (zero fixed headers per ADR-0013).
+    /// Registers a remote `streamable-http` MCP server (zero fixed headers per ADR-0013). A name
+    /// that is in use is refused: bots and allowed tools are bound to what it stands for.
     pub fn add_remote_mcp(
         &self,
         name: &str,
@@ -4763,17 +4765,84 @@ impl PersonalHostBridge {
                 .iter()
                 .any(|p| p.mcp_servers.iter().any(|m| m.id.as_str() == id))
         {
-            return Err(BridgeError::InvalidInput("Toolset ID is reserved".into()));
+            return Err(BridgeError::InvalidInput(MCP_NAME_TAKEN.into()));
         }
-        let new = self.remote_mcp.get_server(id)?.is_none();
+        if self.remote_mcp.get_server(id)?.is_some() {
+            return Err(BridgeError::InvalidInput(MCP_NAME_TAKEN.into()));
+        }
         self.remote_mcp.put_server(id, spec, secret_change)?;
-        if let Err(e) = self.announce_tools(new.then_some((id, true))) {
-            if new {
-                self.remote_mcp.remove_server(id)?;
-            }
+        if let Err(e) = self.announce_tools(Some((id, true))) {
+            self.remote_mcp.remove_server(id)?;
             return Err(e);
         }
         Ok(())
+    }
+
+    /// Replaces the token of a server that the user added. Its name and address stay, and with
+    /// them what bots may use and what is always allowed.
+    pub fn set_mcp_token(&self, id: &str, token: &str) -> Result<(), BridgeError> {
+        let server = self
+            .remote_mcp
+            .get_server(id)?
+            .ok_or_else(|| RemoteError::UnknownServer(id.to_owned()))?;
+        let auth = match server.auth {
+            RemoteAuth::None | RemoteAuth::BearerToken => RemoteAuth::BearerToken,
+            RemoteAuth::ApiKey { .. } => server.auth,
+            RemoteAuth::OAuth { .. } => {
+                return Err(BridgeError::InvalidInput(
+                    "This service signs in on its own page".into(),
+                ));
+            }
+        };
+        let spec = RemoteSpec {
+            name: server.name,
+            url: server.url,
+            auth,
+            headers: BTreeMap::new(),
+        };
+        let secret = RemoteSecretChange::Set(RemoteSecret::new(token.trim()));
+        self.remote_mcp.put_server(id, spec, secret)?;
+        self.announce_tools(None)
+    }
+
+    /// Connects to a server to read which tools it has, then lets go of it. The connections of
+    /// running tasks stay as they are.
+    pub async fn mcp_tools(&self, id: &str) -> Result<Vec<McpTool>, McpProblem> {
+        #[derive(serde::Deserialize)]
+        struct Known {
+            name: String,
+            #[serde(default)]
+            description: Option<String>,
+        }
+        let limits = gateway::Limits {
+            time: Duration::from_secs(20),
+            ..Default::default()
+        };
+        let server = tokio::time::timeout(limits.time, self.remote_mcp.connect(id, limits))
+            .await
+            .map_err(|_| McpProblem::Unreachable)?
+            .map_err(|err| {
+                log::warn!("tools of `{id}`: {err}");
+                mcp_problem(&err)
+            })?;
+        let tools = gateway::Tools::listed(&*server).tools;
+        server.close().await;
+        let tools: Vec<Known> = serde_json::from_str(&tools).map_err(|err| {
+            log::warn!("tools of `{id}`: {err}");
+            McpProblem::Other
+        })?;
+        Ok(tools
+            .into_iter()
+            .map(|tool| McpTool {
+                name: tool.name.into(),
+                about: tool
+                    .description
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned()
+                    .into(),
+            })
+            .collect())
     }
 
     /// Removes a remote MCP server, its secret, and its URL-bound allowlist entries.
@@ -5641,6 +5710,17 @@ impl PersonalHostBridge {
     }
 
     fn project_mcp(&self) -> (Vec<HostMcpServerSnapshot>, Vec<HostMcpAllowlistSnapshot>) {
+        let plugins = self.plugins.list();
+        let owner = |id: &str| {
+            let plugin = plugins
+                .iter()
+                .find(|p| p.mcp_servers.iter().any(|m| m.id.as_str() == id));
+            match plugin {
+                Some(p) => McpOwner::Plugin(p.manifest.name.clone().into()),
+                None if id == crate::connectors::NOTION => McpOwner::App,
+                None => McpOwner::User,
+            }
+        };
         let servers = match self.remote_mcp.list_servers() {
             Ok(list) => list
                 .into_iter()
@@ -5652,6 +5732,7 @@ impl PersonalHostBridge {
                         RemoteAuth::OAuth { .. } => "oauth".to_owned(),
                     };
                     HostMcpServerSnapshot {
+                        owner: owner(&srv.id),
                         id: srv.id,
                         name: srv.name,
                         url: srv.url,
@@ -5685,6 +5766,41 @@ impl PersonalHostBridge {
     pub async fn watch_run(&self, run: &RunId) -> Result<Option<Watch>, StoreError> {
         self.app.watch(&self.config.tenant_id, run).await
     }
+}
+
+/// Another tool, plugin or part of Boki goes by the name.
+pub(crate) const MCP_NAME_TAKEN: &str = "Another tool already has this name.";
+
+fn mcp_problem(err: &RemoteError) -> McpProblem {
+    match err {
+        RemoteError::MissingSecret(_) | RemoteError::OAuth(_) => McpProblem::SignIn,
+        // The SDK has no variant of its own for HTTP 401 and 403.
+        RemoteError::Protocol(why) if why.contains("rejected authentication") => McpProblem::SignIn,
+        RemoteError::Transport(_) => McpProblem::Unreachable,
+        _ => McpProblem::Other,
+    }
+}
+
+/// Why a tool was not added or changed, in the user's terms.
+pub(crate) fn mcp_refusal(err: &BridgeError) -> String {
+    match err {
+        BridgeError::InvalidInput(why) if why == MCP_NAME_TAKEN => MCP_NAME_TAKEN,
+        BridgeError::InvalidInput(_)
+        | BridgeError::RemoteMcp(RemoteError::InvalidId | RemoteError::InvalidServerName(_)) => {
+            "Use only letters, numbers, - and _ in the name."
+        }
+        BridgeError::RemoteMcp(RemoteError::InvalidUrl(_)) => {
+            "Use an address that starts with https://."
+        }
+        BridgeError::RemoteMcp(RemoteError::InvalidSecret(_) | RemoteError::TooLong) => {
+            "This token can’t be right. Copy it again."
+        }
+        err => {
+            log::warn!("tool: {err}");
+            "Boki couldn’t do that. Try again."
+        }
+    }
+    .to_owned()
 }
 
 enum ResolvedRuntime {

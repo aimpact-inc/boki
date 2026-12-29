@@ -19,6 +19,7 @@ mod phones;
 mod profile;
 mod reports;
 mod settings;
+mod tools;
 pub(crate) mod voice;
 
 use nsh_core::element::linked_signal;
@@ -468,8 +469,6 @@ const PAGES: [&[Place]; 5] = [
             "plug",
             "mcp server",
         ),
-    ],
-    &[
         place(
             DesktopTab::Connections,
             "nav-tab-connections",
@@ -477,6 +476,8 @@ const PAGES: [&[Place]; 5] = [
             "link-2",
             "notion feishu lark dingtalk google drive onedrive outlook 飞书 钉钉 文档 飛書 釘釘 文件",
         ),
+    ],
+    &[
         place(
             DesktopTab::Messaging,
             "nav-tab-messaging",
