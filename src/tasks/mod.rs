@@ -2,6 +2,7 @@
 
 mod deps;
 mod evidence;
+mod rules;
 mod storage;
 mod verdict;
 
@@ -12,10 +13,12 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
 pub use deps::{CodeAccess, Dependencies, DependencyError, Ready};
+pub(crate) use evidence::SAME_AGAIN;
 pub use evidence::{
     Acceptance, Agent, By, Candidate, Entry, Evidence, EvidenceStore, Fact, Filed, Finding,
     HostStep, Kept, Opinion, Outcome, Record, Repository, Round, Seat, Seen, Submission, UserStep,
 };
+pub use rules::{Basis, Check, Rules};
 pub use storage::TaskStore;
 pub use verdict::{
     Accepted, CheckGap, CheckRule, Facts, Fix, Judged, Lapse, Missing, Policy, Relation, Reviews,
@@ -148,6 +151,13 @@ pub enum TaskAction {
         revision: u64,
         change: TaskChange,
     },
+    /// What the project asks of a change from now on, all of it.
+    Rules {
+        project: String,
+        /// The [`Rules::revision`] that the user saw.
+        revision: u64,
+        rules: Rules,
+    },
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -170,7 +180,7 @@ pub enum TaskChange {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskDone {
-    /// The project of [`TaskAction::Register`], otherwise the task.
+    /// The project of [`TaskAction::Register`] and [`TaskAction::Rules`], otherwise the task.
     pub id: String,
     pub revision: u64,
     /// False when the project, or a task of this source, was there before, and for a change.
@@ -196,7 +206,10 @@ pub struct TaskCursor {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskView {
+    /// How the last run of a task stands.
     pub phases: std::collections::BTreeMap<String, crate::managed::Phase>,
+    /// Of the tasks that have had a version to judge.
+    pub stages: std::collections::BTreeMap<String, Stage>,
     pub active: Option<(String, u64, u64)>,
     /// All of them, the oldest first.
     pub projects: Vec<Project>,
@@ -217,6 +230,43 @@ pub struct TaskTotals {
     pub cancelled: usize,
     pub working: usize,
     pub review: usize,
+    pub done: usize,
+}
+
+/// Where a task is on the board.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Column {
+    Todo,
+    Working,
+    /// The user decides what comes next.
+    Review,
+    Done,
+    Paused,
+    Cancelled,
+}
+
+impl Column {
+    /// Once there is a version the stage tells, and the phase is only that of the run.
+    pub fn of(
+        state: TaskState,
+        phase: Option<crate::managed::Phase>,
+        stage: Option<Stage>,
+    ) -> Self {
+        match state {
+            TaskState::Paused => return Self::Paused,
+            TaskState::Cancelled => return Self::Cancelled,
+            TaskState::Todo if phase.is_some_and(crate::managed::Phase::is_open) => {
+                return Self::Working;
+            }
+            TaskState::Todo => {}
+        }
+        match stage {
+            Some(Stage::Verifying | Stage::InReview) => Self::Working,
+            Some(Stage::ToAccept | Stage::ToDeliver | Stage::Blocked) => Self::Review,
+            Some(Stage::Finished) => Self::Done,
+            Some(Stage::Working) | None => Self::Todo,
+        }
+    }
 }
 
 /// Hears what became of a command or a query. It is dropped when the Host has stopped.

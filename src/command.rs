@@ -1,8 +1,12 @@
+//! Runs `git` and `gh` for Boki. Neither may come from a repository, where an agent can have written
+//! it, and nothing of the environment may aim them at another one.
+
 use std::collections::BTreeSet;
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{Read as _, Write as _};
+use std::os::unix::ffi::OsStringExt as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
@@ -15,14 +19,16 @@ const READ_WITHIN: Duration = Duration::from_secs(30);
 /// Time to end after a signal.
 const END_WITHIN: Duration = Duration::from_secs(10);
 const OUTPUT_MAX: u64 = 64 << 20;
+const LSOF: &str = "/usr/sbin/lsof";
+const PROCESSES_WITHIN: Duration = Duration::from_secs(20);
 
 /// No answer: it didn't start, took too long, failed or said too much. The text of Git is left out,
 /// because it names files.
 #[derive(Debug)]
-pub(super) struct Fault;
+pub(crate) struct Fault;
 
 /// The user's environment, before it is known which repository is worked on.
-pub(super) struct Tools {
+pub(crate) struct Tools {
     environment: Vec<(OsString, OsString)>,
     /// The folders of `PATH` that are absolute and exist, without links. An empty one or `.` would
     /// be whatever folder a command runs in.
@@ -30,12 +36,12 @@ pub(super) struct Tools {
 }
 
 /// Runs `git` with the user's settings, and with nothing of a repository around Boki itself.
-pub(super) struct Git {
+pub(crate) struct Git {
     program: PathBuf,
     environment: Vec<(OsString, OsString)>,
 }
 
-pub(super) struct Answer {
+pub(crate) struct Answer {
     pub code: Option<i32>,
     pub out: Vec<u8>,
 }
@@ -87,33 +93,9 @@ impl Tools {
     /// The first `git` that isn't in one of the folders of the repository, for which the common
     /// Git directory and `more` are looked at too. An agent can have written what is in there.
     pub fn outside(&self, root: &str, common_dir: &str, more: &[&str]) -> Result<Git, Fault> {
-        let common = Path::new(common_dir);
-        let mut inside: Vec<_> = [root, common_dir]
-            .iter()
-            .chain(more)
-            .map(PathBuf::from)
-            .collect();
-        for worktree in fs::read_dir(common.join("worktrees")).into_iter().flatten() {
-            let git_dir = worktree.map_err(|_| Fault)?.path();
-            let link = fs::read_to_string(git_dir.join("gitdir")).unwrap_or_default();
-            inside.extend(git_dir.join(link.trim_end()).parent().map(Path::to_owned));
-        }
-        let inside: Vec<_> = inside
-            .iter()
-            .filter_map(|folder| fs::canonicalize(folder).ok())
-            .collect();
-        let is_outside = |path: &Path| !inside.iter().any(|folder| path.starts_with(folder));
-        let folders: Vec<_> = self.folders.iter().filter(|it| is_outside(it)).collect();
-        let program = folders
-            .iter()
-            .map(|folder| folder.join("git"))
-            .find(|git| {
-                // The link itself is run, because some tools go by the name.
-                fs::canonicalize(git).is_ok_and(|real| is_outside(&real))
-                    && fs::metadata(git)
-                        .is_ok_and(|it| it.is_file() && it.permissions().mode() & 0o111 != 0)
-            })
-            .ok_or(Fault)?;
+        let mut inside = folders_of(root, common_dir)?;
+        inside.extend(more.iter().map(PathBuf::from));
+        let (program, folders) = self.find(OsStr::new("git"), &inside).ok_or(Fault)?;
         let mut environment = self.environment.clone();
         let path = env::join_paths(folders).map_err(|_| Fault)?;
         environment.push(("PATH".into(), path));
@@ -122,6 +104,59 @@ impl Tools {
             environment,
         })
     }
+
+    /// `gh` as it was set, or the first one that isn't in the repository at `root`, if that is about
+    /// one. It works in no repository.
+    pub fn gh(&self, gh: &Path, repository: Option<(&str, &str)>) -> Result<Command, Fault> {
+        let inside = match repository {
+            Some((root, common_dir)) => folders_of(root, common_dir)?,
+            None => vec![],
+        };
+        let (program, folders) = self.find(gh.as_os_str(), &inside).ok_or(Fault)?;
+        let path = env::join_paths(folders).map_err(|_| Fault)?;
+        let mut command = Command::new(program);
+        command
+            .env_clear()
+            .envs(self.environment.iter().map(|(name, value)| (name, value)))
+            .env("PATH", path)
+            .current_dir("/")
+            .process_group(0);
+        Ok(command)
+    }
+
+    /// The program, and the folders of `PATH` that it can be given.
+    fn find(&self, program: &OsStr, inside: &[PathBuf]) -> Option<(PathBuf, Vec<&PathBuf>)> {
+        let inside: Vec<_> = inside
+            .iter()
+            .filter_map(|folder| fs::canonicalize(folder).ok())
+            .collect();
+        let is_outside = |path: &Path| !inside.iter().any(|folder| path.starts_with(folder));
+        let folders: Vec<_> = self.folders.iter().filter(|it| is_outside(it)).collect();
+        // The link itself is run, because some tools go by the name.
+        let runs = |file: &PathBuf| {
+            fs::canonicalize(file).is_ok_and(|real| is_outside(&real))
+                && fs::metadata(file)
+                    .is_ok_and(|it| it.is_file() && it.permissions().mode() & 0o111 != 0)
+        };
+        let found = if Path::new(program).is_absolute() {
+            Some(PathBuf::from(program)).filter(runs)
+        } else {
+            folders.iter().map(|it| it.join(program)).find(runs)
+        };
+        Some((found?, folders))
+    }
+}
+
+/// All worktrees of a repository, and its Git directory.
+fn folders_of(root: &str, common_dir: &str) -> Result<Vec<PathBuf>, Fault> {
+    let mut folders: Vec<_> = [root, common_dir].map(PathBuf::from).into();
+    let worktrees = Path::new(common_dir).join("worktrees");
+    for worktree in fs::read_dir(worktrees).into_iter().flatten() {
+        let git_dir = worktree.map_err(|_| Fault)?.path();
+        let link = fs::read_to_string(git_dir.join("gitdir")).unwrap_or_default();
+        folders.extend(git_dir.join(link.trim_end()).parent().map(Path::to_owned));
+    }
+    Ok(folders)
 }
 
 impl Git {
@@ -242,7 +277,7 @@ impl Git {
 }
 
 /// The command keeps `turn` for as long as it lives. Its messages there are lost.
-pub(super) fn hold(command: &mut Command, turn: &File) -> Result<(), Fault> {
+pub(crate) fn hold(command: &mut Command, turn: &File) -> Result<(), Fault> {
     command.stderr(turn.try_clone().map_err(|_| Fault)?);
     Ok(())
 }
@@ -257,7 +292,7 @@ impl Answer {
     }
 }
 
-pub(super) fn run(
+pub(crate) fn run(
     mut command: Command,
     input: &[u8],
     within: Duration,
@@ -316,7 +351,7 @@ fn stop(child: &Child, signal: &str) {
         .status();
 }
 
-pub(super) fn wait(child: &mut Child, within: Duration) -> Option<ExitStatus> {
+pub(crate) fn wait(child: &mut Child, within: Duration) -> Option<ExitStatus> {
     let until = Instant::now() + within;
     let mut pause = Duration::from_millis(1);
     loop {
@@ -329,4 +364,51 @@ pub(super) fn wait(child: &mut Child, within: Duration) -> Option<ExitStatus> {
         thread::sleep(pause);
         pause = (pause * 2).min(Duration::from_millis(20));
     }
+}
+
+/// The processes of this user whose working folder is in there. One that only has a file open, or
+/// left for another folder, isn't seen.
+pub(crate) fn working_in(git: &Git, folder: &Path) -> Result<Vec<u32>, Fault> {
+    let mut command = git.plain(Path::new(LSOF), Path::new("/"));
+    command.args(["-w", "-n", "-P", "-a", "-d", "cwd", "-Fpn"]);
+    // Its exit code is 1 also when it only couldn't read some process.
+    let answer = run(command, &[], PROCESSES_WITHIN, "KILL")?.out;
+    let (mut found, mut process, mut seen) = (vec![], 0, false);
+    for line in answer.split(|b| *b == b'\n') {
+        match line.split_first() {
+            Some((b'p', id)) => {
+                process = std::str::from_utf8(id)
+                    .ok()
+                    .and_then(|id| id.parse().ok())
+                    .ok_or(Fault)?;
+                // It always sees Boki itself, unless it didn't work.
+                seen |= process == std::process::id();
+            }
+            Some((b'n', name)) if plain(name).starts_with(folder) => found.push(process),
+            _ => {}
+        }
+    }
+    if seen { Ok(found) } else { Err(Fault) }
+}
+
+/// `lsof` writes a byte that isn't printable ASCII as `\xe6`, and a backslash as two.
+fn plain(name: &[u8]) -> PathBuf {
+    let mut out = vec![];
+    let mut rest = name;
+    while let [first, after @ ..] = rest {
+        rest = after;
+        let hex = |bytes: &[u8]| u8::from_str_radix(std::str::from_utf8(bytes).ok()?, 16).ok();
+        match (first, after) {
+            (b'\\', [b'x', high, low, after @ ..]) if hex(&[*high, *low]).is_some() => {
+                out.extend(hex(&[*high, *low]));
+                rest = after;
+            }
+            (b'\\', [b'\\', after @ ..]) => {
+                out.push(b'\\');
+                rest = after;
+            }
+            _ => out.push(*first),
+        }
+    }
+    OsString::from_vec(out).into()
 }

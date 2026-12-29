@@ -968,6 +968,7 @@ impl boki_app::store::StoreBackend for BoardFixture {
         let _ = answer.send(Ok(TaskView {
             active: None,
             phases: Default::default(),
+            stages: Default::default(),
             projects,
             tasks,
             next: None,
@@ -981,6 +982,7 @@ impl boki_app::store::StoreBackend for BoardFixture {
         assert_eq!((id.as_str(), revision), ("task1", 1));
         let phase = match action {
             Action::Inspect if self.active.get() => Phase::Running,
+            Action::Collect(_) => panic!("nothing is held"),
             Action::Inspect => {
                 let _ = answer.send(Ok(None));
                 return;
@@ -1044,17 +1046,16 @@ impl boki_app::store::StoreBackend for BoardFixture {
             Action::Retry(generation) => {
                 assert_eq!(generation, 7);
                 assert!(!self.active.get());
-                Phase::Review
+                Phase::Ended
             }
         };
         let _ = answer.send(Ok(Some(Report {
-            generation: if phase == Phase::Review { 8 } else { 7 },
+            generation: if phase == Phase::Ended { 8 } else { 7 },
             phase,
             summary: format!("Fixture {phase:?}"),
             checkout: "/work/fixture".into(),
             base: "ace123".into(),
             diff: String::new(),
-            check: String::new(),
             terminal: Some("t23".into()),
             thread: "code-123".into(),
         })));
@@ -1170,7 +1171,7 @@ fn a_session_becomes_a_task_only_after_the_owner_confirms_a_project() -> Result<
     access.send_replace(None);
     t.app.wait_for("Fixture Stopped")?;
     t.app.press("id:task-start")?;
-    t.app.wait_for("Fixture Review")?;
+    t.app.wait_for("Fixture Ended")?;
     assert!(t.core.heard(DATA).is_empty());
     Ok(())
 }

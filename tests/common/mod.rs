@@ -3,6 +3,8 @@
 #[cfg(target_os = "macos")]
 pub mod code;
 pub mod host;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod model;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};

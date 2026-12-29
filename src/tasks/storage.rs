@@ -9,12 +9,12 @@ use byok_store::{SqliteStore, StoreError, Versioned};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use super::rules::{PROJECTS, RULES};
 use super::*;
 use crate::board::sha256_hex;
 use crate::git;
 use crate::rows::{MAX_CAS_RETRIES, json_change, keys};
 
-const PROJECTS: &str = "boki.project";
 const REGISTRY: &str = "boki.project_registry";
 const PROJECT_FORMAT: u32 = 2;
 const TASKS: &str = "boki.task";
@@ -68,8 +68,8 @@ struct Decision {
 #[derive(Clone)]
 pub struct TaskStore {
     deps: Dependencies,
-    store: Arc<SqliteStore>,
-    tenant: TenantId,
+    pub(crate) store: Arc<SqliteStore>,
+    pub(crate) tenant: TenantId,
     /// The largest order that this run has given to a new task.
     last: Arc<AtomicU64>,
 }
@@ -91,6 +91,16 @@ impl TaskStore {
             tenant,
             last: Arc::default(),
         }
+    }
+
+    /// In place of the environment of this process, for `git` and `gh`. For tests.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn with_environment(
+        mut self,
+        environment: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+    ) -> Self {
+        self.deps.tools = Arc::new(crate::command::Tools::new(environment));
+        self
     }
 
     pub fn dependencies(&self) -> &Dependencies {
@@ -141,15 +151,16 @@ impl TaskStore {
     }
 
     pub async fn view(&self, query: TaskQuery) -> Result<TaskView, TaskError> {
-        self.with_phases(query, Default::default()).await
+        self.with_runs(query, Default::default(), Default::default())
+            .await
     }
 
-    pub(crate) async fn with_phases(
+    pub(crate) async fn with_runs(
         &self,
         query: TaskQuery,
-        runs: std::collections::BTreeMap<String, (u64, crate::managed::Phase)>,
+        phases: std::collections::BTreeMap<String, crate::managed::Phase>,
+        stages: std::collections::BTreeMap<String, Stage>,
     ) -> Result<TaskView, TaskError> {
-        use crate::managed::Phase;
         self.deps.readable().await?;
         let (index, group) = match &query.project {
             Some(project) => (PROJECT, project.as_str()),
@@ -166,28 +177,15 @@ impl TaskStore {
             return Err(TaskError::NoProject);
         }
         let mut totals = TaskTotals::default();
-        let mut phases = std::collections::BTreeMap::new();
         for task in &tasks {
-            let phase = runs.get(&task.id).map(|&(rev, phase)| {
-                if phase == Phase::Review && rev != task.revision {
-                    Phase::Failed
-                } else {
-                    phase
-                }
-            });
-            if let Some(value) = phase {
-                phases.insert(task.id.clone(), value);
-            }
-            *match task.state {
-                TaskState::Todo => match phase {
-                    Some(
-                        Phase::Preparing | Phase::Running | Phase::Stopping | Phase::Uncertain,
-                    ) => &mut totals.working,
-                    Some(Phase::Review) => &mut totals.review,
-                    _ => &mut totals.todo,
-                },
-                TaskState::Paused => &mut totals.paused,
-                TaskState::Cancelled => &mut totals.cancelled,
+            let (phase, stage) = (phases.get(&task.id), stages.get(&task.id));
+            *match Column::of(task.state, phase.copied(), stage.copied()) {
+                Column::Todo => &mut totals.todo,
+                Column::Working => &mut totals.working,
+                Column::Review => &mut totals.review,
+                Column::Done => &mut totals.done,
+                Column::Paused => &mut totals.paused,
+                Column::Cancelled => &mut totals.cancelled,
             } += 1;
         }
         tasks.retain(|task| {
@@ -202,6 +200,7 @@ impl TaskStore {
         tasks.truncate(limit);
         Ok(TaskView {
             phases,
+            stages,
             active: None,
             projects,
             tasks,
@@ -238,7 +237,9 @@ impl TaskStore {
                     .register(request, confirmed.clone(), Some((project, *revision)), now)
                     .await;
             }
-            TaskAction::Create { project, .. } => project.clone(),
+            TaskAction::Create { project, .. } | TaskAction::Rules { project, .. } => {
+                project.clone()
+            }
             TaskAction::Change { task, .. } => self.task(task).await?.project,
         };
         let owner = self.project(&project_id).await?;
@@ -275,6 +276,11 @@ impl TaskStore {
                 revision,
                 change,
             } => self.change(task, *revision, change.clone(), now).await,
+            TaskAction::Rules {
+                project,
+                revision,
+                rules,
+            } => self.set_rules(project, *revision, rules.clone()).await,
         }?;
         decision.checks.push(RowCheck {
             area: PROJECTS.into(),
@@ -284,7 +290,56 @@ impl TaskStore {
         Ok(decision)
     }
 
-    async fn project(&self, id: &str) -> Result<Project, TaskError> {
+    async fn set_rules(
+        &self,
+        project: &str,
+        revision: u64,
+        rules: Rules,
+    ) -> Result<Decision, TaskError> {
+        let rules = rules.checked()?;
+        let known = self.rules(project).await?.map_or(0, |known| known.revision);
+        if known != revision {
+            return Err(TaskError::Stale);
+        }
+        let before = (known > 0).then_some(known);
+        Ok(Decision {
+            rows: vec![row(RULES, project, before, &rules, vec![])?],
+            checks: vec![],
+            done: TaskDone {
+                id: project.to_owned(),
+                revision: known + 1,
+                created: before.is_none(),
+            },
+        })
+    }
+
+    /// None: the user hasn't set any.
+    pub async fn rules(&self, project: &str) -> Result<Option<Rules>, TaskError> {
+        let row = self.load::<Rules>(RULES, project).await?;
+        Ok(row.map(|row| Rules {
+            revision: row.revision,
+            ..row.value
+        }))
+    }
+
+    pub fn evidence(&self) -> EvidenceStore {
+        EvidenceStore::new(self.store.clone(), self.tenant.clone())
+    }
+
+    /// As it is stored, without asking anybody else.
+    pub async fn basis(&self, task: &str) -> Result<Basis, TaskError> {
+        // The record first: what comes in behind it makes a commit on it fail.
+        let record = self.evidence().record(task).await?;
+        let task = self.task(task).await?;
+        Ok(Basis {
+            project: self.project(&task.project).await?,
+            rules: self.rules(&task.project).await?,
+            record,
+            task,
+        })
+    }
+
+    pub(crate) async fn project(&self, id: &str) -> Result<Project, TaskError> {
         self.load::<Project>(PROJECTS, id)
             .await?
             .map(project)
@@ -312,7 +367,10 @@ impl TaskStore {
         let (root, common_dir) = tokio::task::spawn_blocking(move || repository(&folder))
             .await
             .map_err(|e| StoreError::Backend(e.into()))??;
-        let (binding, target) = self.deps.repository(ready, &root, remote, target).await?;
+        let (binding, target) = self
+            .deps
+            .repository(ready, (&root, &common_dir), remote, target)
+            .await?;
         Ok(Project {
             id: String::new(),
             revision: 0,

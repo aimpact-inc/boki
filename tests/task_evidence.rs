@@ -294,6 +294,7 @@ impl Desk {
             base: base.into(),
             commit: commit.into(),
             implementers: vec![By::Agent(by)],
+            limits: String::new(),
         }
     }
 

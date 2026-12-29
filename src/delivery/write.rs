@@ -14,9 +14,9 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::Duration;
 
-use super::command::{Fault, Git, hold, wait};
 use super::inspect::{inspect, only_touched, read_back};
 use super::*;
+use crate::command::{Fault, Git, hold, wait};
 
 const MOVE_WITHIN: Duration = Duration::from_secs(30);
 const FILES_WITHIN: Duration = Duration::from_secs(120);

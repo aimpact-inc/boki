@@ -1,17 +1,13 @@
 //! Why the checkout of a delivered task can't go yet, by looking only.
 
 use std::collections::BTreeSet;
-use std::os::unix::ffi::OsStringExt as _;
-use std::path::{Path, PathBuf};
-use std::time::Duration;
-use std::{ffi::OsString, fs};
+use std::fs;
+use std::path::Path;
 
-use super::command::{Fault, Git, Tools, run};
+use crate::command::{Fault, Git, Tools, working_in};
+
 use super::inspect::{entries, exists, marked, path, unsure};
 use super::*;
-
-const LSOF: &str = "/usr/sbin/lsof";
-const PROCESSES_WITHIN: Duration = Duration::from_secs(20);
 
 pub(super) fn reasons(tools: &Tools, left: &Cleanup) -> Vec<Keep> {
     let folder = Path::new(&left.checkout.folder);
@@ -22,9 +18,9 @@ pub(super) fn reasons(tools: &Tools, left: &Cleanup) -> Vec<Keep> {
         return vec![Keep::NotChecked];
     };
     let mut reasons = BTreeSet::new();
-    match in_use(&git, folder) {
-        Ok(true) => _ = reasons.insert(Keep::InUse),
-        Ok(false) => {}
+    match working_in(&git, folder) {
+        Ok(found) if !found.is_empty() => _ = reasons.insert(Keep::InUse),
+        Ok(_) => {}
         Err(Fault) => _ = reasons.insert(Keep::NotChecked),
     }
     match contents(&git, folder, &left.candidate) {
@@ -85,45 +81,4 @@ fn contents(git: &Git, folder: &Path, candidate: &str) -> Result<Vec<Keep>, Faul
         found.push(Keep::NotInCandidate);
     }
     Ok(found)
-}
-
-/// Processes of this user whose working folder is in there. One that only has a file open, or left
-/// for another folder, isn't seen.
-fn in_use(git: &Git, folder: &Path) -> Result<bool, Fault> {
-    let mut command = git.plain(Path::new(LSOF), Path::new("/"));
-    command.args(["-w", "-n", "-P", "-a", "-d", "cwd", "-Fpn"]);
-    // Its exit code is 1 also when it only couldn't read some process.
-    let answer = run(command, &[], PROCESSES_WITHIN, "KILL")?.out;
-    let mut lines = answer.split(|b| *b == b'\n');
-    // It always sees Boki itself, unless it didn't work.
-    let own = format!("p{}", std::process::id());
-    if !lines.clone().any(|line| line == own.as_bytes()) {
-        return Err(Fault);
-    }
-    Ok(lines.any(|line| {
-        line.strip_prefix(b"n")
-            .is_some_and(|name| plain(name).starts_with(folder))
-    }))
-}
-
-/// `lsof` writes a byte that isn't printable ASCII as `\xe6`, and a backslash as two.
-fn plain(name: &[u8]) -> PathBuf {
-    let mut out = vec![];
-    let mut rest = name;
-    while let [first, after @ ..] = rest {
-        rest = after;
-        let hex = |bytes: &[u8]| u8::from_str_radix(std::str::from_utf8(bytes).ok()?, 16).ok();
-        match (first, after) {
-            (b'\\', [b'x', high, low, after @ ..]) if hex(&[*high, *low]).is_some() => {
-                out.extend(hex(&[*high, *low]));
-                rest = after;
-            }
-            (b'\\', [b'\\', after @ ..]) => {
-                out.push(b'\\');
-                rest = after;
-            }
-            _ => out.push(*first),
-        }
-    }
-    OsString::from_vec(out).into()
 }

@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
-use super::command::{Fault, Git};
 use super::*;
+use crate::command::{Fault, Git};
 
 /// How many files a [`Preview`] names.
 const FILES_MAX: usize = 20;
@@ -32,12 +32,12 @@ const STATUS: [&str; 6] = [
 
 /// The paths between two commits.
 #[derive(Default)]
-struct Paths {
+pub(crate) struct Paths {
     added: Vec<PathBuf>,
     /// They are there before and after.
     kept: Vec<PathBuf>,
     removed: HashSet<PathBuf>,
-    submodule: bool,
+    pub submodule: bool,
     /// The ids of the new contents.
     contents: Vec<u8>,
 }
@@ -73,7 +73,7 @@ fn judge(git: &Git, aim: &Aim, preview: &mut Preview) -> Result<Option<Verdict>,
     if !same_repository(git, aim) {
         return blocked(Blocked::RepositoryChanged);
     }
-    let now = match target(git, aim)? {
+    let now = match target(git, Path::new(&aim.root), &aim.target)? {
         Target::Missing => return blocked(Blocked::TargetMissing),
         Target::Alias => return blocked(Blocked::TargetIsAlias),
         Target::At(now) => now,
@@ -133,7 +133,7 @@ fn judge(git: &Git, aim: &Aim, preview: &mut Preview) -> Result<Option<Verdict>,
     if paths.submodule {
         return blocked(Blocked::Submodule);
     }
-    if needs_filter(git, &tree.folder, aim, &paths)? {
+    if needs_filter(git, &tree.folder, &aim.candidate, &paths)? {
         return blocked(Blocked::Filter);
     }
     if one_name_twice(git, &tree.folder, &paths)? {
@@ -186,7 +186,7 @@ fn look_back(git: &Git, aim: &Aim, found: bool) -> Result<Outcome, Unclear> {
     if !unlocked(aim, trees.iter().flatten()) {
         return Err(Unclear::Locked);
     }
-    let now = match target(git, aim)? {
+    let now = match target(git, Path::new(&aim.root), &aim.target)? {
         Target::At(now) => Some(now),
         Target::Alias => return Err(Unclear::TargetIsAlias),
         Target::Missing => None,
@@ -295,20 +295,21 @@ fn same_repository(git: &Git, aim: &Aim) -> bool {
     is_common() && is_common()
 }
 
-enum Target {
+pub(crate) enum Target {
     Missing,
     Alias,
     At(String),
 }
 
-fn target(git: &Git, aim: &Aim) -> Result<Target, Fault> {
+/// Where a branch is, named in full.
+pub(crate) fn target(git: &Git, root: &Path, target: &str) -> Result<Target, Fault> {
     // This compares the name letter by letter. A lookup would find `main` for `Main` on a Mac.
     let format = "--format=%(refname)%00%(objectname)%00%(symref)";
-    let answer = git.read(Path::new(&aim.root), &["for-each-ref", format, &aim.target])?;
+    let answer = git.read(root, &["for-each-ref", format, target])?;
     let answer = String::from_utf8_lossy(&answer);
     for line in answer.lines() {
         if let [name, commit, alias] = line.split('\0').collect::<Vec<_>>()[..]
-            && name == aim.target
+            && name == target
         {
             return Ok(if alias.is_empty() {
                 Target::At(commit.into())
@@ -320,7 +321,7 @@ fn target(git: &Git, aim: &Aim) -> Result<Target, Fault> {
     Ok(Target::Missing)
 }
 
-fn is_commit(git: &Git, root: &Path, id: &str) -> Result<bool, Fault> {
+pub(crate) fn is_commit(git: &Git, root: &Path, id: &str) -> Result<bool, Fault> {
     let answer = git
         .ask(root, &["cat-file", "--batch-check"], id.as_bytes())?
         .success()?;
@@ -338,7 +339,7 @@ fn has_all(git: &Git, root: &Path, ids: &[u8]) -> Result<bool, Fault> {
 }
 
 /// Whether `inner` is `outer` or comes before it.
-fn contains(git: &Git, root: &Path, outer: &str, inner: &str) -> Result<bool, Fault> {
+pub(crate) fn contains(git: &Git, root: &Path, outer: &str, inner: &str) -> Result<bool, Fault> {
     git.yes(root, &["merge-base", "--is-ancestor", inner, outer])
 }
 
@@ -351,7 +352,7 @@ const COMPARE: [&str; 6] = [
     "--no-textconv",
 ];
 
-fn compare(git: &Git, folder: &Path, from: &str, to: &str) -> Result<Paths, Fault> {
+pub(crate) fn compare(git: &Git, folder: &Path, from: &str, to: &str) -> Result<Paths, Fault> {
     let question = [&COMPARE[..], &["--raw", "--no-abbrev", from, to]].concat();
     let answer = git.read(folder, &question)?;
     let mut paths = Paths::default();
@@ -520,20 +521,26 @@ fn hooks(git: &Git, folder: &Path) -> Result<(bool, bool), Fault> {
     Ok((set || runs("reference-transaction"), skips))
 }
 
-fn needs_filter(git: &Git, folder: &Path, aim: &Aim, paths: &Paths) -> Result<bool, Fault> {
+/// Whether a file that is in `to` and not the same before it is to go through a filter.
+pub(crate) fn needs_filter(
+    git: &Git,
+    folder: &Path,
+    to: &str,
+    paths: &Paths,
+) -> Result<bool, Fault> {
     let mut names = vec![];
     for name in paths.added.iter().chain(&paths.kept) {
         names.extend_from_slice(name.as_os_str().as_bytes());
         names.push(0);
     }
     // The candidate brings its own `.gitattributes`. The folder can have one that isn't tracked.
-    let source = format!("--source={}", aim.candidate);
+    let source = format!("--source={to}");
     Ok(!filtered(git, folder, &[&source], &names)?.is_empty()
         || !filtered(git, folder, &[], &names)?.is_empty())
 }
 
 /// Those of the files, each name with a NUL behind it, that are to go through a filter.
-fn filtered(
+pub(crate) fn filtered(
     git: &Git,
     folder: &Path,
     options: &[&str],
@@ -707,10 +714,10 @@ fn folded(name: &Path) -> String {
 }
 
 /// The parts of an output that ends each one with a NUL.
-pub(super) fn entries(answer: &[u8]) -> impl Iterator<Item = &[u8]> {
+pub(crate) fn entries(answer: &[u8]) -> impl Iterator<Item = &[u8]> {
     answer.split(|b| *b == 0).filter(|entry| !entry.is_empty())
 }
 
-pub(super) fn path(name: &[u8]) -> PathBuf {
+pub(crate) fn path(name: &[u8]) -> PathBuf {
     OsStr::from_bytes(name).into()
 }

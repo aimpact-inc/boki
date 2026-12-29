@@ -31,6 +31,9 @@ const ENTRIES_MAX: usize = 1_000;
 const ENTRIES_KEPT: usize = 100;
 const LIST_MAX: usize = 50;
 
+/// The answer to a version that was sent back and is put up again.
+pub(crate) const SAME_AGAIN: &str = "Nothing has changed since this was sent back.";
+
 /// A GitHub repository, whatever it is called now.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Repository {
@@ -52,6 +55,8 @@ pub struct Candidate {
     pub target: Option<String>,
     /// Everyone who changed the work since the version before.
     pub implementers: Vec<By>,
+    /// What the makers had in their folder and is not in it. Empty: nothing that is known.
+    pub limits: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -247,6 +252,7 @@ pub struct Submission {
     pub told: u64,
     /// Everyone who changed the work since then.
     pub implementers: Vec<By>,
+    pub limits: String,
 }
 
 /// What the user at this computer decides. It has no `Deserialize`, so that no message, tool or
@@ -302,6 +308,7 @@ impl Candidate {
             base,
             commit,
             implementers,
+            limits,
             ..
         } = submission;
         if ![base, commit].into_iter().all(|id| is_commit(id)) {
@@ -311,6 +318,7 @@ impl Candidate {
             return Err(TaskError::Refused("Boki can’t tell who made this version."));
         }
         implementers.iter().try_for_each(By::check)?;
+        bounded(limits)?;
         let repository = repository.normal();
         word(&repository.host, ID_MAX)?;
         // Kept for good, so it is spelled out.
@@ -322,6 +330,7 @@ impl Candidate {
             commit: commit.clone(),
             target,
             implementers: implementers.clone(),
+            limits: limits.clone(),
         })
     }
 }
@@ -596,9 +605,7 @@ fn next(record: &Record, asked: &Asked, facts: &Facts) -> Result<Next, TaskError
             if before.any(
                 |filed| matches!(&filed.entry, Entry::Candidate(old) if old.commit == made.commit),
             ) {
-                return Err(TaskError::Refused(
-                    "Nothing has changed since this was sent back.",
-                ));
+                return Err(TaskError::Refused(SAME_AGAIN));
             }
             allowed(Step::Submit)?;
             Entry::Candidate(made)

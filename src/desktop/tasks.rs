@@ -12,7 +12,7 @@ use crate::code::CodeStore;
 use crate::managed::{Action, Phase, Report};
 use crate::store::{BokiStore, DesktopTab};
 use crate::tasks::{
-    Answer, Brief, Project, Source, Task, TaskAction, TaskChange, TaskCommand, TaskQuery,
+    Answer, Brief, Column, Project, Source, Task, TaskAction, TaskChange, TaskCommand, TaskQuery,
     TaskState, TaskView,
 };
 use crate::trf;
@@ -345,7 +345,7 @@ impl Desk {
 
     fn running(self) -> bool {
         self.run
-            .with(|r| r.as_ref().is_some_and(|r| is_active(r.phase)))
+            .with(|r| r.as_ref().is_some_and(|r| r.phase.is_open()))
     }
 
     fn manage(self, task: Task, action: Action) {
@@ -372,7 +372,7 @@ impl Desk {
                     self.pending.set(false);
                     match result {
                         Ok(report) => {
-                            if let Some(r) = report.as_ref().filter(|r| is_active(r.phase)) {
+                            if let Some(r) = report.as_ref().filter(|r| r.phase.is_open()) {
                                 self.active.set(Some((id.clone(), revision, r.generation)));
                             } else if self.active.with_untracked(|active| {
                                 active.as_ref().is_some_and(|(at, _, _)| *at == id)
@@ -654,13 +654,14 @@ fn list(d: Desk) -> impl IntoElement {
                 "status.working",
                 "code.review",
                 "code.todo",
+                "code.done",
                 "code.paused",
                 "code.cancelled",
             ] {
                 let items = board
                     .tasks
                     .iter()
-                    .filter(|t| section_of(t, board.phases.get(&t.id).copied()) == word)
+                    .filter(|t| section_of(t, &board) == word)
                     .map(|task| {
                         let t = task.clone();
                         let project = board
@@ -1028,20 +1029,15 @@ fn task_actions(d: Desk, task: Task) -> impl IntoElement {
         .child(more(d))
 }
 
-fn is_active(p: Phase) -> bool {
-    matches!(
-        p,
-        Phase::Preparing | Phase::Running | Phase::Stopping | Phase::Uncertain
-    )
-}
-
-fn section_of(t: &Task, p: Option<Phase>) -> &'static str {
-    match t.state {
-        TaskState::Cancelled => "code.cancelled",
-        TaskState::Paused => "code.paused",
-        TaskState::Todo if p.is_some_and(is_active) => "status.working",
-        TaskState::Todo if p == Some(Phase::Review) => "code.review",
-        TaskState::Todo => "code.todo",
+fn section_of(t: &Task, board: &TaskView) -> &'static str {
+    let (phase, stage) = (board.phases.get(&t.id), board.stages.get(&t.id));
+    match Column::of(t.state, phase.copied(), stage.copied()) {
+        Column::Working => "status.working",
+        Column::Review => "code.review",
+        Column::Todo => "code.todo",
+        Column::Done => "code.done",
+        Column::Paused => "code.paused",
+        Column::Cancelled => "code.cancelled",
     }
 }
 
@@ -1053,7 +1049,9 @@ fn phase(p: Phase) -> &'static str {
         Phase::Stopped => "status.blocked",
         Phase::Failed => "status.failed",
         Phase::Uncertain => "code.uncertain",
-        Phase::Review => "code.review",
+        Phase::Collecting => "code.collecting",
+        Phase::Held => "code.held",
+        Phase::Ended => "code.ended",
     }
 }
 
@@ -1117,12 +1115,6 @@ fn run_panel(d: Desk, task: Task) -> impl IntoElement {
             }
             if let Some(terminal) = r.terminal {
                 body = body.child(caption(terminal));
-            }
-            if !r.check.is_empty() {
-                body = body.child(section("code.checks", mono(r.check)));
-            }
-            if r.phase == Phase::Review {
-                body = body.child(caption(move || tr("code.reviewScope")));
             }
             if !r.diff.is_empty() {
                 body = body.child(section("code.changes", mono(r.diff)));

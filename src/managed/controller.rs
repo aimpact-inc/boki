@@ -1,8 +1,12 @@
-use super::{Action, Phase, Report, checkout};
+use super::candidate::Made;
+use super::{Action, Phase, Report, candidate, checkout};
 use crate::bridge::PersonalHostBridge;
+use crate::command::Tools;
 use crate::execution::{self, Launch, Receipt};
 use crate::rows::{json_change, keys};
-use crate::tasks::{Task, TaskAction, TaskError, TaskState, TaskStore};
+use crate::tasks::{
+    Agent, By, Project, Step, Task, TaskAction, TaskError, TaskState, TaskStore, decide,
+};
 use byok_bot_collaboration::{PersonId, ThreadId, rules::Ending, views::Views};
 use byok_kernel::TenantId;
 use byok_store::{
@@ -10,7 +14,9 @@ use byok_store::{
     runs::{Place, RunStore, write_rows},
 };
 use serde::{Deserialize, Serialize};
-use std::{path::PathBuf, sync::Arc};
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, PoisonError};
 use tokio::sync::{Mutex, MutexGuard};
 
 const AREA: &str = "boki.code_run";
@@ -34,16 +40,42 @@ pub(super) struct Run {
     pub core: String,
     pub launch: Option<Launch>,
     pub receipt: Option<Receipt>,
+    /// The attempt in the record of the task, how far that was read for the prompt, and the version
+    /// that was there then.
+    pub attempt: u32,
+    pub told: u64,
+    pub replaces: Option<String>,
+    /// The earlier work that it was given.
+    pub given: Option<Content>,
+    pub made: Option<Made>,
     #[serde(skip)]
     version: Option<u64>,
 }
 
+/// What an earlier run left, for the next one to go on from.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct Content {
+    pub commit: String,
+    pub base: String,
+    /// Who worked on it, as far as no version tells.
+    pub makers: Vec<By>,
+}
+
 impl Run {
-    pub fn active(&self) -> bool {
-        matches!(
-            self.report.phase,
-            Phase::Preparing | Phase::Running | Phase::Stopping | Phase::Uncertain
-        )
+    pub fn makers(&self, bot: &str) -> Vec<By> {
+        let mut makers = self
+            .given
+            .as_ref()
+            .map_or_else(Vec::new, |it| it.makers.clone());
+        makers.extend(self.launch.as_ref().map(|launch| {
+            By::Agent(Agent {
+                id: bot.to_owned(),
+                run: launch.attempt.clone(),
+                // Nobody tells which one really ran.
+                model: None,
+            })
+        }));
+        makers
     }
     pub fn set(&mut self, phase: Phase, why: impl Into<String>) {
         self.report.phase = phase;
@@ -53,32 +85,80 @@ impl Run {
 
 pub(crate) struct Controller {
     pub(super) tasks: TaskStore,
-    db: Arc<SqliteStore>,
+    pub(super) db: Arc<SqliteStore>,
     pub(super) tenant: TenantId,
     pub(super) views: Views,
     pub(super) owner: PersonId,
-    root: PathBuf,
+    /// The agent that works on tasks.
+    pub(super) bot: String,
+    pub(super) root: PathBuf,
+    /// Only for deciding and saving, so that nobody waits for a long Git command or a check. Such
+    /// work is on a row first, and looks at it again afterwards.
     pub(super) gate: Mutex<()>,
+    /// The tasks whose working copy this process works on without the gate.
+    live: Arc<std::sync::Mutex<HashSet<String>>>,
+    pub(super) checks: super::checks::Runner,
+}
+
+/// What two runs of the Host for one task must not do at the same time.
+pub(super) struct Live(Arc<std::sync::Mutex<HashSet<String>>>, String);
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        all.remove(&self.1);
+    }
+}
+
+pub(super) async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, TaskError> + Send + 'static,
+) -> Result<T, TaskError> {
+    tokio::task::spawn_blocking(work).await.map_err(error)?
 }
 
 impl Controller {
     pub(crate) fn new(
         tasks: TaskStore,
-        db: Arc<SqliteStore>,
-        tenant: TenantId,
         views: Views,
         owner: PersonId,
+        bot: String,
         root: PathBuf,
+        environment: Option<super::checks::Environment>,
     ) -> Self {
         Self {
+            db: tasks.store.clone(),
+            tenant: tasks.tenant.clone(),
             tasks,
-            db,
-            tenant,
             views,
             owner,
+            bot,
+            checks: super::checks::Runner::new(&root, environment),
             root,
             gate: Mutex::new(()),
+            live: Arc::default(),
         }
+    }
+
+    pub(super) fn tools(&self) -> Arc<Tools> {
+        self.tasks.dependencies().tools.clone()
+    }
+
+    /// None: it is taken.
+    fn enter(&self, task: &str) -> Option<Live> {
+        let mut all = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+        all.insert(task.to_owned())
+            .then(|| Live(self.live.clone(), task.to_owned()))
+    }
+
+    fn is_live(&self, task: &str) -> bool {
+        let all = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+        all.contains(task)
+    }
+
+    /// The run as it is stored now, when it still is this one.
+    async fn again(&self, run: &Run, phase: Phase) -> Result<Option<Run>, TaskError> {
+        let now = self.load(&run.task).await?;
+        Ok(now.filter(|now| now.report.thread == run.report.thread && now.report.phase == phase))
     }
     pub(super) async fn load(&self, id: &str) -> Result<Option<Run>, TaskError> {
         let Some(r) = self.db.load_row(&self.tenant, AREA, id).await? else {
@@ -125,7 +205,7 @@ impl Controller {
                 at: 0,
             });
         }
-        if run.active() {
+        if run.report.phase.is_open() {
             index.push(Place {
                 index: ACTIVE.into(),
                 group: String::new(),
@@ -162,11 +242,16 @@ impl Controller {
         let guard = self.gate.lock().await;
         match action {
             TaskAction::Change { task, .. }
-                if self.load(task).await?.is_some_and(|r| r.active()) =>
+                if self
+                    .load(task)
+                    .await?
+                    .is_some_and(|r| r.report.phase.is_open()) =>
             {
                 return Err(error("Stop this attempt before editing the task."));
             }
-            TaskAction::Rebind { .. } if !self.pending().await?.is_empty() => {
+            TaskAction::Rebind { .. }
+                if !self.pending().await?.is_empty() || self.open_check().await?.is_some() =>
+            {
                 return Err(error(
                     "Wait for the running task before moving the project.",
                 ));
@@ -176,18 +261,59 @@ impl Controller {
         Ok(guard)
     }
 
-    pub(super) async fn verify_launch(&self, run: &Run) -> Result<PathBuf, TaskError> {
-        let (task, project, ready, base) = self.tasks.verified_task(&run.task).await?;
+    /// Whether the run is still for this task and this project. Its base may be behind by now: that
+    /// is for the verdict, and must not hold up the work on it.
+    async fn verify_run(&self, run: &Run) -> Result<(Task, Project, PathBuf, String), TaskError> {
+        let (task, project, ready, github) = self.tasks.verified_task(&run.task).await?;
         if task.revision != run.revision
             || task.state != TaskState::Todo
             || ready.core_id != run.core
             || project.revision != run.project_revision
             || project.common_dir != run.common
-            || base != run.report.base
         {
             return Err(TaskError::BindingChanged);
         }
-        Ok(ready.socket)
+        Ok((task, project, ready.socket, github))
+    }
+
+    /// Right before the launch it also has to begin where the task goes now.
+    pub(super) async fn verify_launch(&self, run: &Run) -> Result<PathBuf, TaskError> {
+        let (task, project, socket, github) = self.verify_run(run).await?;
+        if self.base(&task, &project, github).await? != run.report.base {
+            return Err(TaskError::BindingChanged);
+        }
+        self.verify_copy(run, &project, true).await?;
+        Ok(socket)
+    }
+
+    async fn base(
+        &self,
+        task: &Task,
+        project: &Project,
+        github: String,
+    ) -> Result<String, TaskError> {
+        let (tools, project) = (self.tools(), project.clone());
+        let delivery = task.brief.delivery.clone();
+        blocking(move || {
+            let git = checkout::git(&tools, &project, None)?;
+            checkout::base(&git, &project, delivery.as_deref(), &github)
+        })
+        .await
+    }
+
+    async fn verify_copy(&self, run: &Run, project: &Project, idle: bool) -> Result<(), TaskError> {
+        let (tools, project, run) = (self.tools(), project.clone(), run.clone());
+        blocking(move || {
+            let copy = Path::new(&run.report.checkout);
+            let git = checkout::git(&tools, &project, Some(copy))?;
+            checkout::verify(&git, &run)?;
+            if idle {
+                checkout::idle(&git, copy)
+            } else {
+                Ok(())
+            }
+        })
+        .await
     }
 
     pub(crate) async fn approval(
@@ -208,8 +334,8 @@ impl Controller {
             .as_ref()
             .filter(|l| l.attempt == attempt && run.report.phase == Phase::Running)
             .ok_or(TaskError::Stale)?;
-        self.verify_launch(&run).await?;
-        checkout::verify(&run)?;
+        let (_, project, ..) = self.verify_run(&run).await?;
+        self.verify_copy(&run, &project, false).await?;
         let live = execution::inspect(launch)
             .await
             .map_err(error)?
@@ -224,11 +350,13 @@ impl Controller {
         Ok(Some(guard))
     }
 
+    /// `guard` is given back before the working copy is made.
     async fn prepare(
-        &self,
+        self: &Arc<Self>,
+        guard: MutexGuard<'_, ()>,
         host: &PersonalHostBridge,
         task: &Task,
-        previous: Option<&Run>,
+        previous: Option<Run>,
     ) -> Result<Run, TaskError> {
         if task.state != TaskState::Todo {
             return Err(error("Resume the task before starting it."));
@@ -241,7 +369,7 @@ impl Controller {
         for id in self.pending().await? {
             if let Some(mut prior) = self.load(&id).await? {
                 self.reconcile(&mut prior).await?;
-                if prior.active() {
+                if prior.report.phase.is_active() {
                     return Err(error(
                         "Another managed task is running or needs reconciliation.",
                     ));
@@ -249,10 +377,29 @@ impl Controller {
             }
         }
         host.require_code_worker().await?;
-        let (current, project, ready, base) = self.tasks.verified_task(&task.id).await?;
+        let (current, project, ready, github) = self.tasks.verified_task(&task.id).await?;
         if current.revision != task.revision {
             return Err(TaskError::Stale);
         }
+        let basis = self.tasks.basis(&task.id).await?;
+        let verdict = decide(&basis.record, &basis.facts(None, super::judge::now())?);
+        if verdict.candidate.is_some() {
+            return Err(TaskError::Refused("Send this version back first."));
+        }
+        if !verdict.allows(Step::Submit) {
+            return Err(TaskError::Refused("This can’t be done with this task now."));
+        }
+        let base = self.base(&current, &project, github).await?;
+        let given = previous
+            .as_ref()
+            .and_then(|old| old.content(&basis, &self.bot));
+        let begins_at = match &given {
+            Some(given) if given.base == base => given.commit.clone(),
+            _ => base.clone(),
+        };
+        let more = self
+            .instructions(&basis, &verdict, given.as_ref(), &project, &base)
+            .await?;
         let mut token = [0u8; 16];
         getrandom::fill(&mut token).map_err(error)?;
         let thread = format!("code-{:032x}", u128::from_le_bytes(token));
@@ -266,38 +413,60 @@ impl Controller {
             task: task.id.clone(),
             format: 1,
             core: ready.core_id,
-            common: project.common_dir,
+            common: project.common_dir.clone(),
             revision: task.revision,
             project_revision: project.revision,
             git_dir: PathBuf::new(),
             launch: None,
             receipt: None,
-            version: previous.and_then(|r| r.version),
+            attempt: basis.record.attempt(),
+            told: basis.record.revision(),
+            replaces: basis
+                .record
+                .candidates()
+                .next_back()
+                .map(|last| last.id.clone()),
+            given,
+            made: None,
+            version: previous.as_ref().and_then(|r| r.version),
             report: Report {
-                generation: previous.map_or(1, |old| old.report.generation + 1),
+                generation: previous.as_ref().map_or(1, |old| old.report.generation + 1),
                 thread,
                 checkout: path.to_str().ok_or(TaskError::NoRepository)?.into(),
                 base,
                 phase: Phase::Preparing,
                 summary: "Preparing the working copy".into(),
                 diff: String::new(),
-                check: String::new(),
                 terminal: None,
             },
         };
+        let Some(_live) = self.enter(&task.id) else {
+            return Err(TaskError::Stale);
+        };
         // Commit the intent before creating a directory. Recovery never repeats a launch.
-        self.save(&mut run, previous).await?;
-        let planned = run.clone();
-        let result = tokio::task::spawn_blocking(move || checkout::create(&project.root, &planned))
-            .await
-            .map_err(error)?;
-        match result {
+        self.save(&mut run, previous.as_ref()).await?;
+        drop(guard);
+        let tools = self.tools();
+        let opened = blocking(move || {
+            let git = checkout::git(&tools, &project, None)?;
+            checkout::open(&git, &project, &path, &begins_at)
+        })
+        .await;
+        let _guard = self.gate.lock().await;
+        let Some(mut run) = self.again(&run, Phase::Preparing).await? else {
+            // It was stopped meanwhile.
+            return self.load(&task.id).await?.ok_or(TaskError::Stale);
+        };
+        match opened {
             Err(e) => run.set(Phase::Failed, e.to_string()),
             Ok(dir) => {
                 run.git_dir = dir;
                 run.set(Phase::Preparing, "Waiting for the Device");
                 self.save(&mut run, None).await?;
-                if let Err(e) = host.start_code_thread(&run.report.thread, task).await {
+                if let Err(e) = host
+                    .start_code_thread(&run.report.thread, task, &more)
+                    .await
+                {
                     run.set(Phase::Uncertain, e.to_string());
                 } else {
                     return Ok(run);
@@ -308,17 +477,25 @@ impl Controller {
         Ok(run)
     }
 
-    async fn reconcile(&self, run: &mut Run) -> Result<(), TaskError> {
-        if !run.active() {
+    async fn reconcile(self: &Arc<Self>, run: &mut Run) -> Result<(), TaskError> {
+        if !run.report.phase.is_open() || self.is_live(&run.task) {
             return Ok(());
         }
-        let before = run.report.clone();
-        let original = run.receipt.clone();
-        if let Err(e) = self.observe(run).await {
-            run.set(Phase::Uncertain, e.to_string());
+        if run.report.phase != Phase::Collecting {
+            let before = run.report.clone();
+            let original = run.receipt.clone();
+            if let Err(e) = self.observe(run).await {
+                run.set(Phase::Uncertain, e.to_string());
+            }
+            if run.report != before || run.receipt != original {
+                self.save(run, None).await?
+            }
         }
-        if run.report != before || run.receipt != original {
-            self.save(run, None).await?
+        // They begin once the gate is free.
+        match run.report.phase {
+            Phase::Collecting => self.collect(run),
+            Phase::Stopped | Phase::Failed => self.show_unfinished(run),
+            _ => {}
         }
         Ok(())
     }
@@ -371,51 +548,18 @@ impl Controller {
                 "No confirmed execution. Stop to close this request without replaying it.",
             ));
         };
-        let result = match &last.ending {
+        match &last.ending {
             Ending::Succeeded { .. }
                 if run
                     .receipt
                     .as_ref()
                     .is_some_and(|r| r.finished && r.exit_code == Some(0)) =>
             {
-                Phase::Review
+                run.set(Phase::Collecting, "Making a version of the changes");
             }
-            Ending::Cancelled => Phase::Stopped,
-            _ => Phase::Failed,
-        };
-        // The remote target can move independently of a worker's exit. A stale
-        // candidate must not hold the device's only background slot forever.
-        self.collect(run, result).await?;
-        self.check_candidate(run).await;
-        Ok(())
-    }
-
-    async fn check_candidate(&self, run: &mut Run) {
-        if run.report.phase == Phase::Review
-            && let Err(e) = self.verify_launch(run).await
-        {
-            run.set(
-                Phase::Failed,
-                format!("Recheck the original candidate before retrying. {e}"),
-            );
-            run.report.check.push_str(" · Stale candidate");
-        }
-    }
-
-    async fn collect(&self, run: &mut Run, phase: Phase) -> Result<(), TaskError> {
-        let copy = run.clone();
-        let (diff, check, ok) = tokio::task::spawn_blocking(move || checkout::changes(&copy))
-            .await
-            .map_err(error)??;
-        run.report.diff = diff;
-        run.report.check = check;
-        match phase {
-            Phase::Review if ok => run.set(
-                Phase::Review,
-                "Git checks only. Project tests and independent review are still required.",
-            ),
-            Phase::Review => run.set(Phase::Failed, "No changes or the Git check failed."),
-            Phase::Stopped => run.set(Phase::Stopped, "Stopped. The working copy is retained."),
+            Ending::Cancelled => {
+                run.set(Phase::Stopped, "Stopped. The working copy is retained.");
+            }
             _ => run.set(
                 Phase::Failed,
                 "The attempt did not succeed. Inspect the working copy.",
@@ -424,36 +568,128 @@ impl Controller {
         Ok(())
     }
 
+    /// Makes the version of a run that ended well, beside everything else.
+    fn collect(self: &Arc<Self>, run: &Run) {
+        let Some(live) = self.enter(&run.task) else {
+            return;
+        };
+        let (this, run) = (self.clone(), run.clone());
+        tokio::spawn(async move {
+            let _live = live;
+            let ended = match this.submit(&run).await {
+                Ok(()) => return,
+                // Nothing would be different the next time.
+                Err(why @ (TaskError::Refused(_) | TaskError::Stale)) if is_final(&why) => {
+                    (Phase::Failed, why)
+                }
+                Err(why) => (Phase::Held, why),
+            };
+            let _guard = this.gate.lock().await;
+            if let Ok(Some(mut run)) = this.again(&run, Phase::Collecting).await {
+                run.set(ended.0, ended.1.to_string());
+                let _ = this.save(&mut run, None).await;
+            }
+        });
+    }
+
+    /// Each step can be done again after a crash, and then gives the same.
+    async fn submit(&self, run: &Run) -> Result<(), TaskError> {
+        let basis = self.tasks.basis(&run.task).await?;
+        let made = match &run.made {
+            Some(made) => made.clone(),
+            None => {
+                let (tools, project, copy) = (self.tools(), basis.project.clone(), run.clone());
+                let (title, record) = (basis.task.brief.title.clone(), basis.record.clone());
+                let (made, diff) = blocking(move || {
+                    let dir = Path::new(&copy.report.checkout);
+                    let git = checkout::git(&tools, &project, Some(dir))?;
+                    let made = candidate::make(&git, &copy, &title, record.candidates())?;
+                    let diff = candidate::diff(&git, dir, &copy.report.base, &made.commit);
+                    Ok((made, diff))
+                })
+                .await?;
+                let _guard = self.gate.lock().await;
+                let Some(mut run) = self.again(run, Phase::Collecting).await? else {
+                    return Ok(());
+                };
+                run.made = Some(made.clone());
+                run.report.diff = diff;
+                self.save(&mut run, None).await?;
+                made
+            }
+        };
+        let ready = self.tasks.verified_task(&run.task).await?;
+        let _guard = self.gate.lock().await;
+        let Some(mut run) = self.again(run, Phase::Collecting).await? else {
+            return Ok(());
+        };
+        if ready.1.common_dir != run.common {
+            return Err(TaskError::BindingChanged);
+        }
+        self.put_up(&run, made).await?;
+        run.set(Phase::Ended, "");
+        self.save(&mut run, None).await
+    }
+
+    /// The changes of a run that made no version, for the user to look at.
+    fn show_unfinished(self: &Arc<Self>, run: &Run) {
+        let Some(live) = self.enter(&run.task) else {
+            return;
+        };
+        let (this, run) = (self.clone(), run.clone());
+        tokio::spawn(async move {
+            let _live = live;
+            let Ok(project) = this.tasks.basis(&run.task).await.map(|it| it.project) else {
+                return;
+            };
+            let (tools, copy) = (this.tools(), run.clone());
+            let diff = blocking(move || {
+                let git = checkout::git(&tools, &project, Some(copy.report.checkout.as_ref()))?;
+                candidate::unfinished(&git, &copy)
+            });
+            let Ok(diff) = diff.await else { return };
+            let _guard = this.gate.lock().await;
+            if let Ok(Some(mut now)) = this.again(&run, run.report.phase).await {
+                now.report.diff = diff;
+                let _ = this.save(&mut now, None).await;
+            }
+        });
+    }
+
     pub(crate) async fn manage(
-        &self,
+        self: &Arc<Self>,
         host: &PersonalHostBridge,
         id: &str,
         revision: u64,
         action: Action,
     ) -> Result<Option<Report>, TaskError> {
-        let _guard = self.gate.lock().await;
+        let guard = self.gate.lock().await;
         let task = self.tasks.task(id).await?;
         if revision != task.revision && !matches!(action, Action::Stop(_)) {
             return Err(TaskError::Stale);
         }
         let previous = self.load(id).await?;
-        if let Action::Stop(seen) | Action::Retry(seen) = action
+        if let Action::Stop(seen) | Action::Retry(seen) | Action::Collect(seen) = action
             && !previous
                 .as_ref()
                 .is_some_and(|r| r.report.generation == seen)
         {
             return Err(TaskError::Stale);
         }
-        if action == Action::Start && previous.is_none()
-            || matches!(action, Action::Retry(_)) && previous.as_ref().is_some_and(|r| !r.active())
+        let open = previous.as_ref().map(|r| r.report.phase.is_open());
+        if action == Action::Start && open.is_none()
+            || matches!(action, Action::Retry(_)) && open == Some(false)
         {
-            let run = self.prepare(host, &task, previous.as_ref()).await?;
+            let run = self.prepare(guard, host, &task, previous).await?;
             return Ok(Some(run.report));
         }
         let Some(mut run) = previous else {
             return Ok(None);
         };
-        if matches!(action, Action::Stop(_)) && run.active() {
+        if matches!(action, Action::Stop(_)) && run.report.phase == Phase::Collecting {
+            run.set(Phase::Stopped, "Stopped. The working copy is retained.");
+            self.save(&mut run, None).await?;
+        } else if matches!(action, Action::Stop(_)) && run.report.phase.is_active() {
             run.set(Phase::Stopping, "Stopping the Worker");
             self.save(&mut run, None).await?;
             let cancelled = host.stop_code_thread(&run.report.thread).await?;
@@ -466,48 +702,59 @@ impl Controller {
                 }
             }
         }
-        if run.active() {
-            self.reconcile(&mut run).await?
-        } else if run.report.phase == Phase::Review {
-            let old = run.report.clone();
-            self.collect(&mut run, Phase::Review).await?;
-            if old.check != run.report.check || old.diff != run.report.diff {
-                run.set(
-                    Phase::Failed,
-                    "The working copy changed after verification. Previous evidence is stale.",
-                );
-            }
-            self.check_candidate(&mut run).await;
-            if run.report != old {
-                self.save(&mut run, None).await?;
+        if matches!(action, Action::Collect(_)) && run.report.phase == Phase::Held {
+            run.set(Phase::Collecting, "Making a version of the changes");
+            self.save(&mut run, None).await?;
+        }
+        self.reconcile(&mut run).await?;
+        Ok(Some(run.report))
+    }
+
+    pub(crate) async fn project(
+        self: &Arc<Self>,
+        query: crate::tasks::TaskQuery,
+    ) -> Result<crate::tasks::TaskView, TaskError> {
+        let guard = self.gate.lock().await;
+        self.tasks.dependencies().readable().await?;
+        let mut active = None;
+        let mut phases = BTreeMap::new();
+        for id in keys(&*self.db, &self.tenant, AREA, "runs", "").await? {
+            if let Some(mut run) = self.load(&id).await? {
+                self.reconcile(&mut run).await?;
+                if run.report.phase.is_active() {
+                    active = Some((run.task.clone(), run.revision, run.report.generation));
+                }
+                phases.insert(id, run.report.phase);
             }
         }
-        Ok(Some(run.report))
+        drop(guard);
+        let stages = self.stages(phases.keys()).await?;
+        let mut view = self.tasks.with_runs(query, phases, stages).await?;
+        view.active = active;
+        Ok(view)
+    }
+
+    /// What a crash has left. The checks first: their processes may still be there.
+    pub(crate) async fn recover(self: &Arc<Self>) -> Result<(), TaskError> {
+        self.recover_checks().await?;
+        let _guard = self.gate.lock().await;
+        for id in self.pending().await? {
+            if let Some(run) = self.load(&id).await?
+                && run.report.phase == Phase::Collecting
+            {
+                self.collect(&run);
+            }
+        }
+        Ok(())
     }
 }
 
-impl Controller {
-    pub(crate) async fn project(
-        &self,
-        query: crate::tasks::TaskQuery,
-    ) -> Result<crate::tasks::TaskView, TaskError> {
-        let _guard = self.gate.lock().await;
-        self.tasks.dependencies().readable().await?;
-        let mut active = None;
-        let mut phases = std::collections::BTreeMap::new();
-        for id in keys(&*self.db, &self.tenant, AREA, "runs", "").await? {
-            if let Some(mut run) = self.load(&id).await? {
-                if run.active() {
-                    self.reconcile(&mut run).await?;
-                }
-                if run.active() {
-                    active = Some((run.task.clone(), run.revision, run.report.generation));
-                }
-                phases.insert(id, (run.revision, run.report.phase));
-            }
-        }
-        let mut view = self.tasks.with_phases(query, phases).await?;
-        view.active = active;
-        Ok(view)
+/// Whether the content itself is refused. Everything else can be put right in the working copy, or
+/// goes away.
+fn is_final(why: &TaskError) -> bool {
+    match why {
+        TaskError::Refused(why) => [candidate::NO_CHANGES, crate::tasks::SAME_AGAIN].contains(why),
+        TaskError::Stale => true,
+        _ => false,
     }
 }

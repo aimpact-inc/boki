@@ -12,8 +12,7 @@
 //! submodule.
 
 mod cleanup;
-mod command;
-mod inspect;
+pub(crate) mod inspect;
 mod records;
 mod turn;
 mod write;
@@ -31,7 +30,7 @@ use byok_store::{SqliteStore, StoreError};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
-use command::Tools;
+use crate::command::Tools;
 use records::{Claim, Records};
 use turn::Turn;
 

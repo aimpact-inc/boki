@@ -42,6 +42,7 @@ use byok_wire::v9::common::ToolsetId;
 use common::host::{
     find_boki_worker_binary, find_pi_runtime_binary, open_real_host, until as until_host,
 };
+use common::model::{Model, text};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::sync::{Notify, Semaphore, watch};
@@ -433,86 +434,6 @@ impl Device {
             executions,
             exchange,
         }
-    }
-}
-
-// --- The model ----------------------------------------------------------------------------------
-
-/// A chat model that calls what the last message of the owner lists after `[[calls]]`, and then
-/// answers with everything that the tools said.
-#[derive(Clone, Default)]
-struct Model(Arc<Mutex<Vec<Value>>>);
-
-fn text(content: &Value) -> String {
-    match content.as_array() {
-        Some(parts) => parts.iter().map(|part| text(&part["text"])).collect(),
-        None => content.as_str().unwrap_or_default().to_owned(),
-    }
-}
-
-impl Model {
-    /// The base URL. It ends with the test.
-    async fn serve(&self) -> String {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/v1", listener.local_addr().unwrap());
-        let model = self.clone();
-        let answer = move |body: String| std::future::ready(model.answer(&body));
-        let app = axum::Router::new().fallback(answer);
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        url
-    }
-
-    fn answer(&self, body: &str) -> axum::http::Response<String> {
-        let body: Value = serde_json::from_str(body).unwrap();
-        let messages = body["messages"].as_array().unwrap();
-        let last = messages.iter().rposition(|it| it["role"] == "user");
-        let turn = &messages[last.unwrap()..];
-        let asked = text(&turn[0]["content"]);
-        let calls: Vec<(String, Value)> = asked
-            .rsplit_once("[[calls]] ")
-            .and_then(|(_, rest)| serde_json::from_str(rest.lines().next()?).ok())
-            .unwrap_or_default();
-        let said = turn.iter().filter(|it| it["role"] == "tool");
-        let said: Vec<_> = said.map(|it| text(&it["content"])).collect();
-        let submit = body["tools"].as_array().into_iter().flatten();
-        let mut submit = submit.filter_map(|tool| tool["function"]["name"].as_str());
-        let submit = submit.find(|name| name.ends_with("submit_result"));
-        let next = calls.get(said.len()).cloned();
-        let next = next.or_else(|| {
-            let is_first = said.len() == calls.len();
-            submit
-                .filter(|_| is_first)
-                .map(|name| (name.to_owned(), json!({})))
-        });
-        let (delta, finish) = match next {
-            Some((name, arguments)) => {
-                let function = json!({"name": name, "arguments": arguments.to_string()});
-                let id = format!("call-{}", messages.len());
-                let call = json!({"index": 0, "id": id, "type": "function", "function": function});
-                (
-                    json!({"role": "assistant", "tool_calls": [call]}),
-                    "tool_calls",
-                )
-            }
-            None => {
-                let content = json!(said[..calls.len().min(said.len())]).to_string();
-                (json!({"role": "assistant", "content": content}), "stop")
-            }
-        };
-        self.0.lock().unwrap().push(body);
-        let chunk = |delta: Value, finish: Option<&str>| {
-            let choice = json!({"index": 0, "delta": delta, "finish_reason": finish});
-            let chunk = json!({"id": "chat", "object": "chat.completion.chunk", "created": 0,
-                "model": "test", "choices": [choice]});
-            format!("data: {chunk}\n\n")
-        };
-        let body = chunk(delta, None) + &chunk(json!({}), Some(finish)) + "data: [DONE]\n\n";
-        let answer = axum::http::Response::builder().header("content-type", "text/event-stream");
-        answer.body(body).unwrap()
-    }
-
-    fn requests(&self) -> Vec<Value> {
-        self.0.lock().unwrap().clone()
     }
 }
 
@@ -1014,8 +935,8 @@ async fn claude_writes_in_the_checkout_of_its_thread() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs an isolated hc via BOKI_HC_SOCKET and a built boki-worker"]
 async fn managed_task_runs_in_one_real_terminal_and_survives_restart() {
-    use boki_app::managed::{Action, Phase};
-    use boki_app::tasks::{Brief, TaskAction, TaskCommand, TaskQuery, TaskState};
+    use boki_app::managed::{Action, Phase, WorkAction};
+    use boki_app::tasks::{Brief, Missing, Stage, TaskAction, TaskCommand, TaskQuery, TaskState};
     let socket = PathBuf::from(std::env::var_os("BOKI_HC_SOCKET").expect("isolated socket"));
     let live = std::env::var_os("BOKI_ACCEPT_GITHUB").is_some();
     let data = tempfile::tempdir().unwrap();
@@ -1154,10 +1075,10 @@ async fn managed_task_runs_in_one_real_terminal_and_survives_restart() {
                 .await
                 .unwrap()
                 .unwrap();
-            if !matches!(r.phase, Phase::Preparing | Phase::Running) {
+            if !r.phase.is_open() {
                 assert_eq!(
                     r.phase,
-                    Phase::Review,
+                    Phase::Ended,
                     "{r:?}; {:?} model calls",
                     model.requests().len()
                 );
@@ -1170,11 +1091,17 @@ async fn managed_task_runs_in_one_real_terminal_and_survives_restart() {
     .await
     .unwrap();
     assert!(
-        end.terminal.is_some()
-            && end.diff.contains("from managed checkout")
-            && end.check.contains('✓'),
+        end.terminal.is_some() && end.diff.contains("from managed checkout"),
         "{end:?}"
     );
+    let work = host.work(&task.id, WorkAction::Look).await.unwrap();
+    let candidate = work.verdict.candidate.clone().unwrap();
+    assert_eq!(
+        git(&repo, &["show", &format!("{}:made.txt", candidate.commit)]),
+        "from managed checkout\n"
+    );
+    assert_eq!(work.verdict.stage, Stage::Verifying);
+    assert_eq!(work.verdict.missing, [Missing::NoPolicy]);
     assert!(!repo.join("made.txt").exists());
     assert_eq!(git(&repo, &["status", "--porcelain"]), "");
     assert_eq!(
@@ -1189,10 +1116,11 @@ async fn managed_task_runs_in_one_real_terminal_and_survives_restart() {
         })
         .await
         .unwrap();
-    assert_eq!(view.phases.get(&task.id), Some(&Phase::Review));
+    assert_eq!(view.phases.get(&task.id), Some(&Phase::Ended));
+    assert_eq!(view.stages.get(&task.id), Some(&Stage::Verifying));
     assert_eq!(
         (view.totals.review, view.totals.todo, view.totals.working),
-        (1, 0, 0)
+        (0, 0, 1)
     );
     let n = model.requests().len();
     host.shutdown().await;
@@ -1210,22 +1138,35 @@ async fn managed_task_runs_in_one_real_terminal_and_survives_restart() {
         "GitHub read={live}, base={base}, hc={:?}, {} model calls, unchanged after restart",
         recovered.terminal, n
     );
-    assert!(end.check.contains("apply --cached --check ✓"));
     if !live {
         use boki_app::tasks::TaskError;
         write(
             &Path::new(&end.checkout).join("made.txt"),
             "after checks   \n",
         );
+        // The version stays what it was, and only sending it back begins another run.
         let changed = reopened
             .manage(&task.id, task.revision, Action::Inspect)
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(changed.phase, Phase::Failed);
-        assert!(changed.check.contains("git diff --check ✗"));
+        assert_eq!(changed, end);
+        let retry = Action::Retry(end.generation);
+        assert!(matches!(
+            reopened.manage(&task.id, task.revision, retry).await,
+            Err(TaskError::Refused(_))
+        ));
+        let work = reopened.work(&task.id, WorkAction::Look).await.unwrap();
+        assert_eq!(work.verdict.candidate.as_ref(), Some(&candidate));
+        let back = WorkAction::SendBack {
+            request: "back".into(),
+            candidate: candidate.id.clone(),
+            reason: "Once more".into(),
+            seen: work.seen(),
+        };
+        reopened.work(&task.id, back).await.unwrap();
         let retry = reopened
-            .manage(&task.id, task.revision, Action::Retry(end.generation))
+            .manage(&task.id, task.revision, retry)
             .await
             .unwrap()
             .unwrap();
@@ -1247,16 +1188,17 @@ async fn managed_task_runs_in_one_real_terminal_and_survives_restart() {
             .decide_thread_approval(&wait.thread_id, &wait.approval_id, true, "Approve")
             .await
             .unwrap();
-        // Change the upstream ref after the tool receipt, before collecting local evidence.
+        // This task goes nowhere, so it does not matter that GitHub has moved. But the same content
+        // is no new version.
         fixture.set_sha(&"2".repeat(40));
-        let stale = tokio::time::timeout(Duration::from_secs(35), async {
+        let same = tokio::time::timeout(Duration::from_secs(35), async {
             loop {
                 let next = reopened
                     .manage(&task.id, task.revision, Action::Inspect)
                     .await
                     .unwrap()
                     .unwrap();
-                if matches!(next.phase, Phase::Failed | Phase::Review) {
+                if !next.phase.is_open() {
                     break next;
                 }
                 tokio::time::sleep(Duration::from_millis(150)).await;
@@ -1264,8 +1206,7 @@ async fn managed_task_runs_in_one_real_terminal_and_survives_restart() {
         })
         .await
         .unwrap();
-        assert_eq!(stale.phase, Phase::Failed, "{stale:?}");
-        assert!(stale.check.contains("Stale candidate"), "{stale:?}");
+        assert_eq!(same.phase, Phase::Failed, "{same:?}");
         assert!(
             reopened
                 .tasks(TaskQuery::default())
@@ -1276,7 +1217,7 @@ async fn managed_task_runs_in_one_real_terminal_and_survives_restart() {
         );
         fixture.set_sha(&base);
         let last = reopened
-            .manage(&task.id, task.revision, Action::Retry(stale.generation))
+            .manage(&task.id, task.revision, Action::Retry(same.generation))
             .await
             .unwrap()
             .unwrap();
