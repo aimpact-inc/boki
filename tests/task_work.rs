@@ -615,6 +615,68 @@ async fn a_version_has_the_files_as_they_are_and_names_what_it_leaves_out() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_name_that_changes_only_its_case_is_a_change() {
+    let shop = Shop::new().await;
+    std::fs::create_dir(shop.repo.join("Old")).unwrap();
+    for name in ["Foo.txt", "Old/a.txt", "Note.log"] {
+        write(&shop.repo.join(name), name);
+    }
+    write(&shop.repo.join(".gitignore"), "ignored/\n*.log\n");
+    git(&shop.repo, &["add", "-f", "Note.log"]);
+    commit(&shop.repo, "names");
+    shop.code.set_sha(&shop.tip());
+    let names = |version: &Candidate| {
+        let tree = ["ls-tree", "-r", "--name-only", &version.commit];
+        git(&shop.repo, &tree)
+    };
+    let host = shop.open().await;
+    let project = shop.project(&host).await;
+    let renames = "git mv Foo.txt foo.txt; mv Old o; mv o old; mv Note.log n; mv n note.log; \
+                   echo b >old/b.txt; echo 'uses foo.txt' >price.txt";
+    let task = create(&host, &project, "Names", Some("main"), &[runs(renames)]).await;
+    let made = version(&host, &task, Action::Start).await;
+    let expected = ".gitignore\nfoo.txt\nnote.log\nold/a.txt\nold/b.txt\nprice.txt";
+    assert_eq!((&*names(&made), &*made.limits), (expected, ""));
+
+    // The copy of a check has them, and leaves nothing behind.
+    let there = "ls | grep -qx foo.txt && ls | grep -qx old && ls | grep -qx note.log";
+    set(&host, &project, 0, vec![check("names", there)]).await;
+    let before = shop.worktrees();
+    let work = checked(&host, &task, &made).await;
+    assert_eq!(results(&work)["names"].0, Outcome::Passed);
+    assert_eq!(shop.worktrees(), before);
+
+    // So has the next run, which starts from this version.
+    let more = doing(&[runs("ls >seen.txt")]);
+    send_back(&host, &task, "back", &more).await;
+    let retry = Action::Retry(inspect(&host, &task).await.generation);
+    let next = version(&host, &task, retry).await;
+    assert_eq!(names(&next), format!("{expected}\nseen.txt"));
+    let seen = git(&shop.repo, &["show", &format!("{}:seen.txt", next.commit)]);
+    assert_eq!(seen, "foo.txt\nnote.log\nold\nprice.txt\nseen.txt");
+
+    let alone = [runs("git mv Foo.txt foo.txt")];
+    let task = create(&host, &project, "Alone", None, &alone).await;
+    let made = version(&host, &task, Action::Start).await;
+    assert!(names(&made).contains("foo.txt"));
+
+    // Of two such names this disk has only one. Neither may be lost without a word.
+    let id = git(&shop.repo, &["rev-parse", "HEAD:price.txt"]);
+    let entry = format!("100644,{id},Price.txt");
+    git(
+        &shop.repo,
+        &["update-index", "--add", "--cacheinfo", &entry],
+    );
+    git(&shop.repo, &["commit", "-q", "-m", "two"]);
+    shop.code.set_sha(&shop.tip());
+    let task = create(&host, &project, "Two", None, &[makes("a.txt", "a")]).await;
+    let report = attempt(&host, &task, Action::Start).await;
+    assert_eq!(report.phase, Phase::Held, "{report:?}");
+    assert!(report.summary.contains("every file"), "{report:?}");
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_was_made_for_another_goal_is_no_answer_to_the_new_one() {
     let shop = Shop::new().await;
     let host = shop.open().await;

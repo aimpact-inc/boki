@@ -1,8 +1,11 @@
 //! Makes a commit of what a run left in its working copy. Boki commits the files as they are: neither
 //! the index nor the commits of the agent count, so that it can't hide a change in either.
 
-use std::ffi::OsStr;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::os::unix::ffi::OsStrExt as _;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -18,6 +21,7 @@ const NAMED_MAX: usize = 20;
 const NAME_MAX: usize = 120;
 
 pub(super) const NO_CHANGES: &str = "Nothing was changed, so there is no new version.";
+const NOT_EVERY_FILE: &str = "Git can’t take every file of the working copy.";
 
 /// The content of a run, kept in the repository.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,9 +41,83 @@ struct Index(tempfile::TempDir);
 
 impl Index {
     fn run(&self, git: &Git, dir: &Path, arguments: &[&str]) -> Result<Answer, Fault> {
+        self.tell(git, dir, arguments, &[])
+    }
+
+    fn tell(
+        &self,
+        git: &Git,
+        dir: &Path,
+        arguments: &[&str],
+        input: &[u8],
+    ) -> Result<Answer, Fault> {
         let index = self.0.path().join("index");
         let variables = [("GIT_INDEX_FILE", index.as_os_str())];
-        work(git, dir, arguments, &variables, &[])
+        work(git, dir, arguments, &variables, input)
+    }
+
+    /// On a disk that doesn't tell upper from lower case Git keeps the names of the base. They get
+    /// the case that they have on the disk.
+    fn rename(&self, git: &Git, dir: &Path, base: &str) -> Result<(), TaskError> {
+        let all = self
+            .run(git, dir, &["ls-files", "--stage", "-z"])?
+            .success()?;
+        let mut disk = Disk::default();
+        let (mut removed, mut added, mut names) = (vec![], vec![], vec![]);
+        for entry in entries(&all) {
+            // Mode, id and stage, a tab, and the name.
+            let tab = entry.iter().position(|b| *b == b'\t').ok_or(Fault)?;
+            let (about, old) = (&entry[..tab], &entry[tab + 1..]);
+            let new = disk.name(dir, path(old));
+            let new = new.as_os_str().as_bytes();
+            if new == old {
+                continue;
+            }
+            let id = about.split(|b| *b == b' ').nth(1).ok_or(Fault)?;
+            removed.extend([b"0 ", &*vec![b'0'; id.len()], b"\t", old, b"\0"].concat());
+            added.extend([about, b"\t", new, b"\0"].concat());
+            names.extend([old, new].map(path));
+        }
+        if names.is_empty() {
+            return Ok(());
+        }
+        let known = git.read(dir, &["ls-tree", "-r", "-z", "--name-only", base])?;
+        let known: HashSet<_> = entries(&known).map(path).collect();
+        if names
+            .chunks(2)
+            .any(|pair| pair.iter().all(|it| known.contains(it)))
+        {
+            return Err(TaskError::Refused(NOT_EVERY_FILE));
+        }
+        removed.extend(added);
+        let change = ["update-index", "-z", "--index-info"];
+        self.tell(git, dir, &change, &removed)?.success()?;
+        Ok(())
+    }
+}
+
+/// The names in each folder of a working copy, as far as they were asked for.
+#[derive(Default)]
+struct Disk(HashMap<PathBuf, HashSet<OsString>>);
+
+impl Disk {
+    /// The name of a file with the case that it has on the disk.
+    fn name(&mut self, dir: &Path, name: PathBuf) -> PathBuf {
+        let mut found = PathBuf::new();
+        for part in &name {
+            let there = self.0.entry(found.clone()).or_insert_with(|| {
+                let names = fs::read_dir(dir.join(&found)).into_iter().flatten();
+                names.filter_map(|it| Some(it.ok()?.file_name())).collect()
+            });
+            let lower = |name: &OsStr| name.to_string_lossy().to_lowercase();
+            let other = if there.contains(part) {
+                None
+            } else {
+                there.iter().find(|it| lower(it) == lower(part))
+            };
+            found.push(other.map_or(part, |it| it));
+        }
+        found
     }
 }
 
@@ -49,10 +127,9 @@ fn tree(git: &Git, dir: &Path, base: &str) -> Result<(Index, String), TaskError>
     index.run(git, dir, &["read-tree", base])?.success()?;
     let all = ["-c", "add.ignoreErrors=false", "add", "--all", "--", "."];
     if index.run(git, dir, &all)?.code != Some(0) {
-        return Err(TaskError::Refused(
-            "Git can’t take every file of the working copy.",
-        ));
+        return Err(TaskError::Refused(NOT_EVERY_FILE));
     }
+    index.rename(git, dir, base)?;
     let tree = line(index.run(git, dir, &["write-tree"])?.success()?)?;
     Ok((index, tree))
 }
