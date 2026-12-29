@@ -98,7 +98,7 @@ pub fn sidebar(nav: Nav, code: CodeStore) -> impl IntoElement {
         .child(session_list(code))
 }
 
-/// The name of a project, for screen readers also with what its [`mark`] says.
+/// The name of a project with what its [`mark`] says, for search and for screen readers.
 fn spoken(name: String, waits: bool) -> SharedString {
     if waits {
         trf!("code.waitsIn", project = name)
