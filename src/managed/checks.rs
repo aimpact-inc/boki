@@ -20,10 +20,10 @@ use byok_store::runs::{Place, RunStore as _, write_rows};
 use serde::{Deserialize, Serialize};
 
 use super::Checking;
-use super::checkout;
 use super::controller::{Controller, blocking, error};
 use super::judge::now;
-use crate::command::{Git, Tools, working_in};
+use super::{candidate, checkout};
+use crate::command::{Git, Tools, is_ours, working_in};
 use crate::rows::{json_change, keys};
 use crate::tasks::{
     Basis, By, Check, Evidence, Fact, HostStep, Missing, Outcome, Project, Step, TaskError, decide,
@@ -425,21 +425,23 @@ fn run(
             Err(_) => return Ended::unfinished("The login shell gave no environment."),
         },
     };
-    let opened = checkout::git(tools, project, None).and_then(|git| {
-        checkout::open(&git, project, &started.copy, &started.commit)?;
-        Ok(git)
-    });
-    let Ok(git) = opened else {
-        return Ended::unfinished("There was no copy to run it in.");
-    };
-    let mut ended = in_copy(started, trees, clean(environment), stop);
-    if changed(&git, &started.copy) {
+    // Anew each time: whatever ran since can have set up more programs.
+    let git = |copy| checkout::git(tools, project, copy);
+    let copy = &*started.copy;
+    let mut ended = if checkout::open(tools, project, copy, &started.commit).is_err() {
+        Ended::unfinished("There was no copy to run it in.")
+    } else if !git(Some(copy)).is_ok_and(|git| candidate::is_in(&git, copy, &started.commit)) {
+        Ended::unfinished("The files of its copy were not those of this version.")
+    } else {
+        let mut ended = in_copy(started, trees, clean(environment), stop);
+        if git(Some(copy)).is_ok_and(|git| changed(&git, copy)) {
+            let why = "It changed files in its copy. This version doesn’t have those changes.";
+            ended.limits.push(why.into());
+        }
         ended
-            .limits
-            .push("It changed files in its copy. This version doesn’t have those changes.".into());
-    }
-    if !remove(&git, project, &started.copy) {
-        ended.limits.push(kept(&started.copy));
+    };
+    if !git(None).is_ok_and(|git| remove(&git, project, copy)) {
+        ended.limits.push(kept(copy));
     }
     ended
 }
@@ -542,10 +544,7 @@ fn clean(environment: Environment) -> Environment {
         "GIT_COMMON_DIR",
     ];
     let mut environment = byok_device::environment::of_agents(environment);
-    environment.retain(|name, _| {
-        let name = name.to_string_lossy();
-        !name.starts_with("BOKI_") && !name.starts_with("HC_") && !AIMED.contains(&&*name)
-    });
+    environment.retain(|name, _| !is_ours(name) && !AIMED.contains(&&*name.to_string_lossy()));
     if let Some(path) = environment.get_mut(OsStr::new("PATH")) {
         // A relative folder would be one of the version itself.
         let folders = std::env::split_paths(path).filter(|folder| folder.is_absolute());

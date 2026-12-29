@@ -134,6 +134,17 @@ fn tree(git: &Git, dir: &Path, base: &str) -> Result<(Index, String), TaskError>
     Ok((index, tree))
 }
 
+fn tree_of(git: &Git, dir: &Path, commit: &str) -> Result<String, TaskError> {
+    let name = format!("{commit}^{{tree}}");
+    line(git.read(dir, &["rev-parse", "--verify", &name])?)
+}
+
+/// Whether the files in `dir` would make this very commit.
+pub(super) fn is_in(git: &Git, dir: &Path, commit: &str) -> bool {
+    let made = tree(git, dir, commit);
+    made.is_ok_and(|(_, made)| tree_of(git, dir, commit).is_ok_and(|tree| tree == made))
+}
+
 /// Doing it again with the same files gives the same commit, also after a crash. `known` are the
 /// versions that there were.
 pub(super) fn make<'a>(
@@ -147,11 +158,7 @@ pub(super) fn make<'a>(
     idle(git, dir)?;
     let base = &run.report.base;
     let (index, tree) = tree(git, dir, base)?;
-    let tree_of = |commit: &str| {
-        let name = format!("{commit}^{{tree}}");
-        line(git.read(dir, &["rev-parse", "--verify", &name])?)
-    };
-    if tree == tree_of(base)? {
+    if tree == tree_of(git, dir, base)? {
         return Err(TaskError::Refused(NO_CHANGES));
     }
     let changed = compare(git, dir, base, &tree)?;
@@ -168,7 +175,7 @@ pub(super) fn make<'a>(
 
     let mut commit = None;
     for known in known.filter(|known| known.base == *base) {
-        if tree_of(&known.commit)? == tree {
+        if tree_of(git, dir, &known.commit)? == tree {
             commit = Some(known.commit.clone());
         }
     }

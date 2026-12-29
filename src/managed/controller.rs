@@ -452,11 +452,7 @@ impl Controller {
         self.save(&mut run, previous.as_ref()).await?;
         drop(guard);
         let tools = self.tools();
-        let opened = blocking(move || {
-            let git = checkout::git(&tools, &project, None)?;
-            checkout::open(&git, &project, &path, &begins_at)
-        })
-        .await;
+        let opened = blocking(move || checkout::open(&tools, &project, &path, &begins_at)).await;
         let _guard = self.gate.lock().await;
         let Some(mut run) = self.again(&run, Phase::Preparing).await? else {
             // It was stopped meanwhile.

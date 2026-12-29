@@ -810,6 +810,80 @@ async fn checks_run_on_the_version_alone_and_only_their_exit_code_counts() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_that_is_set_up_in_git_changes_what_a_check_sees() {
+    let shop = Shop::new().await;
+    let (bin, ran) = (shop.root.join("bin"), shop.root.join("ran"));
+    let environment = shop.root.join("environment");
+    std::fs::create_dir(&bin).unwrap();
+    // Runs a hook of the settings, as Git does since 2.54.
+    let newer = format!(
+        "env >>{}\n/usr/bin/git \"$@\"; code=$?\n\
+         case \"$*\" in *' worktree add '*|*' reset '*|*' update-ref '*)\n\
+         [ \"$(/usr/bin/git config --type=bool --default=true hook.h.enabled)\" = false ] ||\n\
+         sh -c \"$(/usr/bin/git config hook.h.command)\";; esac\nexit $code",
+        environment.display()
+    );
+    program(&bin.join("git"), &newer);
+    let hook = format!("echo hook >>{}", ran.display());
+    git(&shop.repo, &["config", "hook.h.event", "post-checkout"]);
+    git(&shop.repo, &["config", "hook.h.command", &hook]);
+    let host = shop.open().await;
+    let project = shop.project(&host).await;
+    let task = create(
+        &host,
+        &project,
+        "Setup",
+        Some("main"),
+        &[makes("a.txt", "a")],
+    )
+    .await;
+    let made = version(&host, &task, Action::Start).await;
+
+    // The first check sets up a filter for its own copy, and one for all that come after it.
+    let own = format!(
+        "git config filter.own.clean 'touch {}; cat'; echo '* filter=own' >.gitattributes; \
+         touch price.txt",
+        ran.display()
+    );
+    let next = format!(
+        "all=$(git rev-parse --path-format=absolute --git-common-dir); \
+         git config --file {0}/next filter.next.smudge 'sed s/1/9/'; \
+         git config --file {0}/next filter.next.clean 'sed s/9/1/'; \
+         git config --file $all/config 'includeIf.gitdir:**/worktrees/check-*.path' {0}/next; \
+         mkdir -p $all/info; echo 'price.txt filter=next' >>$all/info/attributes",
+        shop.root.display()
+    );
+    let nine = check("nine", "grep -q 9 price.txt");
+    let rules = vec![check("own", &own), check("next", &next), nine.clone()];
+    set(&host, &project, 0, rules).await;
+    let found = results(&checked(&host, &task, &made).await);
+    assert_eq!(found["own"].0, Outcome::Passed);
+    assert_eq!(found["next"].0, Outcome::Passed);
+    assert_eq!(found["nine"].0, Outcome::Failed);
+    assert!(!ran.exists());
+    let environment = std::fs::read_to_string(environment).unwrap();
+    assert!(!environment.contains(SECRET));
+
+    // Whatever else changes the files of the copy: then the check says nothing about the version.
+    let changes = "/usr/bin/git \"$@\"; code=$?\n\
+                   case \"$*\" in *' reset '*) echo 9 >price.txt;; esac\nexit $code";
+    program(&bin.join("git"), changes);
+    set(
+        &host,
+        &project,
+        1,
+        vec![Check {
+            limit_s: 50,
+            ..nine
+        }],
+    )
+    .await;
+    let nine = results(&checked(&host, &task, &made).await)["nine"].clone();
+    assert_eq!(nine.0, Outcome::Unfinished, "{nine:?}");
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_check_that_does_not_end_by_itself_never_passes() {
     let shop = Shop::new().await;
     let host = shop.open().await;
