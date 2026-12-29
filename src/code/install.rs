@@ -58,6 +58,13 @@ pub struct HcState {
 }
 
 impl HcState {
+    pub const fn missing(&self) -> bool {
+        matches!(
+            self.step,
+            Step::Missing | Step::Failed(Trouble::Damaged | Trouble::NotInstalled)
+        )
+    }
+
     pub const fn busy(&self) -> bool {
         matches!(self.step, Step::Looking | Step::Installing | Step::Starting)
     }

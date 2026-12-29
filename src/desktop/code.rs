@@ -15,7 +15,7 @@ use tokio::sync::{mpsc, watch};
 use super::nav::{Nav, sidebar_btn};
 use super::terminals;
 use crate::code::hc::{self, Input, Viewer};
-use crate::code::install::{HcStore, Step};
+use crate::code::install::{HcState, HcStore};
 use crate::code::{Class, CodeState, CodeStore, Id, Link, Row, Session, last};
 use crate::store::{DesktopTab, ThreadStatus};
 use crate::trf;
@@ -45,12 +45,7 @@ pub fn mode_switch(nav: Nav, code: CodeStore) -> impl IntoElement {
             "boki"
         }
     });
-    let hc = use_context::<HcStore>();
-    let waiting = computed(move || {
-        // Where nothing can run, nothing waits.
-        let missing = hc.is_some_and(|hc| hc.read(|s| s.step == Step::Missing));
-        code.waiting().or(missing.then_some(0))
-    });
+    let waiting = waiting(code);
     view().app_class("px-2 pb-1").child(
         tabs()
             .value(move || TabsValue::Controlled(Some(shown.get().into())))
@@ -78,6 +73,15 @@ pub fn mode_switch(nav: Nav, code: CodeStore) -> impl IntoElement {
     )
 }
 
+/// How many sessions wait for the user, see [`CodeStore::waiting`]. Where none can run, none waits.
+fn waiting(code: CodeStore) -> Memo<Option<usize>> {
+    let hc = use_context::<HcStore>();
+    computed(move || {
+        let none = hc.is_some_and(|hc| hc.read(HcState::missing));
+        code.waiting().or(none.then_some(0))
+    })
+}
+
 fn status_word(status: Option<ThreadStatus>) -> SharedString {
     status.map_or_else(|| tr("code.unknown"), |status| thread_look(status).word())
 }
@@ -96,7 +100,7 @@ pub fn sidebar(nav: Nav, code: CodeStore) -> impl IntoElement {
                             "inbox",
                             move || tr("code.inbox"),
                             computed(move || code.selected().is_none()),
-                            computed(move || code.waiting()),
+                            waiting(code),
                             move || code.to_inbox(),
                         )),
                 )

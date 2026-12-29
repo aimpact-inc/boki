@@ -37,7 +37,8 @@ fn standing(hc: &HcState, link: Link) -> (StatusLook, &'static str, Option<Act>)
         (Step::Looking, _) => (Look::BUSY, "hc.looking", None),
         (Step::Missing, _) if hc.copy => (Look::ATTENTION, "hc.missing", Some(Act::Install)),
         (Step::Missing, _) => (Look::ATTENTION, "hc.noCopy", None),
-        (Step::Failed(Trouble::Damaged), _) => (Look::ATTENTION, "hc.damaged", Some(Act::Install)),
+        // Another try would find the same copy.
+        (Step::Failed(Trouble::Damaged), _) => (Look::ATTENTION, "hc.damaged", None),
         (Step::Failed(Trouble::NotInstalled), _) => {
             (Look::ATTENTION, "hc.failed", Some(Act::Install))
         }

@@ -1,0 +1,51 @@
+# ADR-0008：hc 随 Boki 一起安装，已有的 hc 不动
+
+- **状态**：已采纳（2026-12-30）
+- **关联文档**：[ADR-0005](0005-code-mode-boundary.md)、[DESIGN.md](../../DESIGN.md)
+- **实现位置**：`scripts/hc-manifest.json`、`scripts/package-macos.sh`、`src/code/install.rs`、`src/desktop/terminals.rs`，只在 macOS 编译
+
+## 背景
+
+Code 模式的终端由 herdr-core（`hc`）运行。让用户自己先装好它，多数人到不了第一个终端。`hc` 是 Herdr 的开源程序（Apache-2.0），有自己的安装方式、更新方式和用户，不能当成 Boki 的内部文件处理。
+
+## 决定
+
+1. **随包携带一个固定版本。** 版本、地址和 SHA-256 写在 `scripts/hc-manifest.json`。`Herdr Core.app` 原样放进 `Boki.app/Contents/Helpers`，保留 Herdr 的签名和公证，不重签。许可文本放在 `Contents/Resources/licenses/herdr-core`。打包前、签名后和回读归档时各核对一次签名者。
+2. **第一次启动装一次。** 打包的 Boki 首次启动时，电脑上没有 `hc` 就在后台装上并启动，不挡住 Boki 的启动，失败也不影响。做过的标记是数据目录里的空文件 `hc-offered`。用户以后删掉 `hc`，Boki 不会自动装回，设置 › 通用里可以一键安装。
+3. **已有的 `hc` 一律不动。** 不替换、不降级、不更新、不重启、不停止，不论它来自哪里。依次查找 `~/.local/bin`、`PATH`、Homebrew、Nix 和 mise 的目录、`~/.local/share/herdr-core`、正在应答的 socket、登录 shell 的 `PATH`。安装前再查一次。名叫 `hc` 而不指向 `herdr-core` 的程序属于别人，既不算数，也不运行它。
+4. **只装自带的那一份。** 运行它之前核对签名：标识 `dev.herdr.core`，团队 `2W9652Q7QR`。不联网，不用 sudo，不经过 shell。安装由 `hc` 自己的 `--hc-install-bundle` 完成，位置与官方安装相同。没有自带副本的构建（`nsh run`）只说明情况，没有安装按钮，也不留标记。
+5. **启动时用登录 shell 的环境。** 从 Finder 打开的程序没有用户的 `PATH`，`hc server start` 会照搬这个环境，终端里就找不到 `claude` 和 `codex`。所以用 `hc server status` 启动：没有 core 时，`hc` 按登录 shell 的环境启动一个，已有的 core 只会应答。它不读 `.zshrc`，因此 Boki 另取交互式登录 shell 的 `PATH` 传给它，`hc` 把多出的目录接在后面。
+6. **装了但没在运行时，由用户按「启动」。** 例如重启电脑以后。Boki 不自动启动它，因为用户可能是有意停掉的。
+7. **更新归 `hc`。** 用户用 `hc update` 或原来的包管理器更新。协议代次不符或缺少能力时，设置页说明版本不能用，Boki 不代为更新。升级随包版本只影响还没有 `hc` 的电脑。
+8. **其他机器的连接归 `hc`。** 登录、配对、网络和中转都用 `hc` 的功能，Boki 不另做一套，也不保存凭据。以后显示其他机器时，用 `hello` 返回的 core 永久 ID 辨认，不用名称或地址。Code 是否可用只看本机的 core，一台远程机器连不上，只影响那台机器上的内容。
+
+第 2 条取代 ADR-0005 后果中的「没有安装 `hc` 的电脑看不到 Code 模式」：安装的 Boki 现在总有 Code 模式，缺少 `hc` 时引导到设置页。其余各条不变。
+
+## 没有选
+
+- **首次使用时下载。** 不增加包的大小，但没有网络时装不上，还要多信任一个下载过程。
+- **只在 Boki 里运行，不装到用户目录。** Boki 更新时会替换正在运行的程序，用户在自己的终端里也用不到 `hc`。
+- **改用 Boki 的签名。** 会失去 Herdr 的公证，`hc` 的更新和系统权限都按原签名辨认它。
+
+## 后果
+
+- 下载约大 3 MB，安装后约大 8 MB。发布里多了一个第三方程序，它的安全修复要靠 `hc update`，或等我们升级随包版本。
+- 升级随包版本时改 `scripts/hc-manifest.json`，然后在临时目录里跑一遍安装，见下。
+- 卸载 Boki 不会带走 `hc`：`~/.local/share/herdr-core`、`~/.local/bin` 里的 `hc` 和 `herdr-core`、`~/.local/state/herdr-core` 都会留下，正在运行的终端继续运行。要删除时先运行 `hc server stop`。
+- 系统询问权限时显示的是「Herdr Core」，不是 Boki。
+
+## 核对随包的 hc
+
+自动测试只用假程序。真实安装写入 `$HOME`，所以只手动运行，路径要短，因为 socket 路径有长度限制：
+
+```bash
+t=/tmp/boki-hc && mkdir -p $t/state
+cargo test --locked -p boki-app --test code_mode --no-run   # 记下测试程序的路径
+env -i USER="$USER" LOGNAME="$USER" HOME=$t XDG_STATE_HOME=$t/state PATH=/usr/bin:/bin \
+  BOKI_HC_APP="<Boki.app>/Contents/Helpers/Herdr Core.app" <测试程序> --ignored
+env -i HOME=$t XDG_STATE_HOME=$t/state $t/.local/bin/hc server stop
+# 安装会向系统登记这份副本，删除前先注销
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister \
+  -u "/private$t/.local/share/herdr-core/active/Herdr Core.app"
+rm -rf $t
+```

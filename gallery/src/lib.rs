@@ -1,13 +1,15 @@
 //! Boki's screens with made-up data and no computer behind them.
 //!
 //! `nsh run gallery` from the repository root. F2 shows the next scene (Shift+F2 the one before),
-//! F3 turns light to dark and back, F4 goes through the languages. Drag the window narrow for the
-//! phone.
+//! F3 turns light to dark and back, F4 goes through the languages, F6 through what can be the matter
+//! with `hc` (Settings → General, and the last scene). Drag the window narrow for the phone.
 
 use std::collections::HashMap;
 
 mod board;
 
+#[cfg(target_os = "macos")]
+use boki_app::code::install::{HcState, HcStore, Step, Trouble};
 #[cfg(target_os = "macos")]
 use boki_app::code::{CodeState, CodeStore, Link};
 use boki_app::connectors::{Problem, Provider, State};
@@ -141,6 +143,10 @@ pub fn Gallery() -> impl IntoElement {
     let scene = signal(0usize);
     let dark = signal(false);
     let locale = signal(0usize);
+    #[cfg(target_os = "macos")]
+    let hc = signal(0usize);
+    #[cfg(target_os = "macos")]
+    on_key("f6", move |_| hc.set((hc.get_untracked() + 1) % HC.len()));
     let step = move |by: usize| scene.set((scene.get_untracked() + by) % SCENES.len());
     on_key("f2", move |_| step(1));
     on_key("shift+f2", move |_| step(SCENES.len() - 1));
@@ -166,6 +172,8 @@ pub fn Gallery() -> impl IntoElement {
         .content(move || {
             view().flex_1().child(dynamic(move || {
                 let at = scene.get();
+                #[cfg(target_os = "macos")]
+                let (step, link, version, copy) = HC[hc.get()];
                 untracked(move || {
                     let mut state = full();
                     SCENES[at](&mut state);
@@ -173,7 +181,19 @@ pub fn Gallery() -> impl IntoElement {
                     store.progress.set(progress());
                     provide_context(store);
                     #[cfg(target_os = "macos")]
-                    provide_context(coding(at + 1 < SCENES.len()));
+                    {
+                        let last = at + 1 == SCENES.len();
+                        provide_context(coding(if last && link == Link::Ready {
+                            Link::Down
+                        } else {
+                            link
+                        }));
+                        provide_context(HcStore::new(HcState {
+                            step,
+                            version: version.map(str::to_owned),
+                            copy,
+                        }));
+                    }
                     shell().into_element()
                 })
             }))
@@ -561,14 +581,36 @@ fn full() -> BokiState {
     state
 }
 
+/// `hc` as it can be, in the order F6 shows it.
+#[cfg(target_os = "macos")]
+const HC: [(Step, Link, Option<&str>, bool); 12] = [
+    (Step::Installed, Link::Ready, Some("0.1.23"), true),
+    (Step::Installed, Link::Down, Some("0.1.23"), true),
+    (Step::Missing, Link::Down, None, true),
+    (Step::Missing, Link::Down, None, false),
+    (Step::Looking, Link::Down, None, true),
+    (Step::Installing, Link::Down, None, true),
+    (Step::Starting, Link::Down, Some("0.1.23"), true),
+    (Step::Installed, Link::Connecting, Some("0.1.23"), true),
+    (Step::Installed, Link::Outdated, Some("0.0.9"), true),
+    (Step::Failed(Trouble::Damaged), Link::Down, None, true),
+    (Step::Failed(Trouble::NotInstalled), Link::Down, None, true),
+    (
+        Step::Failed(Trouble::NotStarted),
+        Link::Down,
+        Some("0.1.23"),
+        true,
+    ),
+];
+
 /// Coding agents in every state, in more projects than the filter has room for, two of them of one
 /// name, and in a worktree; or, with `BOKI_HC_SOCKET`, the ones that run there, to try a terminal
-/// without a Host. Not `connected`: nobody answers.
+/// without a Host. With another `link` than a ready one there is none of them.
 #[cfg(target_os = "macos")]
-fn coding(connected: bool) -> CodeStore {
-    if !connected {
+fn coding(link: Link) -> CodeStore {
+    if link != Link::Ready {
         return CodeStore::new(CodeState {
-            link: Link::Down,
+            link,
             sessions: Vec::new(),
         });
     }

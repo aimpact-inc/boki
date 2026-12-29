@@ -70,6 +70,8 @@ python scripts/package-desktop.py --offline --pi C:\tools\pi-runtime.exe --out d
 
 `byok-worker` 通过 `pi-runtime` 发布清单中的签名无关摘要 `codeSha256` 校验可执行映像（见 `scripts/pi-runtime-manifest.json`），重签 sidecar 不会破坏 `Pin::Release`。
 
+包里带有固定版本的 `Herdr Core.app`（`hc`），Code 模式的终端由它运行。版本见 `scripts/hc-manifest.json`，签名保持 Herdr 原样，不重签。安装规则见 [ADR-0008](docs/adr/0008-hc-distribution.md)。
+
 ## 应用内更新
 
 打包时同时设置更新地址和公钥，“设置 › 更新”才会出现检查按钮。两者缺一会中止打包，都不设则不带更新。
