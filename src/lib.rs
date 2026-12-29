@@ -138,7 +138,7 @@ fn install_desktop_lifecycle(store: BokiStore) {
                     store.request_quit();
                 }),
             ]);
-        if let Some(icon) = corgi::corgi_image_asset(corgi::CorgiState::Idle.static_asset()) {
+        if let Some(icon) = corgi::corgi_image_asset("brand/boki/product/tray.png") {
             tray_item = tray_item.icon(icon);
         }
         set_tray(tray_item);

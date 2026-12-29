@@ -1,4 +1,5 @@
-const { pi, place, path, oval, line, pair, defs, face, paw, tail, bib, spark, heart } = require('./puppy.cjs')
+const { pi, place, path, oval, line, pair, face, paw, tail, bib, spark, heart } = require('./puppy.cjs')
+const { sticker, rim } = require('./sticker.cjs')
 const manifest = require('../../../manifest.json')
 const states = Object.fromEntries(
   Object.entries({ ...manifest.states, ...manifest.scenes }).map(([key, s]) => [
@@ -51,7 +52,9 @@ function rest(s, i, a) {
         146 - 101 * t,
         -9,
         sin(pi * t) * 0.95,
-        line('M-21 -19 H20 L-20 20 H21', '#ffffff', 26) + line('M-21 -19 H20 L-20 20 H21', 'ink', 12),
+        line('M-21 -19 H20 L-20 20 H21', rim, 34) +
+          line('M-21 -19 H20 L-20 20 H21', '#ffffff', 26) +
+          line('M-21 -19 H20 L-20 20 H21', 'ink', 12),
       )
     }
   return body
@@ -100,17 +103,20 @@ function seated(s, i, a) {
   const head = place(x, y + 3 * t - 11 * happy, angle, think ? 0.81 : ask ? 0.84 : 0.93, face(expr))
   let props = '',
     paws = ''
-  if (ask)
+  if (ask) {
+    const hook = 'M-32 -27 C-29 -74 43 -65 35 -21 Q33 -7 14 3 Q-1 11 -1 23'
     props = place(
       425,
       107,
       -8 + 13 * tilt,
       0.12 + 0.88 * tilt,
-      line('M-32 -27 C-29 -74 43 -65 35 -21 Q33 -7 14 3 Q-1 11 -1 23', '#fff', 47) +
+      line(hook, rim, 56) +
+        line(hook, '#fff', 47) +
         oval(-1, 55, 23, 23, '#ffffff') +
-        line('M-32 -27 C-29 -74 43 -65 35 -21 Q33 -7 14 3 Q-1 11 -1 23', 'blue', 25) +
+        line(hook, 'blue', 25) +
         oval(-1, 55, 14, 14, 'blue'),
     )
+  }
   if (think)
     for (let k = 0; k < 3; k++) {
       const bounce = max(0, cos(2 * a - 1.12 * k))
@@ -132,7 +138,8 @@ function seated(s, i, a) {
       cy,
       -12 + 10 * t,
       1,
-      line('M46 48 L102 130', '#fff', 52) +
+      line('M46 48 L102 130', rim, 62) +
+        line('M46 48 L102 130', '#fff', 52) +
         line('M46 48 L102 130', 'ink', 33) +
         oval(0, 0, 79, 79, '#fff') +
         oval(0, 0, 72, 72, 'ink') +
@@ -173,6 +180,6 @@ function frame(key, index) {
   const a = (2 * pi * i) / count
   const pose = ['nap', 'idle'].includes(key) ? rest : ['working', 'wiggle'].includes(key) ? rear : seated
   const art = place(256, 256, 0, 0.968, place(-256, -256, 0, 1, pose(key, i, a)))
-  return `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="512" height="512"><defs>${defs}<g id="art">${art}</g></defs><use xlink:href="#art" stroke="#fff" stroke-width="28" stroke-linejoin="round"/><use xlink:href="#art"/></svg>`
+  return sticker(art)
 }
 module.exports = { states, frame }

@@ -956,7 +956,8 @@ fn corgi_ready_for_review_switch_away_and_back_holds_static_without_stale_frame(
 #[test]
 fn corgi_assets_bundle_covers_every_manifest_entry() {
     let scenes = ["wiggle", "love", "welcome", "thinking", "search", "nap"];
-    assert_eq!(CORGI_ASSETS.len(), 60 + scenes.len() * 2);
+    assert_eq!(CORGI_ASSETS.len(), 60 + scenes.len() * 2 + 1);
+    assert!(corgi_image_asset("brand/boki/product/tray.png").is_some());
     for scene in scenes {
         for ext in ["webp", "png"] {
             let path = format!("brand/boki/product/scenes/{scene}.{ext}");

@@ -4,6 +4,7 @@ const fs = require('node:fs/promises')
 const { rasterize } = require('../artwork/sticker/motions/render.cjs')
 const { states, scenes, frameMs } = require('../manifest.json')
 const preview = require('./preview.cjs')
+const exportIcon = require('./icon.cjs')
 const root = path.join(__dirname, '..')
 const size = 128
 const raw = { width: size, height: size, channels: 4 }
@@ -45,6 +46,7 @@ async function render(key, spec) {
 }
 
 async function main() {
+  await exportIcon(root)
   const clips = {}
   for (const [key, spec] of Object.entries(states)) clips[key] = await render(key, spec)
   const dir = path.join(root, 'product', 'scenes')
