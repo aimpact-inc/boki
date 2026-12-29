@@ -109,7 +109,7 @@ pub fn line_row(
     lead: impl IntoElement,
     trailing: impl IntoElement,
     on_press: impl Fn() + 'static,
-) -> impl IntoElement {
+) -> impl Element {
     line_item(test_id, line, roomy, None, lead, trailing, on_press)
 }
 
@@ -136,7 +136,7 @@ fn line_item(
     lead: impl IntoElement,
     trailing: impl IntoElement,
     on_press: impl Fn() + 'static,
-) -> impl IntoElement {
+) -> impl Element {
     let Line {
         title,
         detail,

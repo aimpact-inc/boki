@@ -102,7 +102,7 @@
 | 终端：程序自己的画面 | `terminal_screen` | `terminal.rs` |
 | 等用户处理的数量：没有就不画，连不上、数不出来时是灰底的「?」 | `waiting_count` | `nav.rs` |
 | Boki 和 Code 之间的切换，带等用户处理的数量 | `mode_switch`，在两种侧栏的顶端，设置里没有 | `desktop/code.rs` |
-| Code 的收件箱：需要你处理、未完成、新结果，进行中的收成一行 | `inbox`，没有选会话时的主页面，每行按一下就打开那个终端 | `desktop/code.rs` |
+| Code 的收件箱：需要你处理、未完成、状态未知、新结果，进行中的收成一行 | `inbox`，没有选会话时的主页面，每行按一下就打开那个终端 | `desktop/code.rs` |
 | 按项目筛选：「全部」加放得下的项目，其余在「+N」里搜索 | `project_filter`，在 Code 侧栏的收件箱下面，同时管侧栏和收件箱 | `desktop/code.rs` |
 | 看不到的项目里有事等你 | `mark`，琥珀叹号，跟在收起的项目、筛选项和「+N」后面 | `desktop/code.rs` |
 

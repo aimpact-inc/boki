@@ -673,6 +673,7 @@
   "code.unsure": "连上之前，Boki 不知道有什么需要你处理。",
   "code.agents": "%{count} 个 Agent",
   "code.unknown": "状态未知",
+  "code.unknownCount": "%{count} 个可能需要你处理",
   "code.down": "编码终端没有在运行",
   "code.outdated": "编码终端需要更新",
   "code.nothing": "没有正在运行的编码 Agent",

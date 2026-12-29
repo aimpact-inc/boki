@@ -43,7 +43,9 @@ pub enum Class {
     /// It has a result that the user has not looked at.
     Result,
     Working,
-    /// Quiet, looked at, or in a state that Boki does not know.
+    /// In a state that Boki does not know, so it may need the user.
+    Unknown,
+    /// Quiet, or looked at.
     Other,
 }
 
@@ -55,21 +57,29 @@ impl Class {
             Some(ThreadStatus::Failed) => Self::Failed,
             Some(ThreadStatus::ReadyForReview) => Self::Result,
             Some(ThreadStatus::Working) => Self::Working,
-            _ => Self::Other,
+            Some(_) => Self::Other,
+            None => Self::Unknown,
         }
     }
 
-    /// Whether it counts as waiting for the user. A result can be looked at any time, so it does
-    /// not.
+    /// Whether it counts as waiting for the user. A result can be looked at any time, and what is
+    /// not known is no more than a guess, so they do not.
     pub const fn waits(self) -> bool {
         matches!(self, Self::NeedsYou | Self::Failed)
     }
 }
 
+/// Which terminal a session is in. `hc` can give the address of an ended one to another.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Id {
+    pub address: String,
+    created: u64,
+}
+
 /// One coding agent at work in a terminal on this computer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Session {
-    pub address: String,
+    pub id: Id,
     pub agent: String,
     /// What it says it is about; empty while it says nothing.
     pub title: String,
@@ -78,7 +88,6 @@ pub struct Session {
     pub status: Option<ThreadStatus>,
     /// When the status last changed.
     pub since: u64,
-    created: u64,
 }
 
 impl Session {
@@ -91,7 +100,10 @@ impl Session {
         let status = terminal.status.as_ref()?;
         let app = status.app.as_deref().filter(|app| !app.is_empty())?;
         Some(Self {
-            address: terminal.address.clone(),
+            id: Id {
+                address: terminal.address.clone(),
+                created: terminal.created_ms,
+            },
             agent: agent_name(app),
             // Agents put a spinner in front.
             title: terminal
@@ -114,7 +126,6 @@ impl Session {
                 _ => None,
             },
             since: terminal.status_ms.unwrap_or_default(),
-            created: terminal.created_ms,
         })
     }
 
@@ -154,7 +165,7 @@ impl Row {
     pub fn key(&self) -> String {
         self.copy
             .as_ref()
-            .unwrap_or(&self.sessions[0].address)
+            .unwrap_or(&self.sessions[0].id.address)
             .clone()
     }
 }
@@ -170,10 +181,10 @@ impl CodeState {
     pub fn ready(terminals: &[Terminal]) -> Self {
         let mut sessions: Vec<_> = terminals.iter().filter_map(Session::of).collect();
         sessions.sort_by(|a, b| {
-            (&a.place.project, a.created, &a.address).cmp(&(
+            (&a.place.project, a.id.created, &a.id.address).cmp(&(
                 &b.place.project,
-                b.created,
-                &b.address,
+                b.id.created,
+                &b.id.address,
             ))
         });
         Self {
@@ -182,8 +193,8 @@ impl CodeState {
         }
     }
 
-    pub fn session(&self, address: &str) -> Option<&Session> {
-        self.sessions.iter().find(|s| s.address == address)
+    pub fn session(&self, id: &Id) -> Option<&Session> {
+        self.sessions.iter().find(|s| s.id == *id)
     }
 
     /// Every project that has a session.
@@ -385,10 +396,14 @@ struct Wire {
 #[derive(Clone, Copy)]
 pub struct CodeStore {
     state: Signal<CodeState>,
-    /// The session in the main pane.
-    pub selected: Signal<Option<String>>,
+    /// The session in the main pane; the Inbox while there is none.
+    selected: Signal<Option<Id>>,
+    /// The session that was opened last, until the Inbox shows again.
+    opened: Stored<Option<Id>>,
+    /// How far the Inbox was scrolled.
+    pub scrolled: Stored<Point<Points>>,
     /// The project that the lists are narrowed to.
-    pub project: Signal<Option<String>>,
+    project: Signal<Option<String>>,
     /// The worktrees whose sessions are shown one by one.
     pub open: Signal<Vec<String>>,
     /// The projects of which the sidebar shows the name alone.
@@ -396,7 +411,7 @@ pub struct CodeStore {
     /// The Inbox shows what is in progress one by one.
     pub progress: Signal<bool>,
     /// The results the user has looked at: when each came.
-    seen: Signal<HashMap<String, u64>>,
+    seen: Signal<HashMap<Id, u64>>,
     /// Where Boki's own side was left.
     left: Signal<DesktopTab>,
     /// Code mode was shown last, so settings go back to it.
@@ -410,6 +425,8 @@ impl CodeStore {
         Self {
             state: signal(state),
             selected: signal(None),
+            opened: stored(None),
+            scrolled: stored(Point::default()),
             project: signal(None),
             open: signal(Vec::new()),
             folded: signal(Vec::new()),
@@ -446,12 +463,56 @@ impl CodeStore {
         self.state.with(f)
     }
 
+    /// The session in the main pane.
+    pub fn selected(self) -> Option<Id> {
+        self.selected.get()
+    }
+
+    pub fn is_selected(self, session: &Session) -> bool {
+        self.selected.with(|at| at.as_ref() == Some(&session.id))
+    }
+
+    /// The user chose `session`: the only way to a terminal.
+    pub fn choose(self, id: Id) {
+        self.opened.replace(Some(id.clone()));
+        self.selected.set(Some(id));
+    }
+
+    pub fn to_inbox(self) {
+        self.selected.set(None);
+    }
+
+    /// The project that the lists are narrowed to.
+    pub fn project(self) -> Option<String> {
+        self.project.get()
+    }
+
+    /// Narrows the lists to `project`. What the Inbox then shows was never scrolled.
+    pub fn narrow(self, project: Option<String>) {
+        if self.selected.with_untracked(Option::is_some) {
+            self.scrolled.replace(Point::default());
+        }
+        self.project.set(project);
+    }
+
+    /// Shows the Inbox of `project` from its top, which is not a way back.
+    pub fn to_project(self, project: String) {
+        self.narrow(Some(project));
+        self.opened.replace(None);
+        self.to_inbox();
+    }
+
+    /// The session that the user comes back from, told once.
+    pub fn back_from(self) -> Option<Id> {
+        self.opened.replace(None)
+    }
+
     /// The state of a session, quiet once its result was looked at.
     pub fn status(self, session: &Session) -> Option<ThreadStatus> {
         let looked = session.status == Some(ThreadStatus::ReadyForReview)
             && self
                 .seen
-                .with(|seen| seen.get(&session.address) == Some(&session.since));
+                .with(|seen| seen.get(&session.id) == Some(&session.since));
         if looked {
             Some(ThreadStatus::Idle)
         } else {
@@ -469,7 +530,7 @@ impl CodeStore {
                 Class::Failed => 1,
                 Class::Working => 2,
                 Class::Result => 3,
-                Class::Other if status.is_none() => 4,
+                Class::Unknown => 4,
                 Class::Other => 5,
             })
             .flatten()
@@ -528,7 +589,7 @@ impl CodeStore {
     pub fn look_at(self, session: &Session) {
         if Class::of(session.status) == Class::Result {
             self.seen.update(|seen| {
-                seen.insert(session.address.clone(), session.since);
+                seen.insert(session.id.clone(), session.since);
             });
         }
     }
@@ -564,13 +625,10 @@ impl CodeStore {
     }
 
     /// The socket, and a wait for the session to be there; none once Code mode has ended.
-    pub(crate) async fn running(self, address: &str) -> Option<PathBuf> {
+    pub(crate) async fn running(self, id: &Id) -> Option<PathBuf> {
         let wire = self.wire.get()?;
         let mut state = wire.state.clone();
-        state
-            .wait_for(|s| s.session(address).is_some())
-            .await
-            .ok()?;
+        state.wait_for(|s| s.session(id).is_some()).await.ok()?;
         Some(wire.socket.clone())
     }
 }

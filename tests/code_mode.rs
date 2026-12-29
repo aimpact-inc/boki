@@ -448,6 +448,13 @@ fn the_inbox_shows_what_waits_in_many_projects() -> Result<(), String> {
     t.app.wait_for("label:4 waiting for you")?;
     assert_eq!(counts(&t.app), (2, 2, 3));
     assert_eq!(core.opened(), ["t5", "t0"]);
+
+    // The one whose result was opened goes on, and has another.
+    t.core.tell(&status_at("t5", "working", 10));
+    t.app.wait_for("53 in progress")?;
+    t.core.tell(&status_at("t5", "done", 11));
+    t.app.wait_for("52 in progress")?;
+    assert_eq!(counts(&t.app), (2, 2, 4));
     Ok(())
 }
 
@@ -511,6 +518,100 @@ fn without_a_connection_nobody_says_that_nothing_waits() -> Result<(), String> {
     t.app.press("id:code-retry")?;
     t.app.wait_for_within("label:1 waiting for you", SOON)?;
     assert!(!t.app.screen().matches(UNKNOWN)?);
+    Ok(())
+}
+
+#[test]
+fn a_state_that_boki_does_not_know_is_not_all_clear() -> Result<(), String> {
+    let mut t = open(
+        vec![
+            terminal("t1", Some("codex"), "thinking", "Odd"),
+            terminal("t2", Some("codex"), "working", "Works"),
+        ],
+        |_| {},
+    );
+    t.app.press("id:mode-code")?;
+    t.app.wait_for("1 in progress")?;
+    assert_eq!(inbox(&t.app, "Status unknown"), 1);
+    t.app.wait_for("1 may need you")?;
+    assert!(!t.app.shows("Nothing needs you"));
+    // It is no more than a guess, so the badge does not count it.
+    assert!(!t.app.screen().matches("label:/waiting for you$/")?);
+    t.app.press("id:code-inbox-row")?;
+    let core = t.core.clone();
+    t.app
+        .wait_until("the terminal", SOON, |_| core.opened() == ["t1"])?;
+    Ok(())
+}
+
+#[test]
+fn another_terminal_at_the_same_address_is_not_opened() -> Result<(), String> {
+    let mut t = open(vec![terminal("t1", Some("codex"), "idle", "First")], |_| {});
+    t.app.press("id:mode-code")?;
+    t.app.press("id:code-session")?;
+    let core = t.core.clone();
+    t.app
+        .wait_until("the terminal", SOON, |_| core.opened() == ["t1"])?;
+    let mut other = terminal("t1", Some("codex"), "idle", "Second");
+    other["created_ms"] = json!(2);
+    t.core.lock().terminals = vec![other];
+    t.core.hang_up();
+    t.app.wait_for_within("Second", SOON)?;
+    t.app.wait_for("This session has ended")?;
+    assert_eq!(core.opened(), ["t1"]);
+    Ok(())
+}
+
+#[test]
+fn the_way_back_leads_to_the_same_line() -> Result<(), String> {
+    const LAST: &str = "id:code-inbox-row >> nth=29";
+    let terminals = (0..30).map(|n| {
+        terminal(
+            &format!("t{n:02}"),
+            Some("codex"),
+            "blocked",
+            &format!("Task {n:02}"),
+        )
+    });
+    let mut t = open(terminals.collect(), |_| {});
+    t.app.press("id:mode-code")?;
+    t.app.wait_for("id:code-inbox-page")?;
+    t.app.scroll("id:code-inbox-page", Points(10_000.0))?;
+    let at = |app: &Headless| {
+        let line = app.screen().layout(LAST).expect("a selector");
+        line.expect("the last line").bounds
+    };
+    let before = at(&t.app);
+    t.app.press(LAST)?;
+    let core = t.core.clone();
+    t.app
+        .wait_until("the terminal", SOON, |_| core.opened() == ["t29"])?;
+    t.app.press("id:code-back")?;
+    t.app.wait_for("id:code-inbox-page")?;
+    t.app.settle();
+    assert_eq!(at(&t.app), before);
+    // The line has the keyboard.
+    t.app.press_key("enter")?;
+    t.app.wait_until("the same terminal", SOON, |_| {
+        core.opened() == ["t29", "t29"]
+    })?;
+    // By search too, whose field had the keyboard last.
+    t.app.press_key("mod+k")?;
+    t.app.type_text("text:Go to…", "Inbox")?;
+    t.app.press_key("enter")?;
+    t.app.wait_for("id:code-inbox-page")?;
+    t.app.settle();
+    assert_eq!(at(&t.app), before);
+    t.app.press_key("enter")?;
+    t.app.wait_until("the same terminal", SOON, |_| {
+        core.opened() == ["t29", "t29", "t29"]
+    })?;
+    // To choose a project is not to go back: it starts at the top.
+    t.app.press_key("mod+k")?;
+    t.app.press("text:alpha, waiting for you")?;
+    t.app.wait_for("Inbox · alpha")?;
+    t.app.settle();
+    assert_ne!(at(&t.app), before);
     Ok(())
 }
 

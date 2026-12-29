@@ -673,6 +673,7 @@
   "code.unsure": "Boki can’t tell what needs you until it reaches them.",
   "code.agents": "%{count} agents",
   "code.unknown": "Status unknown",
+  "code.unknownCount": "%{count} may need you",
   "code.down": "Your coding terminals aren’t running",
   "code.outdated": "Your coding terminals need an update",
   "code.nothing": "No coding agent is running",
