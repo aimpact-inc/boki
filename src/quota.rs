@@ -17,6 +17,10 @@ const DAY_MS: u64 = 24 * HOUR_MS;
 /// window of five hours.
 pub const OLD_AFTER_MS: u64 = HOUR_MS / 2;
 
+/// How far a reading may be ahead of the clock that it is compared with, as a page looks at its
+/// clock only now and then.
+const AHEAD_MS: u64 = 60_000;
+
 /// The last answer about an account, and whether another one is on its way.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct QuotaState {
@@ -59,8 +63,14 @@ pub struct Who {
 pub enum Answer {
     Told(Usage),
     SignInNeeded,
-    /// The service has no figures for this kind of sign-in.
-    NotOffered,
+    /// Somebody is signed in who is not the one this account was added for. Their figures are left
+    /// out.
+    OtherPerson(Who),
+    /// There is no way to figures here.
+    NotOffered {
+        /// Another kind of sign-in has some.
+        by_sign_in: bool,
+    },
     Failed {
         why: CheckFailure,
         /// The figures from before, only when this check still saw the same person signed in.
@@ -112,15 +122,6 @@ pub enum Scope {
     NotStated,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Kind {
-    /// Up to a day.
-    Short,
-    Week,
-    /// Another length, or none stated.
-    Other,
-}
-
 /// The part that is gone, in hundredths of a percent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Used(u16);
@@ -149,14 +150,6 @@ impl Used {
 }
 
 impl Window {
-    pub fn kind(&self) -> Kind {
-        match self.length_ms {
-            Some(length) if length == 7 * DAY_MS => Kind::Week,
-            Some(length) if length <= DAY_MS => Kind::Short,
-            _ => Kind::Other,
-        }
-    }
-
     /// Whole hours below a day, or whole days.
     pub fn length(&self) -> Option<Length> {
         let length = self.length_ms.filter(|length| *length > 0)?;
@@ -182,23 +175,23 @@ pub enum Length {
 impl Usage {
     /// Also when the clock was set back, as nobody knows the age then.
     pub fn is_old(&self, now: u64) -> bool {
-        now.checked_sub(self.read_at)
-            .is_none_or(|age| age >= OLD_AFTER_MS)
+        self.read_at > now + AHEAD_MS || now.saturating_sub(self.read_at) >= OLD_AFTER_MS
     }
 
-    /// The service refused work, and no window that could be the reason has started anew.
+    /// The service refused work, and not every window that could be the reason has started anew.
     pub fn is_limited(&self, now: u64) -> bool {
         let is_reason = |window: &&Window| {
             window.used == Some(Used::ALL) && !matches!(window.scope, Scope::Model(_))
         };
-        let mut reasons = self.windows.iter().filter(is_reason);
-        self.limited && !self.is_old(now) && !reasons.any(|window| window.has_reset(now))
+        let mut reasons = self.windows.iter().filter(is_reason).peekable();
+        let is_over = reasons.peek().is_some() && reasons.all(|window| window.has_reset(now));
+        self.limited && !self.is_old(now) && !is_over
     }
 }
 
 impl Quota {
     pub fn needs_sign_in(&self) -> bool {
-        matches!(self.answer, Answer::SignInNeeded)
+        matches!(self.answer, Answer::SignInNeeded | Answer::OtherPerson(_))
     }
 
     /// The last figures of this account, however old they are.
@@ -206,45 +199,7 @@ impl Quota {
         match &self.answer {
             Answer::Told(usage) => Some(usage),
             Answer::Failed { before, .. } => before.as_ref(),
-            Answer::SignInNeeded | Answer::NotOffered => None,
+            Answer::SignInNeeded | Answer::OtherPerson(_) | Answer::NotOffered { .. } => None,
         }
-    }
-
-    /// What holds for the account as a whole, in the words that `ui::say_each` translates.
-    pub fn headline(&self) -> Option<String> {
-        let mut facts = Vec::new();
-        match self.sign_in {
-            SignIn::In {
-                subscription: true, ..
-            } => facts.push("Subscription active".to_owned()),
-            SignIn::In { .. } => facts.push("Signed in".to_owned()),
-            SignIn::Out => facts.push("Signed out".to_owned()),
-            SignIn::Unknown => {}
-        }
-        if self.needs_sign_in() {
-            facts.push("Re-auth required".to_owned());
-        }
-        if let Some(usage) = self.usage() {
-            facts.extend(usage.plan.as_ref().map(|plan| format!("Plan: {plan}")));
-            facts.extend(usage.credits.as_ref().map(|credits| match credits {
-                Credits::Unlimited => "Credits: unlimited".to_owned(),
-                Credits::Balance(left) => format!("Credits: {left}"),
-            }));
-        }
-        (!facts.is_empty()).then(|| facts.join(" · "))
-    }
-
-    /// [`headline`](Self::headline) and every window, in one line.
-    pub fn summary(&self) -> String {
-        let windows = self.usage().into_iter().flat_map(|usage| &usage.windows);
-        let windows = windows.map(|window| match window.used {
-            Some(used) => format!("{}: {}% used", window.label, used.percent()),
-            None => window.label.clone(),
-        });
-        self.headline()
-            .into_iter()
-            .chain(windows)
-            .collect::<Vec<_>>()
-            .join(" · ")
     }
 }

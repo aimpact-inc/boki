@@ -28,6 +28,8 @@ struct Account {
     sign_ins: u64,
     /// Open while a check runs.
     check: Option<watch::Receiver<()>>,
+    /// What somebody else heard of the sign-in while it runs.
+    seen: Option<SignIn>,
     last: Option<Quota>,
     dropped: bool,
 }
@@ -40,11 +42,13 @@ pub struct Heard {
 
 impl Readings {
     /// Asks about one account, or waits for the check that already runs. `None` when the sign-in
-    /// changed meanwhile, as the answer is about the one before.
+    /// changed meanwhile, as the answer is about the one before. `owner` is whom the account was added
+    /// for, when that is known.
     pub async fn check(
         &self,
         runtime: &str,
         account: &str,
+        owner: Option<&AccountIdentity>,
         ask: impl Future<Output = Heard>,
         now: impl Fn() -> u64,
         changed: impl Fn(),
@@ -54,7 +58,7 @@ impl Readings {
             let mut running = match self.begin(&key) {
                 Ok(check) => {
                     changed();
-                    let kept = check.finish(ask.await, now());
+                    let kept = check.finish(owner.and_then(who), ask.await, now());
                     changed();
                     return kept;
                 }
@@ -85,21 +89,26 @@ impl Readings {
         let mut accounts = self.accounts();
         let account = accounts.entry(key).or_default();
         account.sign_ins += 1;
-        account.dropped |= account.last.take().is_some();
+        account.dropped |= account.last.take().is_some() || account.check.is_some();
     }
 
-    /// Somebody else asked the runtime who is signed in. An answer about another sign-in goes.
+    /// Somebody else asked the runtime who is signed in. An answer about another sign-in goes, also
+    /// the one that a running check brings.
     pub fn saw(&self, runtime: &str, account: &str, status: &AccountStatus) {
-        let last = self.state(runtime, account).last;
-        let is_other = last.is_some_and(|last| match (&last.sign_in, sign_in(status)) {
-            (SignIn::In { .. }, SignIn::Out) | (SignIn::Out, SignIn::In { .. }) => true,
-            (SignIn::In { who: Some(was), .. }, SignIn::In { who: Some(is), .. }) => {
-                !same(was, &is)
-            }
-            _ => false,
-        });
-        if is_other {
-            self.forget(runtime, account);
+        let mut accounts = self.accounts();
+        let Some(account) = accounts.get_mut(&(runtime.to_owned(), account.to_owned())) else {
+            return;
+        };
+        let seen = sign_in(status);
+        if account
+            .last
+            .take_if(|last| differs(&last.sign_in, &seen))
+            .is_some()
+        {
+            account.dropped = true;
+        }
+        if account.check.is_some() {
+            account.seen = Some(seen);
         }
     }
 
@@ -111,6 +120,7 @@ impl Readings {
         }
         let (done, running) = watch::channel(());
         account.check = Some(running);
+        account.seen = None;
         Ok(Check {
             readings: self,
             key: key.clone(),
@@ -133,7 +143,7 @@ struct Check<'a> {
 }
 
 impl Check<'_> {
-    fn finish(self, heard: Heard, now: u64) -> Option<Quota> {
+    fn finish(self, owner: Option<Who>, heard: Heard, now: u64) -> Option<Quota> {
         let done = self.done.clone();
         let kept = {
             let mut accounts = self.readings.accounts();
@@ -141,8 +151,12 @@ impl Check<'_> {
             if account.sign_ins != self.sign_ins {
                 return None;
             }
-            account.dropped = false;
-            let quota = quota(&self.key, heard, account.last.take(), now);
+            let quota = quota(&self.key, owner, heard, account.last.take(), now);
+            let seen = account.seen.take();
+            account.dropped = seen.is_some_and(|seen| differs(&quota.sign_in, &seen));
+            if account.dropped {
+                return None;
+            }
             account.last.insert(quota).clone()
         };
         // It has ended before those who wait hear of it.
@@ -160,53 +174,66 @@ impl Drop for Check<'_> {
     }
 }
 
-fn quota((runtime, account): &Key, heard: Heard, last: Option<Quota>, now: u64) -> Quota {
+fn quota(
+    (runtime, account): &Key,
+    owner: Option<Who>,
+    heard: Heard,
+    last: Option<Quota>,
+    now: u64,
+) -> Quota {
     let mut sign_in = heard.status.as_ref().map_or(SignIn::Unknown, sign_in);
-    let failed = |why, sign_in: &SignIn| Answer::Failed {
-        why,
-        before: last.and_then(|last| figures_of(last, sign_in)),
+    let mut usage = heard.usage;
+    let told = match &usage {
+        Ok(AccountUsage::Available { email, .. }) => stated(email.clone()),
+        _ => None,
     };
-    let answer = match heard.usage {
-        _ if sign_in == SignIn::Out => Answer::SignInNeeded,
-        Err(why) => failed(why, &sign_in),
-        Ok(AccountUsage::ReauthRequired { .. }) => Answer::SignInNeeded,
-        Ok(AccountUsage::Unsupported { .. }) => Answer::NotOffered,
-        Ok(AccountUsage::Unavailable { .. }) => failed(CheckFailure::NoAnswer, &sign_in),
-        Ok(AccountUsage::Available {
-            plan,
-            email,
-            rate_limited,
-            windows,
-            credits,
-            ..
-        }) => {
-            let told = stated(email);
-            let known = match &sign_in {
-                SignIn::In { who, .. } => who.as_ref().map(|who| who.email.clone()),
-                SignIn::Out | SignIn::Unknown => None,
-            };
-            if let (Some(known), Some(told)) = (&known, &told)
-                && !known.eq_ignore_ascii_case(told)
-            {
-                // Somebody else signed in between the two questions, so neither answer holds.
-                sign_in = SignIn::Unknown;
-                failed(CheckFailure::NoAnswer, &sign_in)
-            } else {
-                if let (SignIn::In { who, .. }, None, Some(email)) = (&mut sign_in, known, told) {
-                    *who = Some(Who {
-                        email,
-                        organization: None,
-                    });
-                }
-                Answer::Told(Usage {
-                    read_at: now,
-                    plan: stated(plan),
-                    limited: rate_limited,
-                    credits: credits.and_then(credits_left),
-                    windows: windows.into_iter().map(window).collect(),
-                })
-            }
+    let told = told.map(|email| Who {
+        email,
+        organization: None,
+    });
+    let is = match (&mut sign_in, told) {
+        (SignIn::In { who: Some(who), .. }, Some(told)) if is_other(who, &told) => {
+            // Somebody else signed in between the two questions, so neither answer holds.
+            sign_in = SignIn::Unknown;
+            usage = Err(CheckFailure::NoAnswer);
+            None
         }
+        (SignIn::In { who, .. }, told) => {
+            *who = who.take().or(told);
+            who.clone()
+        }
+        (_, told) => told,
+    };
+    let other = is.filter(|is| owner.is_some_and(|owner| is_other(&owner, is)));
+    let failed = |why| Answer::Failed {
+        why,
+        before: last.and_then(|last| figures_of(last, &sign_in)),
+    };
+    let answer = match (usage, other) {
+        _ if sign_in == SignIn::Out => Answer::SignInNeeded,
+        (_, Some(other)) => Answer::OtherPerson(other),
+        (Err(why), _) => failed(why),
+        (Ok(AccountUsage::ReauthRequired { .. }), _) => Answer::SignInNeeded,
+        (Ok(AccountUsage::Unsupported { reason }), _) => Answer::NotOffered {
+            by_sign_in: reason == "unsupported_auth_mode",
+        },
+        (Ok(AccountUsage::Unavailable { .. }), _) => failed(CheckFailure::NoAnswer),
+        (
+            Ok(AccountUsage::Available {
+                plan,
+                rate_limited,
+                windows,
+                credits,
+                ..
+            }),
+            _,
+        ) => Answer::Told(Usage {
+            read_at: now,
+            plan: stated(plan),
+            limited: rate_limited,
+            credits: credits.and_then(credits_left),
+            windows: windows.into_iter().map(window).collect(),
+        }),
     };
     Quota {
         runtime: runtime.clone(),
@@ -230,12 +257,34 @@ fn figures_of(last: Quota, now: &SignIn) -> Option<Usage> {
     match last.answer {
         Answer::Told(usage) => Some(usage),
         Answer::Failed { before, .. } => before,
-        Answer::SignInNeeded | Answer::NotOffered => None,
+        Answer::SignInNeeded | Answer::OtherPerson(_) | Answer::NotOffered { .. } => None,
     }
 }
 
 fn same(one: &Who, other: &Who) -> bool {
     one.email.eq_ignore_ascii_case(&other.email) && one.organization == other.organization
+}
+
+/// Both say something that cannot be true of one person. An organization that only one of them states
+/// proves nothing.
+fn is_other(one: &Who, other: &Who) -> bool {
+    let differ = |(one, other)| one != other;
+    let organizations = one.organization.as_ref().zip(other.organization.as_ref());
+    !one.email.eq_ignore_ascii_case(&other.email) || organizations.is_some_and(differ)
+}
+
+/// As far as both say something of it.
+fn differs(one: &SignIn, other: &SignIn) -> bool {
+    match (one, other) {
+        (SignIn::In { .. }, SignIn::Out) | (SignIn::Out, SignIn::In { .. }) => true,
+        (
+            SignIn::In { who: Some(one), .. },
+            SignIn::In {
+                who: Some(other), ..
+            },
+        ) => !same(one, other),
+        _ => false,
+    }
 }
 
 fn sign_in(status: &AccountStatus) -> SignIn {

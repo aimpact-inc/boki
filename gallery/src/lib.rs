@@ -245,15 +245,11 @@ fn account(id: &str, name: &str, detail: &str, quota: QuotaState) -> AccountReco
         active: id != "side",
         paused: false,
         verification_required: quota.last.as_ref().is_some_and(Quota::needs_sign_in),
+        look_again: false,
         is_default: id == "default",
         host_state: detail.to_owned().into(),
         supports_login: true,
         supports_quota_probe: true,
-        quota_summary: quota
-            .last
-            .as_ref()
-            .and_then(Quota::headline)
-            .map(Into::into),
         quota,
     }
 }

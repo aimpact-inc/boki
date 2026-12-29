@@ -1003,10 +1003,7 @@ pub enum HostAccountLoginSnapshot {
 pub struct HostAccountQuotaSnapshot {
     pub runtime: String,
     pub account_id: String,
-    pub status_summary: String,
-    pub quota_summary: String,
     pub verification_required: bool,
-    /// What the two lines are made of.
     pub quota: Quota,
 }
 
@@ -1019,12 +1016,13 @@ pub struct HostAccountSnapshot {
     pub active: bool,
     pub paused: bool,
     pub verification_required: bool,
+    /// The last check saw a sign-in that the look for agents before it did not. Turns wait for the
+    /// next look.
+    pub look_again: bool,
     pub is_default: bool,
     pub host_state: String,
     pub supports_login: bool,
     pub supports_quota_probe: bool,
-    /// What the last check says of the account as a whole. The windows are in `quota` only.
-    pub quota_summary: Option<String>,
     pub quota: QuotaState,
 }
 
@@ -4464,15 +4462,14 @@ impl PersonalHostBridge {
         if !self.accounts.supports(runtime) {
             return Err(AccountError::Unsupported(runtime.to_owned()).into());
         }
-        if let Some(id) = account
-            && !self
-                .accounts
-                .list_managed(Some(runtime))
-                .iter()
-                .any(|known| known.id == id)
-        {
-            return Err(AccountError::NotFound(runtime.to_owned(), id.to_owned()).into());
-        }
+        let owner = match account {
+            None => None,
+            Some(id) => {
+                let known = self.accounts.get(runtime, id);
+                let not_found = || AccountError::NotFound(runtime.to_owned(), id.to_owned());
+                Some(known.ok_or_else(not_found)?.identity)
+            }
+        };
         let ask = async {
             let mut status = None;
             let asked = async {
@@ -4498,6 +4495,7 @@ impl PersonalHostBridge {
             .check(
                 runtime,
                 account_id,
+                owner.as_ref(),
                 ask,
                 || self.app.environment.now(),
                 || Self::bump_desktop_changes(&self.desktop_changes_tx),
@@ -4507,8 +4505,6 @@ impl PersonalHostBridge {
         Ok(HostAccountQuotaSnapshot {
             runtime: runtime.to_owned(),
             account_id: account_id.to_owned(),
-            status_summary: quota.headline().unwrap_or_default(),
-            quota_summary: quota.summary(),
             verification_required: quota.needs_sign_in(),
             quota,
         })
@@ -5619,21 +5615,23 @@ impl PersonalHostBridge {
             active: true,
             paused: false,
             verification_required: false,
+            look_again: false,
             is_default: true,
             host_state: format!("In-process · {host_port_count} remote listeners"),
             supports_login: false,
             supports_quota_probe: false,
-            quota_summary: None,
             quota: QuotaState::default(),
         }];
         for rt in &self.supported_account_runtimes {
             let quota = self.account_quotas.state(rt, "default");
             let local = agents.iter().find(|agent| &agent.id == rt);
-            // The check is the later word: a look that heard something else has dropped it.
-            let verification_required = match &quota.last {
-                Some(last) if last.needs_sign_in() => true,
-                Some(last) if matches!(last.sign_in, SignIn::In { .. }) => false,
-                _ => local.is_some_and(|a| a.state == AgentState::SignedOut),
+            let signed_out = local.is_some_and(|a| a.state == AgentState::SignedOut);
+            // A look drops a check that contradicts it, also one that still runs. So where the two
+            // differ here, the check came later.
+            let (verification_required, look_again) = match &quota.last {
+                Some(last) if last.needs_sign_in() => (true, false),
+                Some(last) if matches!(last.sign_in, SignIn::In { .. }) => (false, signed_out),
+                _ => (signed_out, false),
             };
             out.push(HostAccountSnapshot {
                 id: "default".to_owned(),
@@ -5643,11 +5641,11 @@ impl PersonalHostBridge {
                     && local.is_some_and(|a| a.state == AgentState::Ready),
                 paused: false,
                 verification_required,
+                look_again,
                 is_default: true,
                 host_state: format!("{rt} · system default profile"),
                 supports_login: true,
                 supports_quota_probe: true,
-                quota_summary: quota.last.as_ref().and_then(Quota::headline),
                 quota,
             });
         }
@@ -5663,11 +5661,11 @@ impl PersonalHostBridge {
                 active: !acct.paused && !verification_required,
                 paused: acct.paused,
                 verification_required,
+                look_again: false,
                 is_default: false,
                 host_state: format!("{} · {identity}", acct.runtime),
                 supports_login: true,
                 supports_quota_probe: true,
-                quota_summary: quota.last.as_ref().and_then(Quota::headline),
                 quota,
             });
         }

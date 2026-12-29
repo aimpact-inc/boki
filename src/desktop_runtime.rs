@@ -404,11 +404,11 @@ fn apply_host_snapshot_to_state(store: BokiStore, state: &mut BokiState, snap: H
             active: a.active,
             paused: a.paused,
             verification_required: a.verification_required,
+            look_again: a.look_again,
             is_default: a.is_default,
             host_state: SharedString::from(a.host_state),
             supports_login: a.supports_login,
             supports_quota_probe: a.supports_quota_probe,
-            quota_summary: a.quota_summary.map(SharedString::from),
             quota: a.quota,
         })
         .collect();

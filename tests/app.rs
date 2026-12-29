@@ -2458,7 +2458,7 @@ fn desktop_workbench_device_panels_end_to_end() -> Result<(), String> {
 
 #[test]
 fn desktop_accounts_interactive_login_and_quota_ui_flow() -> Result<(), String> {
-    use boki_app::quota::QuotaState;
+    use boki_app::quota::{Answer, Quota, QuotaState, Scope, SignIn, Usage, Used, Window};
     use boki_app::store::{AccountLoginUiState, AccountRecord, DesktopTab, StoreBackend};
     use std::rc::Rc;
     use std::sync::{Arc, Mutex};
@@ -2534,8 +2534,28 @@ fn desktop_accounts_interactive_login_and_quota_ui_flow() -> Result<(), String> 
                     .iter_mut()
                     .find(|a| a.runtime == runtime && a.id == target_id)
                 {
-                    acct.quota_summary =
-                        Some("Subscription active · Plan: Pro · Current session: 42% used".into());
+                    acct.quota.last = Some(Quota {
+                        runtime: runtime.to_owned(),
+                        account: target_id.to_owned(),
+                        sign_in: SignIn::In {
+                            subscription: true,
+                            who: None,
+                        },
+                        checked_at: 0,
+                        answer: Answer::Told(Usage {
+                            read_at: 0,
+                            plan: Some("Pro".into()),
+                            limited: false,
+                            credits: None,
+                            windows: vec![Window {
+                                scope: Scope::NotStated,
+                                label: "Current session".into(),
+                                length_ms: None,
+                                used: Used::of_ratio(0.42),
+                                resets_at: None,
+                            }],
+                        }),
+                    });
                 }
             });
         }
@@ -2559,11 +2579,11 @@ fn desktop_accounts_interactive_login_and_quota_ui_flow() -> Result<(), String> 
                     active: true,
                     paused: false,
                     verification_required: false,
+                    look_again: false,
                     is_default: true,
                     host_state: "demo-rt · system default profile".into(),
                     supports_login: true,
                     supports_quota_probe: true,
-                    quota_summary: None,
                     quota: QuotaState::default(),
                 },
                 AccountRecord {
@@ -2573,11 +2593,11 @@ fn desktop_accounts_interactive_login_and_quota_ui_flow() -> Result<(), String> 
                     active: false,
                     paused: false,
                     verification_required: true,
+                    look_again: false,
                     is_default: false,
                     host_state: "demo-rt · work@demo.example".into(),
                     supports_login: true,
                     supports_quota_probe: true,
-                    quota_summary: None,
                     quota: QuotaState::default(),
                 },
             ],
@@ -2627,9 +2647,9 @@ fn desktop_accounts_interactive_login_and_quota_ui_flow() -> Result<(), String> 
     // Check quota on managed account.
     app.press("label:More Work Team")?;
     app.press("id:desktop-account-quota-btn")?;
-    app.wait_for(
-        "demo-rt · work@demo.example\nSubscription active · Plan: Pro · Current session: 42% used",
-    )?;
+    app.wait_for("demo-rt · work@demo.example\nSubscription active · Plan: Pro")?;
+    app.wait_for("Current session · scope not given")?;
+    app.wait_for("42% used")?;
 
     // Start new login with label -> challenge URL + code rendered -> submit masked code without leaking.
     app.press("id:desktop-account-add-btn")?;
@@ -2706,7 +2726,7 @@ fn desktop_accounts_interactive_login_and_quota_ui_flow() -> Result<(), String> 
 #[test]
 fn desktop_accounts_tell_the_states_of_usage_apart() -> Result<(), String> {
     use boki_app::quota::{
-        Answer, CheckFailure, Quota, QuotaState, Scope, SignIn, Usage, Used, Window,
+        Answer, CheckFailure, Quota, QuotaState, Scope, SignIn, Usage, Used, Who, Window,
     };
     use boki_app::store::{AccountRecord, DesktopTab};
     const MINUTE: u64 = 60_000;
@@ -2745,11 +2765,11 @@ fn desktop_accounts_tell_the_states_of_usage_apart() -> Result<(), String> {
             active: true,
             paused: false,
             verification_required: false,
+            look_again: false,
             is_default: false,
             host_state: "claude · a@example.com".into(),
             supports_login: true,
             supports_quota_probe: true,
-            quota_summary: None,
             quota: QuotaState {
                 checking,
                 last,
@@ -2777,7 +2797,20 @@ fn desktop_accounts_tell_the_states_of_usage_apart() -> Result<(), String> {
                 account("changed", None, false),
                 account("busy", None, true),
                 account("out", Some(Answer::SignInNeeded), false),
-                account("silent", Some(Answer::NotOffered), false),
+                account("key", Some(Answer::NotOffered { by_sign_in: true }), false),
+                account(
+                    "silent",
+                    Some(Answer::NotOffered { by_sign_in: false }),
+                    false,
+                ),
+                account(
+                    "taken",
+                    Some(Answer::OtherPerson(Who {
+                        email: "sam@example.com".into(),
+                        organization: Some("Acme".into()),
+                    })),
+                    false,
+                ),
                 account("slow", failed(CheckFailure::TimedOut, None), false),
                 account(
                     "stale",
@@ -2823,6 +2856,8 @@ fn desktop_accounts_tell_the_states_of_usage_apart() -> Result<(), String> {
         "Checking usage…",
         "Sign in to see usage",
         "This sign-in doesn’t report usage",
+        "Boki can’t read usage here",
+        "Signed in as sam@example.com · Acme, not as this account. Sign in again.",
         "The usage check took too long",
         "These figures are from",
     ] {
@@ -2841,6 +2876,120 @@ fn desktop_accounts_tell_the_states_of_usage_apart() -> Result<(), String> {
     assert_eq!(count(&app, "88% used"), 0);
     assert_eq!(count(&app, "Check again"), 1);
     assert_eq!(count(&app, "61% used"), 1);
+    Ok(())
+}
+
+/// The page is open, and a check comes back: somebody signed in outside of Boki, and has nothing left.
+#[test]
+fn desktop_accounts_show_an_answer_that_arrives_later() -> Result<(), String> {
+    use boki_app::quota::{Answer, Quota, QuotaState, Scope, SignIn, Usage, Used, Window};
+    use boki_app::store::{AccountRecord, DesktopTab, StoreBackend};
+    use std::rc::Rc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static LOOKS: AtomicUsize = AtomicUsize::new(0);
+    const HOUR: u64 = 60 * 60_000;
+
+    fn answer(now: u64) -> Quota {
+        let window = |label: &str, used, resets_at| Window {
+            scope: Scope::Account,
+            label: label.into(),
+            length_ms: None,
+            used: Used::of_ratio(used),
+            resets_at: Some(resets_at),
+        };
+        Quota {
+            runtime: "claude".into(),
+            account: "default".into(),
+            sign_in: SignIn::In {
+                subscription: true,
+                who: None,
+            },
+            checked_at: now,
+            answer: Answer::Told(Usage {
+                read_at: now,
+                plan: None,
+                limited: true,
+                credits: None,
+                // One started anew after the page last looked at its clock.
+                windows: vec![
+                    window("long", 1.0, now + HOUR),
+                    window("short", 0.3, now - 5_000),
+                ],
+            }),
+        }
+    }
+    struct Backend(BokiStore);
+    impl StoreBackend for Backend {
+        fn refresh_account_quota(&self, _: &str, _: Option<&str>) {
+            self.0.update(|s| {
+                s.accounts[0].quota.last = Some(answer(nsh_core::time::unix_ms() as u64));
+                s.accounts[0].verification_required = false;
+                s.accounts[0].look_again = true;
+            });
+        }
+        fn look_for_agents(&self) {
+            LOOKS.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    #[component]
+    fn LateHarness() -> impl IntoElement {
+        ensure_boki_theme();
+        let store = BokiStore::new_with_state(BokiState {
+            desktop_tab: DesktopTab::Accounts,
+            supported_account_runtimes: vec!["claude".into()],
+            accounts: vec![AccountRecord {
+                id: "default".into(),
+                runtime: "claude".into(),
+                display_name: "claude".into(),
+                active: false,
+                paused: false,
+                verification_required: true,
+                look_again: false,
+                is_default: true,
+                host_state: "claude · system default profile".into(),
+                supports_login: true,
+                supports_quota_probe: true,
+                quota: QuotaState::default(),
+            }],
+            ..BokiState::default()
+        });
+        store.attach_backend(Rc::new(Backend(store)));
+        provide_context(store);
+        nsh_core::element::desktop::window()
+            .id("main")
+            .content(|| view().flex_1().child(boki_app::desktop::desktop_shell()))
+    }
+
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(Points(1280.0), Points(820.0)),
+        environment: Environment {
+            os: desktop_os(),
+            color_scheme: ColorScheme::Light,
+            ..Environment::default()
+        },
+        clock: Clock::manual(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000)),
+        ..EngineConfig::new(Root::of::<LateHarness>())
+    })
+    .expect("start late harness");
+    app.wait_for("Usage not checked yet")?;
+    app.run_for(Duration::from_secs(20))?;
+    app.press("id:desktop-account-menu")?;
+    app.press("id:desktop-account-default-quota-btn")?;
+    app.wait_for("This account’s limit is used up.")?;
+    let texts = app.screen().texts().join("\n");
+    assert!(!texts.contains("may have changed"), "{texts}");
+    assert_eq!(texts.matches("Check again").count(), 1, "{texts}");
+    assert!(!texts.contains("30% used"), "{texts}");
+
+    // The turns that wait do not go on by themselves, so the row names the way.
+    assert!(!texts.contains("Sign in again"), "{texts}");
+    assert!(
+        texts.contains("Boki doesn’t use this sign-in yet."),
+        "{texts}"
+    );
+    assert_eq!(LOOKS.load(Ordering::SeqCst), 0);
+    app.press("id:desktop-account-look-btn")?;
+    assert_eq!(LOOKS.load(Ordering::SeqCst), 1);
     Ok(())
 }
 

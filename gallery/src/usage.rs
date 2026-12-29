@@ -116,7 +116,19 @@ pub fn states() -> Vec<AccountRecord> {
     ];
     let old = usage(now - 9 * HOUR, 42.0, now - 5 * HOUR);
     let limited = usage(now, 100.0, now + HOUR);
-    [
+    let mut found = account(
+        "default",
+        "",
+        "codex · system default profile",
+        checked(Answer::Told(usage(now, 42.0, now + 2 * HOUR)), now),
+    );
+    found.look_again = true;
+    let other = Answer::OtherPerson(Who {
+        email: "sam@example.com".into(),
+        organization: None,
+    });
+    let rest = [
+        ("other", "Work", checked(other, now)),
         ("default", "", checked(Answer::Told(limited), now)),
         (
             "old",
@@ -130,7 +142,11 @@ pub fn states() -> Vec<AccountRecord> {
         ),
         ("partly", "Partly", checked(Answer::Told(partly), now)),
         ("slow", "Slow", failed(CheckFailure::TimedOut, None)),
-        ("key", "API key", checked(Answer::NotOffered, now)),
+        (
+            "key",
+            "API key",
+            checked(Answer::NotOffered { by_sign_in: true }, now),
+        ),
         (
             "busy",
             "Busy",
@@ -147,6 +163,11 @@ pub fn states() -> Vec<AccountRecord> {
                 ..QuotaState::default()
             },
         ),
+        (
+            "way",
+            "No way",
+            checked(Answer::NotOffered { by_sign_in: false }, now),
+        ),
         ("new", "New", QuotaState::default()),
         ("side", "Signed out", signed_out()),
     ]
@@ -157,6 +178,6 @@ pub fn states() -> Vec<AccountRecord> {
             "claude · mira@example.com"
         };
         account(id, name, detail, quota)
-    })
-    .into()
+    });
+    std::iter::once(found).chain(rest).collect()
 }
