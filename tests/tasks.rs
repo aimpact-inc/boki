@@ -396,6 +396,8 @@ async fn totals_count_every_task_and_the_pages_show_each_one_once() {
     }
     let totals = TaskTotals {
         todo: 210,
+        working: 0,
+        review: 0,
         paused: 60,
         cancelled: 30,
     };

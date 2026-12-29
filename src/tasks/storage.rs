@@ -141,6 +141,15 @@ impl TaskStore {
     }
 
     pub async fn view(&self, query: TaskQuery) -> Result<TaskView, TaskError> {
+        self.with_phases(query, Default::default()).await
+    }
+
+    pub(crate) async fn with_phases(
+        &self,
+        query: TaskQuery,
+        runs: std::collections::BTreeMap<String, (u64, crate::managed::Phase)>,
+    ) -> Result<TaskView, TaskError> {
+        use crate::managed::Phase;
         self.deps.readable().await?;
         let (index, group) = match &query.project {
             Some(project) => (PROJECT, project.as_str()),
@@ -157,9 +166,26 @@ impl TaskStore {
             return Err(TaskError::NoProject);
         }
         let mut totals = TaskTotals::default();
+        let mut phases = std::collections::BTreeMap::new();
         for task in &tasks {
+            let phase = runs.get(&task.id).map(|&(rev, phase)| {
+                if phase == Phase::Review && rev != task.revision {
+                    Phase::Failed
+                } else {
+                    phase
+                }
+            });
+            if let Some(value) = phase {
+                phases.insert(task.id.clone(), value);
+            }
             *match task.state {
-                TaskState::Todo => &mut totals.todo,
+                TaskState::Todo => match phase {
+                    Some(
+                        Phase::Preparing | Phase::Running | Phase::Stopping | Phase::Uncertain,
+                    ) => &mut totals.working,
+                    Some(Phase::Review) => &mut totals.review,
+                    _ => &mut totals.todo,
+                },
                 TaskState::Paused => &mut totals.paused,
                 TaskState::Cancelled => &mut totals.cancelled,
             } += 1;
@@ -175,6 +201,8 @@ impl TaskStore {
         let next = (tasks.len() > limit).then(|| cursor(&tasks[limit - 1]));
         tasks.truncate(limit);
         Ok(TaskView {
+            phases,
+            active: None,
             projects,
             tasks,
             next,

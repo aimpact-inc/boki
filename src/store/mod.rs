@@ -103,6 +103,24 @@ pub trait StoreBackend: 'static {
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     fn board_action(&self, _action: crate::board::BoardAction) {}
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    fn preview_project(
+        &self,
+        _folder: String,
+        _remote: Option<String>,
+        _target: Option<String>,
+        _answer: Answer<crate::tasks::Project>,
+    ) {
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    fn manage(
+        &self,
+        _task: String,
+        _revision: u64,
+        _action: crate::managed::Action,
+        _answer: Answer<Option<crate::managed::Report>>,
+    ) {
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     fn task_command(&self, _command: TaskCommand, _answer: Answer<TaskDone>) {}
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     fn tasks(&self, _query: TaskQuery, _answer: Answer<TaskView>) {}
@@ -753,6 +771,30 @@ impl BokiStore {
                 s.board_busy = true;
             });
             backend.board_action(action)
+        }
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    pub fn preview_project(
+        &self,
+        folder: String,
+        remote: Option<String>,
+        target: Option<String>,
+        answer: Answer<crate::tasks::Project>,
+    ) {
+        if let Some(backend) = self.backend.with(|b| b.clone()) {
+            backend.preview_project(folder, remote, target, answer);
+        }
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    pub fn manage(
+        &self,
+        task: String,
+        revision: u64,
+        action: crate::managed::Action,
+        answer: Answer<Option<crate::managed::Report>>,
+    ) {
+        if let Some(backend) = self.backend.with(|b| b.clone()) {
+            backend.manage(task, revision, action, answer);
         }
     }
     #[cfg(not(any(target_os = "ios", target_os = "android")))]

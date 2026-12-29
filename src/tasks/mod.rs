@@ -186,6 +186,8 @@ pub struct TaskCursor {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskView {
+    pub phases: std::collections::BTreeMap<String, crate::managed::Phase>,
+    pub active: Option<(String, u64, u64)>,
     /// All of them, the oldest first.
     pub projects: Vec<Project>,
     /// One page, in order.
@@ -203,6 +205,8 @@ pub struct TaskTotals {
     pub todo: usize,
     pub paused: usize,
     pub cancelled: usize,
+    pub working: usize,
+    pub review: usize,
 }
 
 /// Hears what became of a command or a query. It is dropped when the Host has stopped.

@@ -757,6 +757,8 @@ pub enum RuntimeSource {
 /// Configuration for the in-process Desktop Personal Host bridge.
 #[derive(Debug, Clone)]
 pub struct PersonalHostConfig {
+    code_socket: Option<PathBuf>,
+    github_cli: PathBuf,
     pub storage_root: PathBuf,
     pub product_id: String,
     pub tenant_id: TenantId,
@@ -779,6 +781,8 @@ impl PersonalHostConfig {
         tenant_id: TenantId,
     ) -> Self {
         Self {
+            code_socket: None,
+            github_cli: PathBuf::from("gh"),
             storage_root: storage_root.into(),
             product_id: product_id.into(),
             tenant_id,
@@ -797,6 +801,16 @@ impl PersonalHostConfig {
     /// For a test that must not depend on what its computer has.
     pub fn without_local_agent(mut self) -> Self {
         self.prefers_local_agent = false;
+        self
+    }
+
+    pub fn with_code_socket(mut self, socket: PathBuf) -> Self {
+        self.code_socket = Some(socket);
+        self
+    }
+
+    pub fn with_github_cli(mut self, executable: PathBuf) -> Self {
+        self.github_cli = executable;
         self
     }
 
@@ -1413,6 +1427,12 @@ impl TurnProduct for BokiSeat {
                 ids.push(ToolsetId::new(id).map_err(|e| StoreError::Backend(e.into()))?);
             }
         }
+        if crate::managed::owns(thread.id().as_str()) {
+            // Managed code uses local file tools only. It must not post to BBS or create
+            // a report that would be visible on a paired phone.
+            ids.clear();
+            actions.clear();
+        }
         let toolsets = if ids.is_empty() {
             None
         } else {
@@ -1874,6 +1894,7 @@ impl HostRemoteHandler {
     async fn project_workspace(
         &self,
         include_messages: bool,
+        desktop: bool,
     ) -> Result<ProjectedWorkspace, StoreError> {
         let now_ms = self.app.environment.now();
         let (agents, thread_views) = self.load_bot_and_threads(now_ms).await?;
@@ -1884,6 +1905,9 @@ impl HostRemoteHandler {
         for tv in thread_views {
             let thread = &tv.thread;
             let tid_str = thread.id().as_str().to_owned();
+            if !desktop && crate::managed::owns(&tid_str) {
+                continue;
+            }
             let is_main = thread.is_main();
             let bot_name = &agents
                 .iter()
@@ -2017,7 +2041,7 @@ impl HostRemoteHandler {
     }
 
     async fn collect_bound_approvals(&self) -> Result<Vec<HostApprovalSnapshot>, StoreError> {
-        Ok(self.project_workspace(false).await?.approvals)
+        Ok(self.project_workspace(false, false).await?.approvals)
     }
 
     fn build_activity_card_json(item: &HostApprovalSnapshot) -> Value {
@@ -2387,7 +2411,7 @@ fn approval_snapshot(
         target,
         impact: String::new(),
         tool_name: None,
-        may_always_allow,
+        may_always_allow: may_always_allow && !crate::managed::owns(thread_id),
     }
 }
 
@@ -2537,10 +2561,17 @@ impl RemoteBridgeHandler for HostRemoteHandler {
             } else {
                 None
             };
+            if params
+                .get("threadId")
+                .and_then(Value::as_str)
+                .is_some_and(crate::managed::owns)
+            {
+                return Err(RemoteRpcError::new("not_found"));
+            }
             match method {
                 PhoneRemoteMethod::Status => {
                     let ws = self
-                        .project_workspace(false)
+                        .project_workspace(false, false)
                         .await
                         .map_err(|_| RemoteRpcError::new("store_unavailable"))?;
                     let active_work = ws
@@ -2557,7 +2588,7 @@ impl RemoteBridgeHandler for HostRemoteHandler {
                 }
                 PhoneRemoteMethod::BoardView => {
                     let ws = self
-                        .project_workspace(true)
+                        .project_workspace(true, false)
                         .await
                         .map_err(|_| RemoteRpcError::new("store_unavailable"))?;
                     let requested_thread = params.get("threadId").and_then(Value::as_str);
@@ -2612,6 +2643,16 @@ impl RemoteBridgeHandler for HostRemoteHandler {
                         .ok_or(RemoteRpcError::new("invalid_params"))?;
                     let attempt = AttemptId::new(attempt_str)
                         .map_err(|_| RemoteRpcError::new("invalid_params"))?;
+                    let visible = self
+                        .collect_bound_approvals()
+                        .await
+                        .map_err(|_| RemoteRpcError::new("store_unavailable"))?;
+                    if !visible
+                        .iter()
+                        .any(|a| a.attempt_id == attempt_str && a.approval_id == approval_id)
+                    {
+                        return Err(RemoteRpcError::new("approval_refused"));
+                    }
                     let approve = method == PhoneRemoteMethod::ActivityApprove;
                     let verdict = if approve {
                         ApprovalVerdict::Approve
@@ -2881,6 +2922,8 @@ pub struct PersonalHostBridge {
     store: Arc<SqliteStore>,
     /// Nobody else gets it: neither the tools and the seat of the bots nor the phones.
     tasks: TaskStore,
+    #[cfg(target_os = "macos")]
+    managed: Arc<crate::managed::Controller>,
     turns: Turns,
     views: Views,
     seat: Arc<BokiSeat>,
@@ -3169,8 +3212,23 @@ impl PersonalHostBridge {
         };
         let (desktop_changes_tx, _) = watch::channel(0_u64);
 
+        let tasks = TaskStore::new_with_socket(
+            store.clone(),
+            config.tenant_id.clone(),
+            config.code_socket.clone(),
+            config.github_cli.clone(),
+        );
         Ok(Self {
-            tasks: TaskStore::new(store.clone(), config.tenant_id.clone()),
+            #[cfg(target_os = "macos")]
+            managed: Arc::new(crate::managed::Controller::new(
+                tasks.clone(),
+                store.clone(),
+                config.tenant_id.clone(),
+                views.clone(),
+                owner_id.clone(),
+                config.storage_root.clone(),
+            )),
+            tasks,
             messaging_keys: shared_secrets,
             route_lock: tokio::sync::Mutex::new(()),
             config,
@@ -3469,6 +3527,11 @@ impl PersonalHostBridge {
         let homes = device_root.recover().await;
         let env = device_env::of_agents(std::env::vars_os());
         let mut active_workers = None;
+        #[cfg(target_os = "macos")]
+        let code_worker = match &candidates_or_worker {
+            ResolvedRuntime::Worker(path) => path.canonicalize().ok(),
+            _ => None,
+        };
         let candidates = match candidates_or_worker {
             ResolvedRuntime::Candidates(list) => list,
             ResolvedRuntime::Worker(worker_bin) => {
@@ -3634,6 +3697,12 @@ impl PersonalHostBridge {
         )
         .with_toolsets(toolsets.clone())
         .with_skills(self.skills.clone());
+        #[cfg(target_os = "macos")]
+        let admission = crate::managed::device::ProjectAdmission {
+            inner: admission,
+            controller: self.managed.clone(),
+            worker: code_worker,
+        };
         let workspaces = Arc::new(AgentWorkspaces::new(&homes, Arc::new(admission)));
         let executions =
             Executions::open(homes, Arc::new(journal), workspaces, outbox.clone()).await?;
@@ -5010,6 +5079,11 @@ impl PersonalHostBridge {
             .admission
             .try_read()
             .map_err(|_| BridgeError::Bootstrap("Maintenance in progress".into()))?;
+        if crate::managed::owns(thread_id) {
+            return Err(BridgeError::InvalidInput(
+                "Start Code tasks from the board.".into(),
+            ));
+        }
         self.look_when_nothing_answers(thread_id).await?;
         self.remote_handler
             .submit_owner_message_inner(thread_id, request_key, message_key, text, now_ms)
@@ -5045,6 +5119,15 @@ impl PersonalHostBridge {
         verdict: ApprovalVerdict,
         now_ms: u64,
     ) -> Result<Applied, ApprovalError> {
+        #[cfg(target_os = "macos")]
+        let _code_authorization = if matches!(verdict, ApprovalVerdict::Approve) {
+            self.managed
+                .approval(attempt.as_str())
+                .await
+                .map_err(|error| StoreError::Backend(Box::new(error)))?
+        } else {
+            None
+        };
         self.app
             .runs
             .decide_approval(
@@ -5341,6 +5424,42 @@ impl PersonalHostBridge {
         Ok(id)
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn code_dependencies(&self) -> crate::tasks::Dependencies {
+        self.tasks.dependencies().clone()
+    }
+
+    pub async fn preview_project(
+        &self,
+        folder: &str,
+        remote: Option<&str>,
+        target: Option<&str>,
+    ) -> Result<crate::tasks::Project, TaskError> {
+        self.tasks.preview(folder, remote, target).await
+    }
+
+    pub async fn manage(
+        &self,
+        task: &str,
+        revision: u64,
+        action: crate::managed::Action,
+    ) -> Result<Option<crate::managed::Report>, TaskError> {
+        #[cfg(target_os = "macos")]
+        {
+            let _permit = self
+                .remote_handler
+                .admission
+                .try_read()
+                .map_err(|_| TaskError::Updating)?;
+            self.managed.manage(self, task, revision, action).await
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (task, revision, action);
+            Err(TaskError::Refused("Managed Code needs hc on macOS."))
+        }
+    }
+
     /// For the window of this computer alone.
     pub async fn task_command(&self, command: TaskCommand) -> Result<TaskDone, TaskError> {
         let _permit = self
@@ -5349,11 +5468,16 @@ impl PersonalHostBridge {
             .try_read()
             .map_err(|_| TaskError::Updating)?;
         let now = self.app.environment.now();
+        #[cfg(target_os = "macos")]
+        let _guard = self.managed.before_change(&command.action).await?;
         self.tasks.command(command, now).await
     }
 
     /// For the window of this computer alone.
     pub async fn tasks(&self, query: TaskQuery) -> Result<TaskView, TaskError> {
+        #[cfg(target_os = "macos")]
+        return self.managed.project(query).await;
+        #[cfg(not(target_os = "macos"))]
         self.tasks.view(query).await
     }
 
@@ -5420,7 +5544,7 @@ impl PersonalHostBridge {
     }
 
     pub async fn snapshot(&self) -> Result<HostUiSnapshot, StoreError> {
-        let ws = self.remote_handler.project_workspace(true).await?;
+        let ws = self.remote_handler.project_workspace(true, true).await?;
         let thread_info = ws
             .threads
             .iter()
@@ -6343,6 +6467,80 @@ pub fn decide_send_once(
         BotDecision::Commit { reply, .. } | BotDecision::Unchanged(reply) => reply.clone(),
     };
     Ok((decision, reply))
+}
+
+#[cfg(target_os = "macos")]
+impl PersonalHostBridge {
+    pub(crate) async fn require_code_worker(&self) -> Result<(), TaskError> {
+        if !self.config.host_approves
+            || self
+                .workers
+                .lock()
+                .map_err(|_| TaskError::Updating)?
+                .is_none()
+        {
+            return Err(TaskError::Refused(
+                "Start the local Boki Worker with tool approvals first.",
+            ));
+        }
+        let (wanted, _) = self
+            .seat
+            .board
+            .model_and_basis(&self.bot_id, false, None)
+            .await
+            .map_err(|e| TaskError::Execution(e.to_string()))?;
+        let chosen = self
+            .seat
+            .seat(wanted.as_deref())?
+            .map_err(TaskError::Execution)?;
+        if chosen.runtime != "pi" {
+            return Err(TaskError::Refused(
+                "Select a Pi model for Boki tasks in Settings.",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn start_code_thread(
+        &self,
+        id: &str,
+        task: &crate::tasks::Task,
+    ) -> Result<(), TaskError> {
+        let now = self.app.environment.now();
+        let call = BotCall::of_host(Intent::OpenThread {
+            bot: self.bot_id.clone(),
+            id: ThreadId::new(id).map_err(|e| TaskError::Execution(e.to_string()))?,
+            routine: false,
+            title: Title::new("Code task".to_string())
+                .map_err(|e| TaskError::Execution(e.to_string()))?,
+            provider: None,
+            availability: byok_bot_collaboration::rules::ProviderAvailability::Available,
+        });
+        self.turns
+            .command(&self.config.tenant_id, &self.owner_id, &call, now)
+            .await
+            .map_err(|e| TaskError::Execution(e.to_string()))?;
+        let b = &task.brief;
+        let prompt = format!(
+            "Work only in this task's checkout. Do not commit, push or publish. Report checks and remaining issues.\n{}\n{}\n{}",
+            b.title,
+            b.goal,
+            b.criteria.join("\n")
+        );
+        self.remote_handler
+            .submit_owner_message_inner(id, id, None, &prompt, now)
+            .await
+            .map_err(|e| TaskError::Execution(e.to_string()))?;
+        Ok(())
+    }
+
+    pub(crate) async fn stop_code_thread(&self, id: &str) -> Result<bool, TaskError> {
+        match self.remote_handler.cancel_turn_inner(id, None).await {
+            Ok((_, result)) => Ok(result == "cancelled"),
+            Err(BridgeError::Collaboration(BotStoreError::NotFound)) => Ok(false),
+            Err(error) => Err(TaskError::Execution(error.to_string())),
+        }
+    }
 }
 
 #[cfg(test)]

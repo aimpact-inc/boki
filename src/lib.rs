@@ -17,8 +17,12 @@ pub mod corgi;
 pub mod desktop;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod desktop_runtime;
+#[cfg(target_os = "macos")]
+pub(crate) mod execution;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod git;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub mod managed;
 pub mod mobile;
 pub mod remote_client;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -69,11 +73,13 @@ fn provide_runtime_store() -> BokiStore {
         } else {
             let store = BokiStore::new_with_state(BokiState::new_desktop_initializing());
             provide_context(store);
-            desktop_runtime::attach_desktop_backend(store);
             #[cfg(target_os = "macos")]
             if let Some(socket) = code::socket(data_dir().is_some()) {
-                provide_context(code::CodeStore::follow(socket));
+                let (feed, code) = code::AccessFeed::open(socket);
+                provide_context(feed);
+                provide_context(code);
             }
+            desktop_runtime::attach_desktop_backend(store);
             store
         }
     }
