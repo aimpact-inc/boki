@@ -15,9 +15,8 @@ use std::time::Duration;
 use boki_app::bridge::{PersonalHostBridge, PersonalHostConfig, RuntimeSource};
 use boki_app::managed::{Action, Phase, Report, Work, WorkAction};
 use boki_app::tasks::{
-    Brief, By, Candidate, Check, CheckGap, Evidence, EvidenceStore, Fact, Missing, Outcome,
-    Reviews, Rules, Stage, TaskAction, TaskChange, TaskCommand, TaskDone, TaskError, TaskQuery,
-    Worth,
+    Brief, By, Candidate, Check, CheckGap, Evidence, Fact, Missing, Outcome, Reviews, Rules, Stage,
+    TaskAction, TaskChange, TaskCommand, TaskDone, TaskError, TaskQuery, Worth,
 };
 use byok_kernel::TenantId;
 use byok_store::SqliteStore;
@@ -164,12 +163,6 @@ impl Shop {
             target: None,
         };
         command(host, "register", register).await.unwrap().id
-    }
-
-    /// Everyone's records, beside the Host.
-    fn evidence(&self) -> EvidenceStore {
-        let file = self.root.join("state/host/byok.sqlite");
-        EvidenceStore::new(Arc::new(SqliteStore::open(&file).unwrap()), tenant())
     }
 
     fn tip(&self) -> String {
@@ -885,9 +878,9 @@ async fn other_tasks_go_on_while_a_check_runs() {
     // Without GitHub nothing new begins, and what ran is not lost.
     shop.code.state("offline");
     write(&go, "");
-    until("the check is over", async || {
-        let record = shop.evidence().record(&task.id).await.unwrap();
-        record.evidence().next().map(|_| ())
+    // Nobody but the loop asks now, and it does so once "slow" is on record. After this answer it ends.
+    until("the loop misses GitHub", async || {
+        shop.code.was_missed().then_some(())
     })
     .await;
     let lost = until("GitHub is missed", async || {

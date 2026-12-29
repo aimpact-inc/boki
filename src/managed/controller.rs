@@ -97,12 +97,13 @@ pub(crate) struct Controller {
     /// Only for deciding and saving, so that nobody waits for a long Git command or a check. Such
     /// work is on a row first, and looks at it again afterwards.
     pub(super) gate: Mutex<()>,
-    /// The tasks whose working copy this process works on without the gate.
+    /// The runs whose working copy this process works on without the gate. Not their tasks: the next
+    /// run has a copy of its own, and must not be refused for what is still done in the last one.
     live: Arc<std::sync::Mutex<HashSet<String>>>,
     pub(super) checks: super::checks::Runner,
 }
 
-/// What two runs of the Host for one task must not do at the same time.
+/// While it is held, nobody else works on the working copy of this run.
 pub(super) struct Live(Arc<std::sync::Mutex<HashSet<String>>>, String);
 
 impl Drop for Live {
@@ -146,15 +147,15 @@ impl Controller {
     }
 
     /// None: it is taken.
-    fn enter(&self, task: &str) -> Option<Live> {
+    fn enter(&self, run: &str) -> Option<Live> {
         let mut all = self.live.lock().unwrap_or_else(PoisonError::into_inner);
-        all.insert(task.to_owned())
-            .then(|| Live(self.live.clone(), task.to_owned()))
+        all.insert(run.to_owned())
+            .then(|| Live(self.live.clone(), run.to_owned()))
     }
 
-    fn is_live(&self, task: &str) -> bool {
+    fn is_live(&self, run: &str) -> bool {
         let all = self.live.lock().unwrap_or_else(PoisonError::into_inner);
-        all.contains(task)
+        all.contains(run)
     }
 
     /// The run as it is stored now, when it still is this one.
@@ -444,7 +445,7 @@ impl Controller {
                 terminal: None,
             },
         };
-        let Some(_live) = self.enter(&task.id) else {
+        let Some(_live) = self.enter(&run.report.thread) else {
             return Err(TaskError::Stale);
         };
         // Commit the intent before creating a directory. Recovery never repeats a launch.
@@ -482,7 +483,7 @@ impl Controller {
     }
 
     async fn reconcile(self: &Arc<Self>, run: &mut Run) -> Result<(), TaskError> {
-        if !run.report.phase.is_open() || self.is_live(&run.task) {
+        if !run.report.phase.is_open() || self.is_live(&run.report.thread) {
             return Ok(());
         }
         if run.report.phase != Phase::Collecting {
@@ -574,7 +575,7 @@ impl Controller {
 
     /// Makes the version of a run that ended well, beside everything else.
     fn collect(self: &Arc<Self>, run: &Run) {
-        let Some(live) = self.enter(&run.task) else {
+        let Some(live) = self.enter(&run.report.thread) else {
             return;
         };
         let (this, run) = (self.clone(), run.clone());
@@ -637,7 +638,7 @@ impl Controller {
 
     /// The changes of a run that made no version, for the user to look at.
     fn show_unfinished(self: &Arc<Self>, run: &Run) {
-        let Some(live) = self.enter(&run.task) else {
+        let Some(live) = self.enter(&run.report.thread) else {
             return;
         };
         let (this, run) = (self.clone(), run.clone());
