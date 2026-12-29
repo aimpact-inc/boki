@@ -74,7 +74,9 @@ pub struct Facts {
     pub policy: Option<Policy>,
     /// What the project is bound to.
     pub repository: Repository,
-    /// The commit that the task's target is at. None: it could not be read, or it has no target.
+    /// The commit that the task's target is at, read where the delivery will write. None: it could
+    /// not be read, or the task has no target. Work that was delivered needs no verdict any more:
+    /// once others build on it, this would call the target moved.
     pub tip: Option<String>,
     pub now: u64,
 }
@@ -222,6 +224,8 @@ pub enum Relation {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Accepted {
+    /// The press that did it. A delivery names it.
+    pub request: String,
     pub candidate: String,
     pub at: u64,
     /// False once there is another version, or its target has moved.
@@ -536,9 +540,10 @@ pub fn decide(record: &Record, facts: &Facts) -> Verdict {
         .collect();
     let have = u8::try_from(reviewers.len()).unwrap_or(u8::MAX);
     let reviews = current.and_then(|candidate| Standing::of(record, &candidate.id));
-    let accepted = record.accepted().map(|(candidate, at)| Accepted {
+    let accepted = record.accepted().map(|(filed, candidate)| Accepted {
+        request: filed.request.clone(),
         candidate: candidate.to_owned(),
-        at,
+        at: filed.at,
         holds: current
             .is_some_and(|now| now.id == candidate && (now.target.is_none() || !case.moved())),
     });

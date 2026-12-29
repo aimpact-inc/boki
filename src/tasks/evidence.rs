@@ -10,7 +10,7 @@ use byok_store::{SqliteStore, StoreError};
 use serde::{Deserialize, Serialize};
 
 use super::verdict::{Facts, Relation, Standing, Step, decide, next_round};
-use super::{ID_MAX, TaskError, text};
+use super::{ID_MAX, TEXT_MAX, TaskError, text};
 use crate::board::sha256_hex;
 use crate::rows::{MAX_CAS_RETRIES, json_change, keys};
 
@@ -67,7 +67,9 @@ pub struct Agent {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Model {
+    /// Who made the model, not who serves it.
     pub maker: String,
+    /// The one name that this model always has here. An alias would make it look like another one.
     pub name: String,
 }
 
@@ -326,7 +328,7 @@ impl Evidence {
         self.by.check()?;
         word(&self.artifact, REFERENCE_MAX)?;
         written(&self.covers)?;
-        text(&self.limits)?;
+        bounded(&self.limits)?;
         match &self.fact {
             Fact::Check {
                 check, definition, ..
@@ -432,10 +434,10 @@ impl Record {
         until.flat_map(|known| &known.implementers).collect()
     }
 
-    pub(super) fn accepted(&self) -> Option<(&str, u64)> {
+    pub(super) fn accepted(&self) -> Option<(&Filed, &str)> {
         let mut entries = self.entries.iter().rev();
         entries.find_map(|filed| match &filed.entry {
-            Entry::Accepted { candidate, .. } => Some((candidate.as_str(), filed.at)),
+            Entry::Accepted { candidate, .. } => Some((filed, candidate.as_str())),
             _ => None,
         })
     }
@@ -488,7 +490,12 @@ fn next(record: &Record, asked: &Asked, facts: &Facts) -> Result<Next, TaskError
             if submission.attempt != record.attempt() {
                 return Err(TaskError::Stale);
             }
-            if record.candidate().is_some_and(|now| now.id == made.id) {
+            if let Some(now) = record.candidate().filter(|now| now.id == made.id) {
+                if now.implementers != made.implementers {
+                    return Err(TaskError::Refused(
+                        "This version is here already, and by someone else.",
+                    ));
+                }
                 return Ok(Next::There(made.id));
             }
             if submission.replaces.as_ref() != last {
@@ -788,8 +795,16 @@ fn word(word: &str, max: usize) -> Result<(), TaskError> {
 }
 
 fn written(words: &str) -> Result<(), TaskError> {
-    if text(words)?.is_empty() {
+    if words.trim().is_empty() {
         return Err(TaskError::Refused("A part of this report is missing."));
+    }
+    bounded(words)
+}
+
+/// These words are kept as they came, so nothing around them is left out of the count.
+fn bounded(words: &str) -> Result<(), TaskError> {
+    if words.chars().count() > TEXT_MAX {
+        return Err(TaskError::Refused("A part of this report is too long."));
     }
     Ok(())
 }

@@ -324,6 +324,9 @@ async fn work_that_passes_in_round_1_is_accepted_and_then_waits_for_its_delivery
     assert_eq!(verdict.missing, [Missing::NoCandidate]);
 
     let one = desk.submit(FIRST, dev()).await.unwrap().id;
+    // Once more changes nothing, but another maker of it is not passed over.
+    assert!(!desk.submit(FIRST, dev()).await.unwrap().new);
+    assert!(refused(desk.submit(FIRST, reader()).await));
     // An agent that says so, and a picture, prove nothing.
     let said = Evidence {
         by: By::Agent(dev()),
@@ -361,6 +364,8 @@ async fn work_that_passes_in_round_1_is_accepted_and_then_waits_for_its_delivery
     let verdict = desk.verdict().await;
     assert_eq!(verdict.stage, Stage::ToDeliver);
     assert!(verdict.allows(Step::Deliver));
+    let twice = desk.accept(&one).await;
+    assert!(refused(twice));
 
     // All of it is on disk.
     let store = SqliteStore::open(&desk.tmp.path().join("boki.sqlite")).unwrap();
