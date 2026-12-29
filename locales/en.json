@@ -90,6 +90,7 @@
   "login.failed": "Couldn’t sign in",
   "agents.title": "On this computer",
   "agents.ownRules": "Follows its own permission settings",
+  "agents.tasksOnly": "Tasks only, by its own permission settings",
   "agents.neverAsks": "Never asks before it acts",
   "agents.signedOut": "Signed out",
   "agents.tooOld": "Needs an update",

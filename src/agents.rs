@@ -107,6 +107,9 @@ impl LocalAgents {
     pub fn allow(&self, id: &str, may: bool) -> std::io::Result<bool> {
         let mut state = self.state();
         let (mut kept, mut for_tasks) = (state.kept.clone(), state.for_tasks.clone());
+        // An agent of another version may ask where the one before did not.
+        kept.retain(|kept| kept.as_str() != id);
+        for_tasks.retain(|kept| kept.as_str() != id);
         if may {
             let mut found = state.found.iter().flatten();
             let agent = found.find(|agent| agent.id == id && !agent.can_only_read);
@@ -119,10 +122,6 @@ impl LocalAgents {
                 &mut for_tasks
             };
             all.insert(Executor::new(id).map_err(std::io::Error::other)?);
-        } else {
-            // Also when the agent is not found just now.
-            kept.retain(|kept| kept.as_str() != id);
-            for_tasks.retain(|kept| kept.as_str() != id);
         }
         let names =
             |all: &BTreeSet<Executor>| all.iter().map(|id| id.as_str().to_owned()).collect();

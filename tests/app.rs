@@ -2453,6 +2453,7 @@ fn an_agent_that_cannot_only_read_has_a_switch_and_one_that_never_asks_a_questio
     app.wait_for("id:desktop-providers-panel")?;
     app.wait_for("OpenCode")?;
     app.wait_for("Signed out")?;
+    app.wait_for("1.2.3 · Tasks only, by its own permission settings")?;
     app.on_dialog(|_| DialogAnswer::Press("Cancel".into()));
     app.press("Work without asking")?;
     assert!(ALLOWED.lock().expect("allowed").is_empty());

@@ -686,10 +686,10 @@ fn agent_row(store: BokiStore, agent: LocalAgent) -> impl IntoElement {
         .test_id("desktop-agent-row")
         .child(icon_tile("square-terminal"))
         .child(row_text(name, move || {
-            let how = tr(if never_asks {
-                "agents.neverAsks"
-            } else {
-                "agents.ownRules"
+            let how = tr(match (never_asks, agent.can_only_read) {
+                (true, _) => "agents.neverAsks",
+                (false, true) => "agents.ownRules",
+                (false, false) => "agents.tasksOnly",
             });
             SharedString::from(if version.is_empty() {
                 how.to_string()
