@@ -248,11 +248,41 @@ pub fn row_menu(
     label: impl Fn() -> SharedString + 'static,
     actions: Vec<MenuAction>,
 ) -> impl IntoElement {
+    let place = (Placement::Bottom, Align::End);
+    icon_menu(test_id, "ellipsis", place, label, || false, actions)
+}
+
+/// The + at the left foot of a message box: what can go along with the words.
+pub fn plus_menu(
+    test_id: &'static str,
+    label: &'static str,
+    disabled: impl Fn() -> bool + 'static,
+    actions: Vec<MenuAction>,
+) -> impl IntoElement {
+    icon_menu(
+        test_id,
+        "plus",
+        // The box stands at the foot of the window.
+        (Placement::Top, Align::Start),
+        move || tr(label),
+        disabled,
+        actions,
+    )
+}
+
+fn icon_menu(
+    test_id: &'static str,
+    icon_name: &'static str,
+    (placement, align): (Placement, Align),
+    label: impl Fn() -> SharedString + 'static,
+    disabled: impl Fn() -> bool + 'static,
+    actions: Vec<MenuAction>,
+) -> impl IntoElement {
     let first_destructive = actions
         .iter()
         .position(|a| a.destructive)
         .filter(|at| *at > 0);
-    let mut menu = dropdown_menu().align(Align::End).trigger(
+    let mut menu = dropdown_menu().placement(placement).align(align).trigger(
         button()
             .test_id(test_id)
             .variant(ButtonVariant::Ghost)
@@ -262,9 +292,10 @@ pub fn row_menu(
                 ButtonSize::IconSm
             })
             .accessibility_label(move || Some(label()))
+            .disabled(disabled)
             .child(
                 icon()
-                    .name("ellipsis")
+                    .name(icon_name)
                     .size(16.0)
                     .icon_class("text-muted-foreground"),
             ),
@@ -367,7 +398,18 @@ pub fn pick_btn(
     label: SharedString,
     picks: Vec<Pick>,
 ) -> impl IntoElement {
-    let mut menu = dropdown_menu().trigger(
+    pick_btn_at(Align::Start, test_id, quiet, label, picks)
+}
+
+/// [`pick_btn`] at the right of its place, where a wide menu would leave the window.
+pub fn pick_btn_at(
+    align: Align,
+    test_id: &'static str,
+    quiet: bool,
+    label: SharedString,
+    picks: Vec<Pick>,
+) -> impl IntoElement {
+    let mut menu = dropdown_menu().align(align).trigger(
         button()
             .test_id(test_id)
             .variant(if quiet {

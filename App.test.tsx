@@ -207,7 +207,7 @@ test("desktop model setup, memory, routines and device diagnostics use the live 
   await app.press("id:thread-menu");
   await app.press("id:bot-memory");
   await app.waitFor("Nothing yet");
-  await app.press("id:memory-close");
+  await app.press("id:profile-close");
   await app.press("id:open-settings");
   await app.press("id:nav-tab-updates");
   await app.press("id:device-copy-report");

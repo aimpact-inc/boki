@@ -45,6 +45,7 @@ enum DesktopCmd {
     Suggestions(bool),
     CheckUpdate,
     Memory(String, String),
+    KeepFiles(String, Vec<PathBuf>, crate::store::KeptFiles),
     Board(crate::board::BoardAction),
     Shutdown(tokio::sync::oneshot::Sender<()>),
     SetRemoteEnabled(bool),
@@ -558,6 +559,10 @@ impl StoreBackend for DesktopHostBackend {
     }
     fn read_memory(&self, bot: String, query: String) {
         let _ = self.tx.send(DesktopCmd::Memory(bot, query));
+    }
+    fn keep_files(&self, thread: String, files: Vec<PathBuf>, kept: crate::store::KeptFiles) {
+        // Whoever waits hears it when nobody takes this.
+        let _ = self.tx.send(DesktopCmd::KeepFiles(thread, files, kept));
     }
     fn board_action(&self, a: crate::board::BoardAction) {
         if self.tx.send(DesktopCmd::Board(a)).is_err() {
@@ -1566,6 +1571,9 @@ fn attach_backend(store: BokiStore, ask: bool) {
                             DesktopCmd::Memory(bot,query)=>{
                                 let result=bridge.memory(&bot,&query).await.map_err(|e|e.to_string());
                                 let _=worker_upd.send(DesktopUpdate::Memory(crate::store::MemoryView{bot,query,result:Some(result)}));
+                            }
+                            DesktopCmd::KeepFiles(thread, files, kept) => {
+                                let _ = kept.send(bridge.keep_files(&thread, files).await);
                             }
                             DesktopCmd::Board(action)=>{
                                 let result=match bridge.board_action(action).await {

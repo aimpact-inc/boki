@@ -52,6 +52,7 @@ impl From<Vec<MessageItem>> for Transcript {
 pub mod types;
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use nsh_core::prelude::*;
@@ -67,6 +68,9 @@ pub use types::{
     PairedPhone, PairingInfo, PendingApproval, PluginRecord, ProviderKeyState, ProviderRecord,
     RelayUiState, SkillRecord, StartHelp, ThreadKind, ThreadStatus, ThreadSummary, TodoItem,
 };
+
+/// Hears where a bot finds the files it was given, or why it did not get them.
+pub type KeptFiles = tokio::sync::oneshot::Sender<Result<Vec<String>, String>>;
 
 /// Engine-thread backend trait decoupling [`BokiStore`] from desktop Host IPC and mobile remote
 /// WebSocket transport.
@@ -86,6 +90,8 @@ pub trait StoreBackend: 'static {
     /// Starts this computer's part of Boki again after it stopped.
     fn start_again(&self) {}
     fn read_memory(&self, _bot: String, _query: String) {}
+    /// Copies files to the bot of a thread; `kept` hears where the bot finds them.
+    fn keep_files(&self, _thread: String, _files: Vec<PathBuf>, _kept: KeptFiles) {}
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     fn board_action(&self, _action: crate::board::BoardAction) {}
     fn shutdown(&self) -> Option<tokio::sync::oneshot::Receiver<()>> {
@@ -208,6 +214,8 @@ pub struct BokiState {
     pub connections:
         std::collections::BTreeMap<crate::connectors::Provider, crate::connectors::State>,
     pub drafts: HashMap<SharedString, SharedString>,
+    /// The files that go with the draft of a thread.
+    pub attached: HashMap<SharedString, Vec<PathBuf>>,
     pub memory_view: Option<MemoryView>,
     pub remote_speakers: HashMap<SharedString, SharedString>,
     pub desktop_tab: DesktopTab,
@@ -262,6 +270,7 @@ impl Default for BokiState {
             #[cfg(not(any(target_os = "ios", target_os = "android")))]
             connections: Default::default(),
             drafts: HashMap::new(),
+            attached: HashMap::new(),
             memory_view: None,
             remote_speakers: HashMap::new(),
             desktop_tab: DesktopTab::Chat,
@@ -702,6 +711,12 @@ impl BokiStore {
                 })
             });
             b.read_memory(bot, query)
+        }
+    }
+
+    pub fn keep_files(&self, thread: String, files: Vec<PathBuf>, kept: KeptFiles) {
+        if let Some(b) = self.backend.with(|b| b.clone()) {
+            b.keep_files(thread, files, kept);
         }
     }
 

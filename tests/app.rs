@@ -12,9 +12,9 @@ use boki_app::corgi::{
 };
 use boki_app::store::{
     ApprovalChoice, ApprovalTier, BokiState, BokiStore, DesktopTab, HostReceipt,
-    MaintenanceLockState, MessageAuthor, MobileConnectionState, MobileScreen, NeedsYouReason,
-    PendingApproval, PendingRequestStatus, RETRY_WATCHDOG_MS, ReceiptReply, RelayUiState,
-    RequestKey, ThreadKind, ThreadStatus, ThreadSummary, TurnId,
+    MaintenanceLockState, MessageAuthor, MessageKey, MobileConnectionState, MobileScreen,
+    NeedsYouReason, PendingApproval, PendingRequestStatus, RETRY_WATCHDOG_MS, ReceiptReply,
+    RelayUiState, RequestKey, ThreadKind, ThreadStatus, ThreadSummary, TurnId,
 };
 use boki_app::ui::ensure_boki_theme;
 use nsh_core::platform::Os;
@@ -2389,7 +2389,7 @@ fn a_bot_has_models_for_its_other_work_and_reports_take_plugin_data() -> Result<
     app.press("id:thread-menu")?;
     app.press("id:bot-memory")?;
     app.wait_for("id:boki-scene-search")?;
-    app.press("id:memory-close")?;
+    app.press("id:profile-close")?;
     app.wait_for_gone("id:boki-scene-search", Duration::from_secs(1))?;
     app.press("id:bot-model")?;
     app.press("text:Claude")?;
@@ -2472,6 +2472,229 @@ fn a_bot_has_models_for_its_other_work_and_reports_take_plugin_data() -> Result<
     Ok(())
 }
 
+/// What the owner did with a bot, and what was sent to it, one line each.
+static DONE: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Answers like the Host, but only when a test says so.
+struct BesideActions;
+impl boki_app::store::StoreBackend for BesideActions {
+    fn board_action(&self, action: boki_app::board::BoardAction) {
+        DONE.lock().unwrap().push(format!("{action:?}"));
+    }
+    fn read_memory(&self, bot: String, query: String) {
+        DONE.lock().unwrap().push(format!("read {bot} {query:?}"));
+    }
+}
+
+#[test]
+fn a_bot_is_changed_beside_its_chat_and_a_switch_keeps_what_is_being_written() -> Result<(), String>
+{
+    use boki_app::board::{BoardAction, Control};
+    #[component]
+    fn ProfileHarness() -> impl IntoElement {
+        ensure_boki_theme();
+        let mut state = bot_with_a_plugin();
+        state.board.agents[0].instructions = "Watch the news.".into();
+        state.board.agents[0].standing = byok_bot_collaboration::rules::Standing::Suspended;
+        state.mcp_servers = vec![boki_app::store::McpServerRecord {
+            id: "docs".into(),
+            name: "Team docs".into(),
+            url: "https://docs.example/mcp".into(),
+            auth_summary: "bearer".into(),
+            has_secret: false,
+            enabled: true,
+            always_allow_desktop_only: false,
+            transport_note: SharedString::default(),
+        }];
+        let store = BokiStore::new_with_state(state);
+        store.attach_backend(std::rc::Rc::new(BesideActions));
+        provide_context(store);
+        harness_window(move || {
+            view()
+                .flex_1()
+                .child(boki_app::desktop::desktop_shell())
+                .child(
+                    nsh_base::button()
+                        .test_id("given")
+                        .child(text("given"))
+                        .on_press(move || {
+                            store.update(|s| {
+                                let tools = s.board.automation.tools.get_mut("boki").unwrap();
+                                tools.insert("docs".into(), "https://docs.example/mcp".into());
+                                s.board_busy = false;
+                                s.board_reply = Some(Ok("boki".into()));
+                            });
+                        }),
+                )
+                .child(
+                    nsh_base::button()
+                        .test_id("remembered")
+                        .child(text("remembered"))
+                        .on_press(move || {
+                            store.update(|s| {
+                                let view = s.memory_view.as_mut().unwrap();
+                                view.result = Some(Ok(vec![
+                                    ("MEMORY.md".into(), "Likes short answers.".into()),
+                                    ("notes/trips/lisbon.md".into(), "Hotel in Alfama.".into()),
+                                ]));
+                            });
+                        }),
+                )
+                .into_element()
+        })
+    }
+    let last = || DONE.lock().unwrap().pop();
+    let mut app = start_harness::<ProfileHarness>(desktop_os(), 1280.0);
+    app.wait_for("id:thread-menu")?;
+    app.press("id:thread-menu")?;
+    app.press("id:bot-edit")?;
+    app.wait_for("id:bot-profile")?;
+    assert_eq!(
+        app.screen().input_text("id:profile-instructions")?,
+        Some("Watch the news.")
+    );
+    assert!(app.screen().id("profile-save").is_err());
+    app.type_text("id:profile-instructions", " Keep it short.")?;
+    app.wait_for("id:profile-save")?;
+
+    app.press("id:profile-tab-tools")?;
+    app.wait_for("text:Team docs")?;
+    // The bot was given `tables`, which is not there any more.
+    app.wait_for("text:Can’t be found any more")?;
+    app.press("id:profile-tool-switch >> nth=0")?;
+    let given = BoardAction::Manage(Control::Tool {
+        bot: "boki".into(),
+        id: "docs".into(),
+        url: "https://docs.example/mcp".into(),
+        attach: true,
+    });
+    assert_eq!(last(), Some(format!("{given:?}")));
+    app.press("id:given")?;
+
+    app.press("id:profile-tab-persona")?;
+    app.press("id:profile-save")?;
+    let saved = BoardAction::Bot {
+        id: "boki".into(),
+        name: "Boki".into(),
+        instructions: "Watch the news. Keep it short.".into(),
+        edit: true,
+    };
+    assert_eq!(last(), Some(format!("{saved:?}")));
+
+    app.press("id:profile-tab-memory")?;
+    app.wait_for("id:boki-scene-search")?;
+    assert_eq!(last().as_deref(), Some("read boki \"\""));
+    app.press("id:remembered")?;
+    app.wait_for("text:Likes short answers.")?;
+    assert!(!app.shows("Hotel in Alfama."));
+    app.press("text:lisbon")?;
+    app.wait_for("text:Hotel in Alfama.")?;
+
+    // One thing stands beside the chat at a time.
+    app.press("id:report-library")?;
+    app.wait_for_gone("id:bot-profile", Duration::from_secs(1))?;
+    app.press("id:composer-plus")?;
+    app.press("id:composer-tools")?;
+    app.wait_for("text:Team docs")?;
+    app.press("id:profile-close")?;
+    app.wait_for_gone("id:bot-profile", Duration::from_secs(1))?;
+    Ok(())
+}
+
+/// The files a bot was given, and the messages it got.
+static SENT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Has no room for a file at first.
+struct FileActions(std::cell::Cell<bool>);
+impl boki_app::store::StoreBackend for FileActions {
+    fn keep_files(
+        &self,
+        thread: String,
+        files: Vec<std::path::PathBuf>,
+        kept: boki_app::store::KeptFiles,
+    ) {
+        assert_eq!(thread, "thread-main");
+        let names = files
+            .iter()
+            .map(|f| f.file_name().unwrap().to_str().unwrap());
+        let _ = kept.send(if self.0.replace(true) {
+            Ok(names.map(|n| format!("files/{n}")).collect())
+        } else {
+            Err("A file can have 100 MB at most.".into())
+        });
+    }
+    fn send_owner_message(
+        &self,
+        _thread: &str,
+        body: &str,
+        _now_ms: u64,
+        _from_mobile: bool,
+    ) -> Result<(RequestKey, MessageKey), SharedString> {
+        SENT.lock().unwrap().push(body.to_owned());
+        Ok((RequestKey::new("request"), MessageKey::new("message")))
+    }
+}
+
+#[test]
+fn files_go_along_with_a_message_and_stay_when_they_cannot() -> Result<(), String> {
+    #[component]
+    fn FilesHarness() -> impl IntoElement {
+        ensure_boki_theme();
+        let store = BokiStore::new_with_state(bot_with_a_plugin());
+        store.attach_backend(std::rc::Rc::new(FileActions(false.into())));
+        provide_context(store);
+        harness_window(|| {
+            view()
+                .flex_1()
+                .child(boki_app::desktop::desktop_shell())
+                .child(nsh_design::toaster())
+                .into_element()
+        })
+    }
+    let mut app = start_harness::<FilesHarness>(desktop_os(), 1280.0);
+    app.wait_for("id:composer-plus")?;
+    assert!(!app.screen().enabled("id:desktop-send-btn")?);
+    app.on_open_dialog(vec!["/desk/plan.md".into(), "/desk/photo.png".into()])?;
+    app.press("id:composer-plus")?;
+    app.press("id:composer-attach")?;
+    app.wait_for("text:plan.md")?;
+    app.wait_for("text:photo.png")?;
+    app.press("id:composer-file-remove >> nth=1")?;
+    app.wait_for_gone("text:photo.png", Duration::from_secs(1))?;
+    app.type_text("id:desktop-composer-input", "Read this")?;
+
+    app.press("id:desktop-send-btn")?;
+    app.wait_for("text:A file can have 100 MB at most.")?;
+    app.wait_for("text:plan.md")?;
+    assert!(SENT.lock().unwrap().is_empty());
+
+    app.type_text("id:desktop-composer-input", "!")?;
+    app.press_key("Enter")?;
+    app.wait_for_gone("id:composer-files", Duration::from_secs(1))?;
+    assert_eq!(
+        *SENT.lock().unwrap(),
+        ["Read this!\n\nFiles: files/plan.md"]
+    );
+    assert_eq!(
+        app.screen().input_text("id:desktop-composer-input")?,
+        Some("")
+    );
+    // The model stands at the right, by the button that sends.
+    let left = |id: &str| -> Result<Points, String> {
+        Ok(app
+            .screen()
+            .layout(id)?
+            .ok_or("not laid out")?
+            .bounds
+            .origin
+            .x)
+    };
+    assert!(left("id:composer-plus")? < left("id:bot-model")?);
+    let gap = left("id:desktop-send-btn")? - left("id:bot-model")?;
+    assert!(gap.0 < 260.0, "{gap:?}");
+    Ok(())
+}
+
 #[test]
 fn the_bars_over_the_chat_and_the_pane_beside_it_stand_on_one_line() -> Result<(), String> {
     #[component]
@@ -2507,6 +2730,7 @@ fn message_boxes_are_as_high_with_a_microphone_as_without() -> Result<(), String
                 },
                 placeholder: computed(|| "Message".into()),
                 draft: computed(SharedString::default),
+                loaded: computed(|| false),
                 disabled: computed(|| false),
                 running: computed(|| false),
                 on_change: |_| {},
@@ -2514,6 +2738,7 @@ fn message_boxes_are_as_high_with_a_microphone_as_without() -> Result<(), String
                 on_stop: Box::new(|| {}),
                 on_key: Box::new(|_| {}),
             },
+            view(),
             view(),
             tools,
         )

@@ -18,7 +18,7 @@ pub mod typography;
 
 pub use action::{
     MenuAction, Pick, btn, confirm, copy_btn, copy_icon, icon_btn, may_open, open_link, pane_btn,
-    pick_btn, primary_btn, quiet_btn, row_menu, toggle,
+    pick_btn, pick_btn_at, plus_menu, primary_btn, quiet_btn, row_menu, toggle,
 };
 pub use chat::{
     Approval, ApprovalAction, Composer, ComposerIds, approval_card, chat_empty, composer,

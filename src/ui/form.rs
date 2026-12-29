@@ -4,8 +4,8 @@ use nsh_core::element::IntoProp;
 use nsh_core::file_dialog::FileDialog;
 use nsh_core::prelude::*;
 use nsh_design::{
-    ButtonVariant, InputType, SelectItem, SelectValue, TimeOfDay, dialog, dialog_body,
-    dialog_footer, dialog_header, dialog_title, input, select, textarea, time_field,
+    ButtonVariant, InputType, SelectItem, SelectValue, TextareaElement, TimeOfDay, dialog,
+    dialog_body, dialog_footer, dialog_header, dialog_title, input, select, textarea, time_field,
 };
 
 use super::action::{btn, primary_btn, quiet_btn};
@@ -109,7 +109,7 @@ pub fn text_area(
     label: &'static str,
     example: &'static str,
     value: Signal<SharedString>,
-) -> impl IntoElement {
+) -> TextareaElement {
     textarea()
         .test_id(test_id)
         .accessibility_label(move || Some(tr(label)))

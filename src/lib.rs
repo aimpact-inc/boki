@@ -3,6 +3,8 @@
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod agents;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
+mod attachments;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod board;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod bridge;

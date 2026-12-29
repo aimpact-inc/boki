@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::attachments;
 use crate::board::reports::tools as report_tools;
 use crate::connectors::outlook;
 use async_trait::async_trait;
@@ -4938,7 +4939,7 @@ impl PersonalHostBridge {
         bot: &str,
         query: &str,
     ) -> Result<Vec<(String, String)>, BridgeError> {
-        use byok_device::memory::{MOST_RESIDENT_BYTES, MemoryIndex};
+        use byok_device::memory::{MemoryIndex, list_memory_files};
         let id = BotId::new(bot).map_err(|e| BridgeError::InvalidInput(e.to_string()))?;
         if self
             .turns
@@ -4968,18 +4969,8 @@ impl PersonalHostBridge {
                 Err(e) => return Err(e),
             };
             if query.trim().is_empty() {
-                let mut text = String::new();
-                match home.open_file(Path::new("MEMORY.md")) {
-                    Ok(file) => file
-                        .take(MOST_RESIDENT_BYTES as u64 + 1)
-                        .read_to_string(&mut text)?,
-                    Err(e) if e.kind() == ErrorKind::NotFound => return Ok(vec![]),
-                    Err(e) => return Err(e),
-                };
-                if text.len() > MOST_RESIDENT_BYTES {
-                    return Err(ErrorKind::FileTooLarge.into());
-                }
-                return Ok(vec![("MEMORY.md".to_string(), text)]);
+                let files = list_memory_files(&home, &path)?;
+                return Ok(files.into_iter().map(|f| (f.path, f.content)).collect());
             }
             let hits = index.search(&home, &path, None, &query, 20)?;
             Ok(hits.into_iter().map(|h| (h.path, h.snippet)).collect())
@@ -4987,6 +4978,31 @@ impl PersonalHostBridge {
         .await
         .map_err(|e| BridgeError::Bootstrap(e.to_string()))?
         .map_err(Into::into)
+    }
+
+    /// Copies `files` into the home of the bot of `thread`, where all its agents start, and tells
+    /// the paths from there. All of them are kept, or none.
+    pub async fn keep_files(
+        &self,
+        thread: &str,
+        files: Vec<PathBuf>,
+    ) -> Result<Vec<String>, String> {
+        let thread = ThreadId::new(thread).map_err(|e| e.to_string())?;
+        let view = self
+            .views
+            .thread(&self.config.tenant_id, &self.owner_id, &thread)
+            .await
+            .map_err(|e| e.to_string())?;
+        let home = Path::new("agents").join(view.thread.bot().as_str());
+        let base = self.device_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            let shelf = Directory::open(&base)
+                .and_then(|base| base.create_dir_all(&home.join(attachments::SHELF)))
+                .map_err(|e| e.to_string())?;
+            attachments::keep(&shelf, &files)
+        })
+        .await
+        .map_err(|e| e.to_string())?
     }
 
     /// A writer waits for accepted commands and scheduler work, then excludes new mutations.

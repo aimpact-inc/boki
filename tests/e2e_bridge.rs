@@ -1563,9 +1563,30 @@ async fn desktop_restart_preserves_host_identity_phones_revocation_and_device_st
     let home = root.join("device/agents/boki");
     std::fs::create_dir_all(&home).unwrap();
     std::fs::write(home.join("MEMORY.md"), "Quarterly research source").unwrap();
+    // A task of the bot starts in the same home, so the path in its message leads to the file.
+    let plan = root.join("plan.md");
+    std::fs::write(&plan, "Two floors").unwrap();
+    for (chat, at) in [
+        ("thread-main", "files/plan.md"),
+        (&*thread, "files/plan (2).md"),
+    ] {
+        let kept = bridge.keep_files(chat, vec![plan.clone()]).await;
+        assert_eq!(kept.unwrap(), [at]);
+        assert_eq!(
+            std::fs::read_to_string(home.join(at)).unwrap(),
+            "Two floors"
+        );
+    }
+    assert!(bridge.keep_files("unknown", vec![plan]).await.is_err());
+    std::fs::create_dir_all(home.join("notes")).unwrap();
+    std::fs::write(home.join("notes/desk.md"), "Third floor").unwrap();
+    let known = |path: &str, words: &str| (path.to_owned(), words.to_owned());
     assert_eq!(
-        bridge.memory("boki", "").await.unwrap()[0].1,
-        "Quarterly research source"
+        bridge.memory("boki", "").await.unwrap(),
+        [
+            known("MEMORY.md", "Quarterly research source"),
+            known("notes/desk.md", "Third floor"),
+        ]
     );
     assert!(
         bridge
