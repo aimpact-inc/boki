@@ -8,7 +8,7 @@ use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use boki_app::delivery::{
     Aim, Blocked, BranchNow, Change, Checkout, Deliveries, Delivery, DeliveryError, FolderNow,
@@ -262,6 +262,13 @@ fn read(path: impl AsRef<Path>) -> String {
     fs::read_to_string(path).unwrap()
 }
 
+/// Git compares whole seconds, so it takes more than writing the file again.
+fn touch(path: &Path) {
+    let file = fs::File::options().append(true).open(path).unwrap();
+    let long_ago = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    file.set_modified(long_ago).unwrap();
+}
+
 fn executable(path: &Path) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
@@ -286,9 +293,8 @@ const DELIVERED: Outcome = Outcome::Delivered {
 #[tokio::test]
 async fn a_preview_says_what_would_happen_and_changes_nothing() {
     let stage = Stage::with_candidate();
-    // Only touched. A `git status` of the user would write that into the index.
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    write(stage.project.join("other.txt"), "other\n");
+    // A `git status` of the user would write that into the index.
+    touch(&stage.project.join("other.txt"));
     let before = stage.everything();
     let seen = stage.preview().await;
     assert_eq!(
@@ -328,7 +334,7 @@ async fn a_delivery_moves_the_branch_and_its_folder_and_nothing_else() {
     write(stage.project.join("ignored"), "mine\n");
     write(stage.project.join("untracked"), "mine\n");
     // The content is the same, so this isn't a change.
-    write(stage.project.join("a.txt"), "one\n");
+    touch(&stage.project.join("a.txt"));
     let config = read(stage.project.join(".git/config"));
     let order = stage.order("one");
 
