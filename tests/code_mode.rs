@@ -980,6 +980,7 @@ impl BoardFixture {
             basis,
             verdict,
             checking,
+            reviewing: None,
         }
     }
 }
@@ -1113,6 +1114,7 @@ impl boki_app::store::StoreBackend for BoardFixture {
         assert_eq!(id, "task1");
         match action {
             WorkAction::Look => {}
+            WorkAction::AskReviews { .. } | WorkAction::StopReviews => {}
             WorkAction::RunChecks { candidate } => {
                 assert_eq!(candidate, "v1");
                 self.checking.set(true);

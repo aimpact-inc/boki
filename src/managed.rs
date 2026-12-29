@@ -68,6 +68,11 @@ pub enum WorkAction {
     RunChecks { candidate: String },
     /// Ends the check that runs, and starts no other.
     StopChecks,
+    /// All reviewers who are missing. The goal and the change of this version go to the service of
+    /// the model that is chosen for tasks.
+    AskReviews { candidate: String },
+    /// Ends the reviewer who works, and asks no other.
+    StopReviews,
     /// The next run goes on from the content of this version.
     SendBack {
         request: String,
@@ -83,6 +88,7 @@ pub struct Work {
     pub basis: Basis,
     pub verdict: Verdict,
     pub checking: Option<Checking>,
+    pub reviewing: Option<Reviewing>,
 }
 
 impl Work {
@@ -103,6 +109,20 @@ pub struct Checking {
     pub since: u64,
 }
 
+/// The reviewer who works now, on any version of the task. The others wait, see
+/// [`Missing::OpenReview`](crate::tasks::Missing).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reviewing {
+    pub candidate: String,
+    /// See [`Seat::id`](crate::tasks::Seat).
+    pub seat: String,
+    pub since: u64,
+}
+
+/// What the ids of Boki's own reviewers begin with, before their number. No id of a bot has such a
+/// letter in it.
+pub const REVIEWER: &str = "boki/reviewer-";
+
 #[cfg(target_os = "macos")]
 mod candidate;
 #[cfg(target_os = "macos")]
@@ -115,6 +135,8 @@ mod controller;
 pub(crate) mod device;
 #[cfg(target_os = "macos")]
 mod judge;
+#[cfg(target_os = "macos")]
+pub(crate) mod review;
 #[cfg(target_os = "macos")]
 pub(crate) use controller::Controller;
 

@@ -100,6 +100,7 @@ pub(crate) struct Controller {
     /// The tasks whose working copy this process works on without the gate.
     live: Arc<std::sync::Mutex<HashSet<String>>>,
     pub(super) checks: super::checks::Runner,
+    pub(super) reviews: super::review::Reviews,
 }
 
 /// What two runs of the Host for one task must not do at the same time.
@@ -135,6 +136,7 @@ impl Controller {
             owner,
             bot,
             checks: super::checks::Runner::new(&root, environment),
+            reviews: super::review::Reviews::new(),
             root,
             gate: Mutex::new(()),
             live: Arc::default(),
@@ -741,6 +743,7 @@ impl Controller {
     /// What a crash has left. The checks first: their processes may still be there.
     pub(crate) async fn recover(self: &Arc<Self>) -> Result<(), TaskError> {
         self.recover_checks().await?;
+        self.recover_reviews().await?;
         let _guard = self.gate.lock().await;
         for id in self.pending().await? {
             if let Some(run) = self.load(&id).await?

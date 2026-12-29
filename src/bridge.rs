@@ -5498,7 +5498,7 @@ impl PersonalHostBridge {
                 .admission
                 .try_read()
                 .map_err(|_| TaskError::Updating)?;
-            self.managed.work(task, action).await
+            self.managed.work(self, task, action).await
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -5507,7 +5507,8 @@ impl PersonalHostBridge {
         }
     }
 
-    /// The end of what a check of the task printed. For the window of this computer alone.
+    /// The end of what a check of the task printed, or what a reviewer said. For the window of this
+    /// computer alone.
     pub async fn check_output(&self, task: &str, evidence: &str) -> Result<String, TaskError> {
         #[cfg(target_os = "macos")]
         return self.managed.output(task, evidence).await;
@@ -6539,6 +6540,45 @@ pub fn decide_send_once(
 #[cfg(target_os = "macos")]
 impl PersonalHostBridge {
     pub(crate) async fn require_code_worker(&self) -> Result<(), TaskError> {
+        self.code_seat().await.map(drop)
+    }
+
+    /// The model that works on tasks, for a question of its own. The profile and its key are read
+    /// now, so a change of the user is for the next question.
+    pub(crate) async fn code_model(&self) -> Result<crate::managed::review::Model, TaskError> {
+        let failed = |error: String| TaskError::Execution(error);
+        let seat = self.code_seat().await?;
+        let target = HarnessTarget {
+            harness_id: HarnessId::new(&seat.runtime).map_err(|e| failed(e.to_string()))?,
+            selection: seat.selection,
+            effort: None,
+            service_tier: None,
+            service_tier_fallback: None,
+            account: None,
+        };
+        let target = Checked::new(target).map_err(|e| failed(e.to_string()))?;
+        let candidates = self.account_candidates.lock();
+        let candidates = candidates.map_err(|_| TaskError::Updating)?.clone();
+        let folder = create_probe_dir(&self.device_dir).map_err(|e| failed(e.to_string()))?;
+        let place = Place {
+            home: folder.0.clone(),
+            reads: None,
+            scratch: folder.0.clone(),
+            state: folder.0.clone(),
+        };
+        let launch = place.launch(device_env::of_agents(std::env::vars_os()));
+        let chosen = Runtimes::new(candidates, self.providers.clone())
+            .choose(&ExecutionTarget::Harness(target), launch, false)
+            .await
+            .map_err(|refusal| failed(refusal.reason))?;
+        Ok(crate::managed::review::Model {
+            runtime: chosen.runtime,
+            launch: chosen.launch,
+            records: self.device_dir.join("review-processes"),
+        })
+    }
+
+    async fn code_seat(&self) -> Result<Seat, TaskError> {
         if !self.config.host_approves
             || self
                 .workers
@@ -6565,7 +6605,7 @@ impl PersonalHostBridge {
                 "Select a Pi model for Boki tasks in Settings.",
             ));
         }
-        Ok(())
+        Ok(chosen)
     }
 
     pub(crate) async fn start_code_thread(

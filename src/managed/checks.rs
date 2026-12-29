@@ -355,13 +355,17 @@ impl Controller {
         Ok(())
     }
 
-    /// The end of what a check of the task printed. It is for the window of this computer alone.
+    /// The end of what a check of the task printed, or what a reviewer said. It is for the window of
+    /// this computer alone.
     pub(crate) async fn output(&self, task: &str, evidence: &str) -> Result<String, TaskError> {
         self.tasks.dependencies().readable().await?;
         let gone = TaskError::Refused("The output is no longer here.");
         let record = self.tasks.evidence().record(task).await?;
         let mut all = record.evidence();
-        let found = all.find(|(id, it)| *id == evidence && matches!(it.fact, Fact::Check { .. }));
+        let found = all.find(|(id, _)| *id == evidence);
+        if found.is_some_and(|(_, it)| matches!(it.fact, Fact::Review { .. })) {
+            return self.answer(evidence).await;
+        }
         // Only a file that Boki wrote for this result.
         let name = Path::new(&format!("{evidence}.log")).to_owned();
         if found.is_none_or(|(_, it)| Path::new(&it.artifact).file_name() != name.file_name()) {
@@ -371,8 +375,9 @@ impl Controller {
         blocking(move || end_of(&path).map_err(|_| gone)).await
     }
 
-    /// Ends the check that runs, and waits until that is on record.
+    /// Ends the check and the review that run, and waits until that is on record.
     pub(crate) async fn close(&self) {
+        self.close_reviews().await;
         self.checks.closed.store(true, Ordering::SeqCst);
         let until = Instant::now() + 3 * END_WITHIN;
         while self.checks.with(|now| {

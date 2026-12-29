@@ -10,7 +10,7 @@ use super::candidate::{self, Made};
 use super::checkout;
 use super::controller::{Content, Controller, Run, blocking};
 use super::{Work, WorkAction};
-use crate::bridge::HostClock;
+use crate::bridge::{HostClock, PersonalHostBridge};
 use crate::tasks::{
     Basis, By, Entry, Fact, Facts, HostStep, Missing, Outcome, Project, Stage, Submission,
     TaskError, UserStep, Verdict, decide,
@@ -107,27 +107,34 @@ impl Controller {
     }
 
     pub(super) async fn look(&self, task: &str) -> Result<Work, TaskError> {
-        // First, so that a check that ends meanwhile is never gone from both this and the record.
+        // First, so that what ends meanwhile is never gone from both this and the record.
         let checking = self.checks.checking(task);
+        let reviewing = self.reviews.reviewing(task);
         let basis = self.tasks.basis(task).await?;
         let verdict = decide(&basis.record, &self.facts(&basis).await?);
         Ok(Work {
             checking,
+            reviewing,
             basis,
             verdict,
         })
     }
 
     /// Looking needs an answer of `hc` and GitHub from a moment ago, and deciding a new one. Ending a
-    /// check needs neither.
+    /// check or a review needs neither.
     pub(crate) async fn work(
         self: &Arc<Self>,
+        host: &PersonalHostBridge,
         task: &str,
         action: WorkAction,
     ) -> Result<Work, TaskError> {
         match action {
             WorkAction::Look => _ = self.tasks.dependencies().readable().await?,
             WorkAction::StopChecks => self.checks.stop(task),
+            WorkAction::StopReviews => self.stop_reviews(task).await?,
+            WorkAction::AskReviews { candidate } => {
+                self.ask_reviews(host, task, &candidate).await?;
+            }
             WorkAction::RunChecks { candidate } => self.run_checks(task, &candidate).await?,
             WorkAction::SendBack {
                 request,
