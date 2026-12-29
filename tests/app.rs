@@ -558,7 +558,10 @@ fn the_chat_shows_the_face_of_the_bot_it_is_with() -> Result<(), String> {
 
 mod notices {
     use super::*;
-    use byok_bot_collaboration::rules::{Attention, Audience, OutboxItem, OutboxState, Subject};
+    use boki_app::board::{Agent, Board};
+    use byok_bot_collaboration::rules::{
+        Attention, Audience, Mode, OutboxItem, OutboxState, Standing, Subject,
+    };
     use byok_bot_collaboration::{BotId, PersonId, QuestionId, ThreadId};
     use nsh_core::element::on_host_event;
     use nsh_core::notifications::{Notification, NotificationCommand, NotificationEvent};
@@ -599,6 +602,20 @@ mod notices {
         let store = BokiStore::new_with_state(BokiState {
             tray_ready: ready,
             desktop_tab: DesktopTab::Team,
+            board: Board {
+                agents: vec![Agent {
+                    id: "boki".into(),
+                    name: "Boki".into(),
+                    main: "thread-main".into(),
+                    standing: Standing::Active,
+                    mode: Mode::Auto,
+                    instructions: String::new(),
+                }],
+                thread_bots: ["thread-main", TASK]
+                    .map(|id| (id.to_owned(), "boki".to_owned()))
+                    .into(),
+                ..Board::default()
+            },
             ..chat_state()
         });
         provide_context(store);
@@ -617,8 +634,7 @@ mod notices {
                     store.update(|s| s.inbox_changes.push(item()));
                 });
             }
-            text(move || store.read(|s| format!("{:?} {}", s.desktop_tab, s.active_thread_id)))
-                .into_element()
+            boki_app::desktop::desktop_shell().into_element()
         })
     }
 
@@ -647,7 +663,7 @@ mod notices {
             ..EngineConfig::new(Root::of::<C>())
         })
         .map_err(|e| e.to_string())?;
-        app.wait_for("Team thread-main")?;
+        app.wait_for("id:home-page")?;
         Ok(app)
     }
 
@@ -769,15 +785,19 @@ mod notices {
         happens(&mut app, "leave")?;
         assert!(!focused(&mut app)?);
         system_says(&mut app, press())?;
-        app.wait_for("Chat Plan the trip")?;
+        app.wait_for("id:side-approval-bar")?;
         assert!(focused(&mut app)?);
-        assert_eq!(sent(&mut app), [NotificationCommand::Close(TASK.into())]);
+        let closed = sent(&mut app);
+        assert!(
+            closed.contains(&NotificationCommand::Close(TASK.into())),
+            "{closed:?}"
+        );
 
         let mut app = start::<Starting>()?;
         system_says(&mut app, press())?;
-        app.wait_for("Team thread-main")?;
+        app.wait_for("id:home-page")?;
         happens(&mut app, "ready")?;
-        app.wait_for("Chat Plan the trip")
+        app.wait_for("id:side-approval-bar")
     }
 }
 

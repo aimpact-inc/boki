@@ -11,21 +11,37 @@ use nsh_core::notifications::{Notification, NotificationPermission};
 use nsh_core::prelude::*;
 
 use super::home::entry_words;
-use crate::store::{BokiStore, DesktopTab, MobileScreen};
+use super::nav::{Beside, Nav};
+use crate::store::{BokiStore, DesktopTab};
 use crate::ui::tr;
 
 /// The entry that the notification of each conversation tells of.
 type Told = Stored<HashMap<String, Subject>>;
+
+#[derive(Clone, Copy)]
+struct Notices {
+    told: Told,
+    /// Whether the owner has the window in front.
+    here: Memo<bool>,
+    /// The conversation of the notification they pressed, until it opens.
+    pressed: Signal<Option<String>>,
+}
 
 /// Runs in the content of the main window, which stays there while the window is hidden. A
 /// notification has the id of its conversation, so that a press finds it in a later run too.
 pub fn install(store: BokiStore) {
     let window = current_window();
     let told: Told = stored(HashMap::new());
+    let pressed = signal(None);
     let here = {
         let window = window.clone();
         computed(move || window.state().is_some_and(|w| w.visible && w.focused))
     };
+    provide_context(Notices {
+        told,
+        here,
+        pressed,
+    });
 
     // An effect ends what it started when it runs again; a notification may still wait then for
     // the owner to allow it.
@@ -53,29 +69,25 @@ pub fn install(store: BokiStore) {
         });
     });
 
-    // Looking at a conversation answers its notification, one of an earlier run too.
-    let shown = computed(move || {
-        store
-            .read(|s| {
-                (s.desktop_tab == DesktopTab::Chat && s.tray_ready)
-                    .then(|| s.active_thread_id.to_string())
-            })
-            .filter(|_| here.get())
-    });
-    effect(move || {
-        if let Some(thread) = shown.get() {
-            told.with(|t| t.remove(&thread));
-            close_notification(thread);
-        }
-    });
-
-    let pressed = signal(None::<String>);
     spawn(async move {
         loop {
             pressed.set(Some(next_notification_press().await));
             window.focus();
         }
     });
+}
+
+/// Opens what the owner pressed, and takes back the notification of each chat they look at.
+pub(super) fn follow(nav: Nav) {
+    let Some(Notices {
+        told,
+        here,
+        pressed,
+    }) = use_context::<Notices>()
+    else {
+        return;
+    };
+    let store = nav.store;
     // A press can start Boki, before its conversations are there.
     let ready = computed(move || store.read(|s| s.tray_ready));
     effect(move || {
@@ -83,11 +95,28 @@ pub fn install(store: BokiStore) {
             && let Some(thread) = pressed.get()
         {
             untracked(|| {
-                store.select_thread(&thread);
-                store.set_desktop_tab(DesktopTab::Chat);
-                store.set_mobile_screen(MobileScreen::Chat);
+                nav.open_chat(&thread);
                 pressed.set(None);
             });
+        }
+    });
+
+    let shown = computed(move || {
+        if !here.get() || !ready.get() {
+            return Vec::new();
+        }
+        let main = store
+            .read(|s| (s.desktop_tab == DesktopTab::Chat).then(|| s.active_thread_id.to_string()));
+        let side = (nav.panel_shown() && nav.beside() == Some(Beside::Chat))
+            .then(|| nav.side_chat())
+            .flatten()
+            .map(|id| id.to_string());
+        main.into_iter().chain(side).collect()
+    });
+    effect(move || {
+        for thread in shown.get() {
+            told.with(|t| t.remove(&thread));
+            close_notification(thread);
         }
     });
 }
