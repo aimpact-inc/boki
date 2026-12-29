@@ -36,10 +36,20 @@ fn terminal(address: &str, app: Option<&str>, state: &str, title: &str) -> Value
 }
 
 fn status(address: &str, state: &str) -> Value {
+    status_at(address, state, 9)
+}
+
+fn status_at(address: &str, state: &str, ms: u64) -> Value {
     json!({"seq": 2, "terminal": address, "type": "status", "data": {
-        "records": {}, "reported": true, "status_ms": 9,
+        "records": {}, "reported": true, "status_ms": ms,
         "status": {"app": "claude-code", "state": state},
     }})
+}
+
+fn terminal_in(folder: &str, address: &str, state: &str, title: &str) -> Value {
+    let mut terminal = terminal(address, Some("claude-code"), state, title);
+    terminal["foreground"]["cwd"] = json!(folder);
+    terminal
 }
 
 #[derive(Default)]
@@ -49,8 +59,12 @@ struct Core {
     listeners: Vec<UnixStream>,
     /// What a terminal shows, in the pieces the socket gives it.
     shows: Vec<Vec<u8>>,
+    /// The terminals that were opened, one after the other.
+    opened: Vec<String>,
     /// The kind and the payload of every frame that came for a terminal.
     heard: Vec<(u8, Vec<u8>)>,
+    /// Nobody answers.
+    away: bool,
 }
 
 #[derive(Clone)]
@@ -79,6 +93,9 @@ impl Fake {
     }
 
     fn serve(&self, mut stream: UnixStream) -> Option<()> {
+        if self.lock().away {
+            return None;
+        }
         let mut from = BufReader::new(stream.try_clone().ok()?);
         let mut line = String::new();
         from.read_line(&mut line).ok()?;
@@ -108,10 +125,21 @@ impl Fake {
             core.listeners.push(stream);
             return Some(());
         }
-        read_frame(&mut from)?;
+        let (_, asked) = read_frame(&mut from)?;
+        let asked: Value = serde_json::from_slice(&asked).ok()?;
+        assert_eq!(asked["method"], "terminal.attach");
+        let address = &asked["params"]["terminal"];
+        let terminal = {
+            let mut core = self.lock();
+            core.opened.push(address.as_str()?.to_owned());
+            core.terminals
+                .iter()
+                .find(|t| t["address"] == *address)?
+                .clone()
+        };
         let result = json!({
             "channel": 4, "automatic_input": true, "resize_notifications": false,
-            "terminal": self.lock().terminals[0],
+            "terminal": terminal,
         });
         let reply = json!({"jsonrpc": "2.0", "id": 1, "result": result}).to_string();
         stream.write_all(&frame(0, DATA, reply.as_bytes())).ok()?;
@@ -145,6 +173,10 @@ impl Fake {
         for listener in self.lock().listeners.drain(..) {
             let _ = listener.shutdown(std::net::Shutdown::Both);
         }
+    }
+
+    fn opened(&self) -> Vec<String> {
+        self.lock().opened.clone()
     }
 
     fn heard(&self, kind: u8) -> Vec<u8> {
@@ -285,9 +317,16 @@ fn an_agent_that_asks_is_counted() -> Result<(), String> {
     Ok(())
 }
 
-/// Where on the screen `words` stand among the texts.
+/// The texts of the sidebar's list.
+fn listed(app: &Headless) -> Vec<String> {
+    app.screen()
+        .match_texts("id:code-sessions >> text:/./")
+        .expect("a selector")
+}
+
+/// Where `words` stand in the sidebar's list.
 fn order(app: &Headless, words: &str) -> usize {
-    let texts = app.screen().texts();
+    let texts = listed(app);
     texts
         .iter()
         .position(|text| *text == words)
@@ -306,7 +345,7 @@ fn what_waits_for_the_user_stands_on_top() -> Result<(), String> {
     // It is away from its project, so it names it.
     t.app.wait_for("Codex · Needs you · beta")?;
     assert!(order(&t.app, "Asks") < order(&t.app, "Rests"));
-    assert!(t.app.screen().texts().iter().all(|text| *text != "beta"));
+    assert!(listed(&t.app).iter().all(|text| *text != "beta"));
 
     t.core.tell(&status("t1", "blocked"));
     t.core.tell(
@@ -319,6 +358,201 @@ fn what_waits_for_the_user_stands_on_top() -> Result<(), String> {
     assert!(order(&t.app, "Rests") < order(&t.app, "beta"));
     assert!(order(&t.app, "beta") < order(&t.app, "Asks"));
     assert_eq!(rows(&t.app), 2);
+    Ok(())
+}
+
+/// How many lines of the Inbox say `words`.
+fn inbox(app: &Headless, words: &str) -> usize {
+    app.screen()
+        .count(&format!("id:code-inbox-row >> text:/{words}/"))
+        .expect("a selector")
+}
+
+const FIVE: &str = "label:5 waiting for you";
+
+#[test]
+fn the_inbox_shows_what_waits_in_many_projects() -> Result<(), String> {
+    let states = |n: usize| match n {
+        0..3 => "blocked",
+        3..5 => "error",
+        5..9 => "done",
+        _ => "working",
+    };
+    let terminals = (0..60).map(|n| {
+        let folder = format!("/work/p{:02}", n % 26);
+        terminal_in(
+            &folder,
+            &format!("t{n}"),
+            states(n),
+            &format!("Task {n:02}"),
+        )
+    });
+    let mut t = open(terminals.collect(), |_| {});
+    t.app.wait_for(FIVE)?;
+    t.app.press("id:mode-code")?;
+    t.app.wait_for("id:code-inbox-page")?;
+    let counts = |app: &Headless| {
+        (
+            inbox(app, "Needs you"),
+            inbox(app, "Didn’t finish"),
+            inbox(app, "Ready for you"),
+        )
+    };
+    assert_eq!(counts(&t.app), (3, 2, 4));
+    t.app.wait_for("51 in progress")?;
+
+    // The same once more, and then something that shows it was heard.
+    for n in 0..9 {
+        t.core.tell(&status_at(&format!("t{n}"), states(n), 5));
+    }
+    t.core
+        .tell(&json!({"seq": 3, "terminal": "t59", "type": "title",
+        "data": {"title": "Another title"}}));
+    t.app.wait_for("Another title")?;
+    assert_eq!(counts(&t.app), (3, 2, 4));
+    t.core.hang_up();
+    t.app.wait_for_within("Task 59", SOON)?;
+    assert_eq!(counts(&t.app), (3, 2, 4));
+    t.app.wait_for(FIVE)?;
+    assert!(t.core.opened().is_empty());
+
+    // One project: what waits elsewhere still counts, and says so.
+    t.app.wait_for("label:22 more projects, waiting for you")?;
+    t.app.press("id:code-projects >> text:p00")?;
+    t.app.wait_for("Inbox · p00")?;
+    assert_eq!(counts(&t.app), (1, 0, 0));
+    t.app.wait_for("4 waiting for you in other projects")?;
+    t.app.wait_for(FIVE)?;
+    t.app.press("id:code-show-all")?;
+    assert!(t.core.opened().is_empty());
+
+    // A result is new until it is opened.
+    t.app.press("id:code-inbox-row >> text:Task 05")?;
+    t.app.wait_for("id:terminal")?;
+    let core = t.core.clone();
+    t.app
+        .wait_until("the terminal", SOON, |_| core.opened() == ["t5"])?;
+    t.app.press("id:code-back")?;
+    t.app.wait_for("id:code-inbox-page")?;
+    assert_eq!(counts(&t.app), (3, 2, 3));
+
+    // What waits goes on waiting until its state changes.
+    t.app.press("id:code-inbox-row >> text:Task 00")?;
+    t.app
+        .wait_until("the terminal", SOON, |_| core.opened() == ["t5", "t0"])?;
+    t.app.press("id:code-back")?;
+    t.app.wait_for("id:code-inbox-page")?;
+    assert_eq!(counts(&t.app), (3, 2, 3));
+    t.app.wait_for(FIVE)?;
+    t.core.tell(&status("t0", "working"));
+    t.app.wait_for("label:4 waiting for you")?;
+    assert_eq!(counts(&t.app), (2, 2, 3));
+    assert_eq!(core.opened(), ["t5", "t0"]);
+    Ok(())
+}
+
+#[test]
+fn what_waits_in_a_folded_project_is_found_answered_and_gone() -> Result<(), String> {
+    let mut t = open(
+        vec![
+            terminal_in("/work/alpha", "t1", "working", "Stays"),
+            terminal_in("/work/beta", "t2", "working", "Asks"),
+        ],
+        |_| {},
+    );
+    t.app.press("id:mode-code")?;
+    t.app.wait_for("Nothing needs you")?;
+    t.app.press("id:code-group >> nth=1")?;
+    t.app.wait_for_gone("id:code-sessions >> text:Asks", SOON)?;
+    let waiting = |app: &Headless| {
+        app.screen()
+            .count("label:/^\\d+ waiting for you$/")
+            .expect("a selector")
+    };
+    assert_eq!(waiting(&t.app), 0);
+
+    t.core.tell(&status("t2", "blocked"));
+    t.app.wait_for("label:1 waiting for you")?;
+    // Beside "Code" and beside "Inbox".
+    assert_eq!(waiting(&t.app), 2);
+    t.app
+        .wait_for("id:code-sessions >> label:beta, waiting for you")?;
+    t.app.press("id:code-inbox-row >> text:Asks")?;
+    t.app.wait_for("id:terminal")?;
+    let core = t.core.clone();
+    t.app
+        .wait_until("the terminal", SOON, |_| core.opened() == ["t2"])?;
+    t.core.tell(&status_at("t2", "working", 10));
+    t.app.wait_for("Claude Code · Working")?;
+    t.app.press("id:code-back")?;
+    t.app.wait_for("Nothing needs you")?;
+    assert_eq!(waiting(&t.app), 0);
+    assert_eq!(core.opened(), ["t2"]);
+    assert!(core.heard(DATA).is_empty());
+    Ok(())
+}
+
+#[test]
+fn without_a_connection_nobody_says_that_nothing_waits() -> Result<(), String> {
+    const UNKNOWN: &str = "label:Can’t tell how many wait for you";
+    let mut t = open(
+        vec![terminal("t1", Some("claude-code"), "blocked", "Asks")],
+        |_| {},
+    );
+    t.app.press("id:mode-code")?;
+    t.app.wait_for("label:1 waiting for you")?;
+    t.core.lock().away = true;
+    t.core.hang_up();
+    t.app.wait_for_within(UNKNOWN, SOON)?;
+    t.app
+        .wait_for("Boki can’t tell what needs you until it reaches them.")?;
+    assert!(!t.app.shows("Nothing needs you"));
+    t.core.lock().away = false;
+    t.app.press("id:code-retry")?;
+    t.app.wait_for_within("label:1 waiting for you", SOON)?;
+    assert!(!t.app.screen().matches(UNKNOWN)?);
+    Ok(())
+}
+
+#[test]
+fn the_way_back_leads_to_the_same_project() -> Result<(), String> {
+    let mut t = open(
+        vec![
+            terminal_in("/work/alpha", "t1", "blocked", "Talk"),
+            terminal_in("/work/beta", "t2", "working", "Other"),
+        ],
+        |_| {},
+    );
+    t.app.press("id:mode-code")?;
+    t.app.press("id:code-projects >> text:alpha")?;
+    t.app.wait_for("Inbox · alpha")?;
+    t.app.press("id:code-inbox-row")?;
+    t.app.wait_for("id:terminal")?;
+    // With the keyboard alone, from a terminal that takes every other key.
+    t.app.type_text("label:Talk", "inbox")?;
+    let core = t.core.clone();
+    t.app
+        .wait_until("the typing", SOON, |_| core.heard(DATA) == b"inbox")?;
+    t.app.press_key("mod+k")?;
+    t.app.type_text("text:Go to…", "Inbox")?;
+    t.app.press_key("enter")?;
+    t.app.wait_for("Inbox · alpha")?;
+    assert_eq!(core.heard(DATA), b"inbox");
+
+    t.app.press("id:code-inbox-row")?;
+    t.app.wait_for("id:terminal")?;
+    t.core.lock().terminals.remove(0);
+    t.core
+        .tell(&json!({"seq": 4, "terminal": "t1", "type": "removed", "data": {}}));
+    t.app.wait_for_within("This session has ended", SOON)?;
+    t.app.press("id:code-to-inbox")?;
+    t.app.wait_for("Inbox · alpha")?;
+    // A session of another project is found by its name.
+    t.app.press_key("mod+k")?;
+    t.app.type_text("text:Go to…", "Other")?;
+    t.app.press_key("enter")?;
+    t.app
+        .wait_until("the other", SOON, |_| core.opened() == ["t1", "t1", "t2"])?;
     Ok(())
 }
 

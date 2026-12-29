@@ -78,14 +78,11 @@ pub fn channel_list(nav: Nav) -> impl IntoElement {
                             }),
                             computed(move || {
                                 nav.board.with(|b| {
-                                    b.topics
-                                        .iter()
-                                        .filter(|t| {
-                                            t.channel_id == needs
-                                                && topic_effective_status(t)
-                                                    == TopicStatus::NeedsYou
-                                        })
-                                        .count()
+                                    let waiting = b.topics.iter().filter(|t| {
+                                        t.channel_id == needs
+                                            && topic_effective_status(t) == TopicStatus::NeedsYou
+                                    });
+                                    Some(waiting.count())
                                 })
                             }),
                             move || nav.open_channel(Some(id.clone()), None),

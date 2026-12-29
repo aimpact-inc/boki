@@ -23,7 +23,7 @@ pub fn nav_row(
         icon_name,
         move || tr(label),
         selected,
-        computed(|| 0),
+        computed(|| Some(0)),
         on_press,
     )
 }
@@ -34,7 +34,7 @@ pub fn nav_item(
     icon_name: &'static str,
     label: impl Fn() -> SharedString + 'static,
     selected: Memo<bool>,
-    waiting: Memo<usize>,
+    waiting: Memo<Option<usize>>,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
     sidebar_menu_button()
@@ -46,20 +46,44 @@ pub fn nav_item(
         .child(waiting_count(waiting))
 }
 
-/// How many things wait for the user; nothing at zero.
-pub fn waiting_count(count: Memo<usize>) -> impl IntoElement {
+/// How many things wait for the user; nothing at zero. None: nobody can tell now, and a question
+/// mark says so.
+pub fn waiting_count(count: Memo<Option<usize>>) -> impl IntoElement {
     when(
-        move || count.get() > 0,
+        move || count.get() != Some(0),
         move || {
             view()
                 .accessible(true)
-                .label(move || trf!("nav.waiting", count = count.get()))
-                .app_class(
-                    "h-5 min-w-5 shrink-0 items-center justify-center rounded-full bg-status-unread px-1.5",
-                )
+                .label(move || match count.get() {
+                    Some(count) => trf!("nav.waiting", count = count),
+                    None => tr("nav.waitingUnknown"),
+                })
+                .app_class(move || {
+                    Some(SharedString::from(format!(
+                        "h-5 min-w-5 shrink-0 items-center justify-center rounded-full px-1.5 {}",
+                        if count.get().is_some() {
+                            "bg-status-unread"
+                        } else {
+                            "bg-muted"
+                        }
+                    )))
+                })
                 .child(
-                    text(move || count.get().to_string())
-                        .app_class("text-[11px] font-semibold tabular-nums text-status-unread-foreground"),
+                    text(move || {
+                        count
+                            .get()
+                            .map_or_else(|| "?".to_owned(), |n| n.to_string())
+                    })
+                    .app_class(move || {
+                        Some(SharedString::from(format!(
+                            "text-[11px] font-semibold tabular-nums {}",
+                            if count.get().is_some() {
+                                "text-status-unread-foreground"
+                            } else {
+                                "text-muted-foreground"
+                            }
+                        )))
+                    }),
                 )
         },
     )
