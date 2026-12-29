@@ -16,19 +16,23 @@ use crate::tasks::{
     TaskError, UserStep, Verdict, decide,
 };
 
-/// Bytes of the findings, and of the earlier changes, in the prompt of the next run.
-const TOLD_MAX: usize = 10 * 1024;
+/// Bytes of what the next run is told. Only the earlier changes give way to it: the findings count
+/// as told, see [`Submission::told`].
+const TOLD_MAX: usize = 20 * 1024;
+
+pub(super) const OTHER_BRIEF: &str =
+    "The task was edited after this run. Start it again with the new goal.";
 
 pub(super) fn now() -> u64 {
     HostClock.now()
 }
 
 /// The start of it, up to a whole letter.
-fn part(words: &str) -> String {
-    if words.len() <= TOLD_MAX {
+fn part(words: &str, max: usize) -> String {
+    if words.len() <= max {
         return words.to_owned();
     }
-    format!("{}\n[…]", &words[..words.floor_char_boundary(TOLD_MAX)])
+    format!("{}\n[…]", &words[..words.floor_char_boundary(max)])
 }
 
 impl Run {
@@ -158,6 +162,10 @@ impl Controller {
             limits: made.limits,
         };
         let facts = self.facts(&basis).await?;
+        // Its content is kept for the next run.
+        if facts.brief() != run.brief {
+            return Err(TaskError::Refused(OTHER_BRIEF));
+        }
         let step = HostStep::Submit(submission);
         self.tasks.evidence().host(&request, step, &facts).await?;
         Ok(())
@@ -186,7 +194,7 @@ impl Controller {
                 _ => None,
             });
         if let Some(reason) = reason.filter(|reason| !reason.is_empty()) {
-            words.push(format!("The user sent it back: {}", part(reason)));
+            words.push(format!("The user sent it back: {}", reason));
         }
         // Those that came in while there was nothing to send back are not handed over yet.
         let waiting = verdict.missing.iter().filter_map(|missing| match missing {
@@ -202,14 +210,11 @@ impl Controller {
         });
         let fixes: Vec<_> = fixes.collect();
         if !fixes.is_empty() {
-            words.push(format!("Put these right:\n{}", part(&fixes.join("\n"))));
+            words.push(format!("Put these right:\n{}", fixes.join("\n")));
         }
         let failed = failed_checks(basis);
         if !failed.is_empty() {
-            words.push(format!(
-                "These checks didn’t pass:\n{}",
-                part(&failed.join("\n"))
-            ));
+            words.push(format!("These checks didn’t pass:\n{}", failed.join("\n")));
         }
         if given.base == base {
             words.push(format!(
@@ -223,13 +228,14 @@ impl Controller {
                 let root = project.root.as_ref();
                 Ok(candidate::diff(&git, root, &earlier.base, &earlier.commit))
             });
+            let told: usize = words.iter().map(String::len).sum();
             words.push(format!(
                 "It was made on {}, and the task now begins at {base}, where the checkout is. Its \
                  changes are not in the checkout. Bring them over as far as they are still right. \
                  `git show {}` prints all of them:\n{}",
                 given.base,
                 given.commit,
-                part(&diff.await?)
+                part(&diff.await?, TOLD_MAX.saturating_sub(told))
             ));
         }
         Ok(words.join("\n"))

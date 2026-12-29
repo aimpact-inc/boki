@@ -43,6 +43,8 @@ pub(super) struct Run {
     /// The attempt in the record of the task, how far that was read for the prompt, and the version
     /// that was there then.
     pub attempt: u32,
+    /// What it was asked for, see [`crate::tasks::Facts::brief`].
+    pub brief: String,
     pub told: u64,
     pub replaces: Option<String>,
     /// The earlier work that it was given.
@@ -382,7 +384,8 @@ impl Controller {
             return Err(TaskError::Stale);
         }
         let basis = self.tasks.basis(&task.id).await?;
-        let verdict = decide(&basis.record, &basis.facts(None, super::judge::now())?);
+        let facts = basis.facts(None, super::judge::now())?;
+        let verdict = decide(&basis.record, &facts);
         if verdict.candidate.is_some() {
             return Err(TaskError::Refused("Send this version back first."));
         }
@@ -420,6 +423,7 @@ impl Controller {
             launch: None,
             receipt: None,
             attempt: basis.record.attempt(),
+            brief: facts.brief(),
             told: basis.record.revision(),
             replaces: basis
                 .record
@@ -753,7 +757,12 @@ impl Controller {
 /// goes away.
 fn is_final(why: &TaskError) -> bool {
     match why {
-        TaskError::Refused(why) => [candidate::NO_CHANGES, crate::tasks::SAME_AGAIN].contains(why),
+        TaskError::Refused(why) => [
+            candidate::NO_CHANGES,
+            crate::tasks::SAME_AGAIN,
+            super::judge::OTHER_BRIEF,
+        ]
+        .contains(why),
         TaskError::Stale => true,
         _ => false,
     }

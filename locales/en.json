@@ -875,5 +875,6 @@
   "said.rulesLong": "Make the command shorter.",
   "said.rulesTime": "Give the check a time limit of up to one day.",
   "said.rulesTwice": "Two checks have the same name.",
-  "said.rulesMany": "Set fewer checks."
+  "said.rulesMany": "Set fewer checks.",
+  "said.runOtherGoal": "The task was edited after this run. Start it again with the new goal."
 }

@@ -232,6 +232,7 @@ impl Desk {
         self.run.set(None);
         self.work.set(None);
         self.back.set(None);
+        self.reason.set(SharedString::default());
         self.opened.set(None);
         self.screen.set(screen);
     }

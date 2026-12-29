@@ -875,5 +875,6 @@
   "said.rulesLong": "请缩短命令。",
   "said.rulesTime": "检查的时间限制最多一天。",
   "said.rulesTwice": "有两个检查同名。",
-  "said.rulesMany": "检查太多了，请减少一些。"
+  "said.rulesMany": "检查太多了，请减少一些。",
+  "said.runOtherGoal": "这次执行之后任务有修改。请按新的目标重新执行。"
 }

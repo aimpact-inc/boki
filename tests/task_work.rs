@@ -47,6 +47,9 @@ fn tenant() -> TenantId {
 /// What a check and Git see: nothing of whoever runs the test.
 fn environment(root: &Path) -> BTreeMap<OsString, OsString> {
     let home = root.to_str().unwrap();
+    // Relative to where the Host runs, which is neither the repository nor a copy.
+    let up = std::env::current_dir().unwrap().components().count() - 1;
+    let strange = format!("{}{home}/strange", "../".repeat(up).trim_end_matches('/'));
     [
         ("HOME", home),
         ("XDG_CONFIG_HOME", home),
@@ -55,7 +58,7 @@ fn environment(root: &Path) -> BTreeMap<OsString, OsString> {
         // A test can put a program into the second one.
         (
             "PATH",
-            &format!(".:{home}/bin:/usr/bin:/bin:/usr/sbin:/sbin"),
+            &format!(".:{strange}:{home}/bin:/usr/bin:/bin:/usr/sbin:/sbin"),
         ),
         (SECRET, "own"),
     ]
@@ -481,13 +484,15 @@ async fn work_that_is_sent_back_goes_on_from_its_content() {
     refused(host.manage(&task.id, task.revision, retry).await);
 
     let more = doing(&[runs("cat a.txt >seen.txt"), makes("b.txt", "b")]);
-    let work = send_back(&host, &task, "back-1", &format!("Also b. {more}")).await;
+    // As much as the user can write. None of it may be cut.
+    let reason = format!("Also b. {}\n{more}", "说".repeat(7_800 - more.len()));
+    let work = send_back(&host, &task, "back-1", &reason).await;
     assert_eq!(
         (work.verdict.stage, work.verdict.attempt),
         (Stage::Working, 2)
     );
     let second = version(&host, &task, retry).await;
-    assert!(prompt(&shop.model).contains("The user sent it back: Also b."));
+    assert!(prompt(&shop.model).contains(&format!("The user sent it back: {reason}")));
     assert_eq!(second.base, base);
     assert_eq!(
         git(&shop.repo, &["rev-parse", &format!("{}^", second.commit)]),
@@ -617,11 +622,49 @@ async fn a_version_has_the_files_as_they_are_and_names_what_it_leaves_out() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_was_made_for_another_goal_is_no_answer_to_the_new_one() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let project = shop.project(&host).await;
+    let line = "git init -q nested; echo a >a.txt; cd nested; git -c user.name=a \
+                -c user.email=a@a -c commit.gpgSign=false commit -q --no-verify --allow-empty -m x";
+    let mut task = create(&host, &project, "Goal", Some("main"), &[runs(line)]).await;
+    let held = attempt(&host, &task, Action::Start).await;
+    assert_eq!(held.phase, Phase::Held, "{held:?}");
+    std::fs::remove_dir_all(Path::new(&held.checkout).join("nested")).unwrap();
+    edit(&host, &mut task, &[makes("b.txt", "b")]).await;
+    let collect = Action::Collect(held.generation);
+    host.manage(&task.id, task.revision, collect).await.unwrap();
+    let report = end(&host, &task).await;
+    assert_eq!(report.phase, Phase::Failed, "{report:?}");
+    assert!(report.summary.contains("was edited"), "{report:?}");
+    assert_eq!(
+        look(&host, &task).await.basis.record.candidates().count(),
+        0
+    );
+
+    // The work isn't lost: the run for the new goal goes on from it.
+    let made = version(&host, &task, Action::Retry(report.generation)).await;
+    let files = git(
+        &shop.repo,
+        &["diff", "--name-only", &made.base, &made.commit],
+    );
+    assert_eq!(files, "a.txt\nb.txt");
+    assert_eq!(made.implementers.len(), 2);
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn checks_run_on_the_version_alone_and_only_their_exit_code_counts() {
     let shop = Shop::new().await;
     // Neither Boki nor a check takes the program of a repository for the one of the user.
     program(
         &shop.repo.join("git"),
+        &format!("touch {}/ran", shop.root.display()),
+    );
+    std::fs::create_dir(shop.root.join("strange")).unwrap();
+    program(
+        &shop.root.join("strange/git"),
         &format!("touch {}/ran", shop.root.display()),
     );
     commit(&shop.repo, "a program");

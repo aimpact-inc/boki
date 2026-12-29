@@ -249,7 +249,23 @@ fn check_state(work: &Work, name: &str) -> (StatusLook, SharedString) {
         Some(CheckGap::Failed { .. }) => (StatusLook::ATTENTION, tr("work.failed")),
         Some(CheckGap::Unfinished { .. }) => (StatusLook::ATTENTION, tr("work.unfinished")),
         Some(CheckGap::NotCounted { worth: it, .. }) => (StatusLook::ATTENTION, tr(worth(*it))),
-        None => (StatusLook::GOOD, tr("work.passed")),
+        // Not named as missing is not enough to call it passed.
+        None => {
+            let judged = |id: &str| work.verdict.evidence.iter().find(|it| it.evidence == id);
+            let result = last(work, name).and_then(|(id, it)| Some((judged(id)?.worth, &it.fact)));
+            match result {
+                Some((Worth::Counts, Fact::Check { outcome: it, .. })) => {
+                    let look = if *it == Outcome::Passed {
+                        StatusLook::GOOD
+                    } else {
+                        StatusLook::ATTENTION
+                    };
+                    (look, tr(outcome(*it)))
+                }
+                Some((it, _)) => (StatusLook::ATTENTION, tr(worth(it))),
+                None => (StatusLook::QUIET, tr("work.notRun")),
+            }
+        }
     }
 }
 
