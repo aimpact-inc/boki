@@ -226,7 +226,19 @@ fn handed(d: Desk, work: &Work, handover: &Handover) -> Vec<AnyElement> {
         let why = trf!("deliver.unseen", branch = name);
         lines.push(line(StatusLook::ATTENTION, title, why).into_element());
     }
-    if let Some(preview) = now {
+    // To commit or stash what is staged would undo the way out that the page has just named.
+    let is_staged = handover.last.as_ref().is_some_and(|it| {
+        let staged = Outcome::NotDelivered {
+            branch: BranchNow::Expected,
+            folder: FolderNow::Candidate,
+        };
+        it.outcome == staged
+    });
+    if let Some(preview) = now.filter(|it| match it.verdict {
+        Merges::Ready => handover.waits_for.is_none(),
+        Merges::Blocked(Blocked::Dirty) => !is_staged,
+        _ => true,
+    }) {
         lines.extend(would(work, preview));
     }
     if let Some(leftover) = &handover.leftover {

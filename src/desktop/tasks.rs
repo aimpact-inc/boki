@@ -38,6 +38,16 @@ enum Screen {
     Rules(Box<Project>),
 }
 
+impl Screen {
+    /// The task may have changed in between.
+    fn is_same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Detail(a), Self::Detail(b)) => a.id == b.id,
+            (a, b) => a == b,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Draft {
     edit: Signal<Option<Task>>,
@@ -549,6 +559,8 @@ impl Desk {
 
 pub fn page(nav: Nav) -> impl IntoElement {
     let d = nav.tasks;
+    let page = element_ref();
+    let shown = stored(d.screen.get_untracked());
     view()
         .test_id("task-board")
         .flex_1()
@@ -619,6 +631,10 @@ pub fn page(nav: Nav) -> impl IntoElement {
         ))
         .child(dynamic(move || {
             let screen = d.screen.get();
+            // One scroll view shows them all, so another screen would begin where the last one was.
+            if !shown.replace(screen.clone()).is_same(&screen) {
+                request_animation_frame(move |_| page.scroll_to(Point::default(), false));
+            }
             untracked(move || {
                 let content = match screen {
                     Screen::Board => list(d).into_element(),
@@ -628,6 +644,7 @@ pub fn page(nav: Nav) -> impl IntoElement {
                     Screen::Rules(project) => rules::page(d, *project).into_element(),
                 };
                 scroll()
+                    .element_ref(&page)
                     .test_id("task-scroll")
                     .app_class("flex-1")
                     .child(column("gap-5 py-5").child(content))
