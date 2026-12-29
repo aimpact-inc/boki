@@ -59,18 +59,13 @@ pub enum By {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Agent {
-    /// Not a name that someone can choose.
+    /// Who it is to Boki, whatever name it shows or reports.
     pub id: String,
-    /// The one that really ran, as its runtime reported it. None: nobody knows.
-    pub model: Option<Model>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Model {
-    /// Who made the model, not who serves it.
-    pub maker: String,
-    /// The one name that this model always has here. An alias would make it look like another one.
-    pub name: String,
+    /// The run in which it did this.
+    pub run: String,
+    /// The one that really ran, as its runtime reported it, and always by the same name: an alias
+    /// would make it look like another one. None: nobody knows.
+    pub model: Option<String>,
 }
 
 /// One thing that is known about one candidate.
@@ -150,7 +145,7 @@ pub struct Round {
     /// The fingerprint of the policy that asked for it.
     pub policy: String,
     pub count: u8,
-    pub other_maker: bool,
+    pub other_model: bool,
     pub seats: Vec<Seat>,
 }
 
@@ -158,7 +153,10 @@ pub struct Round {
 pub struct Seat {
     /// The Host's own id of this review, never used before in this task.
     pub id: String,
-    pub reviewer: Agent,
+    /// The [`Agent::id`] of who was asked.
+    pub reviewer: String,
+    /// The model that was asked for. The answer tells which one really ran.
+    pub model: Option<String>,
     /// The fingerprint of all that the reviewer is given.
     pub input: String,
 }
@@ -309,17 +307,10 @@ impl By {
 }
 
 impl Agent {
-    /// A name of its own does not make it another reviewer.
-    pub(super) fn is_same(&self, other: &Self) -> bool {
-        self.id == other.id || (self.model.is_some() && self.model == other.model)
-    }
-
     fn check(&self) -> Result<(), TaskError> {
         word(&self.id, ID_MAX)?;
-        self.model.iter().try_for_each(|model| {
-            word(&model.maker, ID_MAX)?;
-            word(&model.name, ID_MAX)
-        })
+        word(&self.run, ID_MAX)?;
+        self.model.iter().try_for_each(|model| word(model, ID_MAX))
     }
 }
 
@@ -554,7 +545,7 @@ fn round(
     facts: &Facts,
 ) -> Result<Round, TaskError> {
     let policy = facts.policy.as_ref().ok_or(TaskError::Stale)?;
-    let (count, other_maker) = policy.reviews().ok_or(TaskError::Stale)?;
+    let (count, other_model) = policy.reviews().ok_or(TaskError::Stale)?;
     if seats.is_empty() || seats.len() > LIST_MAX {
         return Err(TaskError::Refused("Choose who should review this."));
     }
@@ -568,18 +559,26 @@ fn round(
     for seat in seats {
         word(&seat.id, ID_MAX)?;
         word(&seat.input, ID_MAX)?;
-        seat.reviewer.check()?;
-        let relation = Relation::of(&seat.reviewer, &implementers);
-        // One whose model is not known yet can still turn out to be independent.
-        if relation != Relation::Unknown && !relation.counts(other_maker) {
-            return Err(TaskError::Refused(
-                "This reviewer isn’t independent of who made the change.",
-            ));
+        // It has no run yet.
+        let reviewer = Agent {
+            id: seat.reviewer.clone(),
+            run: seat.id.clone(),
+            model: seat.model.clone(),
+        };
+        reviewer.check()?;
+        match Relation::of(&reviewer, &implementers) {
+            Relation::Implementer => {
+                return Err(TaskError::Refused("This reviewer worked on the change."));
+            }
+            Relation::SameModel if other_model => {
+                return Err(TaskError::Refused(
+                    "This project wants a review by another model.",
+                ));
+            }
+            // A model that is not known yet can still turn out to be another one.
+            _ => {}
         }
-        if busy
-            .iter()
-            .any(|busy| busy.reviewer.is_same(&seat.reviewer))
-        {
+        if busy.iter().any(|busy| busy.reviewer == seat.reviewer) {
             return Err(TaskError::Refused("This reviewer is already on it."));
         }
         if record.seat(&seat.id).is_some() || busy.iter().any(|busy| busy.id == seat.id) {
@@ -594,7 +593,7 @@ fn round(
         since,
         policy: policy.fingerprint(),
         count,
-        other_maker,
+        other_model,
         seats: seats.to_vec(),
     })
 }
@@ -610,7 +609,7 @@ fn report(record: &Record, evidence: &Evidence) -> Result<Next, TaskError> {
         else {
             return Err(TaskError::Refused("Nobody asked for this review."));
         };
-        let its_own = matches!(&evidence.by, By::Agent(agent) if agent.id == seat.reviewer.id);
+        let its_own = matches!(&evidence.by, By::Agent(agent) if agent.id == seat.reviewer);
         if !its_own && *opinion != Opinion::Ended {
             return Err(TaskError::Refused(
                 "Someone else was asked for this review.",

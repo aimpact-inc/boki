@@ -14,7 +14,7 @@ use tokio::sync::oneshot;
 
 pub use evidence::{
     Agent, By, Candidate, Entry, Evidence, EvidenceStore, Fact, Filed, Finding, HostStep, Kept,
-    Model, Opinion, Outcome, Record, Repository, Round, Seat, Seen, Submission, UserStep,
+    Opinion, Outcome, Record, Repository, Round, Seat, Seen, Submission, UserStep,
 };
 pub use storage::TaskStore;
 pub use verdict::{

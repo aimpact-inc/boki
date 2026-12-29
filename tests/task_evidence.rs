@@ -7,9 +7,9 @@ use std::sync::Arc;
 
 use boki_app::tasks::{
     Agent, Brief, By, CheckGap, CheckRule, Entry, Evidence, EvidenceStore, Fact, Facts, Finding,
-    HostStep, Kept, Missing, Model, Opinion, Outcome, Policy, Relation, Repository, Reviews, Seat,
-    Seen, Stage, Step, Submission, TaskAction, TaskChange, TaskCommand, TaskError, TaskQuery,
-    TaskStore, UserStep, Verdict, Worth, decide,
+    HostStep, Kept, Missing, Opinion, Outcome, Policy, Relation, Repository, Reviews, Seat, Seen,
+    Stage, Step, Submission, TaskAction, TaskChange, TaskCommand, TaskError, TaskQuery, TaskStore,
+    UserStep, Verdict, Worth, decide,
 };
 use byok_kernel::TenantId;
 use byok_store::SqliteStore;
@@ -54,36 +54,43 @@ fn rule(check: &str, definition: &str) -> CheckRule {
 fn needed(count: u8) -> Reviews {
     Reviews::Needed {
         count,
-        other_maker: false,
+        other_model: false,
     }
 }
 
-fn agent(id: &str, model: Option<(&str, &str)>) -> Agent {
+fn other_models(count: u8) -> Reviews {
+    Reviews::Needed {
+        count,
+        other_model: true,
+    }
+}
+
+/// In a run of its own.
+fn agent(id: &str, model: Option<&str>) -> Agent {
     Agent {
         id: id.into(),
-        model: model.map(|(maker, name)| Model {
-            maker: maker.into(),
-            name: name.into(),
-        }),
+        run: format!("run-of-{id}"),
+        model: model.map(Into::into),
     }
 }
 
 fn dev() -> Agent {
-    agent("dev", Some(("one", "large")))
+    agent("dev", Some("large"))
 }
 
 fn reader() -> Agent {
-    agent("reader", Some(("two", "large")))
+    agent("reader", Some("bright"))
 }
 
 fn second_reader() -> Agent {
-    agent("second", Some(("three", "large")))
+    agent("second", Some("clear"))
 }
 
 fn seat(id: &str, reviewer: Agent) -> Seat {
     Seat {
         id: id.into(),
-        reviewer,
+        reviewer: reviewer.id,
+        model: reviewer.model,
         input: "sha256:input".into(),
     }
 }
@@ -308,6 +315,14 @@ fn worth(verdict: &Verdict, evidence: &str) -> Worth {
     judged.find(|one| one.evidence == evidence).unwrap().worth
 }
 
+fn relation(verdict: &Verdict, evidence: &str) -> Option<Relation> {
+    let mut judged = verdict.evidence.iter();
+    judged
+        .find(|one| one.evidence == evidence)
+        .unwrap()
+        .relation
+}
+
 fn refused(result: Result<Kept, TaskError>) -> bool {
     matches!(result, Err(TaskError::Refused(_)))
 }
@@ -395,7 +410,7 @@ async fn a_finding_is_fixed_in_round_2_which_reads_the_fix() {
     assert!(refused(desk.submit(FIRST, dev()).await));
 
     // Someone else goes on. Who made the first version is still no reviewer of the second.
-    let other = agent("other", Some(("four", "large")));
+    let other = agent("other", Some("fourth"));
     let two = desk.submit(SECOND, other).await.unwrap().id;
     desk.report(check(&two, 100, Outcome::Passed)).await;
     assert!(refused(desk.ask(&two, vec![seat("r2", dev())]).await));
@@ -477,68 +492,124 @@ async fn a_round_that_was_cut_short_is_neither_used_up_nor_forgotten() {
 }
 
 #[tokio::test]
-async fn only_an_independent_reviewer_counts() {
+async fn a_separate_reviewer_counts_and_how_it_relates_is_shown() {
+    for (model, expected) in [
+        (None, Relation::Unknown),
+        (Some("large"), Relation::SameModel),
+        (Some("bright"), Relation::OtherModel),
+    ] {
+        let mut desk = Desk::new(Some("main")).await;
+        let one = desk.verified(FIRST).await;
+        let reviewer = agent("reader", model);
+        desk.ask(&one, vec![seat("r1", reviewer.clone())])
+            .await
+            .unwrap();
+        let passed = desk.report(answer(&one, reviewer, "r1", passes())).await;
+        let verdict = desk.verdict().await;
+        assert_eq!(verdict.stage, Stage::ToAccept);
+        assert_eq!(worth(&verdict, &passed), Worth::Counts);
+        assert_eq!(relation(&verdict, &passed), Some(expected));
+    }
+
+    // Who made the change is no reviewer of it, whatever it calls itself or its model.
     let mut desk = Desk::new(Some("main")).await;
     let one = desk.verified(FIRST).await;
-    // It says that it is another model. The report shows which one ran.
-    let posing = |model| agent("posing", model);
-    let claimed = posing(Some(("two", "other")));
-    desk.ask(&one, vec![seat("r1", claimed)]).await.unwrap();
-    let ran = posing(Some(("one", "large")));
-    let same = desk.report(answer(&one, ran, "r1", passes())).await;
-    let verdict = desk.verdict().await;
-    let not = |relation| Worth::NotIndependent(relation);
-    assert_eq!(worth(&verdict, &same), not(Relation::SameModel));
-    assert_eq!(verdict.stage, Stage::InReview);
-    assert!(refused(desk.accept(&one).await));
-    let known = agent("known", Some(("one", "large")));
-    assert!(refused(desk.ask(&one, vec![seat("r2", known)]).await));
-
-    let nobody = agent("nobody", None);
-    desk.ask(&one, vec![seat("r2", nobody.clone())])
+    let renamed_model = agent("dev", Some("bright"));
+    assert!(refused(
+        desk.ask(&one, vec![seat("r1", renamed_model)]).await
+    ));
+    let renamed = Agent {
+        run: dev().run,
+        ..reader()
+    };
+    desk.ask(&one, vec![seat("r1", renamed.clone())])
         .await
         .unwrap();
-    let unknown = desk.report(answer(&one, nobody, "r2", passes())).await;
+    let own = desk.report(answer(&one, renamed, "r1", passes())).await;
     let verdict = desk.verdict().await;
-    assert_eq!(worth(&verdict, &unknown), not(Relation::Unknown));
+    assert_eq!(worth(&verdict, &own), Worth::NotIndependent);
+    assert_eq!(relation(&verdict, &own), Some(Relation::Implementer));
+    assert_eq!(verdict.stage, Stage::InReview);
+    assert!(refused(desk.accept(&one).await));
 
     // One that is gone is replaced in the same round.
     desk.ask(&one, vec![seat("r3", reader())]).await.unwrap();
-    assert!(refused(
-        desk.ask(&one, vec![seat("r4", second_reader())]).await
-    ));
+    let fourth = || vec![seat("r4", second_reader())];
+    assert!(refused(desk.ask(&one, fourth()).await));
     let gone = Evidence {
         by: By::Boki,
         ..answer(&one, reader(), "r3", Opinion::Ended)
     };
     let gone = desk.report(gone).await;
     assert_eq!(worth(&desk.verdict().await, &gone), Worth::NoAnswer);
-    let sister = agent("sister", Some(("one", "small")));
-    desk.ask(&one, vec![seat("r4", sister.clone())])
-        .await
-        .unwrap();
+    desk.ask(&one, fourth()).await.unwrap();
     // Nobody answers for someone else.
     let for_other = HostStep::Report(answer(&one, reader(), "r4", passes()));
     assert!(refused(desk.host(for_other).await));
-    let near = desk.report(answer(&one, sister, "r4", passes())).await;
+    desk.report(answer(&one, second_reader(), "r4", passes()))
+        .await;
     let verdict = desk.verdict().await;
     assert_eq!((verdict.stage, verdict.round), (Stage::ToAccept, Some(1)));
-    assert_eq!(worth(&verdict, &near), Worth::Counts);
+}
 
-    // The same answer for a project that wants another maker.
+#[tokio::test]
+async fn where_another_model_is_wanted_only_one_known_to_differ_counts() {
     let mut desk = Desk::new(Some("main")).await;
-    let strict = Reviews::Needed {
-        count: 1,
-        other_maker: true,
-    };
-    desk.facts.policy.as_mut().unwrap().reviews = Some(strict);
     let one = desk.verified(FIRST).await;
-    let unsure = seat("r1", agent("sister", None));
-    desk.ask(&one, vec![unsure]).await.unwrap();
-    let sister = agent("sister", Some(("one", "small")));
-    let near = desk.report(answer(&one, sister, "r1", passes())).await;
+    // Enough for the policy so far, and not for a stricter one.
+    let loose = agent("loose", None);
+    desk.ask(&one, vec![seat("r1", loose.clone())])
+        .await
+        .unwrap();
+    let before = desk.report(answer(&one, loose, "r1", passes())).await;
+    assert_eq!(desk.stage().await, Stage::ToAccept);
+    desk.facts.policy.as_mut().unwrap().reviews = Some(other_models(2));
     let verdict = desk.verdict().await;
-    assert_eq!(worth(&verdict, &near), not(Relation::SameMaker));
+    assert_eq!(verdict.stage, Stage::InReview);
+    assert_eq!(worth(&verdict, &before), Worth::OtherPolicy);
+
+    let known = seat("r2", agent("same", Some("large")));
+    assert!(refused(desk.ask(&one, vec![known]).await));
+    // It was asked as another model. The report shows which one ran.
+    let posing = |model| agent("posing", model);
+    let unknown = agent("unknown", None);
+    let both = vec![
+        seat("r2", posing(Some("bright"))),
+        seat("r3", unknown.clone()),
+    ];
+    desk.ask(&one, both).await.unwrap();
+    let same = answer(&one, posing(Some("large")), "r2", passes());
+    let same = desk.report(same).await;
+    let unknown = desk.report(answer(&one, unknown, "r3", passes())).await;
+    let verdict = desk.verdict().await;
+    for (review, expected) in [(&same, Relation::SameModel), (&unknown, Relation::Unknown)] {
+        assert_eq!(worth(&verdict, review), Worth::NotOtherModel);
+        assert_eq!(relation(&verdict, review), Some(expected));
+    }
+    let missing = |have| Missing::Reviews {
+        needed: 2,
+        have,
+        other_model: true,
+    };
+    assert_eq!(verdict.missing, [missing(0)]);
+    assert!(refused(desk.accept(&one).await));
+
+    // Two of the same model are one.
+    desk.review(&one, "r4", passes()).await;
+    let twin = agent("twin", Some("bright"));
+    desk.ask(&one, vec![seat("r5", twin.clone())])
+        .await
+        .unwrap();
+    let twin = desk.report(answer(&one, twin, "r5", passes())).await;
+    let verdict = desk.verdict().await;
+    assert_eq!(worth(&verdict, &twin), Worth::SameReviewer);
+    assert_eq!(verdict.missing, [missing(1)]);
+    desk.ask(&one, vec![seat("r6", second_reader())])
+        .await
+        .unwrap();
+    desk.report(answer(&one, second_reader(), "r6", passes()))
+        .await;
+    assert_eq!(desk.stage().await, Stage::ToAccept);
 }
 
 #[tokio::test]
@@ -575,8 +646,11 @@ async fn of_two_reviews_neither_hides_the_other() {
     let one = desk.verified(FIRST).await;
     desk.review(&one, "r1", passes()).await;
     let twice = desk.review(&one, "r2", passes()).await;
-    // Nor does another name make it a second one.
-    let renamed = agent("renamed", Some(("two", "large")));
+    // Nor does another name for the same run make it a second one.
+    let renamed = Agent {
+        run: reader().run,
+        ..second_reader()
+    };
     desk.ask(&one, vec![seat("r3", renamed.clone())])
         .await
         .unwrap();
@@ -587,9 +661,16 @@ async fn of_two_reviews_neither_hides_the_other() {
     let missing = Missing::Reviews {
         needed: 2,
         have: 1,
-        other_maker: false,
+        other_model: false,
     };
     assert_eq!(verdict.missing, [missing]);
+    // Here two reviewers may well use the same model.
+    let twin = agent("twin", reader().model.as_deref());
+    desk.ask(&one, vec![seat("r4", twin.clone())])
+        .await
+        .unwrap();
+    desk.report(answer(&one, twin, "r4", passes())).await;
+    assert_eq!(desk.stage().await, Stage::ToAccept);
 }
 
 #[tokio::test]

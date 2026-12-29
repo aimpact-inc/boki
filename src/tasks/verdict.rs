@@ -39,11 +39,11 @@ pub struct CheckRule {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Reviews {
-    /// Each by a reviewer and a model of its own, which no implementer was or used.
+    /// Each by a reviewer of its own, who did not work on the change.
     Needed {
         count: u8,
-        /// The model has to come from another maker too.
-        other_maker: bool,
+        /// Each also by a model of its own, which is known and which no implementer used.
+        other_model: bool,
     },
     Waived {
         /// Why this change needs none.
@@ -56,11 +56,11 @@ impl Policy {
         digest(self)
     }
 
-    /// The number of reviews, and whether from another maker. None: the project does not say.
+    /// The number of reviews, and whether by other models. None: the project does not say.
     pub(super) fn reviews(&self) -> Option<(u8, bool)> {
         match self.reviews.as_ref()? {
             Reviews::Needed { count: 0, .. } => None,
-            Reviews::Needed { count, other_maker } => Some((*count, *other_maker)),
+            Reviews::Needed { count, other_model } => Some((*count, *other_model)),
             Reviews::Waived { ground } => (!ground.trim().is_empty()).then_some((0, false)),
         }
     }
@@ -149,7 +149,7 @@ pub enum Missing {
     Reviews {
         needed: u8,
         have: u8,
-        other_maker: bool,
+        other_model: bool,
     },
 }
 
@@ -184,6 +184,9 @@ pub enum Step {
 pub struct Judged {
     pub evidence: String,
     pub worth: Worth,
+    /// Only of a reviewer's answer, also when it counts. Nothing but [`Relation::OtherModel`] is a
+    /// review by another model.
+    pub relation: Option<Relation>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -204,8 +207,11 @@ pub enum Worth {
     OnlySaid,
     /// The policy does not name this check, or there is no policy.
     NotTrusted,
-    NotIndependent(Relation),
-    /// This reviewer counts already, or another one with the same model.
+    /// The reviewer worked on the change.
+    NotIndependent,
+    /// The policy wants another model, and this one is the same or not known.
+    NotOtherModel,
+    /// This reviewer counts already. Where the policy wants other models, so does its model.
     SameReviewer,
     /// The review ended without an answer.
     NoAnswer,
@@ -216,10 +222,10 @@ pub enum Worth {
 pub enum Relation {
     Implementer,
     SameModel,
-    /// Someone's model is not known, so it may be the same one.
+    /// A model is not known, so it may be the same one.
     Unknown,
-    SameMaker,
-    OtherMaker,
+    /// Its model is known, and no implementer used it.
+    OtherModel,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -250,20 +256,24 @@ impl Missing {
 impl Relation {
     pub fn of(reviewer: &Agent, implementers: &[&By]) -> Self {
         let to = |by: &&By| match by {
-            By::Boki | By::User => Self::OtherMaker,
-            By::Agent(agent) if agent.id == reviewer.id => Self::Implementer,
-            By::Agent(agent) => match (&agent.model, &reviewer.model) {
-                (Some(one), Some(other)) if one == other => Self::SameModel,
-                (Some(one), Some(other)) if one.maker == other.maker => Self::SameMaker,
-                (Some(_), Some(_)) => Self::OtherMaker,
-                _ => Self::Unknown,
-            },
+            // Another name does not make it someone else.
+            By::Agent(agent) if agent.id == reviewer.id || agent.run == reviewer.run => {
+                Self::Implementer
+            }
+            By::Agent(Agent { model: None, .. }) => Self::Unknown,
+            _ if reviewer.model.is_none() => Self::Unknown,
+            By::Agent(agent) if agent.model == reviewer.model => Self::SameModel,
+            _ => Self::OtherModel,
         };
         implementers.iter().map(to).min().unwrap_or(Self::Unknown)
     }
 
-    pub(super) fn counts(self, other_maker: bool) -> bool {
-        self == Self::OtherMaker || (self == Self::SameMaker && !other_maker)
+    fn counts(self, other_model: bool) -> bool {
+        match self {
+            Self::Implementer => false,
+            Self::SameModel | Self::Unknown => !other_model,
+            Self::OtherModel => true,
+        }
     }
 }
 
@@ -293,9 +303,9 @@ impl<'a> Standing<'a> {
                 blocking.extend(findings.iter().map(|finding| (id, finding)));
             }
             if let (By::Agent(agent), false) = (&evidence.by, *opinion == Opinion::Ended)
-                && Relation::of(agent, &implementers).counts(round.other_maker)
+                && Relation::of(agent, &implementers).counts(round.other_model)
             {
-                add(&mut independent, agent);
+                add(&mut independent, agent, round.other_model);
             }
         }
         let open: Vec<_> = rounds()
@@ -311,9 +321,14 @@ impl<'a> Standing<'a> {
     }
 }
 
-/// Whether it is one more reviewer, and not one of these under another name.
-fn add<'a>(reviewers: &mut Vec<&'a Agent>, reviewer: &'a Agent) -> bool {
-    let new = !reviewers.iter().any(|known| known.is_same(reviewer));
+/// Whether it is one more reviewer, and not one of these under another name. With `other_model` it
+/// also needs a model that none of them has.
+fn add<'a>(reviewers: &mut Vec<&'a Agent>, reviewer: &'a Agent, other_model: bool) -> bool {
+    let new = !reviewers.iter().any(|known| {
+        known.id == reviewer.id
+            || known.run == reviewer.run
+            || (other_model && known.model == reviewer.model)
+    });
     if new {
         reviewers.push(reviewer);
     }
@@ -413,14 +428,17 @@ impl<'a> Case<'a> {
                     return Worth::Expired;
                 }
                 let By::Agent(reviewer) = &evidence.by else {
-                    return Worth::NotIndependent(Relation::Unknown);
+                    return Worth::NotIndependent;
                 };
                 let relation = Relation::of(reviewer, &self.record.implementers(&current.id));
-                let other_maker = policy.reviews().is_some_and(|(_, other)| other);
-                if !relation.counts(other_maker) {
-                    return Worth::NotIndependent(relation);
+                let other_model = policy.reviews().is_some_and(|(_, other)| other);
+                if relation == Relation::Implementer {
+                    return Worth::NotIndependent;
                 }
-                if add(counted, reviewer) {
+                if !relation.counts(other_model) {
+                    return Worth::NotOtherModel;
+                }
+                if add(counted, reviewer, other_model) {
                     Worth::Counts
                 } else {
                     Worth::SameReviewer
@@ -522,6 +540,22 @@ fn target_gap(candidate: &Candidate, facts: &Facts) -> Option<Missing> {
     }
 }
 
+fn relation(record: &Record, evidence: &Evidence) -> Option<Relation> {
+    match (&evidence.fact, &evidence.by) {
+        (
+            Fact::Review {
+                opinion: Opinion::Passes { .. } | Opinion::Blocks { .. },
+                ..
+            },
+            By::Agent(reviewer),
+        ) => {
+            let implementers = record.implementers(&evidence.candidate);
+            Some(Relation::of(reviewer, &implementers))
+        }
+        _ => None,
+    }
+}
+
 pub fn decide(record: &Record, facts: &Facts) -> Verdict {
     let current = record.candidate();
     let case = Case {
@@ -536,6 +570,7 @@ pub fn decide(record: &Record, facts: &Facts) -> Verdict {
         .map(|(id, evidence)| Judged {
             evidence: id.to_owned(),
             worth: case.worth(id, evidence, &mut reviewers),
+            relation: relation(record, evidence),
         })
         .collect();
     let have = u8::try_from(reviewers.len()).unwrap_or(u8::MAX);
@@ -606,12 +641,12 @@ pub fn decide(record: &Record, facts: &Facts) -> Verdict {
                     .map(Missing::OpenReview),
             );
         }
-        let (needed, other_maker) = needed.unwrap_or_default();
+        let (needed, other_model) = needed.unwrap_or_default();
         if have < needed {
             missing.push(Missing::Reviews {
                 needed,
                 have,
-                other_maker,
+                other_model,
             });
         }
         if !blocked {
