@@ -563,6 +563,20 @@ fn living_in(directory: &Path) -> Vec<String> {
     living
 }
 
+/// Ends what still lives in the directory, also after a panic. Stopped processes never end alone.
+struct EndsWhatLivesIn(PathBuf);
+
+impl Drop for EndsWhatLivesIn {
+    fn drop(&mut self) {
+        let living = living_in(&self.0);
+        if !living.is_empty() {
+            for signal in ["-KILL", "-CONT"] {
+                let _ = Command::new("kill").arg(signal).args(&living).status();
+            }
+        }
+    }
+}
+
 fn write(path: &Path, content: &str) {
     std::fs::write(path, content).unwrap();
 }
@@ -938,6 +952,7 @@ async fn after_a_kill_of_the_host_the_old_worker_ends_before_a_new_one_starts() 
     // A stopped Worker does not see that its device is gone, so it outlives it.
     let old = living_in(&a);
     assert!(!old.is_empty());
+    let _ends = EndsWhatLivesIn(a.clone());
     let stopped = Command::new("kill").arg("-STOP").args(&old).status();
     assert!(stopped.unwrap().success());
     host.kill().unwrap();
