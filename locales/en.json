@@ -655,6 +655,7 @@
   "code.modes": "Boki or your coding agents",
   "code.boki": "Boki",
   "code.code": "Code",
+  "code.agents": "%{count} agents",
   "code.unknown": "Status unknown",
   "code.down": "Your coding terminals aren’t running",
   "code.outdated": "Your coding terminals need an update",

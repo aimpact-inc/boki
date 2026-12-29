@@ -655,6 +655,7 @@
   "code.modes": "Boki 或编码 Agent",
   "code.boki": "Boki",
   "code.code": "Code",
+  "code.agents": "%{count} 个 Agent",
   "code.unknown": "状态未知",
   "code.down": "编码终端没有在运行",
   "code.outdated": "编码终端需要更新",
