@@ -257,7 +257,9 @@ fn account_row(
         account.quota_summary.clone(),
     );
     let detail = move || {
-        let who = if is_default {
+        let who = if is_default && account.verification_required {
+            tr("accounts.default")
+        } else if is_default {
             store.read(|s| {
                 if s.looking_for_agents {
                     return tr("agents.scanning");

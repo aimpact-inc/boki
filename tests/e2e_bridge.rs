@@ -5522,6 +5522,16 @@ async fn installed_agents_answer_without_a_model_and_one_that_never_asks_waits_f
         .unwrap();
     // The chat itself only reads, and nobody can hold this agent to that.
     assert!(host.board_action(model("agent:opencode")).await.is_err());
+    // The CLI can still report a subscription while usage requires a fresh login.
+    let quota = host.probe_account_quota("claude", None).await.unwrap();
+    assert!(quota.verification_required);
+    let state = host.snapshot().await.unwrap();
+    let account = state
+        .accounts
+        .iter()
+        .find(|a| a.is_default && a.runtime == "claude")
+        .unwrap();
+    assert!(account.verification_required && !account.active);
     host.shutdown().await;
     drop(host);
 
