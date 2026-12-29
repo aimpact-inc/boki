@@ -119,6 +119,7 @@ pub fn full() -> Board {
         board.thread_info.insert(
             thread.into(),
             ThreadInfo {
+                title: String::new(),
                 open: true,
                 model: None,
                 last: None,

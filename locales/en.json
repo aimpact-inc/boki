@@ -483,6 +483,7 @@
   "stopped.title": "Boki couldn’t start",
   "stopped.keychain": "Unlock this computer’s keychain, then try again.",
   "thread.new": "New chat",
+  "thread.none": "No other chats yet",
   "thread.name": "Name",
   "thread.nameExample": "Trip to Kyoto",
   "thread.of": "Chats with %{name}",

@@ -483,6 +483,7 @@
   "stopped.title": "Boki 没能启动",
   "stopped.keychain": "先解锁这台电脑的钥匙串，再试一次。",
   "thread.new": "新对话",
+  "thread.none": "还没有其他对话",
   "thread.name": "名称",
   "thread.nameExample": "京都之行",
   "thread.of": "和 %{name} 的对话",

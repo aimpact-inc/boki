@@ -424,7 +424,7 @@ fn chats(nav: Nav) -> impl IntoElement {
                             let thread = computed(move || {
                                 store.read(|s| s.threads.iter().find(|t| t.id == id).cloned())
                             });
-                            thread_row(nav, "thread-row", thread, quiet())
+                            thread_row(nav, "thread-row", thread, thread_name)
                         }))
                 })
             })),

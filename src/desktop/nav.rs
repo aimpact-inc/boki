@@ -55,7 +55,10 @@ pub enum Beside {
     Reports,
     Browser,
     Profile,
+    /// The other chats of the bot at hand.
     Chats,
+    /// One chat, with a message box of its own.
+    Chat,
 }
 
 #[derive(Copy, Clone)]
@@ -109,9 +112,34 @@ impl Nav {
         }
     }
 
+    /// Opens a chat: a bot's main one in the main pane, any other on the right of it.
     pub fn open_chat(self, id: &str) {
-        self.store.select_thread(id);
+        let main = self
+            .store
+            .read_untracked(|s| s.main_of(id).map(str::to_owned))
+            .filter(|main| main != id);
+        self.store.select_thread(main.as_deref().unwrap_or(id));
         self.store.set_desktop_tab(DesktopTab::Chat);
+        if main.is_some() {
+            self.close_panel();
+            self.store
+                .update(|s| s.side_thread_id = Some(id.to_owned().into()));
+            self.inspect.set(true);
+        }
+    }
+
+    /// The chat on the right: beside a topic, the main one of the bot at hand; beside a bot's main
+    /// chat, the one opened last if it is that bot's.
+    pub fn side_chat(self) -> Option<SharedString> {
+        let in_topic = self.topic.with(Option::is_some);
+        self.store.read(|s| {
+            if s.desktop_tab == DesktopTab::Team {
+                return in_topic.then(|| s.active_thread_id.clone());
+            }
+            let side = s.side_thread_id.as_ref()?;
+            (*side != s.active_thread_id && s.main_of(side) == Some(&s.active_thread_id))
+                .then(|| side.clone())
+        })
     }
 
     /// The bot of the chat shown now.
@@ -134,13 +162,19 @@ impl Nav {
             Some(Beside::Browser)
         } else if self.profile.get().is_some() {
             Some(Beside::Profile)
+        } else if !self.inspect.get() {
+            None
+        } else if self.side_chat().is_some() {
+            Some(Beside::Chat)
         } else {
-            self.inspect.get().then_some(Beside::Chats)
+            Some(Beside::Chats)
         }
     }
 
+    /// Over what stands on the right, which is there again once the profile closes.
     pub fn open_profile(self, tab: ProfileTab) {
-        self.close_panel();
+        self.reports.hide();
+        self.browser.set(false);
         self.profile.set(Some(tab));
     }
 
