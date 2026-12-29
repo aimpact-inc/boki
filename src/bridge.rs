@@ -104,7 +104,10 @@ use zeroize::Zeroizing;
 
 use crate::agents::LocalAgents;
 use crate::board::{self, Agent, Board, BoardAction, ChannelsStore, Coordinator};
-use crate::store::{AgentState, LocalAgent, ProviderKeyState};
+use crate::store::{
+    AgentState, LocalAgent, ProviderAccess, ProviderDraft, ProviderKeyState, ProviderModel,
+    ProviderPreset, ProviderRoute,
+};
 use byok_bot_collaboration::rules::{Audience, Standing};
 use byok_device::{
     assertions::Assertions,
@@ -4419,7 +4422,7 @@ impl PersonalHostBridge {
         Ok(quota)
     }
 
-    /// [`Self::save_provider_limited`] without a new answer limit.
+    /// [`Self::save_provider_draft`] for a service that is not in the catalog.
     pub fn save_provider(
         &self,
         name: &str,
@@ -4428,7 +4431,14 @@ impl PersonalHostBridge {
         model: &str,
         api_key: &str,
     ) -> Result<(), BridgeError> {
-        self.save_provider_limited(name, protocol, base_url, model, api_key, "")
+        let draft = ProviderDraft {
+            name: name.to_owned(),
+            protocol: protocol.to_owned(),
+            base_url: base_url.to_owned(),
+            model: model.to_owned(),
+            ..ProviderDraft::default()
+        };
+        self.save_provider_draft(&draft, api_key)
     }
 
     /// Creates or updates a provider profile in `DeviceRoot` + shared `Secrets`.
@@ -4436,40 +4446,29 @@ impl PersonalHostBridge {
     /// `answer_limit` is what the owner typed: the most tokens that one model answer may have,
     /// reasoning included. An answer that reaches it fails the turn. Empty keeps the limit of
     /// the profile, or [`DEFAULT_OUTPUT_TOKENS`] for a new one.
-    pub fn save_provider_limited(
+    pub fn save_provider_draft(
         &self,
-        name: &str,
-        protocol: &str,
-        base_url: &str,
-        model: &str,
+        draft: &ProviderDraft,
         api_key: &str,
-        answer_limit: &str,
     ) -> Result<(), BridgeError> {
-        let name = name.trim();
-        let base_url = base_url.trim();
-        let model = model.trim();
+        let name = draft.name.trim();
         let api_key = api_key.trim();
         let profile_ref = ProviderProfileRef::new(name).map_err(|e| {
             BridgeError::InvalidInput(format!("invalid provider ref `{name}`: {e}"))
         })?;
-        if base_url.is_empty() {
-            return Err(BridgeError::InvalidInput(
-                "provider base URL is required".to_owned(),
-            ));
-        }
-        if model.is_empty() {
+        if draft.model.trim().is_empty() {
             return Err(BridgeError::InvalidInput(
                 "provider model is required".to_owned(),
             ));
         }
-        let protocol = parse_provider_protocol(protocol)?;
+        let mut provider = drafted_provider(draft)?;
         let saved = self
             .providers
             .list()?
             .into_iter()
             .flatten()
             .find(|p| p.binding.profile_ref == profile_ref);
-        let output_tokens = match answer_limit.trim() {
+        provider.output_tokens = match draft.answer_limit.trim() {
             "" => saved
                 .as_ref()
                 .map_or(DEFAULT_OUTPUT_TOKENS, |p| p.provider.output_tokens),
@@ -4485,31 +4484,22 @@ impl PersonalHostBridge {
                     ))
                 })?,
         };
+        // A key stays only with the service that it was given for.
+        let kept = saved.filter(|p| {
+            let old = &p.provider;
+            old.base_url == provider.base_url
+                && old.protocol == provider.protocol
+                && old.vendor == provider.vendor
+                && old.plan == provider.plan
+        });
         let key_change = if !api_key.is_empty() {
             KeyChange::Set(ProviderKey::new(api_key.to_owned()))
+        } else if kept.is_some_and(|p| p.key == KeyState::Stored) {
+            KeyChange::Keep
+        } else if draft.key_optional {
+            KeyChange::NotNeeded
         } else {
-            let can_keep = saved.is_some_and(|p| {
-                p.provider.base_url == base_url && p.provider.protocol == protocol
-            });
-            if can_keep {
-                KeyChange::Keep
-            } else {
-                KeyChange::Missing
-            }
-        };
-        let provider = Provider {
-            protocol,
-            vendor: None,
-            plan: None,
-            base_url: base_url.to_owned(),
-            model: model.to_owned(),
-            context_tokens: 128_000,
-            output_tokens,
-            cache_retention: None,
-            allow_lan_http: false,
-            ca_cert_path: None,
-            headers: BTreeMap::new(),
-            temperature: None,
+            KeyChange::Missing
         };
         let capabilities =
             Capabilities::new(Vec::new()).map_err(|e| BridgeError::InvalidInput(e.to_string()))?;
@@ -4517,6 +4507,61 @@ impl PersonalHostBridge {
             .put(&profile_ref, provider, &capabilities, key_change)?;
         self.trigger_retry();
         Ok(())
+    }
+
+    /// The services that the pinned `pi-runtime` knows. Its catalog is the only one: Boki has no
+    /// list of its own.
+    pub async fn provider_presets(&self) -> Result<Vec<ProviderPreset>, BridgeError> {
+        let (workers, pi) = self.pi_runtime()?;
+        let env = device_env::of_agents(std::env::vars_os());
+        let presets = workers
+            .list_providers(pi, env)
+            .await
+            .map_err(|e| BridgeError::Bootstrap(format!("provider catalog: {e}")))?;
+        Ok(presets.into_iter().map(project_preset).collect())
+    }
+
+    /// Asks the service of `draft` which models it has, through `pi-runtime`.
+    pub async fn provider_models(
+        &self,
+        draft: &ProviderDraft,
+        api_key: &str,
+    ) -> Result<Vec<ProviderModel>, BridgeError> {
+        let provider = drafted_provider(draft)?;
+        let (workers, pi) = self.pi_runtime()?;
+        let scratch = create_probe_dir(&self.device_dir)?;
+        let env = device_env::of_agents(std::env::vars_os());
+        let api_key = api_key.trim();
+        let key = (!api_key.is_empty()).then(|| ProviderKey::new(api_key.to_owned()));
+        let models = workers
+            .list_models(pi, scratch.0.clone(), provider, key, env)
+            .await
+            .map_err(|e| BridgeError::Bootstrap(format!("model list: {e}")))?;
+        Ok(models
+            .into_iter()
+            .map(|model| ProviderModel {
+                id: model.id.into(),
+                protocols: model
+                    .recommended
+                    .into_iter()
+                    .chain(model.native_apis)
+                    .map(protocol_slug)
+                    .collect(),
+            })
+            .collect())
+    }
+
+    /// The worker, and the `pi-runtime` that it runs models with.
+    fn pi_runtime(&self) -> Result<(Workers, PathBuf), BridgeError> {
+        let workers = self.workers.lock().ok().and_then(|guard| guard.clone());
+        let pi = self.account_candidates.lock().ok().and_then(|candidates| {
+            let mut candidates = candidates.iter();
+            let pi = candidates.find(|c| c.runtime.descriptor().id.as_str() == "pi")?;
+            pi.executable.clone()
+        });
+        workers
+            .zip(pi)
+            .ok_or_else(|| BridgeError::Bootstrap("pi-runtime is not on this device".to_owned()))
     }
 
     /// Removes a configured provider profile and its secret entry.
@@ -5418,12 +5463,7 @@ impl PersonalHostBridge {
         for row in rows {
             match row {
                 Ok(profile) => {
-                    let protocol = match profile.provider.protocol {
-                        Protocol::OpenAiChat => "openai-chat",
-                        Protocol::OpenAiResponses => "openai-responses",
-                        Protocol::AnthropicMessages => "anthropic-messages",
-                        Protocol::GoogleGenerativeAi => "google-generative-ai",
-                    };
+                    let protocol = protocol_slug(profile.provider.protocol);
                     let key_state = match profile.key {
                         KeyState::Stored => ProviderKeyState::Stored,
                         KeyState::Missing => ProviderKeyState::Missing,
@@ -5731,6 +5771,61 @@ fn format_account_usage_summary(usage: &AccountUsage) -> String {
         }
         AccountUsage::Unavailable { reason } => format!("Quota unavailable ({reason})"),
         AccountUsage::Unsupported { reason } => format!("Quota unsupported ({reason})"),
+    }
+}
+
+/// What a draft says of its service. The model and the limit of an answer are the caller's to check.
+fn drafted_provider(draft: &ProviderDraft) -> Result<Provider, BridgeError> {
+    let base_url = draft.base_url.trim();
+    if base_url.is_empty() {
+        return Err(BridgeError::InvalidInput(
+            "provider base URL is required".to_owned(),
+        ));
+    }
+    Ok(Provider {
+        protocol: parse_provider_protocol(&draft.protocol)?,
+        vendor: draft.vendor.clone(),
+        plan: draft.plan.clone(),
+        base_url: base_url.to_owned(),
+        model: draft.model.trim().to_owned(),
+        context_tokens: 128_000,
+        output_tokens: DEFAULT_OUTPUT_TOKENS,
+        cache_retention: None,
+        allow_lan_http: false,
+        ca_cert_path: None,
+        headers: BTreeMap::new(),
+        temperature: None,
+    })
+}
+
+fn project_preset(preset: byok_device::providers::ProviderPreset) -> ProviderPreset {
+    use byok_device::providers::ProviderAccess as Access;
+    ProviderPreset {
+        vendor: preset.provider.into(),
+        plan: preset.plan.map(Into::into),
+        name: preset.name.into(),
+        access: match preset.access {
+            Access::Api => ProviderAccess::Api,
+            Access::Gateway => ProviderAccess::Gateway,
+            Access::Local => ProviderAccess::Local,
+        },
+        routes: preset
+            .routes
+            .into_iter()
+            .map(|route| ProviderRoute {
+                protocol: protocol_slug(route.protocol),
+                base_url: route.base_url.into(),
+            })
+            .collect(),
+    }
+}
+
+fn protocol_slug(protocol: Protocol) -> &'static str {
+    match protocol {
+        Protocol::OpenAiChat => "openai-chat",
+        Protocol::OpenAiResponses => "openai-responses",
+        Protocol::AnthropicMessages => "anthropic-messages",
+        Protocol::GoogleGenerativeAi => "google-generative-ai",
     }
 }
 

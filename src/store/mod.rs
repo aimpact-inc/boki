@@ -63,9 +63,10 @@ pub use identities::{
 };
 pub use types::{
     AccountLoginUiState, AccountRecord, AgentState, ApprovalChoice, ApprovalTier, DesktopTab,
-    HostStopped, LiveStep, LocalAgent, MaintenanceLockState, McpAllowlistEntry, McpServerRecord,
-    MemoryView, MessageAuthor, MessageItem, MobileConnectionState, MobileScreen, NeedsYouReason,
-    PairedPhone, PairingInfo, PendingApproval, PluginRecord, ProviderKeyState, ProviderRecord,
+    HostStopped, LiveStep, LocalAgent, Lookup, MaintenanceLockState, McpAllowlistEntry,
+    McpServerRecord, MemoryView, MessageAuthor, MessageItem, MobileConnectionState, MobileScreen,
+    NeedsYouReason, PairedPhone, PairingInfo, PendingApproval, PluginRecord, ProviderAccess,
+    ProviderDraft, ProviderKeyState, ProviderModel, ProviderPreset, ProviderRecord, ProviderRoute,
     RelayUiState, SkillRecord, StartHelp, ThreadKind, ThreadStatus, ThreadSummary, TodoItem,
 };
 
@@ -155,16 +156,12 @@ pub trait StoreBackend: 'static {
 
     fn refresh_account_quota(&self, _runtime: &str, _account_id: Option<&str>) {}
 
-    fn save_provider(
-        &self,
-        _name: &str,
-        _protocol: &str,
-        _base_url: &str,
-        _model: &str,
-        _api_key: &str,
-        _answer_limit: &str,
-    ) {
-    }
+    fn save_provider(&self, _draft: ProviderDraft, _api_key: &str) {}
+
+    fn list_provider_presets(&self) {}
+
+    /// The answer carries `ticket`.
+    fn list_provider_models(&self, _draft: ProviderDraft, _api_key: &str, _ticket: u64) {}
 
     fn remove_provider(&self, _name: &str) {}
 
@@ -236,6 +233,11 @@ pub struct BokiState {
     pub supported_account_runtimes: Vec<SharedString>,
     pub account_login: AccountLoginUiState,
     pub providers: Vec<ProviderRecord>,
+    pub provider_presets: Lookup<Vec<ProviderPreset>>,
+    /// What the service in the open form offers.
+    pub provider_models: Lookup<Vec<ProviderModel>>,
+    /// An answer for an earlier form or key has an earlier ticket.
+    pub provider_models_ticket: u64,
     pub agents: Vec<LocalAgent>,
     pub looking_for_agents: bool,
     pub skills: Vec<SkillRecord>,
@@ -292,6 +294,9 @@ impl Default for BokiState {
             supported_account_runtimes: Vec::new(),
             account_login: AccountLoginUiState::Idle,
             providers: Vec::new(),
+            provider_presets: Lookup::Idle,
+            provider_models: Lookup::Idle,
+            provider_models_ticket: 0,
             agents: Vec::new(),
             looking_for_agents: false,
             skills: Vec::new(),
@@ -1004,18 +1009,39 @@ impl BokiStore {
         }
     }
 
-    pub fn save_provider(
-        &self,
-        name: &str,
-        protocol: &str,
-        base_url: &str,
-        model: &str,
-        api_key: &str,
-        answer_limit: &str,
-    ) {
+    pub fn save_provider(&self, draft: ProviderDraft, api_key: &str) {
         if let Some(backend) = self.backend.with(|b| b.clone()) {
-            backend.save_provider(name, protocol, base_url, model, api_key, answer_limit);
+            backend.save_provider(draft, api_key);
         }
+    }
+
+    /// Asks for the services that the runtime knows, unless they are here or on their way.
+    pub fn list_provider_presets(&self) {
+        let known = self
+            .state
+            .with_untracked(|s| matches!(s.provider_presets, Lookup::Running | Lookup::Ready(_)));
+        if !known && let Some(backend) = self.backend.with(|b| b.clone()) {
+            self.update(|s| s.provider_presets = Lookup::Running);
+            backend.list_provider_presets();
+        }
+    }
+
+    /// Asks the service of `draft` what models it has.
+    pub fn list_provider_models(&self, draft: ProviderDraft, api_key: &str) {
+        self.forget_provider_models();
+        if let Some(backend) = self.backend.with(|b| b.clone()) {
+            self.update(|s| s.provider_models = Lookup::Running);
+            let ticket = self.state.with_untracked(|s| s.provider_models_ticket);
+            backend.list_provider_models(draft, api_key, ticket);
+        }
+    }
+
+    /// Another service or key: what was asked for no longer counts.
+    pub fn forget_provider_models(&self) {
+        self.update(|s| {
+            s.provider_models_ticket += 1;
+            s.provider_models = Lookup::Idle;
+        });
     }
 
     pub fn remove_provider(&self, name: &str) {

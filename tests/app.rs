@@ -1937,6 +1937,7 @@ fn desktop_workbench_device_panels_end_to_end() -> Result<(), String> {
     // Models: the key is saved and never shown.
     app.press("id:nav-tab-providers")?;
     app.press("id:desktop-provider-add-btn")?;
+    app.press("id:desktop-provider-custom-btn")?;
     assert!(!app.screen().enabled("id:desktop-provider-save-btn")?);
     app.type_text("id:desktop-provider-name-input", "openai-ui")?;
     app.type_text("id:desktop-provider-url-input", "https://api.openai.com/v1")?;
@@ -1956,6 +1957,7 @@ fn desktop_workbench_device_panels_end_to_end() -> Result<(), String> {
 
     // Another kind of service, with no key.
     app.press("id:desktop-provider-add-btn")?;
+    app.press("id:desktop-provider-custom-btn")?;
     app.press("id:desktop-provider-protocol")?;
     app.press("Anthropic")?;
     app.type_text("id:desktop-provider-name-input", "anthropic-ui")?;
@@ -2985,6 +2987,149 @@ fn desktop_grants_the_main_role_only_after_confirmation() -> Result<(), String> 
         ("opencode".to_owned(), false),
     ];
     assert_eq!(*ALLOWED.lock().expect("allowed"), expected);
+    Ok(())
+}
+
+#[test]
+fn desktop_adds_a_model_from_a_known_service() -> Result<(), String> {
+    use boki_app::store::{
+        DesktopTab, Lookup, ProviderAccess, ProviderDraft, ProviderModel, ProviderPreset,
+        ProviderRoute, StoreBackend,
+    };
+    use std::sync::Mutex;
+
+    static SAVED: Mutex<Vec<(ProviderDraft, String)>> = Mutex::new(Vec::new());
+    struct Service(BokiStore);
+    impl StoreBackend for Service {
+        fn list_provider_presets(&self) {
+            let preset =
+                |vendor: &str, plan: Option<&'static str>, name: &str, access, routes: &[_]| {
+                    ProviderPreset {
+                        vendor: vendor.to_owned().into(),
+                        plan: plan.map(Into::into),
+                        name: name.to_owned().into(),
+                        access,
+                        routes: routes
+                            .iter()
+                            .map(
+                                |&(protocol, url): &(&'static str, &'static str)| ProviderRoute {
+                                    protocol,
+                                    base_url: url.into(),
+                                },
+                            )
+                            .collect(),
+                    }
+                };
+            let routes = [
+                ("openai-chat", "https://plan.example/v1"),
+                ("anthropic-messages", "https://plan.example/anthropic"),
+            ];
+            let found = vec![
+                preset(
+                    "maker",
+                    None,
+                    "Maker",
+                    ProviderAccess::Api,
+                    &[("openai-chat", "https://maker.example/v1")],
+                ),
+                preset(
+                    "maker",
+                    Some("coding"),
+                    "Maker Plan",
+                    ProviderAccess::Api,
+                    &routes,
+                ),
+                preset(
+                    "shelf",
+                    None,
+                    "Shelf",
+                    ProviderAccess::Local,
+                    &[("openai-chat", "http://127.0.0.1:9/v1")],
+                ),
+            ];
+            self.0.update(|s| s.provider_presets = Lookup::Ready(found));
+        }
+        fn list_provider_models(&self, _draft: ProviderDraft, key: &str, ticket: u64) {
+            assert_eq!(key, "sk-plan");
+            self.0.update(|s| {
+                assert_eq!(s.provider_models_ticket, ticket);
+                s.provider_models = Lookup::Ready(vec![
+                    ProviderModel {
+                        id: "alpha".into(),
+                        protocols: vec!["openai-chat"],
+                    },
+                    ProviderModel {
+                        id: "beta".into(),
+                        protocols: vec!["anthropic-messages"],
+                    },
+                ]);
+            });
+        }
+        fn save_provider(&self, draft: ProviderDraft, key: &str) {
+            SAVED.lock().expect("saved").push((draft, key.to_owned()));
+        }
+    }
+
+    #[component]
+    fn CatalogHarness() -> impl IntoElement {
+        ensure_boki_theme();
+        let mut state = bot_with_a_plugin();
+        state.desktop_tab = DesktopTab::Providers;
+        state.providers[0].name = "maker-coding".into();
+        let store = BokiStore::new_with_state(state);
+        store.attach_backend(std::rc::Rc::new(Service(store)));
+        provide_context(store);
+        harness_window(|| boki_app::desktop::desktop_shell().into_element())
+    }
+
+    let mut app = start_harness::<CatalogHarness>(Os::MacOs, 1100.0);
+    app.wait_for("Subscriptions")?;
+    app.wait_for("API")?;
+    app.press("id:desktop-provider-add-btn")?;
+    app.wait_for("Coding plans")?;
+    app.wait_for("Local models")?;
+    app.type_text("id:desktop-provider-search", "maker pl")?;
+    app.press("id:desktop-provider-preset")?;
+    // The service is known, so nothing asks how to reach it.
+    assert!(app.press("id:desktop-provider-url-input").is_err());
+    assert!(!app.screen().enabled("id:desktop-provider-models-btn")?);
+    app.type_text("id:desktop-provider-key-input", "sk-plan")?;
+    app.press("id:desktop-provider-models-btn")?;
+    app.type_text("id:desktop-provider-model-input", "be")?;
+    assert!(!app.screen().shows("alpha"));
+    app.press("id:desktop-provider-model")?;
+    app.press("id:desktop-provider-save-btn")?;
+    app.wait_for("id:desktop-providers-panel")?;
+
+    // A server on this computer: its address can be another one, and it needs no key.
+    app.press("id:desktop-provider-add-btn")?;
+    app.type_text("id:desktop-provider-search", "shelf")?;
+    app.press("id:desktop-provider-preset")?;
+    app.wait_for("id:desktop-provider-url-input")?;
+    app.type_text("id:desktop-provider-model-input", "mine")?;
+    app.press("id:desktop-provider-save-btn")?;
+
+    let plan = ProviderDraft {
+        // The first name is taken.
+        name: "maker-coding-2".into(),
+        vendor: Some("maker".into()),
+        plan: Some("coding".into()),
+        protocol: "anthropic-messages".into(),
+        base_url: "https://plan.example/anthropic".into(),
+        model: "beta".into(),
+        ..ProviderDraft::default()
+    };
+    let local = ProviderDraft {
+        name: "shelf".into(),
+        vendor: Some("shelf".into()),
+        protocol: "openai-chat".into(),
+        base_url: "http://127.0.0.1:9/v1".into(),
+        model: "mine".into(),
+        key_optional: true,
+        ..ProviderDraft::default()
+    };
+    let expected = [(plan, "sk-plan".to_owned()), (local, String::new())];
+    assert_eq!(*SAVED.lock().expect("saved"), expected);
     Ok(())
 }
 

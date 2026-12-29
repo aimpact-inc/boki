@@ -223,6 +223,79 @@ pub struct ProviderRecord {
     pub answer_limit: Option<u64>,
 }
 
+/// How a service of the catalog is reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderAccess {
+    /// Its maker's own address, with a key.
+    Api,
+    /// Another app on this computer that passes requests on.
+    Gateway,
+    /// A model server on this computer.
+    Local,
+}
+
+/// One way to speak to a service, and the address for it. The address is empty when each customer
+/// has their own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderRoute {
+    pub protocol: &'static str,
+    pub base_url: SharedString,
+}
+
+/// A service that the runtime knows. `vendor` and `plan` are the runtime's names for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderPreset {
+    pub vendor: SharedString,
+    pub plan: Option<SharedString>,
+    pub name: SharedString,
+    pub access: ProviderAccess,
+    /// The preferred one first.
+    pub routes: Vec<ProviderRoute>,
+}
+
+impl ProviderPreset {
+    /// The route for a model that speaks `protocols`, best first.
+    pub fn route(&self, protocols: &[&str]) -> Option<&ProviderRoute> {
+        protocols
+            .iter()
+            .find_map(|protocol| self.routes.iter().find(|r| r.protocol == *protocol))
+            .or(self.routes.first())
+    }
+}
+
+/// A model that a service offers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderModel {
+    pub id: SharedString,
+    /// What it speaks, best first. Empty when the service does not say.
+    pub protocols: Vec<&'static str>,
+}
+
+/// Something the window asked the Host for.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Lookup<T> {
+    #[default]
+    Idle,
+    Running,
+    Ready(T),
+    Failed,
+}
+
+/// A model profile as the owner fills it in. The key goes beside it, never in it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProviderDraft {
+    pub name: String,
+    /// The [`ProviderPreset`] it came from. Without one the runtime takes it for an unknown service.
+    pub vendor: Option<String>,
+    pub plan: Option<String>,
+    pub protocol: String,
+    pub base_url: String,
+    pub model: String,
+    pub answer_limit: String,
+    /// The service also answers without a key.
+    pub key_optional: bool,
+}
+
 /// What keeps an agent of this computer from working, if anything does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentState {

@@ -24,10 +24,11 @@ use crate::desktop::browser::host::Browsers;
 use crate::startup_keys::{Ask, StartupKeys, request_access};
 use crate::store::{
     AccountLoginUiState, AccountRecord, ApprovalChoice, ApprovalTier, BokiState, BokiStore,
-    HostReceipt, HostStopped, LiveStep, McpAllowlistEntry, McpServerRecord, MessageAuthor,
+    HostReceipt, HostStopped, LiveStep, Lookup, McpAllowlistEntry, McpServerRecord, MessageAuthor,
     MessageItem, MessageKey, NeedsYouReason, PairedPhone, PendingApproval, PendingRequestStatus,
-    PluginRecord, ProviderRecord, ReceiptReply, RelayUiState, RequestKey, SkillRecord, StartHelp,
-    StoreBackend, ThreadKind, ThreadStatus, ThreadSummary, TodoItem, TurnId,
+    PluginRecord, ProviderDraft, ProviderModel, ProviderPreset, ProviderRecord, ReceiptReply,
+    RelayUiState, RequestKey, SkillRecord, StartHelp, StoreBackend, ThreadKind, ThreadStatus,
+    ThreadSummary, TodoItem, TurnId,
 };
 
 struct TempRootGuard(PathBuf);
@@ -82,14 +83,9 @@ enum DesktopCmd {
         runtime: String,
         account_id: Option<String>,
     },
-    SaveProvider {
-        name: String,
-        protocol: String,
-        base_url: String,
-        model: String,
-        api_key: Zeroizing<String>,
-        answer_limit: String,
-    },
+    SaveProvider(ProviderDraft, Zeroizing<String>),
+    ListProviderPresets,
+    ListProviderModels(ProviderDraft, Zeroizing<String>, u64),
     RemoveProvider(String),
     LookForAgents,
     AllowAgent {
@@ -149,6 +145,8 @@ enum DesktopUpdate {
     Snapshot(Box<HostUiSnapshot>),
     Receipt(HostReceipt),
     Notice(Option<String>),
+    ProviderPresets(Lookup<Vec<ProviderPreset>>),
+    ProviderModels(u64, Lookup<Vec<ProviderModel>>),
     AlwaysAllowEnabled,
 }
 
@@ -761,23 +759,20 @@ impl StoreBackend for DesktopHostBackend {
         });
     }
 
-    fn save_provider(
-        &self,
-        name: &str,
-        protocol: &str,
-        base_url: &str,
-        model: &str,
-        api_key: &str,
-        answer_limit: &str,
-    ) {
-        let _ = self.tx.send(DesktopCmd::SaveProvider {
-            name: name.to_owned(),
-            protocol: protocol.to_owned(),
-            base_url: base_url.to_owned(),
-            model: model.to_owned(),
-            api_key: Zeroizing::new(api_key.to_owned()),
-            answer_limit: answer_limit.to_owned(),
-        });
+    fn save_provider(&self, draft: ProviderDraft, api_key: &str) {
+        let key = Zeroizing::new(api_key.to_owned());
+        let _ = self.tx.send(DesktopCmd::SaveProvider(draft, key));
+    }
+
+    fn list_provider_presets(&self) {
+        let _ = self.tx.send(DesktopCmd::ListProviderPresets);
+    }
+
+    fn list_provider_models(&self, draft: ProviderDraft, api_key: &str, ticket: u64) {
+        let key = Zeroizing::new(api_key.to_owned());
+        let _ = self
+            .tx
+            .send(DesktopCmd::ListProviderModels(draft, key, ticket));
     }
 
     fn remove_provider(&self, name: &str) {
@@ -1129,6 +1124,8 @@ fn attach_backend(store: BokiStore, ask: bool) {
                                 DesktopCmd::Board(_)=>DesktopUpdate::Board(Err(notice.to_owned())),
                                 DesktopCmd::SendMessage{request_key,..}=>DesktopUpdate::Receipt(HostReceipt{request_key,reply:ReceiptReply::Rejected{reason:notice.into()}}),
                                 DesktopCmd::Memory(bot,query)=>DesktopUpdate::Memory(crate::store::MemoryView{bot,query,result:Some(Err(notice.into()))}),
+                                DesktopCmd::ListProviderPresets=>DesktopUpdate::ProviderPresets(Lookup::Failed),
+                                DesktopCmd::ListProviderModels(_,_,ticket)=>DesktopUpdate::ProviderModels(ticket,Lookup::Failed),
                                 _=>DesktopUpdate::Notice(Some(notice.into())),
                             };
                             let _=worker_upd.send(response);
@@ -1440,21 +1437,7 @@ fn attach_backend(store: BokiStore, ask: bool) {
                                     }
                                 });
                             }
-                            DesktopCmd::SaveProvider {
-                                name,
-                                protocol,
-                                base_url,
-                                model,
-                                api_key,
-                                answer_limit,
-                            } => match bridge.save_provider_limited(
-                                &name,
-                                &protocol,
-                                &base_url,
-                                &model,
-                                &api_key,
-                                &answer_limit,
-                            ) {
+                            DesktopCmd::SaveProvider(draft, key) => match bridge.save_provider_draft(&draft, &key) {
                                 Ok(()) => {
                                     let _ = worker_upd.send(DesktopUpdate::Notice(None));
                                 }
@@ -1462,6 +1445,20 @@ fn attach_backend(store: BokiStore, ask: bool) {
                                     let _ = worker_upd.send(DesktopUpdate::Notice(Some(err.to_string())));
                                 }
                             },
+                            DesktopCmd::ListProviderPresets => {
+                                let (bridge, updates) = (Arc::clone(&bridge), worker_upd.clone());
+                                tokio::spawn(async move {
+                                    let found = looked_up("presets", bridge.provider_presets().await);
+                                    let _ = updates.send(DesktopUpdate::ProviderPresets(found));
+                                });
+                            }
+                            DesktopCmd::ListProviderModels(draft, key, ticket) => {
+                                let (bridge, updates) = (Arc::clone(&bridge), worker_upd.clone());
+                                tokio::spawn(async move {
+                                    let found = looked_up("models", bridge.provider_models(&draft, &key).await);
+                                    let _ = updates.send(DesktopUpdate::ProviderModels(ticket, found));
+                                });
+                            }
                             DesktopCmd::LookForAgents => {
                                 if let Err(err) = bridge.look_for_agents() {
                                     log::warn!("agents: {err}");
@@ -1800,6 +1797,14 @@ fn attach_backend(store: BokiStore, ask: bool) {
                 DesktopUpdate::Notice(msg) => {
                     store.update(|s| s.last_notice = msg.map(SharedString::from));
                 }
+                DesktopUpdate::ProviderPresets(found) => {
+                    store.update(|s| s.provider_presets = found);
+                }
+                DesktopUpdate::ProviderModels(ticket, found) => store.update(|s| {
+                    if s.provider_models_ticket == ticket {
+                        s.provider_models = found;
+                    }
+                }),
                 DesktopUpdate::AlwaysAllowEnabled => {
                     store.update(|s| {
                         if let Some(mcp) = s.mcp_servers.iter_mut().find(|m| m.enabled) {
@@ -1815,6 +1820,16 @@ fn attach_backend(store: BokiStore, ask: bool) {
         drop(cmd_tx);
         task.cancel();
     });
+}
+
+fn looked_up<T>(what: &str, found: Result<T, crate::bridge::BridgeError>) -> Lookup<T> {
+    found.map_or_else(
+        |err| {
+            log::warn!("provider {what}: {err}");
+            Lookup::Failed
+        },
+        Lookup::Ready,
+    )
 }
 
 /// A refusal of the board without the word that sorts it.
