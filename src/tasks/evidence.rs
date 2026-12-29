@@ -241,7 +241,9 @@ pub struct Submission {
     pub base: String,
     pub commit: String,
     /// The [`Record::revision`] whose findings its makers were given. When one has come in since, they
-    /// have to look at it first, because this version will be taken for one that puts it right.
+    /// have to look at it first, because this version will be taken for one that puts it right. It is not
+    /// kept, and is no part of what makes two requests the same.
+    #[serde(skip)]
     pub told: u64,
     /// Everyone who changed the work since then.
     pub implementers: Vec<By>,
