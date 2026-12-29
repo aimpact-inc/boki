@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use boki_app::code::CodeStore;
 use boki_app::desktop::desktop_shell;
+use boki_app::managed::{Action, Phase, Report};
 use boki_app::store::{BokiState, BokiStore, DesktopTab};
 use boki_app::ui::ensure_boki_theme;
 use nsh_core::geometry::{Points, Size};
@@ -940,6 +941,7 @@ use boki_app::tasks::{
 struct BoardFixture {
     project: std::cell::RefCell<Option<Project>>,
     tasks: std::cell::RefCell<Vec<Task>>,
+    active: std::cell::Cell<bool>,
 }
 
 impl boki_app::store::StoreBackend for BoardFixture {
@@ -957,6 +959,8 @@ impl boki_app::store::StoreBackend for BoardFixture {
             ..Default::default()
         };
         let _ = answer.send(Ok(TaskView {
+            active: None,
+            phases: Default::default(),
             projects,
             tasks,
             next: None,
@@ -964,6 +968,36 @@ impl boki_app::store::StoreBackend for BoardFixture {
             newer_projects: vec![],
             newer_tasks: vec![],
         }));
+    }
+
+    fn manage(&self, id: String, revision: u64, action: Action, answer: Answer<Option<Report>>) {
+        assert_eq!((id.as_str(), revision), ("task1", 1));
+        let phase = match action {
+            Action::Inspect if self.active.get() => Phase::Running,
+            Action::Inspect => {
+                let _ = answer.send(Ok(None));
+                return;
+            }
+            Action::Start => {
+                assert!(!self.active.replace(true));
+                Phase::Running
+            }
+            Action::Stop => {
+                assert!(self.active.replace(false));
+                Phase::Stopped
+            }
+            Action::Retry => panic!("no retry requested"),
+        };
+        let _ = answer.send(Ok(Some(Report {
+            phase,
+            summary: format!("Fixture {phase:?}"),
+            checkout: "/work/fixture".into(),
+            base: "ace123".into(),
+            diff: String::new(),
+            check: String::new(),
+            terminal: Some("t23".into()),
+            thread: "code-123".into(),
+        })));
     }
 
     fn preview_project(
@@ -1057,7 +1091,20 @@ fn a_session_becomes_a_task_only_after_the_owner_confirms_a_project() -> Result<
     t.app.wait_for("id:task-draft")?;
     t.app.press("id:task-save")?;
     t.app.wait_for("id:task-open")?;
-    t.app.wait_for("1 to do · 0 paused · 0 cancelled")?;
+    t.app
+        .wait_for("1 to do · 0 working · 0 awaiting review · 0 paused · 0 cancelled")?;
+    t.app.press("id:task-open")?;
+    t.app.wait_for("id:task-start")?;
+    t.app.press("id:task-start")?;
+    t.app.wait_for("Fixture Running")?;
+    assert!(t.app.screen().id("task-edit").is_err());
+    let access = ACCESS.lock().unwrap().take().unwrap();
+    access.send_replace(Some("code.ghOffline".into()));
+    t.app.wait_for("id:code-unavailable")?;
+    t.app.press("id:task-stop")?;
+    t.app.wait_for_gone("id:task-stop", SOON)?;
+    access.send_replace(None);
+    t.app.wait_for("Fixture Stopped")?;
     assert!(t.core.heard(DATA).is_empty());
     Ok(())
 }

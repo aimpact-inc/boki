@@ -29,7 +29,7 @@ enum Screen {
     Board,
     Project,
     Write,
-    Detail(Task),
+    Detail(Box<Task>),
 }
 
 #[derive(Clone, Copy)]
@@ -66,6 +66,7 @@ pub struct Desk {
     pending: Signal<bool>,
     failure: Signal<Option<SharedString>>,
     run: Signal<Option<Report>>,
+    active: Signal<Option<(String, u64)>>,
     inspected: Signal<bool>,
     generation: Stored<u64>,
 }
@@ -116,6 +117,7 @@ impl Desk {
             pending: signal(false),
             failure: signal(None),
             run: signal(None),
+            active: signal(None),
             inspected: signal(false),
             generation: stored(0),
         }
@@ -238,7 +240,10 @@ impl Desk {
                         if more && let Some(mut old) = self.board.get_untracked() {
                             old.tasks.append(&mut view.tasks);
                             view.tasks = old.tasks;
+                            old.phases.append(&mut view.phases);
+                            view.phases = old.phases;
                         }
+                        self.active.set(view.active.clone());
                         self.board.set(Some(view));
                     }
                     Err(error) => self.failure.set(Some(error)),
@@ -339,41 +344,47 @@ impl Desk {
     }
 
     fn running(self) -> bool {
-        self.run.with(|r| {
-            r.as_ref().is_some_and(|r| {
-                matches!(
-                    r.phase,
-                    Phase::Preparing | Phase::Running | Phase::Stopping | Phase::Uncertain
-                )
-            })
-        })
+        self.run
+            .with(|r| r.as_ref().is_some_and(|r| is_active(r.phase)))
     }
 
     fn manage(self, task: Task, action: Action) {
+        self.run_action(task.id, task.revision, action);
+    }
+
+    fn run_action(self, id: String, revision: u64, action: Action) {
         if self.pending.get_untracked() {
             return;
         }
         let generation = self.generation.get() + 1;
         self.generation.replace(generation);
         self.failure.set(None);
+        self.pending.set(action != Action::Inspect);
         self.owner.run(|| {
             spawn(async move {
                 let mut next = action;
                 loop {
-                    if next != Action::Inspect {
-                        self.pending.set(true);
-                    }
-                    let result = ask(|answer| {
-                        self.store
-                            .manage(task.id.clone(), task.revision, next, answer)
-                    })
-                    .await;
+                    let result =
+                        ask(|answer| self.store.manage(id.clone(), revision, next, answer)).await;
                     if self.generation.get() != generation {
                         return;
                     }
                     self.pending.set(false);
                     match result {
                         Ok(report) => {
+                            if report.as_ref().is_some_and(|r| is_active(r.phase)) {
+                                self.active.set(Some((id.clone(), revision)));
+                            } else if self.active.with_untracked(|active| {
+                                active.as_ref().is_some_and(|(at, _)| *at == id)
+                            }) {
+                                self.active.set(None);
+                            }
+                            let current = self.screen.with_untracked(
+                                |page| matches!(page, Screen::Detail(task) if task.id == id),
+                            );
+                            if !current {
+                                return;
+                            }
                             self.run.set(report);
                             self.inspected.set(true);
                         }
@@ -395,18 +406,18 @@ impl Desk {
         });
     }
 
-    /// Losing a dependency never takes away the stop button of a run already in view.
+    /// A detached or disconnected viewer still has the ID of its last active attempt.
     pub fn safe_stop(self) -> impl IntoElement {
         when(
-            move || self.running(),
+            move || self.active.with(Option::is_some),
             move || {
                 quiet_btn(
                     "task-stop",
-                    move || tr("chat.stop"),
+                    move || tr("code.stopActive"),
                     self.pending,
                     move || {
-                        if let Screen::Detail(t) = self.screen.get_untracked() {
-                            self.manage(t, Action::Stop);
+                        if let Some((id, revision)) = self.active.get_untracked() {
+                            self.run_action(id, revision, Action::Stop);
                         }
                     },
                 )
@@ -445,7 +456,7 @@ pub fn page(nav: Nav) -> impl IntoElement {
                     },
                 ))
                 .child(bar_title(move || {
-                    tr(&match d.screen.get() {
+                    tr(match d.screen.get() {
                         Screen::Board => "code.board",
                         Screen::Project => "code.repository",
                         Screen::Write if d.draft.edit.with(Option::is_some) => "code.editTask",
@@ -485,7 +496,7 @@ pub fn page(nav: Nav) -> impl IntoElement {
                     Screen::Board => list(d).into_element(),
                     Screen::Project => registration(d).into_element(),
                     Screen::Write => draft(d).into_element(),
-                    Screen::Detail(task) => detail(d, task).into_element(),
+                    Screen::Detail(task) => detail(d, *task).into_element(),
                 };
                 scroll()
                     .app_class("flex-1")
@@ -634,19 +645,23 @@ fn list(d: Desk) -> impl IntoElement {
                 trf!(
                     "code.totals",
                     todo = counts.todo,
+                    working = counts.working,
+                    review = counts.review,
                     paused = counts.paused,
                     cancelled = counts.cancelled
                 )
             }));
-            for (state, word) in [
-                (TaskState::Todo, "code.todo"),
-                (TaskState::Paused, "code.paused"),
-                (TaskState::Cancelled, "code.cancelled"),
+            for word in [
+                "status.working",
+                "code.review",
+                "code.todo",
+                "code.paused",
+                "code.cancelled",
             ] {
                 let items = board
                     .tasks
                     .iter()
-                    .filter(|t| t.state == state)
+                    .filter(|t| section_of(t, board.phases.get(&t.id).copied()) == word)
                     .map(|task| {
                         let t = task.clone();
                         let project = board
@@ -654,7 +669,9 @@ fn list(d: Desk) -> impl IntoElement {
                             .iter()
                             .find(|p| p.id == t.project)
                             .map_or_else(|| tr("code.unbound"), project_name);
-                        let detail = if t.pause_reason.is_empty() {
+                        let detail = if let Some(state) = board.phases.get(&t.id) {
+                            format!("{} · {}", tr(phase(*state)), project).into()
+                        } else if t.pause_reason.is_empty() {
                             project
                         } else {
                             format!("{} · {}", project, t.pause_reason).into()
@@ -666,7 +683,7 @@ fn list(d: Desk) -> impl IntoElement {
                                 move || tr("action.open"),
                                 d.pending,
                                 move || {
-                                    d.go(Screen::Detail(t.clone()));
+                                    d.go(Screen::Detail(Box::new(t.clone())));
                                     d.manage(t.clone(), Action::Inspect)
                                 },
                             ))
@@ -857,6 +874,10 @@ fn detail(d: Desk, task: Task) -> impl IntoElement {
     }) {
         top = top.child(caption(project_name(&p)));
     }
+    if !task.dependencies.is_empty() {
+        let count = task.dependencies.len();
+        top = top.child(caption(move || trf!("code.waitsForTasks", count = count)));
+    }
     if !task.brief.goal.is_empty() {
         top = top.child(label(task.brief.goal.clone()));
     }
@@ -875,7 +896,7 @@ fn detail(d: Desk, task: Task) -> impl IntoElement {
         .child(run_panel(d, task.clone()));
     if task.state != TaskState::Cancelled {
         page = page.child(when(
-            move || !d.running(),
+            move || d.inspected.get() && !d.running(),
             move || task_actions(d, task.clone()),
         ));
     }
@@ -898,7 +919,8 @@ fn task_actions(d: Desk, task: Task) -> impl IntoElement {
                         .filter(|t| {
                             t.project == peers.project
                                 && t.id != peers.id
-                                && t.state != TaskState::Cancelled
+                                && (t.state != TaskState::Cancelled
+                                    || peers.dependencies.contains(&t.id))
                         })
                         .cloned()
                         .collect::<Vec<_>>()
@@ -1007,6 +1029,23 @@ fn task_actions(d: Desk, task: Task) -> impl IntoElement {
         .child(more(d))
 }
 
+fn is_active(p: Phase) -> bool {
+    matches!(
+        p,
+        Phase::Preparing | Phase::Running | Phase::Stopping | Phase::Uncertain
+    )
+}
+
+fn section_of(t: &Task, p: Option<Phase>) -> &'static str {
+    match t.state {
+        TaskState::Cancelled => "code.cancelled",
+        TaskState::Paused => "code.paused",
+        TaskState::Todo if p.is_some_and(is_active) => "status.working",
+        TaskState::Todo if p == Some(Phase::Review) => "code.review",
+        TaskState::Todo => "code.todo",
+    }
+}
+
 fn phase(p: Phase) -> &'static str {
     match p {
         Phase::Preparing => "code.preparing",
@@ -1022,7 +1061,7 @@ fn phase(p: Phase) -> &'static str {
 fn run_panel(d: Desk, task: Task) -> impl IntoElement {
     let inspect = task.clone();
     let run = task.clone();
-    let available = task.state == TaskState::Todo;
+    let available = task.state == TaskState::Todo && task.dependencies.is_empty();
     let report = computed(move || d.run.get());
     let thread =
         computed(move || report.with(|r| r.as_ref().map(|r| r.thread.clone()).unwrap_or_default()));
@@ -1031,7 +1070,12 @@ fn run_panel(d: Desk, task: Task) -> impl IntoElement {
         .child(
             controls()
                 .child(when(
-                    move || available && d.inspected.get() && !d.running(),
+                    move || {
+                        available
+                            && d.inspected.get()
+                            && !d.running()
+                            && d.active.with(Option::is_none)
+                    },
                     move || {
                         let run = run.clone();
                         primary_btn(
@@ -1055,7 +1099,7 @@ fn run_panel(d: Desk, task: Task) -> impl IntoElement {
                         )
                     },
                 ))
-                .child(d.safe_stop())
+                .child(when(move || d.running(), move || d.safe_stop()))
                 .child(quiet_btn(
                     "task-inspect",
                     move || tr("code.refresh"),
