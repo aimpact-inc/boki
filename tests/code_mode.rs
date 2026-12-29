@@ -387,7 +387,9 @@ fn the_inbox_shows_what_waits_in_many_projects() -> Result<(), String> {
             &format!("Task {n:02}"),
         )
     });
-    let mut t = open(terminals.collect(), |_| {});
+    let mut t = open(terminals.collect(), |core| {
+        core.shows.push(frame(4, DATA, b"Results on screen"));
+    });
     t.app.wait_for(FIVE)?;
     t.app.press("id:mode-code")?;
     t.app.wait_for("id:code-inbox-page")?;
@@ -432,6 +434,7 @@ fn the_inbox_shows_what_waits_in_many_projects() -> Result<(), String> {
     let core = t.core.clone();
     t.app
         .wait_until("the terminal", SOON, |_| core.opened() == ["t5"])?;
+    t.app.wait_for("Results on screen")?;
     t.app.press("id:code-back")?;
     t.app.wait_for("id:code-inbox-page")?;
     assert_eq!(counts(&t.app), (3, 2, 3));
@@ -455,6 +458,26 @@ fn the_inbox_shows_what_waits_in_many_projects() -> Result<(), String> {
     t.core.tell(&status_at("t5", "done", 11));
     t.app.wait_for("52 in progress")?;
     assert_eq!(counts(&t.app), (2, 2, 4));
+    Ok(())
+}
+
+#[test]
+fn the_inbox_keeps_a_result_if_its_terminal_never_opens() -> Result<(), String> {
+    let mut t = open(
+        vec![terminal("t1", Some("codex"), "done", "Unseen")],
+        |_| {},
+    );
+    t.app.press("id:mode-code")?;
+    t.app.wait_for("id:code-inbox-row >> text:Unseen")?;
+    assert_eq!(inbox(&t.app, "Ready for you"), 1);
+    // The subscription lives, but new connections fail.
+    t.core.lock().away = true;
+    t.app.press("id:code-inbox-row >> text:Unseen")?;
+    t.app.wait_for_within("id:code-lost", SOON)?;
+    assert!(t.core.opened().is_empty());
+    t.app.press("id:code-back")?;
+    t.app.wait_for("id:code-inbox-page")?;
+    assert_eq!(inbox(&t.app, "Ready for you"), 1);
     Ok(())
 }
 

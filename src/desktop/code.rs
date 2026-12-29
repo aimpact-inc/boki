@@ -623,11 +623,6 @@ pub fn code_page(nav: Nav, code: CodeStore) -> impl IntoElement {
         let id = code.selected()?;
         code.read(|s| s.session(&id).cloned())
     });
-    effect(move || {
-        if let Some(session) = session.get() {
-            untracked(|| code.look_at(&session));
-        }
-    });
     let shown = computed(move || {
         let (link, any) = code.read(|s| (s.link, !s.sessions.is_empty()));
         match (link, code.selected()) {
@@ -732,6 +727,18 @@ fn session_terminal(code: CodeStore, session: Memo<Option<Session>>, id: Id) -> 
             }
         });
     };
+    // Selection can outlive a failed attach. Only a viewer that has painted this terminal
+    // can acknowledge its results, including turns that finish while it stays open.
+    let painted = signal(false);
+    let viewing = id.clone();
+    effect(move || {
+        if painted.get()
+            && let Some(s) = session.get()
+            && s.id == viewing
+        {
+            untracked(|| code.look_at(&s));
+        }
+    });
     let lost = signal(false);
     let (tell_size, mut size) = watch::channel(None::<(u16, u16)>);
 
@@ -774,9 +781,13 @@ fn session_terminal(code: CodeStore, session: Memo<Option<Session>>, id: Id) -> 
                         bytes.extend(more);
                     }
                     api.write_bytes(&bytes);
+                    if !bytes.is_empty() && !painted.get_untracked() {
+                        painted.set(true);
+                    }
                     let count = u32::try_from(bytes.len()).expect("no more than the credit");
                     let _ = stream.input.send(Input::Drawn(count));
                 }
+                painted.set(false);
                 input.replace(None);
                 again = true;
             }
