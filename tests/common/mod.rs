@@ -1,13 +1,15 @@
 //! Shared deterministic `byok_runtime::Runtime` fixture for integration tests.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 use byok_device::runtimes::Candidate;
 use byok_kernel::Executor;
 use byok_runtime::{
-    Control, ControlError, Descriptor, Event, Found, Launch, OpenError, Runtime, Session,
-    SessionRef, StillRunning, ToolCall, ToolGate, ToolText, TurnEnd, UserInput, Verdict,
+    AccountConfig, AccountStatus, Control, ControlError, Descriptor, Event, Found, Launch,
+    OpenError, Runtime, Session, SessionRef, StillRunning, ToolCall, ToolGate, ToolText, TurnEnd,
+    UserInput, Verdict,
 };
 use byok_wire::v9::offer::ExecutionTarget;
 use byok_wire::v9::{MessageType, Payload};
@@ -21,10 +23,13 @@ use tokio::sync::{mpsc, oneshot};
 /// - `[[gate]]`: invokes `tool_gate.authorize` on a synthetic `write` call and emits
 ///   `"Gated turn completed."` when allowed or the denial reason when rejected.
 /// - `[[hold]]`: emits `"Holding turn..."` and waits until interrupted.
+/// - `[[who]]`: names this runtime and the agents that its prompt offers for tasks.
 /// - anything else: emits `"Scripted reply."` and completes.
 #[derive(Debug)]
 pub struct GatedRuntime {
     descriptor: Descriptor,
+    /// Whether somebody is signed in, when it can say so.
+    status: Option<Arc<AtomicBool>>,
 }
 
 impl GatedRuntime {
@@ -50,8 +55,43 @@ impl GatedRuntime {
                 search_capability: None,
                 accounts: None,
                 prepare_input: false,
+                only_without_asking: false,
             },
+            status: None,
         }
+    }
+}
+
+/// An agent that a person has installed: it brings its own model and has no tool gate.
+#[allow(dead_code)]
+pub fn installed_agent(harness_id: &str, signed_in: bool, never_asks: bool) -> Candidate {
+    agent_with_sign_in(harness_id, Arc::new(signed_in.into()), never_asks)
+}
+
+#[allow(dead_code)]
+pub fn agent_with_sign_in(
+    harness_id: &str,
+    signed_in: Arc<AtomicBool>,
+    never_asks: bool,
+) -> Candidate {
+    let mut runtime = GatedRuntime::new(harness_id);
+    runtime.descriptor.tool_gate = false;
+    runtime.descriptor.file_scope = false;
+    runtime.descriptor.read_only = !never_asks;
+    runtime.descriptor.only_without_asking = never_asks;
+    if !never_asks {
+        runtime.descriptor.accounts = Some(AccountConfig {
+            config_dir_env: "GATED_HOME".into(),
+            keychain_service_prefix: None,
+            login_args: vec!["login".into()],
+            login_origins: Vec::new(),
+            usage_probe: false,
+        });
+        runtime.status = Some(signed_in);
+    }
+    Candidate {
+        runtime: Arc::new(runtime),
+        executable: None,
     }
 }
 
@@ -59,6 +99,18 @@ impl GatedRuntime {
 pub fn gated_candidate(harness_id: &str) -> Candidate {
     Candidate {
         runtime: Arc::new(GatedRuntime::new(harness_id)),
+        executable: None,
+    }
+}
+
+/// It runs the models that the owner adds.
+#[allow(dead_code)]
+pub fn keyed_candidate(harness_id: &str) -> Candidate {
+    let mut runtime = GatedRuntime::new(harness_id);
+    runtime.descriptor.provider = true;
+    runtime.descriptor.provider_key = true;
+    Candidate {
+        runtime: Arc::new(runtime),
         executable: None,
     }
 }
@@ -112,6 +164,7 @@ enum TurnState {
 struct GatedControlState {
     turn: Mutex<TurnState>,
     tool_gate: Option<Arc<dyn ToolGate>>,
+    id: String,
 }
 
 impl GatedControlState {
@@ -161,12 +214,15 @@ impl GatedControlState {
                 .ok()?;
             std::future::pending::<()>().await;
         }
-        events
-            .send(Event::Text {
-                delta: "Scripted reply.".to_owned(),
-            })
-            .await
-            .ok()?;
+        let delta = if text.contains("[[who]]") {
+            let sees = |id: &&str| text.contains(&format!("agent:{id}"));
+            let agents = ["claude", "codex", "opencode"];
+            let sees: Vec<_> = agents.into_iter().filter(sees).collect();
+            format!("{} sees {}", self.id, sees.join(" "))
+        } else {
+            "Scripted reply.".to_owned()
+        };
+        events.send(Event::Text { delta }).await.ok()?;
         Some(())
     }
 }
@@ -184,11 +240,25 @@ impl Runtime for GatedRuntime {
         })
     }
 
+    async fn account_status(&self, _launch: Launch) -> Result<AccountStatus, OpenError> {
+        Ok(
+            match self.status.as_ref().map(|is| is.load(Ordering::SeqCst)) {
+                Some(true) => AccountStatus::SignedIn {
+                    subscription: true,
+                    identity: None,
+                },
+                Some(false) => AccountStatus::SignedOut { reason: None },
+                None => AccountStatus::Unknown { reason: None },
+            },
+        )
+    }
+
     async fn start(&self, launch: Launch) -> Result<Session, OpenError> {
         let (tx, events) = mpsc::channel(32);
         let state = Arc::new(GatedControlState {
             turn: Mutex::new(TurnState::Idle(tx)),
             tool_gate: launch.tool_gate,
+            id: self.descriptor.id.as_str().to_owned(),
         });
         Ok(Session {
             control: Arc::new(GatedControl(state)),

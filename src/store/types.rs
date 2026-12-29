@@ -223,6 +223,69 @@ pub struct ProviderRecord {
     pub answer_limit: Option<u64>,
 }
 
+/// What keeps an agent of this computer from working, if anything does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentState {
+    Ready,
+    SignedOut,
+    TooOld,
+    Broken,
+}
+
+/// An agent on this computer that brings its own model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalAgent {
+    pub id: String,
+    pub version: Option<String>,
+    pub state: AgentState,
+    /// It has said that somebody is signed in, with a subscription.
+    pub subscribed: bool,
+    /// Nobody can keep it from what it would have to ask about.
+    pub never_asks: bool,
+    /// It can be held to reading, as the main chat asks for.
+    pub can_only_read: bool,
+    pub effort: bool,
+    /// The owner lets it work without asking.
+    pub without_asking: bool,
+}
+
+impl LocalAgent {
+    /// Tells an agent from the profile of a model, whose name never has a colon.
+    const PREFIX: &str = "agent:";
+
+    /// How a Bot names this agent where it otherwise names a model.
+    pub fn choice(&self) -> String {
+        format!("{}{}", Self::PREFIX, self.id)
+    }
+
+    /// The id of the agent that a [`choice`](Self::choice) names.
+    pub fn chosen(choice: &str) -> Option<&str> {
+        choice.strip_prefix(Self::PREFIX)
+    }
+
+    /// Why it cannot take a turn. These are whole sentences that `said.*` has in every language.
+    pub fn refusal(&self, is_main: bool) -> Option<&'static str> {
+        match self.state {
+            AgentState::SignedOut => Some("Sign in to this bot’s agent first."),
+            AgentState::TooOld => Some("Update this bot’s agent first."),
+            AgentState::Broken => Some("This bot’s agent doesn’t start on this computer."),
+            AgentState::Ready if is_main && !self.can_only_read => {
+                Some("This bot’s agent can only work on tasks. Choose another one for the chat.")
+            }
+            AgentState::Ready if self.never_asks && !self.without_asking => {
+                Some("Let this bot’s agent work without asking first, in Settings › Models.")
+            }
+            AgentState::Ready => None,
+        }
+    }
+
+    /// Whether it works for a bot whose owner has chosen nothing and added no model. It has to be
+    /// certain that it works, that it asks, and that nobody pays for each answer.
+    pub fn works_unchosen(&self) -> bool {
+        self.subscribed && !self.never_asks && self.refusal(true).is_none()
+    }
+}
+
 /// Desktop skill entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillRecord {
