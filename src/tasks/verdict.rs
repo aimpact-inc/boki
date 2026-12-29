@@ -725,8 +725,8 @@ impl<'a> Case<'a> {
         let valid = runs.last().map(|last| {
             let later = runs
                 .iter()
-                .filter(|(_, ended, outcome)| *outcome != Outcome::Passed && *ended > last.1);
-            later.last().unwrap_or(last).0
+                .rfind(|(_, ended, outcome)| *outcome != Outcome::Passed && *ended > last.1);
+            later.unwrap_or(last).0
         });
         if valid != Some(id) {
             Worth::Replaced
