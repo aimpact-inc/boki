@@ -161,7 +161,7 @@ pub const DEFAULT_BLOB_LIMITS: BlobLimits = BlobLimits {
     uploads: 4,
 };
 
-const DEFAULT_BOT_ID: &str = "boki";
+pub(crate) const DEFAULT_BOT_ID: &str = "boki";
 const DEFAULT_OWNER_ID: &str = "owner";
 const DEFAULT_MAIN_THREAD_ID: &str = "thread-main";
 const DEFAULT_HARNESS_ID: &str = "pi";

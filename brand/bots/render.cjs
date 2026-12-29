@@ -1,174 +1,183 @@
 // Node 24, sharp 0.35.6
 const sharp = require('sharp')
 const fs = require('node:fs')
-process.chdir(__dirname)
 const {
-  head,
-  n: ink,
-  c: cream,
-  p,
-  el,
+  face,
+  place,
   group,
-  deg,
-} = require('../boki/source/rig.cjs')
-const cast = [
-  ['boki', '#ffaa0b'],
-  ['sprout', '#ffcb73', '#dc7a29'],
-  ['luna', '#798bac', '#35435d'],
-  ['momo', '#fffaf2', '#30334a'],
-  ['tide', '#c97136', '#693626'],
-  ['pico', '#343750', '#efa053'],
-]
-function pup([id, coat, accent], hop, tilt, blink, look, ask, ping) {
-  const left = hop * 10,
-    right = hop * 6
-  if (id === 'boki')
-    return head({
-      x: 64,
-      y: 52,
-      w: 115,
-      angle: tilt,
-      ear: -left,
-      earR: -right,
-      blink,
-      lookX: look / 115,
-      lookY: ping ? -0.027 : 0,
-      brow: ask ? 9 : hop * 6,
-    })
-  const mirror = (s) =>
-    s + '<g transform="translate(128 0) scale(-1 1)">' + s + '</g>'
-  const fill = (d, color) => p(d, color, 'none')
-  const edge = (d, color) => p(d, color, ink, 4)
-  const fluffy = id === 'luna' || id === 'pico'
-  const ear = fluffy
-    ? edge('M15 64 Q10 40 21 12 Q25 3 36 12 L58 36Z', coat) +
-      fill('M22 48 Q21 35 26 19 Q35 24 43 37Z', '#ffae9e')
-    : edge('M43 35 Q30 19 14 43 C2 63 1 98 17 98 Q35 99 39 68 Z', accent) +
-      fill('M11 76 Q13 44 29 40 Q18 49 11 76', '#ffffff55')
-  const ears = mirror(group('ear', deg(fluffy ? left : -left, 31, 45), ear))
-  const outline = fluffy
-    ? 'M64 27 Q100 27 109 63 L116 74 L111 75 Q121 89 109 98 Q96 114 64 115 Q32 114 19 98 Q7 89 17 75 L12 74 L19 63 Q28 27 64 27Z'
-    : 'M64 24 C96 24 103 43 105 63 C118 100 96 115 64 115 C32 115 10 100 23 63 Q26 24 64 24Z'
-  const bib = 'M10 85 Q25 76 45 81 Q64 64 83 81 Q103 76 118 85 V119 H10Z'
-  const marks = {
-    sprout:
-      el(64, 91, 31, 22, '#ffeac2') +
-      fill('M41 34 Q51 20 70 24 L60 34 L64 27Z', '#fff1af'),
-    luna:
-      mirror(
-        fill('M64 77 Q49 23 27 53 Q19 66 9 63 L11 111 L64 120Z', cream) +
-          fill('M35 43 Q42 36 51 42 Q43 47 35 43', cream),
-      ) + fill(bib, cream),
-    momo:
-      el(42, 62, 20, 23, accent) +
-      el(83, 34, 10, 9, accent) +
-      el(100, 83, 5, 6, accent) +
-      el(91, 91, 3, 3, accent) +
-      el(29, 91, 5, 4, accent),
-    tide:
-      fill('M51 21 Q66 58 46 80 L82 80 Q62 59 78 21Z', cream) +
-      fill(bib, cream) +
-      mirror(el(42, 49, 8, 4, '#ffcb73')),
-    pico:
-      fill(bib, cream) +
-      mirror(el(42, 49, 8, 5, accent) + el(32, 80, 11, 6, accent)) +
-      el(64, 87, 22, 14, cream),
-  }[id]
-  const face =
-    fill(outline, coat) +
-    '<clipPath id="mask">' +
-    fill(outline, 'white') +
-    '</clipPath><g clip-path="url(#mask)">' +
-    marks +
-    '</g>' +
-    edge(outline, 'none')
-  const eye = (x, light) => {
-    const y = 66 - (ping ? 3 : 0)
-    if (blink > 0.75)
-      return p(
-        'M' + (x - 6) + ' ' + y + 'q6 -5 12 0',
-        'none',
-        light ? cream : ink,
-        3.8,
-      )
-    return (
-      (light ? el(x, y, 8, 10 * (1 - blink), cream) : '') +
-      el(x, y, 6, 8.5 * (1 - blink), ink) +
-      el(x - 1.8, y - 3, 2, 2, 'white')
-    )
-  }
-  const eyes = group(
-    'eyes',
-    'translate(' + look + ' 0)',
-    eye(43, id === 'momo' || id === 'pico') + eye(85, id === 'pico'),
-  )
-  const mouth = group(
-    'snout',
-    'translate(' + look * 0.6 + ' ' + (ping ? -2 : 0) + ')',
-    (!ask
-      ? p(
-          'M55 94 Q54 ' +
-            (121 + hop * 6) +
-            ' 70 ' +
-            (107 + hop * 3) +
-            ' Q75 104 73 94Z',
-          '#ff7481',
-          ink,
-          3,
-        )
-      : '') +
-      p(
-        'M64 86V90 C64 99 48 100 46 91 M64 90 C64 99 80 100 82 91',
-        cream,
-        ink,
-        3.6,
-      ) +
-      fill('M53 79 C53 72 75 72 75 79 Q74 86 64 89 Q54 86 53 79', ink) +
-      el(60, 78, 3, 1.5, '#ffffff75'),
-  )
-  return group('pup', deg(tilt, 64, 68), ears + face + eyes + mouth)
+  path,
+  oval,
+  line,
+  pair,
+  grad,
+  expression,
+  portrait,
+} = require('../boki/artwork/sticker/motions/puppy.cjs')
+const { sticker } = require('../boki/artwork/sticker/motions/sticker.cjs')
+process.chdir(__dirname)
+
+const cast = ['boki', 'sprout', 'luna', 'momo', 'tide', 'pico']
+const coats = {
+  sprout: ['fff1ba ffd276 f9a63c', 'ffcf6c f59830 d7641e'],
+  luna: ['a7c4dd 7288a8 405374', '859abb 506580 30415c'],
+  momo: ['ffffff fffbf2 ffead7', '58627d 30344d 17192c'],
+  tide: ['ffce91 ef9550 c55b29', 'b76c48 833e2b 4b271f'],
+  pico: ['626885 363c58 212135', '4d5473 34344a 151627'],
 }
-function draw(bot, state, t, still = false) {
-  const ping = state === 'unread',
-    ask = state === 'waiting'
+
+const round =
+  'M-151 13 C-155 -61 -95 -128 0 -128 C95 -128 155 -61 151 13 C179 93 91 137 0 137 C-91 137 -179 93 -151 13Z'
+const fluffy =
+  'M-146 6 C-131 -77 -89 -120 0 -120 C89 -120 131 -77 146 6 L168 29 L154 28 Q168 43 171 57 L155 53 C149 111 67 137 0 137 C-67 137 -149 111 -155 53 L-171 57 Q-168 43 -154 28 L-168 29Z'
+const mirror = (fn) => pair((s) => group(`scale(${s} 1)`, fn(s)))
+const bib = path(
+  'M-185 37 Q-140 49 -111 27 C-72 -4 -28 34 0 17 C28 34 72 -4 111 27 Q140 49 185 37 V150 H-185Z',
+  'white',
+)
+
+function ears(id, angles) {
+  return mirror((side) => {
+    const rotation = angles[side < 0 ? 0 : 1]
+    if (id === 'luna' || id === 'pico') {
+      const shiba = id === 'pico'
+      const outside = shiba
+        ? 'M33 -89 Q82 -158 129 -168 C165 -181 170 -101 142 -17Z'
+        : 'M28 -88 C48 -118 109 -189 140 -193 C170 -197 177 -75 140 2Z'
+      const inside = shiba
+        ? 'M68 -93 Q91 -125 131 -145 Q146 -137 127 -54Z'
+        : 'M58 -94 Q94 -147 138 -167 Q148 -130 127 -48Z'
+      return group(
+        `rotate(${rotation} 109 -66)`,
+        path(outside, 'ears') +
+          path(inside, 'inner') +
+          path('M76 -77 L108 -109 L104 -88 L129 -107 L125 -72Z', 'white'),
+      )
+    }
+    const outer =
+      id === 'sprout'
+        ? 'M57 -94 C92 -129 152 -103 172 -56 C193 -15 211 49 179 86 L183 94 L164 89 Q128 117 103 64Z'
+        : id === 'tide'
+          ? 'M44 -86 C100 -144 184 -78 191 12 C207 152 127 158 103 64Z'
+          : 'M58 -92 C116 -141 181 -77 192 12 C198 88 135 108 113 59Z'
+    return group(
+      `rotate(${rotation} 114 -66)`,
+      path(outer, 'ears') + path('M130 -86 Q169 -63 172 -8 Q157 -56 130 -86', '#ffffff45'),
+    )
+  })
+}
+
+function markings(id) {
+  switch (id) {
+    case 'sprout':
+      return (
+        path('M-78 -112 Q-18 -151 31 -125 Q17 -110 -18 -97 L-10 -112Z', '#fff2bd') +
+        oval(0, 60, 93, 66, 'vanilla') +
+        pair((s) => oval(s * 109, 33, 20, 10, '#f3884e88'))
+      )
+    case 'luna':
+      return (
+        mirror(() => path('M0 0 C18 -95 92 -104 113 -28 Q126 -1 170 -12 L180 150 H0Z', 'white')) +
+        path('M-19 -119 Q0 -122 19 -119 Q0 -96 0 -59 Q0 -96 -19 -119', 'white') +
+        bib
+      )
+    case 'momo':
+      return (
+        place(-58, -14, -22, 1, oval(0, 0, 45, 53, 'ears')) +
+        oval(63, -113, 39, 36, 'ears') +
+        oval(122, 38, 16, 17, 'ears') +
+        oval(99, 63, 9, 9, 'ears') +
+        oval(-126, 64, 15, 15, 'ears')
+      )
+    case 'tide':
+      return (
+        path('M-23 -132 C-16 -66 -18 -18 -63 28 L63 28 C18 -18 16 -66 23 -132Z', 'white') +
+        bib +
+        oval(0, 65, 84, 70, 'white') +
+        mirror(() => oval(49, 32, 5, 4, '#d98952') + oval(62, 41, 4, 4, '#d98952'))
+      )
+    case 'pico':
+      return (
+        mirror(() => path('M18 51 Q57 -26 110 22 Q129 39 165 23 L172 132 H18Z', 'tan')) +
+        path('M-179 56 Q-95 62 -66 39 Q0 -19 66 39 Q95 62 179 56 V158 H-179Z', 'white') +
+        oval(0, 61, 73, 54, 'white')
+      )
+  }
+}
+
+function puppy(id, options) {
+  if (id === 'boki') return face(options)
+  const silhouette = ['luna', 'pico'].includes(id) ? fluffy : round
+  const coat = path(silhouette, 'coat')
+  const dark = id === 'pico' || id === 'momo'
+  const brow = id === 'pico' || id === 'tide' ? 'tan' : id === 'luna' || id === 'momo' ? 'ears' : 'white'
+  const marks = `<clipPath id="face-mask">${coat}</clipPath><g clip-path="url(#face-mask)">${markings(id)}</g>`
+  const skull = coat + marks
+  const head = ears(id, options.ears) + (silhouette === round ? group('scale(.93 1)', skull) : skull)
+  return (
+    head +
+    group(
+      'scale(1.09 1.04)',
+      expression({
+        ...options,
+        brow,
+        shadow: '#8d4e282d',
+        halo: dark,
+      }),
+    )
+  )
+}
+
+function badge(ask, hop, pointed) {
+  const sparkle = 'M0 -62 C7 -24 17 -11 56 0 Q14 9 0 62 Q-10 13 -56 0 Q-10 -8 0 -62Z'
+  const art = ask
+    ? oval(0, 0, 68, 68, '#ffffff') +
+      oval(0, 0, 59, 59, 'pink') +
+      line('M0 -30 V6', '#ffffff', 15) +
+      oval(0, 30, 8, 8, '#ffffff')
+    : line(sparkle, '#ffffff', 17) + path(sparkle, 'shine')
+  return place(410, pointed ? 105 : 129, ask ? 0 : 9 * hop, 0.96 + 0.065 * hop, art)
+}
+
+function draw(id, state, t, still = false) {
+  const ping = state === 'unread'
+  const ask = state === 'waiting'
   const bump = (at, width) =>
-    Math.abs(t - at) < width
-      ? (1 + Math.cos((Math.PI * (t - at)) / width)) / 2
-      : 0
-  const hop = still
-    ? 0
-    : ping
-      ? bump(0.34, 0.23) + 0.42 * bump(0.76, 0.19)
-      : ask
-        ? bump(0.41, 0.27)
-        : 0
-  const tilt = ask
-    ? still
-      ? 8
-      : 7 + 7 * bump(0.49, 0.33) - 12 * bump(1.05, 0.31)
-    : 0
-  const blink = still ? 0 : Math.max(bump(0.1, 0.09), bump(1.26, 0.1))
-  const path = (d, fill, w = 4) =>
-    `<path d="${d}" fill="${fill}" stroke="${ink}" stroke-width="${w}"/>`
-  const oval = (x, y, rx, ry, c, w = 0) =>
-    `<ellipse cx="${x}" cy="${y}" rx="${rx}" ry="${ry}" fill="${c}" stroke="${ink}" stroke-width="${w}"/>`
-  const badge =
-    state === 'quiet'
-      ? ''
-      : `<g transform="translate(103 27) scale(${1 + 0.06 * hop})">` +
-        (ping
-          ? path(
-              'M0 -21 Q3 -4 19 0 Q3 4 0 21 Q-4 4 -19 0 Q-4 -4 0 -21Z',
-              '#ffeb68',
-              4,
-            )
-          : oval(0, 0, 18, 18, '#ff4858', 4) +
-            '<path d="M0 -9V2 M0 9v.2" stroke="white" stroke-width="6"/>') +
-        '</g>'
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 128 128" stroke-linecap="round" stroke-linejoin="round">
-  <g transform="translate(${state === 'quiet' ? 64 : 60} ${64 - 6 * hop}) scale(${ask ? 0.85 : ping ? 0.89 : 0.98}) translate(-64 -64)">
-  ${pup(bot, hop, tilt, blink, ping ? 3 : ask ? 2 : 0, ask, ping)}
-  </g>${badge}</svg>`
+    Math.abs(t - at) < width ? (1 + Math.cos((Math.PI * (t - at)) / width)) / 2 : 0
+  const hop = still ? 0 : ping ? bump(0.34, 0.23) + 0.42 * bump(0.76, 0.19) : ask ? bump(0.41, 0.27) : 0
+  const tilt = ask ? 8 + (still ? 0 : 6 * bump(0.49, 0.33) - 13 * bump(1.05, 0.31)) : 0
+  const blink = still || state === 'quiet' ? 0 : Math.max(bump(0.1, 0.09), bump(1.26, 0.1))
+  const corgi = id === 'boki'
+  const pointed = id === 'luna' || id === 'pico'
+  const [x, y, angle, size] = corgi
+    ? [portrait.x, portrait.y, portrait.tilt, portrait.scale]
+    : pointed
+      ? [256, 286, id === 'luna' ? -4 : 4, 1.18]
+      : [256, 257, id === 'momo' ? -5 : 4, 1.115]
+  const angle0 = corgi ? portrait.ear : 0
+  const art = puppy(id, {
+    blink,
+    mood: ask ? 'ask' : 'happy',
+    pant: hop * 7,
+    ears: [angle0 - hop * 5, angle0 + hop * 4],
+    gaze: ping ? [6, -7] : ask ? [5, -4] : [0, 0],
+  })
+  const alert = ping || ask
+  const head = place(
+    x - (alert ? 3 : 0),
+    y + (alert ? 19 : 0) - hop * 24,
+    ask ? tilt : angle,
+    size * (alert ? 0.9 : 1),
+    art,
+  )
+  const palette = corgi
+    ? ''
+    : '<defs>' +
+      grad('coat', coats[id][0], true) +
+      grad('ears', coats[id][1]) +
+      grad('tan', 'ffd397 f89e50 d97437') +
+      grad('vanilla', 'fffcef fff1cc ffd495', true) +
+      '</defs>'
+  return sticker(head + (alert ? badge(ask, hop, corgi || pointed) : ''), palette)
 }
 const write = (file, data) => {
   fs.mkdirSync(require('node:path').dirname(file), { recursive: true })
@@ -185,36 +194,37 @@ const animate = (buffers, width, height) =>
       channels: 4,
     },
   })
-const raster = (svg, size) =>
-  sharp(Buffer.from(svg)).resize(size).ensureAlpha().raw().toBuffer()
+const raster = (svg, size) => sharp(Buffer.from(svg)).resize(size).ensureAlpha().raw().toBuffer()
 async function render() {
   for (const bot of cast) {
     for (const state of ['quiet', 'unread', 'waiting']) {
-      const name = bot[0] + '/' + state
+      const name = bot + '/' + state
       const still = draw(bot, state, 0, true)
       write('svg/' + name + '.svg', still)
-      write(
-        'product/' + name + '.png',
-        await sharp(Buffer.from(still)).resize(128).png().toBuffer(),
-      )
+      write('product/' + name + '.png', await sharp(Buffer.from(still)).resize(128).png().toBuffer())
       if (state === 'quiet') continue
-      const seq = await Promise.all(
-        delay.map((_, i) => raster(draw(bot, state, i / 20), 128)),
-      )
+      const seq = await Promise.all(delay.map((_, i) => raster(draw(bot, state, i / 20), 128)))
       write(
         'product/' + name + '.webp',
-        await animate(seq, 128, 128)
-          .webp({ lossless: true, delay, loop: 0 })
-          .toBuffer(),
+        await animate(seq, 128, 128).webp({ lossless: true, delay, loop: 0 }).toBuffer(),
       )
       write(
         'gif/' + name + '.gif',
-        await animate(seq, 128, 128)
-          .gif({ delay, loop: 0, dither: 0 })
-          .toBuffer(),
+        await animate(seq, 128, 128).gif({ delay, loop: 0, dither: 0 }).toBuffer(),
       )
     }
   }
+  const width = 932,
+    height = 434
+  const labels = ['Quiet', 'Unread', 'Waiting']
+  const background =
+    Buffer.from(`<svg width="${width}" height="${height}" xmlns="http://www.w3.org/2000/svg">
+    <rect width="100%" height="100%" fill="#211c19" />
+    <g font-family="Arial, sans-serif" font-size="17" font-weight="bold">
+      ${cast.map((dog, i) => `<text x="${204 + i * 131}" y="39" fill="#ffedd6" text-anchor="middle">${dog[0].toUpperCase() + dog.slice(1)}</text>`).join('')}
+      ${labels.map((label, i) => `<path d="M28 ${56 + i * 122}H904" stroke="#423831"/><text x="31" y="${123 + i * 122}" fill="${['#d8ccc4', '#ffcd70', '#ff9195'][i]}">${label}</text>`).join('')}
+    </g>
+  </svg>`)
   const board = []
   for (let i = 0; i < frames; i++) {
     const layers = []
@@ -222,35 +232,16 @@ async function render() {
       for (const [col, bot] of cast.entries()) {
         layers.push({
           input: Buffer.from(
-            draw(bot, state, i / 20).replaceAll('="256"', '="104"'),
+            draw(bot, state, i / 20).replace('width="512" height="512"', 'width="104" height="104"'),
           ),
-          left: 125 + col * 114,
-          top: 14 + row * 120,
+          left: 152 + col * 131,
+          top: 65 + row * 122,
         })
       }
-      layers.push({
-        input: Buffer.from(
-          `<svg width="118" height="120" xmlns="http://www.w3.org/2000/svg"><text x="24" y="72" font-family="Arial" font-weight="bold" font-size="17" fill="${['#c0c5d9', '#ffeb68', '#ff7985'][row]}">${['Quiet', 'Unread', 'Waiting'][row]}</text></svg>`,
-        ),
-        left: 0,
-        top: row * 120,
-      })
     }
-    board.push(
-      await sharp({
-        create: { width: 824, height: 372, channels: 4, background: '#202233' },
-      })
-        .composite(layers)
-        .raw()
-        .toBuffer(),
-    )
+    board.push(await sharp(background).composite(layers).ensureAlpha().raw().toBuffer())
   }
-  write(
-    'Preview.gif',
-    await animate(board, 824, 372)
-      .gif({ delay, loop: 0, dither: 0 })
-      .toBuffer(),
-  )
+  write('Preview.gif', await animate(board, width, height).gif({ delay, loop: 0, dither: 0 }).toBuffer())
 }
 render().catch((e) => {
   console.error(e)

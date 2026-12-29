@@ -251,6 +251,7 @@ fn dreaming(nav: Nav) -> impl IntoElement {
 fn dream_row(nav: Nav, id: String, name: String, night: Option<(u32, u32)>) -> impl IntoElement {
     let now = night.map(|(hour, minute)| at(hour, minute));
     let time = signal(now.unwrap_or_else(|| at(3, 0)));
+    let portrait = face(SharedString::from(id.clone()), false);
     let set = move |on: bool| {
         let night = if on {
             match daily(time.get_untracked()) {
@@ -269,11 +270,10 @@ fn dream_row(nav: Nav, id: String, name: String, night: Option<(u32, u32)>) -> i
         });
     };
     let again = set.clone();
-    let shown = SharedString::from(name);
-    let title = shown.clone();
+    let title = SharedString::from(name);
     let on = now.is_some();
     row()
-        .child(face(computed(move || shown.clone()), false))
+        .child(portrait)
         .child(row_text(title, SharedString::default()))
         .child(when(
             move || now.is_some_and(|now| time.get() != now),

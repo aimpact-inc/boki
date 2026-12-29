@@ -63,6 +63,7 @@ pub fn desktop_shell() -> impl IntoElement {
         tag: signal(None),
         archived: signal(false),
     };
+    crate::ui::nav::install_portraits(nav.board);
     follow_receipts(nav);
 
     let stopped = computed(move || store.read(|s| s.host_stopped.is_some()));
@@ -599,10 +600,13 @@ fn thread_row(
         })
     });
     let bot = computed(move || {
-        thread.with(|t| {
-            t.as_ref()
-                .map(|t| store.read(|s| s.speaker(&t.id)))
-                .unwrap_or_default()
+        nav.board.with(|b| {
+            thread.with(|t| {
+                t.as_ref()
+                    .and_then(|t| b.thread_bots.get(t.id.as_str()))
+                    .map(|id| SharedString::from(id.clone()))
+                    .unwrap_or_default()
+            })
         })
     });
     line_row(

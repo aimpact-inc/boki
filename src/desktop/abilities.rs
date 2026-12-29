@@ -53,10 +53,9 @@ pub fn abilities_page(store: BokiStore) -> impl IntoElement {
                 list_or_empty(
                     bots,
                     move |(id, name, mode)| {
-                        let shown = SharedString::from(name.clone());
                         let on = mode == Mode::Auto;
                         row()
-                            .child(face(computed(move || shown.clone()), false))
+                            .child(face(SharedString::from(id.clone()), false))
                             .child(row_text(SharedString::from(name), move || {
                                 tr(if on {
                                     "abilities.starts"
