@@ -23,11 +23,12 @@ use crate::bridge::{
 use crate::desktop::browser::host::Browsers;
 use crate::startup_keys::{Ask, StartupKeys, request_access};
 use crate::store::{
-    AccountLoginUiState, AccountRecord, ApprovalChoice, ApprovalTier, BokiState, BokiStore,
-    HostReceipt, HostStopped, LiveStep, McpAllowlistEntry, McpServerRecord, MessageAuthor,
-    MessageItem, MessageKey, NeedsYouReason, PairedPhone, PendingApproval, PendingRequestStatus,
-    PluginRecord, ProviderRecord, ReceiptReply, RelayUiState, RequestKey, SkillRecord, StartHelp,
-    StoreBackend, ThreadKind, ThreadStatus, ThreadSummary, TodoItem, TurnId,
+    AccountLoginUiState, AccountRecord, AgentAccess, ApprovalChoice, ApprovalTier, BokiState,
+    BokiStore, HostReceipt, HostStopped, LiveStep, McpAllowlistEntry, McpServerRecord,
+    MessageAuthor, MessageItem, MessageKey, NeedsYouReason, PairedPhone, PendingApproval,
+    PendingRequestStatus, PluginRecord, ProviderRecord, ReceiptReply, RelayUiState, RequestKey,
+    SkillRecord, StartHelp, StoreBackend, ThreadKind, ThreadStatus, ThreadSummary, TodoItem,
+    TurnId,
 };
 
 struct TempRootGuard(PathBuf);
@@ -91,9 +92,9 @@ enum DesktopCmd {
     },
     RemoveProvider(String),
     LookForAgents,
-    AllowAgent {
+    SetAgentAccess {
         id: String,
-        may: bool,
+        access: AgentAccess,
     },
     PinSkill {
         id: String,
@@ -779,10 +780,10 @@ impl StoreBackend for DesktopHostBackend {
         let _ = self.tx.send(DesktopCmd::LookForAgents);
     }
 
-    fn allow_agent(&self, id: &str, may: bool) {
-        let _ = self.tx.send(DesktopCmd::AllowAgent {
+    fn set_agent_access(&self, id: &str, access: AgentAccess) {
+        let _ = self.tx.send(DesktopCmd::SetAgentAccess {
             id: id.to_owned(),
-            may,
+            access,
         });
     }
 
@@ -1458,8 +1459,8 @@ fn attach_backend(store: BokiStore, ask: bool) {
                                     log::warn!("agents: {err}");
                                 }
                             }
-                            DesktopCmd::AllowAgent { id, may } => {
-                                let result = bridge.allow_agent(&id, may);
+                            DesktopCmd::SetAgentAccess { id, access } => {
+                                let result = bridge.set_agent_access(&id, access);
                                 let _ = worker_upd.send(DesktopUpdate::Notice(result.err().map(|e| e.to_string())));
                             }
                             DesktopCmd::RemoveProvider(name) => {

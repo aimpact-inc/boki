@@ -103,7 +103,7 @@ use zeroize::Zeroizing;
 
 use crate::agents::LocalAgents;
 use crate::board::{self, Agent, Board, BoardAction, ChannelsStore, Coordinator};
-use crate::store::{AgentState, LocalAgent, ProviderKeyState};
+use crate::store::{AgentAccess, AgentState, LocalAgent, ProviderKeyState};
 use byok_bot_collaboration::rules::{Audience, Standing};
 use byok_device::{
     assertions::Assertions,
@@ -1256,6 +1256,13 @@ impl BokiSeat {
 
 #[async_trait]
 impl TurnProduct for BokiSeat {
+    fn main_uses_task_tools(&self, place: &TurnPlace) -> bool {
+        LocalAgent::chosen(&place.provider) == Some(place.runtime.as_str())
+            && self.agents.list().iter().any(|agent| {
+                agent.id == place.runtime && !agent.can_only_read && agent.refusal(true).is_none()
+            })
+    }
+
     async fn lead_answer(
         &self,
         ended: byok_bot_collaboration::store::Ended<'_>,
@@ -1429,7 +1436,7 @@ impl TurnProduct for BokiSeat {
         let chosen = preferred.as_deref().and_then(LocalAgent::chosen);
         let unchosen = self.prefers_local_agent && !self.has_profiles()?;
         let agents = self.agents.list().into_iter().filter(|agent| {
-            let is_let = agent.allowed
+            let is_let = agent.access != AgentAccess::Off
                 || chosen == Some(&agent.id)
                 || task.as_deref().and_then(LocalAgent::chosen) == Some(&agent.id);
             agent.refusal(false).is_none() && (is_let || unchosen && agent.works_unchosen())
@@ -3157,11 +3164,9 @@ impl PersonalHostBridge {
         })
     }
 
-    /// The owner decides at this computer whether bots may give the agent `id` tasks. The next turn
-    /// begins with it, and one that waits for it starts.
-    pub fn allow_agent(&self, id: &str, may: bool) -> Result<(), BridgeError> {
-        // The switch is for agents that cannot be held to reading. The others work without it.
-        if !self.agents.allow(id, may)? {
+    /// Only this computer's owner can grant access. Changes apply to the next turn.
+    pub fn set_agent_access(&self, id: &str, access: AgentAccess) -> Result<(), BridgeError> {
+        if !self.agents.set_access(id, access)? {
             return Err(BridgeError::InvalidInput(format!(
                 "`{id}` does not need this"
             )));

@@ -229,7 +229,7 @@ impl Peer {
             Some("session/request_permission") => {
                 let request: acp::RequestPermissionRequest =
                     serde_json::from_value(msg["params"].take()).map_err(|_| ())?;
-                // Only owner-enabled task drivers reach this session. Never save a
+                // Only owner-enabled local drivers reach this session. Never save a
                 // persistent choice. The device independently gates its MCP tools.
                 let outcome = request
                     .options

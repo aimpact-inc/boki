@@ -2223,7 +2223,11 @@ fn bot_with_a_plugin() -> BokiState {
         never_asks,
         can_only_read: !never_asks,
         effort: false,
-        allowed: never_asks,
+        access: if never_asks {
+            boki_app::store::AgentAccess::MainAndTasks
+        } else {
+            boki_app::store::AgentAccess::Off
+        },
         can_resume: true,
     };
     state.agents = vec![agent("claude", false), agent("opencode", true)];
@@ -2308,9 +2312,18 @@ fn a_bot_has_models_for_its_other_work_and_reports_take_plugin_data() -> Result<
     );
     app.press("id:answered")?;
     app.press("id:bot-model")?;
-    assert!(!app.screen().shows("OpenCode"));
-    app.press("id:bot-task-executor")?;
     app.press("text:OpenCode")?;
+    assert_eq!(
+        ASKED.lock().unwrap().pop(),
+        Some(BoardAction::Manage(Control::Model {
+            bot: "boki".into(),
+            provider: Some("agent:opencode".into()),
+        }))
+    );
+    app.press("id:answered")?;
+    app.press("id:bot-model")?;
+    app.press("id:bot-task-executor")?;
+    app.press("text:OpenCode >> nth=1")?;
     assert_eq!(
         ASKED.lock().unwrap().pop(),
         Some(BoardAction::Manage(Control::TaskModel {
@@ -2447,20 +2460,22 @@ fn message_boxes_are_as_high_with_a_microphone_as_without() -> Result<(), String
 }
 
 #[test]
-fn an_agent_that_cannot_only_read_has_a_switch_and_one_that_never_asks_a_question_too()
--> Result<(), String> {
-    use boki_app::store::{AgentState, DesktopTab, LocalAgent, StoreBackend};
+fn desktop_grants_the_main_role_only_after_confirmation() -> Result<(), String> {
+    use boki_app::store::{AgentAccess, AgentState, DesktopTab, LocalAgent, StoreBackend};
     use std::sync::Mutex;
 
-    static ALLOWED: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
+    static ALLOWED: Mutex<Vec<(String, AgentAccess)>> = Mutex::new(Vec::new());
     struct Allows(BokiStore);
     impl StoreBackend for Allows {
-        fn allow_agent(&self, id: &str, may: bool) {
-            ALLOWED.lock().expect("allowed").push((id.to_owned(), may));
+        fn set_agent_access(&self, id: &str, access: AgentAccess) {
+            ALLOWED
+                .lock()
+                .expect("allowed")
+                .push((id.to_owned(), access));
             self.0.update(|s| {
                 let mut agents = s.agents.iter_mut();
                 if let Some(agent) = agents.find(|a| a.id == id) {
-                    agent.allowed = may;
+                    agent.access = access;
                 }
             });
         }
@@ -2477,7 +2492,7 @@ fn an_agent_that_cannot_only_read_has_a_switch_and_one_that_never_asks_a_questio
             never_asks,
             can_only_read: !never_asks,
             effort: false,
-            allowed: false,
+            access: AgentAccess::Off,
             can_resume: true,
         };
         let store = BokiStore::new_with_state(BokiState {
@@ -2503,20 +2518,29 @@ fn an_agent_that_cannot_only_read_has_a_switch_and_one_that_never_asks_a_questio
     app.wait_for("id:desktop-providers-panel")?;
     app.wait_for("OpenCode")?;
     app.wait_for("Signed out")?;
-    app.wait_for("Tasks only · Uses its own permissions")?;
+    app.wait_for("Uses its own permissions")?;
+    let first = "id:desktop-agent-allow >> nth=0";
     app.on_dialog(|_| DialogAnswer::Press("Cancel".into()));
-    app.press("Work without asking")?;
+    app.press(first)?;
+    app.press("text:Main agent + tasks")?;
+    app.press(first)?;
+    app.press("text:Tasks only")?;
     assert!(ALLOWED.lock().expect("allowed").is_empty());
     app.on_dialog(|_| DialogAnswer::Press("Allow".into()));
-    app.press("Work without asking")?;
-    app.press("Work without asking")?;
-    // No question comes for one that asks for itself.
+    app.press(first)?;
+    app.press("text:Tasks only")?;
+    app.press(first)?;
+    app.press("text:Main agent + tasks")?;
     app.on_dialog(|_| DialogAnswer::Press("Cancel".into()));
-    app.press("Work on tasks")?;
+    app.press(first)?;
+    app.press("text:Off >> nth=1")?;
+    app.press("id:desktop-agent-allow >> nth=1")?;
+    app.press("text:Tasks only")?;
     let expected = [
-        ("opencode".to_owned(), true),
-        ("opencode".to_owned(), false),
-        ("grok".to_owned(), true),
+        ("opencode".to_owned(), AgentAccess::Tasks),
+        ("opencode".to_owned(), AgentAccess::MainAndTasks),
+        ("opencode".to_owned(), AgentAccess::Off),
+        ("grok".to_owned(), AgentAccess::Tasks),
     ];
     assert_eq!(*ALLOWED.lock().expect("allowed"), expected);
     Ok(())

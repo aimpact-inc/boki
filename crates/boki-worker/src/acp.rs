@@ -1,4 +1,4 @@
-//! Task drivers for the local ACP profiles without an OAR SDK session adapter.
+//! Worker drivers for the local ACP profiles without an OAR SDK session adapter.
 //! BYOK owns the work tree, gateway grants and approval lifecycle.
 mod peer;
 
