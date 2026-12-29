@@ -66,7 +66,7 @@ pub struct Desk {
     pending: Signal<bool>,
     failure: Signal<Option<SharedString>>,
     run: Signal<Option<Report>>,
-    active: Signal<Option<(String, u64)>>,
+    active: Signal<Option<(String, u64, u64)>>,
     inspected: Signal<bool>,
     generation: Stored<u64>,
 }
@@ -372,10 +372,10 @@ impl Desk {
                     self.pending.set(false);
                     match result {
                         Ok(report) => {
-                            if report.as_ref().is_some_and(|r| is_active(r.phase)) {
-                                self.active.set(Some((id.clone(), revision)));
+                            if let Some(r) = report.as_ref().filter(|r| is_active(r.phase)) {
+                                self.active.set(Some((id.clone(), revision, r.generation)));
                             } else if self.active.with_untracked(|active| {
-                                active.as_ref().is_some_and(|(at, _)| *at == id)
+                                active.as_ref().is_some_and(|(at, _, _)| *at == id)
                             }) {
                                 self.active.set(None);
                             }
@@ -406,23 +406,21 @@ impl Desk {
         });
     }
 
-    /// A detached or disconnected viewer still has the ID of its last active attempt.
+    /// Capture the displayed attempt in the button. A later attempt must never receive
+    /// a click that was meant for this one.
     pub fn safe_stop(self) -> impl IntoElement {
-        when(
-            move || self.active.with(Option::is_some),
-            move || {
-                quiet_btn(
-                    "task-stop",
-                    move || tr("code.stopActive"),
-                    self.pending,
-                    move || {
-                        if let Some((id, revision)) = self.active.get_untracked() {
-                            self.run_action(id, revision, Action::Stop);
-                        }
-                    },
-                )
-            },
-        )
+        dynamic(move || {
+            let Some((id, revision, attempt)) = self.active.get() else {
+                return view().into_element();
+            };
+            quiet_btn(
+                "task-stop",
+                move || tr("code.stopActive"),
+                self.pending,
+                move || self.run_action(id.clone(), revision, Action::Stop(attempt)),
+            )
+            .into_element()
+        })
     }
 }
 
@@ -499,6 +497,7 @@ pub fn page(nav: Nav) -> impl IntoElement {
                     Screen::Detail(task) => detail(d, *task).into_element(),
                 };
                 scroll()
+                    .test_id("task-scroll")
                     .app_class("flex-1")
                     .child(column("gap-5 py-5").child(content))
             })
@@ -1069,36 +1068,27 @@ fn run_panel(d: Desk, task: Task) -> impl IntoElement {
         .app_class("gap-3")
         .child(
             controls()
-                .child(when(
-                    move || {
-                        available
-                            && d.inspected.get()
-                            && !d.running()
-                            && d.active.with(Option::is_none)
-                    },
-                    move || {
-                        let run = run.clone();
-                        primary_btn(
-                            "task-start",
-                            move || {
-                                tr(if d.run.with(Option::is_some) {
-                                    "code.retryRun"
-                                } else {
-                                    "code.startRun"
-                                })
-                            },
-                            d.pending,
-                            move || {
-                                let action = if d.run.with_untracked(Option::is_some) {
-                                    Action::Retry
-                                } else {
-                                    Action::Start
-                                };
-                                d.manage(run.clone(), action)
-                            },
-                        )
-                    },
-                ))
+                .child(dynamic(move || {
+                    if !available
+                        || !d.inspected.get()
+                        || d.running()
+                        || d.active.with(Option::is_some)
+                    {
+                        return view().into_element();
+                    }
+                    let task = run.clone();
+                    let (action, word) = d.run.with(|r| match r {
+                        Some(previous) => (Action::Retry(previous.generation), "code.retryRun"),
+                        None => (Action::Start, "code.startRun"),
+                    });
+                    primary_btn(
+                        "task-start",
+                        move || tr(word),
+                        d.pending,
+                        move || d.manage(task.clone(), action),
+                    )
+                    .into_element()
+                }))
                 .child(when(move || d.running(), move || d.safe_stop()))
                 .child(quiet_btn(
                     "task-inspect",
@@ -1130,6 +1120,9 @@ fn run_panel(d: Desk, task: Task) -> impl IntoElement {
             }
             if !r.check.is_empty() {
                 body = body.child(section("code.checks", mono(r.check)));
+            }
+            if r.phase == Phase::Review {
+                body = body.child(caption(move || tr("code.reviewScope")));
             }
             if !r.diff.is_empty() {
                 body = body.child(section("code.changes", mono(r.diff)));

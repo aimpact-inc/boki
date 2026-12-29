@@ -12,7 +12,10 @@ use std::time::Duration;
 use boki_app::code::CodeStore;
 use boki_app::desktop::desktop_shell;
 use boki_app::managed::{Action, Phase, Report};
-use boki_app::store::{BokiState, BokiStore, DesktopTab};
+use boki_app::store::{
+    ApprovalChoice, ApprovalTier, BokiState, BokiStore, DesktopTab, NeedsYouReason,
+    PendingApproval, ThreadKind, ThreadStatus, ThreadSummary, TurnId,
+};
 use boki_app::ui::ensure_boki_theme;
 use nsh_core::geometry::{Points, Size};
 use nsh_core::platform::Os;
@@ -220,7 +223,10 @@ fn Window() -> impl IntoElement {
         desktop_tab: DesktopTab::Team,
         ..BokiState::default()
     });
-    store.attach_backend(std::rc::Rc::new(BoardFixture::default()));
+    store.attach_backend(std::rc::Rc::new(BoardFixture {
+        store,
+        ..Default::default()
+    }));
     provide_context(store);
     if let Some(socket) = SOCKET.lock().unwrap().clone() {
         let (access, events) = tokio::sync::watch::channel(None);
@@ -939,6 +945,7 @@ use boki_app::tasks::{
 
 #[derive(Default)]
 struct BoardFixture {
+    store: BokiStore,
     project: std::cell::RefCell<Option<Project>>,
     tasks: std::cell::RefCell<Vec<Task>>,
     active: std::cell::Cell<bool>,
@@ -980,15 +987,68 @@ impl boki_app::store::StoreBackend for BoardFixture {
             }
             Action::Start => {
                 assert!(!self.active.replace(true));
+                self.store.update(|state| {
+                    let id = SharedString::from("code-123");
+                    let turn = TurnId::new("turn-1");
+                    state.threads.push(ThreadSummary {
+                        id: id.clone(),
+                        title: "Test task".into(),
+                        subtitle: SharedString::default(),
+                        kind: ThreadKind::Task,
+                        status: ThreadStatus::NeedsYou,
+                        needs_you_reason: Some(NeedsYouReason::ToolApproval),
+                        review_seq: 0,
+                        unread: false,
+                        active_turn_id: Some(turn.clone()),
+                        runtime_label: "pi".into(),
+                        tool_gate_supported: true,
+                    });
+                    state.pending_approvals.insert(
+                        id,
+                        PendingApproval {
+                            approval_id: "approval-1".into(),
+                            attempt_id: "attempt-1".into(),
+                            turn_id: turn,
+                            tier: ApprovalTier::ToolGate,
+                            reason: NeedsYouReason::ToolApproval,
+                            actor: "Pi".into(),
+                            target: "Write tests".into(),
+                            impact: "Update the working copy".into(),
+                            tool_name: Some("write".into()),
+                            allow_always_on_desktop: false,
+                            choices: vec![
+                                ApprovalChoice {
+                                    id: "approve-once".into(),
+                                    label: "Allow".into(),
+                                    approve: true,
+                                    desktop_only: false,
+                                },
+                                ApprovalChoice {
+                                    id: "reject".into(),
+                                    label: "Reject".into(),
+                                    approve: false,
+                                    desktop_only: false,
+                                },
+                            ],
+                        },
+                    );
+                });
                 Phase::Running
             }
-            Action::Stop => {
+            Action::Stop(generation) => {
+                assert_eq!(generation, 7);
                 assert!(self.active.replace(false));
+                self.store.update(|state| state.pending_approvals.clear());
                 Phase::Stopped
             }
-            Action::Retry => panic!("no retry requested"),
+            Action::Retry(generation) => {
+                assert_eq!(generation, 7);
+                assert!(!self.active.get());
+                Phase::Review
+            }
         };
         let _ = answer.send(Ok(Some(Report {
+            generation: if phase == Phase::Review { 8 } else { 7 },
             phase,
             summary: format!("Fixture {phase:?}"),
             checkout: "/work/fixture".into(),
@@ -1097,14 +1157,20 @@ fn a_session_becomes_a_task_only_after_the_owner_confirms_a_project() -> Result<
     t.app.wait_for("id:task-start")?;
     t.app.press("id:task-start")?;
     t.app.wait_for("Fixture Running")?;
+    t.app.wait_for("id:side-approval-bar")?;
+    assert!(t.app.screen().enabled("id:side-approve-once")?);
+    assert!(t.app.screen().enabled("id:side-approve-reject")?);
     assert!(t.app.screen().id("task-edit").is_err());
     let access = ACCESS.lock().unwrap().take().unwrap();
     access.send_replace(Some("code.ghOffline".into()));
     t.app.wait_for("id:code-unavailable")?;
+    assert!(t.app.screen().id("side-approve-once").is_err());
     t.app.press("id:task-stop")?;
     t.app.wait_for_gone("id:task-stop", SOON)?;
     access.send_replace(None);
     t.app.wait_for("Fixture Stopped")?;
+    t.app.press("id:task-start")?;
+    t.app.wait_for("Fixture Review")?;
     assert!(t.core.heard(DATA).is_empty());
     Ok(())
 }

@@ -703,6 +703,7 @@
   "code.startRun": "Start task",
   "code.stopActive": "Stop active task",
   "code.waitsForTasks": "Waiting for %{count} tasks. Review dependencies below.",
+  "code.reviewScope": "Git checks only. Project tests and independent review are still pending.",
   "code.stopping": "Stopping…",
   "code.target": "Target branch",
   "code.targetHint": "Use the repository’s default branch",

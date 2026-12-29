@@ -703,6 +703,7 @@
   "code.startRun": "開始任務",
   "code.stopActive": "停止執行中的任務",
   "code.waitsForTasks": "正在等待 %{count} 項任務。可在下方調整相依關係。",
+  "code.reviewScope": "僅執行了 Git 檢查。專案測試與獨立複核仍待完成。",
   "code.stopping": "正在停止…",
   "code.target": "目標分支",
   "code.targetHint": "預設使用儲存庫的預設分支",

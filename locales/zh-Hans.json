@@ -703,6 +703,7 @@
   "code.startRun": "开始任务",
   "code.stopActive": "停止正在运行的任务",
   "code.waitsForTasks": "正在等待 %{count} 项任务。可在下方调整依赖。",
+  "code.reviewScope": "仅执行了 Git 检查。项目测试和独立复核仍待完成。",
   "code.stopping": "正在停止…",
   "code.target": "目标分支",
   "code.targetHint": "默认使用仓库的默认分支",
