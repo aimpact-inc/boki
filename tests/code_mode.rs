@@ -2,6 +2,7 @@
 #![cfg(target_os = "macos")]
 
 use std::io::{BufRead as _, BufReader, Write as _};
+use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -10,6 +11,7 @@ use std::thread;
 use std::time::Duration;
 
 use boki_app::code::CodeStore;
+use boki_app::code::install::{HcStore, Setup};
 use boki_app::desktop::desktop_shell;
 use boki_app::store::{BokiState, BokiStore, DesktopTab};
 use boki_app::ui::ensure_boki_theme;
@@ -208,6 +210,8 @@ fn read_frame(from: &mut impl std::io::Read) -> Option<(u8, Vec<u8>)> {
 
 /// The window finds its socket here, so one test runs at a time.
 static SOCKET: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// Where it looks for `hc`, and its data. Never this computer's own.
+static SETUP: Mutex<Option<(Setup, PathBuf)>> = Mutex::new(None);
 static TURN: Mutex<()> = Mutex::new(());
 
 #[component]
@@ -219,7 +223,11 @@ fn Window() -> impl IntoElement {
         ..BokiState::default()
     }));
     if let Some(socket) = SOCKET.lock().unwrap().clone() {
-        provide_context(CodeStore::follow(socket));
+        let code = CodeStore::follow(socket);
+        provide_context(code);
+        if let Some((setup, data)) = SETUP.lock().unwrap().clone() {
+            provide_context(HcStore::follow(setup, data, code));
+        }
     }
     nsh_core::element::desktop::window()
         .id("main")
@@ -241,6 +249,7 @@ fn open(terminals: Vec<Value>, prepare: impl FnOnce(&mut Core)) -> Test {
     let core = Fake::start(&socket, terminals);
     prepare(&mut core.lock());
     *SOCKET.lock().unwrap() = Some(socket);
+    *SETUP.lock().unwrap() = None;
     let mut app = start();
     app.wait_for("id:home-page").expect("a window");
     Test {
@@ -876,5 +885,152 @@ fn without_a_core_there_is_no_code_mode() -> Result<(), String> {
     let mut app = start();
     app.wait_for("id:home-page")?;
     assert!(app.screen().id("mode-code").is_err());
+    Ok(())
+}
+
+/// A home without `hc`, and what Boki has in its bundle.
+struct Home {
+    dir: tempfile::TempDir,
+    _turn: MutexGuard<'static, ()>,
+}
+
+impl Home {
+    fn new(copy: bool) -> Self {
+        let turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+        let dir = tempfile::tempdir_in("/tmp").expect("a directory");
+        let home = dir.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let copy = copy.then(|| dir.path().join("Herdr Core.app"));
+        if let Some(copy) = &copy {
+            program(&copy.join("Contents/MacOS/herdr-core"), "9.9.9");
+        }
+        let socket = dir.path().join("hc.sock");
+        *SOCKET.lock().unwrap() = Some(socket.clone());
+        *SETUP.lock().unwrap() = Some((
+            Setup {
+                home,
+                socket,
+                copy,
+                folders: Vec::new(),
+                shell_path: || None,
+            },
+            dir.path().join("data"),
+        ));
+        Self { dir, _turn: turn }
+    }
+
+    /// What the made-up programs were asked to do.
+    fn asked(&self) -> String {
+        std::fs::read_to_string(self.dir.path().join("home/asked")).unwrap_or_default()
+    }
+
+    fn settings(&self) -> Result<Headless, String> {
+        let mut app = start();
+        app.wait_for("id:home-page")?;
+        app.press("id:open-settings")?;
+        app.wait_for("id:hc-row")?;
+        Ok(app)
+    }
+}
+
+/// An `hc` that writes down what it is asked.
+fn program(at: &Path, version: &str) {
+    std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+    let script = format!(
+        "#!/bin/sh\n[ \"$1\" = --version ] && echo 'hc {version}' && exit\necho \"$@\" >> \"$HOME/asked\"\n"
+    );
+    std::fs::write(at, script).unwrap();
+    std::fs::set_permissions(at, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn a_copy_that_herdr_did_not_sign_is_never_run() -> Result<(), String> {
+    let home = Home::new(true);
+    let damaged = "Boki’s own copy is damaged. Install Boki again.";
+    // The first start installs by itself.
+    let mut app = home.settings()?;
+    app.wait_for_within(damaged, SOON)?;
+    drop(app);
+    // The next one leaves it to the user.
+    let mut app = home.settings()?;
+    app.wait_for_within("Not installed. Code needs it.", SOON)?;
+    app.press("id:hc-install")?;
+    app.wait_for_within(damaged, SOON)?;
+    assert_eq!(home.asked(), "");
+    assert!(!home.dir.path().join("home/.local").exists());
+    Ok(())
+}
+
+#[test]
+fn an_hc_that_is_there_is_only_started() -> Result<(), String> {
+    let home = Home::new(true);
+    let own = home.dir.path().join("home/.local/bin/herdr-core");
+    program(&own, "0.0.9");
+    let before = std::fs::read(&own).unwrap();
+    let mut app = home.settings()?;
+    app.wait_for_within("hc 0.0.9 · Not running", SOON)?;
+    assert_eq!(home.asked(), "");
+    app.press("id:hc-start")?;
+    app.wait_until("a start", SOON, |_| home.asked() == "server status\n")?;
+    app.wait_for_within("hc 0.0.9 · Not running", SOON)?;
+    assert_eq!(std::fs::read(&own).unwrap(), before);
+    Ok(())
+}
+
+#[test]
+fn a_build_without_a_copy_says_so_and_code_leads_there() -> Result<(), String> {
+    let home = Home::new(false);
+    let mut app = start();
+    app.wait_for("id:home-page")?;
+    app.press("id:mode-code")?;
+    app.wait_for_within("Your coding terminals aren’t installed", SOON)?;
+    app.press("id:code-to-settings")?;
+    app.wait_for("Not installed, and this version of Boki can’t install it.")?;
+    assert!(app.screen().id("hc-install").is_err());
+    // A later build that has one still gets its first start.
+    assert!(!home.dir.path().join("data").exists());
+    Ok(())
+}
+
+/// The real thing in a home of its own: no `hc`, the install by itself, a core, and a second start
+/// that changes nothing. It installs into `$HOME`, so it runs only by hand, see ADR-0008.
+#[test]
+#[ignore = "needs HOME and XDG_STATE_HOME under /tmp, and BOKI_HC_APP"]
+fn the_bundled_hc_runs_the_terminals() -> Result<(), String> {
+    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    let var = |name| PathBuf::from(std::env::var_os(name).expect(name));
+    let (home, state) = (var("HOME"), var("XDG_STATE_HOME"));
+    for own in [&home, &state] {
+        assert!(own.starts_with("/tmp") || own.starts_with("/private/tmp"));
+    }
+    assert!(std::env::var_os("HC_SOCKET").is_none());
+    let socket = state.join("herdr-core/default/default.sock");
+    let mut setup = Setup::here(socket.clone()).expect("a home");
+    setup.copy = Some(var("BOKI_HC_APP"));
+    *SOCKET.lock().unwrap() = Some(socket);
+    *SETUP.lock().unwrap() = Some((setup, home.join("data")));
+
+    let mut app = start();
+    app.wait_for("id:home-page")?;
+    app.press("id:mode-code")?;
+    app.wait_for("id:code-setting-up")?;
+    app.wait_for_within("No coding agent is running", Duration::from_secs(60))?;
+    app.press("id:open-settings")?;
+    app.wait_for_within("text:/^hc [0-9.]+ · Running$/", SOON)?;
+    drop(app);
+
+    let installed = home.join(".local/bin/herdr-core");
+    let before = installed.canonicalize().unwrap();
+    let mut app = start();
+    app.wait_for("id:home-page")?;
+    app.press("id:open-settings")?;
+    app.wait_for_within("text:/^hc [0-9.]+ · Running$/", SOON)?;
+    assert_eq!(installed.canonicalize().unwrap(), before);
+    assert_eq!(
+        std::fs::read_dir(home.join(".local/share/herdr-core/versions"))
+            .unwrap()
+            .count(),
+        1
+    );
     Ok(())
 }

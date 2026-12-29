@@ -13,7 +13,9 @@ use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 
 use super::nav::{Nav, sidebar_btn};
+use super::terminals;
 use crate::code::hc::{self, Input, Viewer};
+use crate::code::install::{HcStore, Step};
 use crate::code::{Class, CodeState, CodeStore, Id, Link, Row, Session, last};
 use crate::store::{DesktopTab, ThreadStatus};
 use crate::trf;
@@ -43,7 +45,12 @@ pub fn mode_switch(nav: Nav, code: CodeStore) -> impl IntoElement {
             "boki"
         }
     });
-    let waiting = computed(move || code.waiting());
+    let hc = use_context::<HcStore>();
+    let waiting = computed(move || {
+        // Where nothing can run, nothing waits.
+        let missing = hc.is_some_and(|hc| hc.read(|s| s.step == Step::Missing));
+        code.waiting().or(missing.then_some(0))
+    });
     view().app_class("px-2 pb-1").child(
         tabs()
             .value(move || TabsValue::Controlled(Some(shown.get().into())))
@@ -666,6 +673,7 @@ pub fn code_page(nav: Nav, code: CodeStore) -> impl IntoElement {
             .into_element(),
         )
     };
+    let hc = use_context::<HcStore>();
     let back = move || code.to_inbox();
     view()
         .test_id("code-page")
@@ -705,7 +713,10 @@ pub fn code_page(nav: Nav, code: CodeStore) -> impl IntoElement {
             let shown = shown.get();
             untracked(move || match shown {
                 Shown::Connecting => middle(spinner().into_element()),
-                Shown::Down => unreachable("code.down"),
+                Shown::Down => match hc {
+                    Some(hc) => middle(terminals::not_running(nav.store, hc).into_element()),
+                    None => unreachable("code.down"),
+                },
                 Shown::Outdated => unreachable("code.outdated"),
                 Shown::Nothing => {
                     middle(empty("square-terminal", "code.nothing", view()).into_element())

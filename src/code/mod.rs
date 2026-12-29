@@ -4,6 +4,7 @@
 //! phone. See `docs/adr/0005-code-mode-boundary.md`.
 
 pub mod hc;
+pub mod install;
 mod place;
 
 use std::collections::HashMap;
@@ -272,7 +273,7 @@ pub fn last(path: &str, parts: usize) -> String {
     }
 }
 
-/// Where `hc` listens, when this computer has it.
+/// Where `hc` listens, or will once it is installed.
 ///
 /// Without a data directory Boki is a headless test, which must not find the user's own terminals: it
 /// sees some only when told where they are. `HC_SOCKET` does not tell it, because `hc` sets that one
@@ -292,7 +293,7 @@ pub fn socket(installed: bool) -> Option<PathBuf> {
     } else {
         set("BOKI_HC_SOCKET")
     }?;
-    socket.parent()?.is_dir().then_some(socket)
+    (installed || socket.parent()?.is_dir()).then_some(socket)
 }
 
 /// Keeps `state` at what runs in the `hc` behind `socket`, until nobody looks.
