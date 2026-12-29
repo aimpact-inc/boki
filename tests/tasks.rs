@@ -934,3 +934,50 @@ async fn an_unbound_project_needs_a_new_confirmation_and_keeps_its_tasks() {
         ["Existing task", "After binding"]
     );
 }
+
+/// Use a private hc server and this repository's existing GitHub authorization.
+/// All project/task writes go to the temporary Host, never the working tree or GitHub.
+#[tokio::test]
+#[ignore = "requires BOKI_HC_SOCKET for an isolated hc and authenticated gh read access to aimpact-inc/boki"]
+async fn real_hc_and_github_verify_a_project_before_the_host_registers_it() {
+    let socket =
+        PathBuf::from(std::env::var_os("BOKI_HC_SOCKET").expect("isolated BOKI_HC_SOCKET"));
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let open = || {
+        let config = PersonalHostConfig::new(root.join("data"), "boki-desktop", Home::tenant())
+            .with_runtime_source(RuntimeSource::Disabled)
+            .with_code_socket(socket.clone());
+        open_real_host(config)
+    };
+    let host = open();
+    let preview = host
+        .preview_project(env!("CARGO_MANIFEST_DIR"), Some("origin"), Some("main"))
+        .await
+        .unwrap();
+    let binding = preview.binding.as_ref().unwrap();
+    assert_eq!(binding.host, "github.com");
+    assert_eq!(binding.repository_id, 1_502_991_783);
+    assert_eq!(binding.full_name, "aimpact-inc/boki");
+    assert_eq!(binding.remote, "origin");
+    assert_eq!(preview.target.as_deref(), Some("main"));
+    let saved = run(
+        &host,
+        TaskAction::Confirm {
+            project: preview.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let task = run(&host, create(&saved.id, "Isolated readback"))
+        .await
+        .unwrap();
+    host.shutdown().await;
+    drop(host);
+    let reopened = open();
+    let view = all(&reopened).await;
+    assert_eq!(view.projects[0].binding, preview.binding);
+    assert_eq!(view.tasks[0].project, saved.id);
+    assert_eq!(view.tasks[0].id, task.id);
+    reopened.shutdown().await;
+}
