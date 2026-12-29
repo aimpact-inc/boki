@@ -430,7 +430,7 @@ async fn what_round_2_still_finds_stops_the_work() {
     let verdict = desk.verdict().await;
     assert_eq!((verdict.stage, verdict.round), (Stage::Blocked, Some(2)));
     let blocking = Missing::Blocking {
-        evidence: found,
+        evidence: found.clone(),
         finding: finding("Wrong day"),
     };
     assert!(verdict.missing.contains(&blocking), "{verdict:?}");
@@ -443,7 +443,9 @@ async fn what_round_2_still_finds_stops_the_work() {
     desk.facts.now = 1_000_000;
     let policy = desk.facts.policy.as_mut().unwrap();
     policy.valid_ms = Some(10);
-    assert_eq!(desk.stage().await, Stage::Blocked);
+    let verdict = desk.verdict().await;
+    assert_eq!(verdict.stage, Stage::Blocked);
+    assert_eq!(worth(&verdict, &found), Worth::Counts);
 }
 
 #[tokio::test]
