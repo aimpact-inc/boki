@@ -5457,7 +5457,7 @@ fn replied(snap: &boki_app::bridge::HostUiSnapshot, to: usize) -> Option<String>
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn installed_agents_answer_without_a_model_and_one_that_never_asks_waits_for_its_switch() {
+async fn installed_agents_answer_without_a_model_and_one_for_tasks_waits_for_its_switch() {
     use boki_app::board::{BoardAction::Manage, Control};
     use boki_app::store::AgentState;
     let tmp = TempDir::new().expect("tempdir");
@@ -5470,6 +5470,7 @@ async fn installed_agents_answer_without_a_model_and_one_that_never_asks_waits_f
                     common::installed_agent("opencode", true, true),
                     common::installed_agent("codex", false, false),
                     common::installed_agent("claude", true, false),
+                    common::task_agent("grok"),
                 ]),
             ),
         )
@@ -5492,7 +5493,7 @@ async fn installed_agents_answer_without_a_model_and_one_that_never_asks_waits_f
     let agents = host.snapshot().await.unwrap().agents;
     let states: Vec<_> = agents
         .iter()
-        .map(|a| (a.id.as_str(), a.state, a.without_asking))
+        .map(|a| (a.id.as_str(), a.state, a.allowed))
         .collect();
     assert_eq!(
         states,
@@ -5500,30 +5501,40 @@ async fn installed_agents_answer_without_a_model_and_one_that_never_asks_waits_f
             ("opencode", AgentState::Ready, false),
             ("codex", AgentState::SignedOut, false),
             ("claude", AgentState::Ready, false),
+            ("grok", AgentState::Ready, false),
         ]
     );
     host.board_action(model("agent:claude")).await.unwrap();
     assert!(host.board_action(model("agent:codex")).await.is_err());
-    assert!(host.let_agent_work_without_asking("claude", true).is_err());
-    host.let_agent_work_without_asking("opencode", true)
-        .unwrap();
+    assert!(host.allow_agent("claude", true).is_err());
+    host.allow_agent("opencode", true).unwrap();
     host.submit_owner_message("thread-main", "rk-agent-2", None, "[[who]]", 2)
         .await
         .expect("submit");
     let reply = until(&host, 20, |snap| replied(snap, 1)).await;
     assert_eq!(reply, "claude sees claude opencode");
-    // The chat itself only reads, and nobody can hold this agent to that.
+    host.allow_agent("grok", true).unwrap();
+    host.allow_agent("opencode", false).unwrap();
+    host.submit_owner_message("thread-main", "rk-agent-3", None, "[[who]]", 3)
+        .await
+        .expect("submit");
+    let reply = until(&host, 20, |snap| replied(snap, 2)).await;
+    assert_eq!(reply, "claude sees claude grok");
+    host.allow_agent("opencode", true).unwrap();
+    // The chat itself only reads, and nobody can hold these agents to that.
     assert!(host.board_action(model("agent:opencode")).await.is_err());
+    assert!(host.board_action(model("agent:grok")).await.is_err());
     host.shutdown().await;
     drop(host);
 
     let host = open();
     host.bootstrap_host().await.expect("bootstrap again");
     let kept = until(&host, 20, |snap| {
-        let found = snap.agents.iter().find(|a| a.id == "opencode");
-        found.map(|a| a.without_asking)
+        let allowed = snap.agents.iter().filter(|a| a.allowed);
+        let ids: Vec<_> = allowed.map(|a| a.id.clone()).collect();
+        (!snap.agents.is_empty()).then_some(ids)
     });
-    assert!(kept.await);
+    assert_eq!(kept.await, ["opencode", "grok"]);
     host.shutdown().await;
     drop(host);
 
@@ -5536,7 +5547,7 @@ async fn installed_agents_answer_without_a_model_and_one_that_never_asks_waits_f
         .expect("bootstrap with a broken file");
     let kept = until(&host, 20, |snap| {
         let found = snap.agents.iter().find(|a| a.id == "opencode");
-        found.map(|a| a.without_asking)
+        found.map(|a| a.allowed)
     });
     assert!(!kept.await);
     host.shutdown().await;
@@ -5704,36 +5715,57 @@ async fn a_real_installed_agent_waits_for_the_owner_before_it_uses_a_connected_t
     .unwrap();
     host.allow_mcp_tool(&url, "totals").unwrap();
     until(&host, 60, |s| (!s.looking_for_agents).then_some(())).await;
-    if std::env::var_os("BOKI_TEST_UNATTENDED").is_some() {
-        host.let_agent_work_without_asking(&id, true).unwrap();
+    // An agent that cannot chat gets its task from one that can.
+    let lead = std::env::var("BOKI_TEST_LEAD").ok();
+    if lead.is_some() {
+        host.allow_agent(&id, true).unwrap();
     }
+    let chats = lead.as_deref().unwrap_or(&id);
     host.board_action(Act::Manage(Control::Model {
         bot: "boki".into(),
-        provider: Some(format!("agent:{id}")),
+        provider: Some(format!("agent:{chats}")),
     }))
     .await
     .expect("choose the agent");
-    let thread = host
-        .board_action(Act::OpenThread {
-            bot: "boki".into(),
-            title: "Totals".into(),
-            request: "real-tool".into(),
-        })
-        .await
-        .unwrap();
     let ask = "Call the tool `totals` of the MCP server `tables` once, with {\"desk\":{}}. Then reply with only the amount from its answer.";
-    host.submit_owner_message(&thread, "rk-tool-1", None, ask, 1)
-        .await
-        .expect("submit");
-    let asked = until(&host, 120, |s| s.pending_approvals.first().cloned()).await;
+    let thread = if lead.is_some() {
+        let ask = format!(
+            "Open exactly one task with the provider `agent:{id}`, and do not use the tool yourself. Its request, word for word: {ask}"
+        );
+        host.submit_owner_message("thread-main", "rk-tool-1", None, &ask, 1)
+            .await
+            .expect("submit");
+        None
+    } else {
+        let thread = host
+            .board_action(Act::OpenThread {
+                bot: "boki".into(),
+                title: "Totals".into(),
+                request: "real-tool".into(),
+            })
+            .await
+            .unwrap();
+        host.submit_owner_message(&thread, "rk-tool-1", None, ask, 1)
+            .await
+            .expect("submit");
+        Some(thread)
+    };
+    let asked = until(&host, 180, |s| s.pending_approvals.first().cloned()).await;
     eprintln!("{asked:#?}");
+    let thread = thread.unwrap_or_else(|| asked.thread_id.clone());
+    assert_eq!(asked.thread_id, thread);
     assert!(asked.target.contains("totals"), "{}", asked.target);
     assert!(!asked.may_always_allow);
     assert!(mock.requests.lock().unwrap().is_empty());
     host.decide_thread_approval(&thread, &asked.approval_id, true, "Approve once")
         .await
         .unwrap();
-    let reply = until(&host, 120, |s| replied(s, 0)).await;
+    let reply = until(&host, 120, |s| {
+        let mut of_task = s.messages.iter().filter(|m| m.thread_id == thread);
+        let reply = of_task.find(|m| m.author_kind == "assistant");
+        reply.map(|m| m.text.clone())
+    });
+    let reply = reply.await;
     assert!(reply.contains("73"), "{reply}");
     assert_eq!(mock.requests.lock().unwrap().len(), 1);
     host.shutdown().await;

@@ -1439,7 +1439,7 @@ impl TurnProduct for BokiSeat {
         let chosen = preferred.as_deref().and_then(LocalAgent::chosen);
         let unchosen = self.prefers_local_agent && !self.has_profiles()?;
         let agents = self.agents().into_iter().filter(|agent| {
-            let is_let = agent.without_asking || chosen == Some(&agent.id);
+            let is_let = agent.allowed || chosen == Some(&agent.id);
             agent.refusal(false).is_none() && (is_let || unchosen && agent.works_unchosen())
         });
         let agents = agents.map(|agent| BotModel {
@@ -3160,22 +3160,15 @@ impl PersonalHostBridge {
         })
     }
 
-    /// The owner decides at this computer whether the agent `id` works without asking. The next turn
+    /// The owner decides at this computer whether bots may give the agent `id` tasks. The next turn
     /// begins with it, and one that waits for it starts.
-    pub fn let_agent_work_without_asking(&self, id: &str, may: bool) -> Result<(), BridgeError> {
-        // The switch is for agents that cannot ask. For another one it would take the questions away.
-        if may
-            && !self
-                .agents
-                .list()
-                .iter()
-                .any(|a| a.id == id && a.never_asks)
-        {
+    pub fn allow_agent(&self, id: &str, may: bool) -> Result<(), BridgeError> {
+        // The switch is for agents that cannot be held to reading. The others work without it.
+        if !self.agents.allow(id, may)? {
             return Err(BridgeError::InvalidInput(format!(
                 "`{id}` does not need this"
             )));
         }
-        self.agents.let_work_without_asking(id, may)?;
         self.retry_blocked();
         Ok(())
     }

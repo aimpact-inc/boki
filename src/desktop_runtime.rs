@@ -91,7 +91,7 @@ enum DesktopCmd {
     },
     RemoveProvider(String),
     LookForAgents,
-    LetAgentWorkWithoutAsking {
+    AllowAgent {
         id: String,
         may: bool,
     },
@@ -779,8 +779,8 @@ impl StoreBackend for DesktopHostBackend {
         let _ = self.tx.send(DesktopCmd::LookForAgents);
     }
 
-    fn let_agent_work_without_asking(&self, id: &str, may: bool) {
-        let _ = self.tx.send(DesktopCmd::LetAgentWorkWithoutAsking {
+    fn allow_agent(&self, id: &str, may: bool) {
+        let _ = self.tx.send(DesktopCmd::AllowAgent {
             id: id.to_owned(),
             may,
         });
@@ -1458,8 +1458,8 @@ fn attach_backend(store: BokiStore, ask: bool) {
                                     log::warn!("agents: {err}");
                                 }
                             }
-                            DesktopCmd::LetAgentWorkWithoutAsking { id, may } => {
-                                let result = bridge.let_agent_work_without_asking(&id, may);
+                            DesktopCmd::AllowAgent { id, may } => {
+                                let result = bridge.allow_agent(&id, may);
                                 let _ = worker_upd.send(DesktopUpdate::Notice(result.err().map(|e| e.to_string())));
                             }
                             DesktopCmd::RemoveProvider(name) => {

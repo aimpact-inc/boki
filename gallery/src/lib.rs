@@ -366,7 +366,7 @@ fn full() -> BokiState {
             never_asks,
             can_only_read: !never_asks,
             effort: !never_asks,
-            without_asking: false,
+            allowed: false,
         })
         .to_vec(),
         skills: vec![

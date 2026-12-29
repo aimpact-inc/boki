@@ -661,7 +661,8 @@ fn providers_page(store: BokiStore) -> impl IntoElement {
     )
 }
 
-/// An agent that is installed here. Only one that never asks has a switch: without it, it does nothing.
+/// An agent that is installed here. One that cannot be held to reading has a switch: without it, it does
+/// nothing.
 fn agent_row(store: BokiStore, agent: LocalAgent) -> impl IntoElement {
     let name = service_name(&agent.id);
     // Each one writes its name around the number in its own way.
@@ -671,7 +672,8 @@ fn agent_row(store: BokiStore, agent: LocalAgent) -> impl IntoElement {
             .starts_with(|c: char| c.is_ascii_digit())
     });
     let version = SharedString::from(number.unwrap_or_default().to_owned());
-    let (state, never_asks, allowed) = (agent.state, agent.never_asks, agent.without_asking);
+    let (state, never_asks, allowed) = (agent.state, agent.never_asks, agent.allowed);
+    let has_switch = !agent.can_only_read && state == AgentState::Ready;
     let trouble = match state {
         AgentState::Ready => None,
         AgentState::SignedOut => Some("agents.signedOut"),
@@ -684,10 +686,10 @@ fn agent_row(store: BokiStore, agent: LocalAgent) -> impl IntoElement {
         .test_id("desktop-agent-row")
         .child(icon_tile("square-terminal"))
         .child(row_text(name, move || {
-            let how = tr(if never_asks {
-                "agents.neverAsks"
-            } else {
-                "agents.ownRules"
+            let how = tr(match (never_asks, agent.can_only_read) {
+                (true, _) => "agents.neverAsks",
+                (false, true) => "agents.ownRules",
+                (false, false) => "agents.tasksOnly",
             });
             SharedString::from(if version.is_empty() {
                 how.to_string()
@@ -702,23 +704,27 @@ fn agent_row(store: BokiStore, agent: LocalAgent) -> impl IntoElement {
                 move || tr(key),
             ))
         })
-        .when(never_asks && state == AgentState::Ready, |el| {
+        .when(has_switch, |el| {
             el.child(toggle(
                 "desktop-agent-allow",
-                "agents.allow",
+                if never_asks {
+                    "agents.allow"
+                } else {
+                    "agents.tasks"
+                },
                 allowed,
                 false,
                 move |may| {
                     let id = id.clone();
-                    if !may {
-                        store.let_agent_work_without_asking(&id, false);
+                    if !may || !never_asks {
+                        store.allow_agent(&id, may);
                         return;
                     }
                     confirm(
                         ask.clone(),
                         Some(tr("agents.allowNote")),
                         tr("agents.allowDo"),
-                        move || store.let_agent_work_without_asking(&id, true),
+                        move || store.allow_agent(&id, true),
                     );
                 },
             ))

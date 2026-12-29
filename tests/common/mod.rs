@@ -68,6 +68,19 @@ pub fn installed_agent(harness_id: &str, signed_in: bool, never_asks: bool) -> C
     agent_with_sign_in(harness_id, Arc::new(signed_in.into()), never_asks)
 }
 
+/// One that asks and that nobody can hold to reading.
+#[allow(dead_code)]
+pub fn task_agent(harness_id: &str) -> Candidate {
+    let mut runtime = GatedRuntime::new(harness_id);
+    runtime.descriptor.tool_gate = false;
+    runtime.descriptor.file_scope = false;
+    runtime.descriptor.read_only = false;
+    Candidate {
+        runtime: Arc::new(runtime),
+        executable: None,
+    }
+}
+
 #[allow(dead_code)]
 pub fn agent_with_sign_in(
     harness_id: &str,
@@ -216,7 +229,7 @@ impl GatedControlState {
         }
         let delta = if text.contains("[[who]]") {
             let sees = |id: &&str| text.contains(&format!("agent:{id}"));
-            let agents = ["claude", "codex", "opencode"];
+            let agents = ["claude", "codex", "grok", "opencode"];
             let sees: Vec<_> = agents.into_iter().filter(sees).collect();
             format!("{} sees {}", self.id, sees.join(" "))
         } else {
