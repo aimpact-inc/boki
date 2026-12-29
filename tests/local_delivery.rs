@@ -304,9 +304,15 @@ fn read(path: impl AsRef<Path>) -> String {
 
 /// Git compares whole seconds, so it takes more than writing the file again.
 fn touch(path: &Path) {
+    touch_at(
+        path,
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000),
+    );
+}
+
+fn touch_at(path: &Path, time: SystemTime) {
     let file = fs::File::options().append(true).open(path).unwrap();
-    let long_ago = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
-    file.set_modified(long_ago).unwrap();
+    file.set_modified(time).unwrap();
 }
 
 fn executable(path: &Path) {
@@ -1083,6 +1089,90 @@ async fn what_appears_after_the_first_look_still_stops_the_write() {
     stage.git(&stage.project, &["update-ref", MAIN, "task"]);
 }
 
+/// A filter program that an agent has set up, for a tracked file that isn't in the change. Git would
+/// run it for a mere `git status`.
+fn set_up_filter(stage: &Stage, ran: &Path) {
+    let program = format!("touch '{}'; cat", ran.display());
+    let set = ["config", "filter.own.clean", &program];
+    stage.git(&stage.project, &set);
+    let attributes = stage.project.join(".git/info/attributes");
+    write(attributes, "other.txt filter=own\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_filter_never_runs_and_what_only_it_could_compare_is_refused() {
+    let ran = |stage: &Stage| stage.root.join("ran");
+    let file = |stage: &Stage| stage.project.join("other.txt");
+    let stage = Stage::with_candidate();
+    set_up_filter(&stage, &ran(&stage));
+    touch(&file(&stage));
+    let seen = stage.preview().await;
+    assert_eq!(seen.verdict, Verdict::Blocked(Blocked::Filter));
+    assert_eq!(seen.files, [PathBuf::from("other.txt")]);
+    let boki = stage.open();
+    let done = boki.deliver(stage.order("one"), vec![], NOW).await.unwrap();
+    assert_eq!(done.outcome, refused(Blocked::Filter));
+    assert_eq!(stage.at_ref("main"), done.aim.expected);
+    assert!(!ran(&stage).exists());
+
+    // Not in doubt once Git has compared it. The index has to be newer than the file for that.
+    stage.git(&stage.project, &["update-index", "-q", "--refresh"]);
+    fs::remove_file(ran(&stage)).unwrap();
+    let done = boki.deliver(stage.order("two"), vec![], NOW).await.unwrap();
+    assert_eq!(done.outcome, DELIVERED);
+    assert!(!ran(&stage).exists());
+
+    // After the first look. What Boki tells Git about touched files leaves this one out.
+    let late = |stage: &Stage, step: &str| {
+        let file = file(stage);
+        let touch = format!("touch -t 200101010000 '{}'", file.display());
+        format!(r#"case "$*" in *{step}*) {touch};; esac"#)
+    };
+    let stage = Stage::with_candidate();
+    set_up_filter(&stage, &ran(&stage));
+    stage.around("before", &late(&stage, "update-ref"));
+    touch(&file(&stage));
+    stage.git(&stage.project, &["update-index", "-q", "--refresh"]);
+    fs::remove_file(ran(&stage)).unwrap();
+    let done = stage.open().deliver(stage.order("one"), vec![], NOW).await;
+    assert_eq!(done.unwrap().outcome, refused(Blocked::Filter));
+    assert!(!ran(&stage).exists());
+
+    // While Boki writes: the look afterwards doesn't run it, and doesn't call the folder clean.
+    let stage = Stage::with_candidate();
+    set_up_filter(&stage, &ran(&stage));
+    touch(&file(&stage));
+    stage.git(&stage.project, &["update-index", "-q", "--refresh"]);
+    fs::remove_file(ran(&stage)).unwrap();
+    stage.around("after", &late(&stage, "read-tree"));
+    let done = stage.open().deliver(stage.order("one"), vec![], NOW).await;
+    let unsure = Outcome::Delivered {
+        folder: FolderNow::Changed,
+        found: false,
+    };
+    assert_eq!(done.unwrap().outcome, unsure);
+    assert!(!ran(&stage).exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_as_new_as_the_index_is_in_doubt_too() {
+    let stage = Stage::with_candidate();
+    let ran = stage.root.join("ran");
+    set_up_filter(&stage, &ran);
+    // Git compares the content of such a file, and without the filter it is the same.
+    let same = SystemTime::now() + Duration::from_secs(5);
+    touch_at(&stage.project.join("other.txt"), same);
+    // It has this time from here on.
+    stage.git(&stage.project, &["update-index", "-q", "--refresh"]);
+    touch_at(&stage.project.join(".git/index"), same);
+    fs::remove_file(&ran).unwrap();
+    assert_eq!(
+        stage.preview().await.verdict,
+        Verdict::Blocked(Blocked::Filter)
+    );
+    assert!(!ran.exists());
+}
+
 /// Stops `git` where it is about to update the files, until the file `go` is there.
 const HOLD: &str = r#"case "$*" in *read-tree*)
     touch "$here/held"; while [ -d "$here/bin" ] && [ ! -f "$here/go" ]; do sleep 0.02; done;; esac"#;
@@ -1161,7 +1251,8 @@ async fn a_git_command_that_outlives_boki_is_waited_for() {
     assert_eq!((seen.outcome, seen.running), (NOT_LOOKED, true));
     write(stage.root.join("go"), "");
     until("the files are written", || {
-        read(stage.project.join("a.txt")) == "two\n"
+        // Git removes the old one first.
+        fs::read_to_string(stage.project.join("a.txt")).is_ok_and(|it| it == "two\n")
     })
     .await;
     let done = boki.reconcile("one", NOW).await.unwrap();
@@ -1170,6 +1261,64 @@ async fn a_git_command_that_outlives_boki_is_waited_for() {
         folder: FolderNow::Candidate,
     };
     assert_eq!(done.outcome, ahead);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_of_the_branch_that_outlives_boki_is_waited_for() {
+    if is_the_killed_one().await {
+        return;
+    }
+    let stage = Stage::with_candidate();
+    let hold = HOLD.replace("read-tree", "update-ref");
+    let outlive = format!("case \"$*\" in *update-ref*) kill -9 $PPID;; esac\n{hold}");
+    stage.around("after", &outlive);
+    stage.killed_while_delivering("a_move_of_the_branch_that_outlives_boki_is_waited_for");
+    let boki = stage.open();
+    let close = || Close {
+        request: "one".into(),
+    };
+    let closed = boki.close(close(), NOW).await;
+    assert!(matches!(closed, Err(DeliveryError::Busy { .. })));
+    write(stage.root.join("go"), "");
+    let done = boki.close(close(), NOW).await.unwrap();
+    let found = Outcome::Delivered {
+        folder: FolderNow::Candidate,
+        found: true,
+    };
+    assert_eq!(done.outcome, found);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_look_waits_for_what_the_same_boki_does_in_the_repository() {
+    if is_the_killed_one().await {
+        return;
+    }
+    const NAME: &str = "a_look_waits_for_what_the_same_boki_does_in_the_repository";
+    let stage = Stage::broken_off(NAME);
+    stage.git(&stage.project, &["branch", "other"]);
+    stage.around("before", &HOLD.replace("read-tree", "update-ref"));
+    let boki = stage.open();
+    let mut order = stage.order("two");
+    order.aim.target = "refs/heads/other".into();
+    order.place = None;
+    let other = tokio::spawn({
+        let boki = boki.clone();
+        async move { boki.deliver(order, vec![], NOW).await }
+    });
+    until("the other one writes", || stage.root.join("held").exists()).await;
+    let look = tokio::spawn({
+        let boki = boki.clone();
+        async move { boki.reconcile("one", NOW).await }
+    });
+    // Longer than another Boki would be waited for.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(!look.is_finished());
+    write(stage.root.join("go"), "");
+    let seen = look.await.unwrap().unwrap();
+    assert!(!seen.running);
+    assert!(matches!(seen.outcome, Outcome::NotDelivered { .. }));
+    let other = other.await.unwrap().unwrap();
+    assert!(matches!(other.outcome, Outcome::Delivered { .. }));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1235,10 +1384,12 @@ async fn a_program_that_the_repository_brings_never_runs() {
     stage.git(&stage.project, &set);
     let project = stage.project.display();
     let task = stage.task.display();
-    let path = format!(
-        ":.:{bin}:./{bin}:{project}/{bin}:{task}:{}",
-        "/usr/bin:/bin"
-    );
+    // One that is outside, and only leads back in.
+    let link = stage.root.join("links");
+    fs::create_dir(&link).unwrap();
+    symlink(stage.project.join(bin).join("git"), link.join("git")).unwrap();
+    let link = link.display();
+    let path = format!(":.:{bin}:./{bin}:{project}/{bin}:{task}:{link}:/usr/bin:/bin");
     let environment = stage.environment_with(&path);
     let boki = Deliveries::new(Arc::new(stage.store()), tenant(), environment);
     let order = stage.order("one");
@@ -1323,7 +1474,8 @@ async fn the_checkout_of_the_task_stays_and_says_why() {
         "a.txt filter=own\n",
     );
     touch(&stage.task.join("a.txt"));
-    assert_eq!(look().await.reasons, []);
+    // Only the program could tell that this isn't a change.
+    assert_eq!(look().await.reasons, [Keep::NotChecked]);
     assert!(!ran.exists());
     // A repository of its own, with settings of its own.
     let link = format!("160000,{},sub", done.aim.candidate);

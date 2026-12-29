@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::env;
 use std::ffi::OsString;
 use std::fs::{self, File};
@@ -124,16 +125,29 @@ impl Tools {
 }
 
 impl Git {
-    /// Runs none of the user's filters, whatever a file asks for. `names` are the settings that
-    /// name their programs.
-    pub fn without_filters(&self, names: &[String]) -> Self {
+    /// One that runs no filter, whatever a file in `folder` asks for, and whether any is set up. An
+    /// agent can write the settings of the repository and then touch a file, and Git would run the
+    /// program to compare that file.
+    pub fn without_filters(&self, folder: &Path) -> Result<(Self, bool), Fault> {
+        let programs = r"^filter\..*\.(clean|smudge|process)$";
+        let question = ["config", "-z", "--name-only", "--get-regexp", programs];
+        let answer = self.ask(folder, &question, &[])?;
+        let names = match answer.code {
+            Some(0) => String::from_utf8(answer.out).map_err(|_| Fault)?,
+            Some(1) => String::new(),
+            _ => return Err(Fault),
+        };
+        let names: BTreeSet<_> = names.split('\0').filter(|name| !name.is_empty()).collect();
         let mut environment = self.environment.clone();
         let mut count = 0;
-        for name in names {
+        for name in &names {
             let Some((filter, _)) = name.rsplit_once('.') else {
                 continue;
             };
-            let off = [(name.clone(), ""), (format!("{filter}.required"), "false")];
+            let off = [
+                ((*name).into(), ""),
+                (format!("{filter}.required"), "false"),
+            ];
             for (key, value) in off {
                 environment.push((format!("GIT_CONFIG_KEY_{count}").into(), key.into()));
                 environment.push((format!("GIT_CONFIG_VALUE_{count}").into(), value.into()));
@@ -141,10 +155,11 @@ impl Git {
             }
         }
         environment.push(("GIT_CONFIG_COUNT".into(), count.to_string().into()));
-        Self {
+        let git = Self {
             program: self.program.clone(),
             environment,
-        }
+        };
+        Ok((git, !names.is_empty()))
     }
 
     /// Without hooks: one that is tracked, as in `.husky`, would be code of the candidate.
@@ -215,16 +230,21 @@ impl Git {
         &self,
         folder: &Path,
         arguments: &[&str],
+        input: &[u8],
         within: Duration,
         turn: &File,
     ) -> Result<Answer, Fault> {
         let mut command = self.command(folder);
-        // Any of the three would do. It reads nothing from there.
-        command
-            .args(arguments)
-            .stdin(turn.try_clone().map_err(|_| Fault)?);
-        run(command, &[], within, "TERM")
+        command.args(arguments);
+        hold(&mut command, turn)?;
+        run(command, input, within, "TERM")
     }
+}
+
+/// The command keeps `turn` for as long as it lives. Its messages there are lost.
+pub(super) fn hold(command: &mut Command, turn: &File) -> Result<(), Fault> {
+    command.stderr(turn.try_clone().map_err(|_| Fault)?);
+    Ok(())
 }
 
 impl Answer {

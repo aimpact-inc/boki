@@ -4,6 +4,12 @@
 //! The caller checks first that `hc` and GitHub are ready, that the account can read the bound
 //! repository, that the project allows a local delivery, and that the acceptance is for this
 //! candidate on this base. Nothing here looks at any of that, or uses the network.
+//!
+//! Known limits: a file or setting that appears between the last check and the write can be missed,
+//! and an ignored file is then overwritten. What is recorded about the acceptance after the claim
+//! stops nothing. A damaged row that holds a branch has no way out yet. A disk that can't lock a
+//! folder is refused. The clean-up sees no process that left the folder, and can't judge one with a
+//! submodule.
 
 mod cleanup;
 mod command;
@@ -153,7 +159,8 @@ pub enum Blocked {
     Locked,
     /// A hook that can forbid the change. Boki runs none, and doesn't go around it either.
     Hook,
-    /// A changed file needs a program such as Git LFS.
+    /// A changed file needs a program such as Git LFS. Or one that isn't in the change does, and may
+    /// itself have been edited: Boki doesn't run the program to find out.
     Filter,
     Submodule,
     /// Tracked files have changes that aren't committed.
@@ -323,13 +330,17 @@ pub enum DeliveryError {
     Store(#[from] StoreError),
 }
 
+type Busy = watch::Sender<HashSet<String>>;
+
 /// One per data directory. Clones share it.
 #[derive(Clone)]
 pub struct Deliveries {
     records: Arc<Records>,
     tools: Arc<Tools>,
     /// The requests that this process works on.
-    live: watch::Sender<HashSet<String>>,
+    live: Busy,
+    /// The Git directories that it works on. Others only see the [`Turn`].
+    repositories: Busy,
 }
 
 impl Deliveries {
@@ -344,13 +355,14 @@ impl Deliveries {
             records: Arc::new(Records::new(store, tenant)),
             tools: Arc::new(Tools::new(environment)),
             live: watch::Sender::new(HashSet::new()),
+            repositories: watch::Sender::new(HashSet::new()),
         }
     }
 
     /// It changes nothing, not even an index.
     pub async fn preview(&self, aim: Aim) -> Result<Preview, DeliveryError> {
-        let aim = aim.checked()?;
         let tools = self.tools.clone();
+        let aim = blocking(move || aim.checked()).await??;
         let seen = blocking(move || {
             let git = tools.outside(&aim.root, &aim.common_dir, &[])?;
             inspect::inspect(&git, &aim)
@@ -382,10 +394,11 @@ impl Deliveries {
     ) -> Result<Delivery, DeliveryError> {
         let began = Instant::now();
         let input = records::digest(&order)?;
-        let order = order.checked()?;
-        let _live = self.enter(&order.request).await;
+        let order = blocking(move || order.checked()).await??;
+        let _live = enter(&self.live, &order.request).await;
         // Before the claim, so that nobody can take this for a delivery that broke off.
-        let turn = match self.turn(&order.aim, &order.request).await? {
+        let (turn, _queue) = self.turn(&order.aim, &order.request, false).await?;
+        let turn = match turn {
             Turn::Held(turn) => Some(turn),
             Turn::Unusable => None,
             Turn::Taken => {
@@ -423,12 +436,13 @@ impl Deliveries {
     /// Only reads the repository. What is still unknown afterwards needs another look later, or
     /// [`Self::close`].
     pub async fn reconcile(&self, request: &str, now: u64) -> Result<Delivery, DeliveryError> {
-        let _live = self.enter(request).await;
+        let _live = enter(&self.live, request).await;
         let known = self.known(request).await?;
         if known.outcome.is_settled() {
             return Ok(known);
         }
-        let turn = match self.turn(&known.aim, request).await? {
+        let (turn, _queue) = self.turn(&known.aim, request, true).await?;
+        let turn = match turn {
             Turn::Held(turn) => Some(turn),
             Turn::Unusable => None,
             Turn::Taken => return Ok(self.known(request).await?.in_other_hands()),
@@ -480,22 +494,44 @@ impl Deliveries {
         self.records.settle(&request, outcome.await?, now).await
     }
 
-    /// Waits a moment for others, but not for another delivery to the same branch.
-    async fn turn(&self, aim: &Aim, request: &str) -> Result<Turn, DeliveryError> {
+    /// Whatever this process does in the repository comes first. That can take as long as a write,
+    /// so without `queue` another delivery to the same branch isn't waited for. Others get a moment.
+    async fn turn(
+        &self,
+        aim: &Aim,
+        request: &str,
+        queue: bool,
+    ) -> Result<(Turn, Option<Live>), DeliveryError> {
+        let mut seen = self.repositories.subscribe();
+        let place = loop {
+            if let Some(place) = try_enter(&self.repositories, &aim.common_dir) {
+                break place;
+            }
+            if !queue && self.is_open_to_another(aim, request).await? {
+                return Ok((Turn::Taken, None));
+            }
+            let free = seen.wait_for(|busy| !busy.contains(&aim.common_dir));
+            let _ = tokio::time::timeout(TURN_PAUSE, free).await;
+        };
         for look in 0..TURN_LOOKS {
             if look > 0 {
                 tokio::time::sleep(TURN_PAUSE).await;
             }
-            let turn = turn::take(&aim.common_dir);
+            let common_dir = aim.common_dir.clone();
+            let turn = blocking(move || turn::take(&common_dir)).await?;
             if !matches!(turn, Turn::Taken) {
-                return Ok(turn);
+                return Ok((turn, Some(place)));
             }
-            let open = self.records.open(aim).await?;
-            if open.is_some_and(|open| open != request) {
+            if self.is_open_to_another(aim, request).await? {
                 break;
             }
         }
-        Ok(Turn::Taken)
+        Ok((Turn::Taken, None))
+    }
+
+    async fn is_open_to_another(&self, aim: &Aim, request: &str) -> Result<bool, DeliveryError> {
+        let open = self.records.open(aim).await?;
+        Ok(open.is_some_and(|open| open != request))
     }
 
     /// What the Host has to [`Self::reconcile`] after a start and after a lost answer.
@@ -536,35 +572,37 @@ impl Deliveries {
         }
         listed
     }
-
-    /// Waits for whoever works on the same request in this process.
-    async fn enter(&self, request: &str) -> Live {
-        let mut seen = self.live.subscribe();
-        loop {
-            let entered = self
-                .live
-                .send_if_modified(|live| live.insert(request.to_owned()));
-            if entered {
-                return Live {
-                    all: self.live.clone(),
-                    request: request.to_owned(),
-                };
-            }
-            // It can't fail while this has a sender.
-            let _ = seen.wait_for(|live| !live.contains(request)).await;
-        }
-    }
 }
 
+/// Its key is taken in this process until it is dropped.
 struct Live {
-    all: watch::Sender<HashSet<String>>,
-    request: String,
+    all: Busy,
+    key: String,
+}
+
+fn try_enter(all: &Busy, key: &str) -> Option<Live> {
+    let entered = all.send_if_modified(|busy| busy.insert(key.to_owned()));
+    entered.then(|| Live {
+        all: all.clone(),
+        key: key.to_owned(),
+    })
+}
+
+async fn enter(all: &Busy, key: &str) -> Live {
+    let mut seen = all.subscribe();
+    loop {
+        if let Some(live) = try_enter(all, key) {
+            return live;
+        }
+        // It can't fail while `all` is a sender.
+        let _ = seen.wait_for(|busy| !busy.contains(key)).await;
+    }
 }
 
 impl Drop for Live {
     fn drop(&mut self) {
         self.all.send_modify(|live| {
-            live.remove(&self.request);
+            live.remove(&self.key);
         });
     }
 }

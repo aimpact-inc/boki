@@ -7,7 +7,7 @@ use std::time::Duration;
 use std::{ffi::OsString, fs};
 
 use super::command::{Fault, Git, Tools, run};
-use super::inspect::{entries, exists, marked, path};
+use super::inspect::{entries, exists, marked, path, unsure};
 use super::*;
 
 const LSOF: &str = "/usr/sbin/lsof";
@@ -43,26 +43,13 @@ fn is_worktree(folder: &Path, common: &Path) -> bool {
         })
 }
 
-/// What is in there and nowhere else. An agent wrote the folder and could write the settings of
-/// the repository, so nothing that these name may run.
+/// What is in there and nowhere else. An agent wrote the folder, so nothing that it could have set
+/// up may run.
 fn contents(git: &Git, folder: &Path, candidate: &str) -> Result<Vec<Keep>, Fault> {
-    let question = [
-        "config",
-        "-z",
-        "--name-only",
-        "--get-regexp",
-        r"^filter\..*\.(clean|smudge|process)$",
-    ];
-    let answer = git.ask(folder, &question, &[])?;
-    let filters: Vec<_> = match answer.code {
-        Some(0) => entries(&answer.out)
-            .map(|name| String::from_utf8(name.to_vec()).map_err(|_| Fault))
-            .collect::<Result<_, _>>()?,
-        Some(1) => vec![],
-        _ => return Err(Fault),
-    };
-    // At worst a file then looks changed that isn't.
-    let git = &git.without_filters(&filters);
+    let (git, filters) = &git.without_filters(folder)?;
+    if *filters && !unsure(git, folder)?.is_empty() {
+        return Err(Fault);
+    }
     // Git would look into a submodule with the settings that are in there.
     let staged = git.read(folder, &["ls-files", "-s", "-z"])?;
     let submodule = entries(&staged)

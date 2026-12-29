@@ -145,6 +145,10 @@ fn judge(git: &Git, aim: &Aim, preview: &mut Preview) -> Result<Option<Verdict>,
         preview.files.truncate(FILES_MAX);
         (!preview.files.is_empty()).then_some(Verdict::Blocked(why))
     };
+    let (git, filters) = &git.without_filters(&tree.folder)?;
+    if *filters && let Some(verdict) = found(Blocked::Filter, unsure(git, &tree.folder)?) {
+        return Ok(Some(verdict));
+    }
     let status = git.read(&tree.folder, &STATUS)?;
     let dirty = entries(&status).filter_map(|entry| entry.get(3..));
     if let Some(verdict) = found(Blocked::Dirty, dirty.map(path).collect()) {
@@ -221,6 +225,10 @@ fn look_back(git: &Git, aim: &Aim, found: bool) -> Result<Outcome, Unclear> {
 }
 
 fn folder_now(git: &Git, aim: &Aim, tree: &Tree, after: &str) -> Result<FolderNow, Fault> {
+    let (git, filters) = &git.without_filters(&tree.folder)?;
+    if *filters && !unsure(git, &tree.folder)?.is_empty() {
+        return Ok(FolderNow::Changed);
+    }
     let status = git.read(&tree.folder, &STATUS)?;
     // The second letter compares the files with the index.
     if entries(&status).any(|entry| entry.get(1) != Some(&b' ')) {
@@ -520,13 +528,19 @@ fn needs_filter(git: &Git, folder: &Path, aim: &Aim, paths: &Paths) -> Result<bo
     }
     // The candidate brings its own `.gitattributes`. The folder can have one that isn't tracked.
     let source = format!("--source={}", aim.candidate);
-    Ok(any_filter(git, folder, &[&source], &names)? || any_filter(git, folder, &[], &names)?)
+    Ok(!filtered(git, folder, &[&source], &names)?.is_empty()
+        || !filtered(git, folder, &[], &names)?.is_empty())
 }
 
-/// Whether one of the files, each name with a NUL behind it, is to go through a filter.
-fn any_filter(git: &Git, folder: &Path, options: &[&str], names: &[u8]) -> Result<bool, Fault> {
+/// Those of the files, each name with a NUL behind it, that are to go through a filter.
+fn filtered(
+    git: &Git,
+    folder: &Path,
+    options: &[&str],
+    names: &[u8],
+) -> Result<Vec<PathBuf>, Fault> {
     if names.is_empty() {
-        return Ok(false);
+        return Ok(vec![]);
     }
     let question = [&["check-attr"], options, &["-z", "--stdin", "filter"]].concat();
     let answer = git.ask(folder, &question, names)?.success()?;
@@ -534,7 +548,44 @@ fn any_filter(git: &Git, folder: &Path, options: &[&str], names: &[u8]) -> Resul
     let words: Vec<_> = answer.split(|b| *b == 0).collect();
     let (answers, _) = words.as_chunks::<3>();
     let plain = |value: &[u8]| value == b"unspecified" || value == b"unset";
-    Ok(!answers.iter().all(|[_, _, value]| plain(value)))
+    let filtered = answers.iter().filter(|[_, _, value]| !plain(value));
+    Ok(filtered.map(|[name, _, _]| path(name)).collect())
+}
+
+/// Tracked files that only a filter could compare: Git can't tell from their size and times that
+/// they are as it wrote them. A `git status` of the user settles that. `git` runs no filter.
+pub(super) fn unsure(git: &Git, folder: &Path) -> Result<Vec<PathBuf>, Fault> {
+    let mut files = filtered(git, folder, &[], &git.read(folder, &["ls-files", "-z"])?)?;
+    if files.is_empty() {
+        return Ok(files);
+    }
+    let answer = touched(git, folder)?;
+    let touched: HashSet<_> = entries(&answer).map(path).collect();
+    // For a file as new as the index it does, because the times don't tell then.
+    let question = ["rev-parse", "--path-format=absolute", "--git-path", "index"];
+    let index = git.read(folder, &question)?;
+    let index = path(index.strip_suffix(b"\n").unwrap_or(&index));
+    let written = fs::metadata(index).map_err(|_| Fault)?.mtime();
+    files.retain(|name| {
+        touched.contains(name)
+            || fs::symlink_metadata(folder.join(name)).is_ok_and(|file| file.mtime() >= written)
+    });
+    Ok(files)
+}
+
+/// Tracked files with another size or other times than Git knows, each with a NUL behind it. This
+/// doesn't look into them.
+fn touched(git: &Git, folder: &Path) -> Result<Vec<u8>, Fault> {
+    let question = ["diff-files", "-z", "--name-only", "--ignore-submodules=all"];
+    git.read(folder, &question)
+}
+
+/// Those of them that Git can compare without a filter. The others have to stay in doubt.
+pub(super) fn only_touched(git: &Git, folder: &Path) -> Result<Vec<u8>, Fault> {
+    let names = touched(git, folder)?;
+    let filtered: HashSet<_> = filtered(git, folder, &[], &names)?.into_iter().collect();
+    let plain = entries(&names).filter(|name| !filtered.contains(&path(name)));
+    Ok(plain.flat_map(|name| [name, b"\0"].concat()).collect())
 }
 
 fn one_name_twice(git: &Git, folder: &Path, paths: &Paths) -> Result<bool, Fault> {

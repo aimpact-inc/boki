@@ -14,8 +14,8 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::Duration;
 
-use super::command::{Fault, Git, wait};
-use super::inspect::{inspect, read_back};
+use super::command::{Fault, Git, hold, wait};
+use super::inspect::{inspect, only_touched, read_back};
 use super::*;
 
 const MOVE_WITHIN: Duration = Duration::from_secs(30);
@@ -34,21 +34,30 @@ pub(super) fn deliver(git: &Git, order: &Order, turn: &File) -> Outcome {
     // In the folder of the target, because the lock of `HEAD` is the one of that folder.
     let place = order.place.as_ref().map(|place| Path::new(&place.folder));
     let folder = place.unwrap_or(Path::new(&aim.root));
-    let Ok(ready) = Move::prepare(git, folder, order) else {
+    let Ok((git, _)) = &git.without_filters(folder) else {
+        return refused(Blocked::Unreadable);
+    };
+    let Ok(ready) = Move::prepare(git, folder, order, turn) else {
         return match check(git, order) {
             Err(Verdict::Blocked(why)) => refused(why),
             _ => refused(Blocked::Locked),
         };
     };
     if place.is_some() {
-        // Without it `read-tree` takes a file for changed that was only touched. It exits with 1
-        // for files that did change, and the check tells which.
-        let _ = git.write(
-            folder,
-            &["update-index", "-q", "--refresh"],
-            FILES_WITHIN,
-            turn,
-        );
+        let Ok(files) = only_touched(git, folder) else {
+            return refused(Blocked::Unreadable);
+        };
+        if !files.is_empty() {
+            // Without it `read-tree` takes them for changed. If one is, the check tells.
+            let refresh = [
+                "--literal-pathspecs",
+                "add",
+                "--refresh",
+                "--pathspec-from-file=-",
+                "--pathspec-file-nul",
+            ];
+            let _ = git.write(folder, &refresh, &files, FILES_WITHIN, turn);
+        }
     }
     match check(git, order) {
         Ok(()) => {}
@@ -58,7 +67,7 @@ pub(super) fn deliver(git: &Git, order: &Order, turn: &File) -> Outcome {
     }
     if place.is_some() {
         let update = ["read-tree", "-m", "-u", &aim.expected, &aim.candidate];
-        let updated = git.write(folder, &update, FILES_WITHIN, turn);
+        let updated = git.write(folder, &update, &[], FILES_WITHIN, turn);
         if updated.and_then(|answer| answer.success()).is_err() {
             drop(ready);
             // It can have failed halfway, as with a full disk.
@@ -94,13 +103,14 @@ struct Move {
 }
 
 impl Move {
-    fn prepare(git: &Git, folder: &Path, order: &Order) -> Result<Self, Fault> {
+    fn prepare(git: &Git, folder: &Path, order: &Order, turn: &File) -> Result<Self, Fault> {
         let mut command = git.command(folder);
         // The reflog names the request, and is how the user finds the commit from before.
         let reason = format!("boki: fast-forward ({})", order.request);
         command
             .args(["update-ref", "-m", &reason, "--stdin"])
             .stdin(Stdio::piped());
+        hold(&mut command, turn)?;
         let mut child = command.spawn().map_err(|_| Fault)?;
         let (tell, answers) = mpsc::channel();
         if let Some(output) = child.stdout.take() {
