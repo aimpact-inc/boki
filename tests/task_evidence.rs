@@ -708,6 +708,19 @@ async fn a_finding_that_comes_while_the_work_goes_on_is_handed_over_with_the_nex
     desk.verified(THIRD).await;
     assert_eq!(desk.verdict().await.fixes, []);
 
+    // One finding before it was sent back, and one after.
+    let mut desk = Desk::new(Some("main")).await;
+    let one = desk.verified(FIRST).await;
+    let both = vec![seat("r1", reader()), seat("r2", second_reader())];
+    desk.ask(&one, both).await.unwrap();
+    desk.report(answer(&one, reader(), "r1", blocks("Wrong zone")))
+        .await;
+    desk.send_back(&one).await.unwrap();
+    desk.report(answer(&one, second_reader(), "r2", blocks("Wrong day")))
+        .await;
+    desk.verified(SECOND).await;
+    assert_eq!(desk.verdict().await.fixes.len(), 2);
+
     // What the user sends back is there to look at in the same way.
     let (desk, _) = in_round_2().await;
     let fixes = desk.verdict().await.fixes;
@@ -739,6 +752,15 @@ async fn what_passed_is_read_anew_when_something_else_is_asked_for() {
         let verdict = desk.verdict().await;
         assert_eq!((verdict.stage, verdict.round), (Stage::Blocked, Some(2)));
     }
+
+    // What nobody has passed goes on in its round, whatever is asked for now.
+    let (mut desk, two) = in_round_2().await;
+    desk.report(answer(&two, reader(), "r2", Opinion::Ended))
+        .await;
+    desk.edit(|brief| brief.goal = "Export all of it".into())
+        .await;
+    desk.review(&two, "r3", blocks("Not all of it")).await;
+    assert_eq!(desk.stage().await, Stage::Blocked);
 
     // Asked again for the same, it is still round 2.
     let (mut desk, two) = in_round_2().await;

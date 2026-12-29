@@ -373,8 +373,7 @@ struct Version<'a> {
     number: u8,
     /// So many of the makers worked on it.
     makers: usize,
-    /// Each with the number that it had when it was asked for.
-    rounds: Vec<(&'a Round, u8)>,
+    rounds: Vec<&'a Round>,
     answers: Vec<&'a Evidence>,
 }
 
@@ -399,14 +398,14 @@ impl Found<'_> {
 
 impl<'a> Version<'a> {
     fn open(&self) -> impl Iterator<Item = &'a Seat> {
-        let seats = self.rounds.iter().flat_map(|(round, _)| &round.seats);
+        let seats = self.rounds.iter().flat_map(|round| &round.seats);
         seats.filter(|seat| self.answers.iter().all(|e| !e.answers(&seat.id)))
     }
 
     /// As many independent reviewers as asked for have answered in a round that asked for the same,
     /// and no one is left.
     fn is_read(&self, asks: Asks, makers: &[&By]) -> bool {
-        let same = self.rounds.iter().map(|(round, _)| round);
+        let same = self.rounds.iter();
         let same: Vec<_> = same.filter(|round| Asks::of(round) == asks).collect();
         let mut independent = vec![];
         for evidence in &self.answers {
@@ -427,14 +426,14 @@ impl<'a> Version<'a> {
     fn passed(&self, makers: &[&By]) -> bool {
         self.rounds
             .last()
-            .is_some_and(|(last, _)| self.is_read(Asks::of(last), makers))
+            .is_some_and(|last| self.is_read(Asks::of(last), makers))
             && !self.answers.iter().any(|evidence| evidence.blocks())
     }
 
     /// The number of a round that would be asked for now. What passed was right for what was asked
     /// for then. When something else is asked for, the count begins again.
     fn number_for(&self, asks: Asks, makers: &[&By]) -> u8 {
-        let last = self.rounds.last().map(|(round, _)| Asks::of(round));
+        let last = self.rounds.last().map(|round| Asks::of(round));
         if last.is_some_and(|last| last != asks) && self.passed(makers) {
             1
         } else {
@@ -521,7 +520,7 @@ impl<'a> Rounds<'a> {
             self.fixes.clear();
         }
         version.number = number;
-        version.rounds.push((round, number));
+        version.rounds.push(round);
     }
 
     fn answer(&mut self, id: &'a str, evidence: &'a Evidence) {
@@ -530,13 +529,13 @@ impl<'a> Rounds<'a> {
             return;
         };
         let asked = |round: &Round| round.seats.iter().any(|seat| evidence.answers(&seat.id));
-        let Some((_, number)) = version.rounds.iter().find(|(round, _)| asked(round)) else {
+        if !version.rounds.iter().any(|round| asked(round)) {
             return;
-        };
+        }
         let found = Found {
             id,
             evidence,
-            number: *number,
+            number: version.number,
         };
         version.answers.push(evidence);
         if evidence.blocks() {
@@ -724,9 +723,9 @@ impl<'a> Case<'a> {
         // The one that was reported last. But a report can be late, so a pass does not take the place
         // of a run that ended after it without passing.
         let valid = runs.last().map(|last| {
-            let later = runs.iter().filter(|(_, ended, outcome)| {
-                last.2 == Outcome::Passed && *outcome != Outcome::Passed && *ended > last.1
-            });
+            let later = runs
+                .iter()
+                .filter(|(_, ended, outcome)| *outcome != Outcome::Passed && *ended > last.1);
             later.last().unwrap_or(last).0
         });
         if valid != Some(id) {
