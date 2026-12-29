@@ -47,7 +47,8 @@ use byok_device::connection::{HttpTransport, Introduction};
 use byok_device::environment as device_env;
 use byok_device::executions::Executions;
 use byok_device::gateway::{
-    RemoteAuth, RemoteError, RemoteMcpStore, RemoteSecret, RemoteSecretChange, RemoteSpec,
+    RemoteAuth, RemoteError, RemoteMcpStore, RemoteSecret, RemoteSecretChange, RemoteServerRecord,
+    RemoteSpec,
 };
 use byok_device::home::{DeviceRoot, HomeError};
 use byok_device::http::{Client, IN_PROCESS_ORIGIN};
@@ -5711,13 +5712,13 @@ impl PersonalHostBridge {
 
     fn project_mcp(&self) -> (Vec<HostMcpServerSnapshot>, Vec<HostMcpAllowlistSnapshot>) {
         let plugins = self.plugins.list();
-        let owner = |id: &str| {
+        let owner = |server: &RemoteServerRecord| {
             let plugin = plugins
                 .iter()
-                .find(|p| p.mcp_servers.iter().any(|m| m.id.as_str() == id));
+                .find(|p| p.mcp_servers.iter().any(|m| m.id.as_str() == server.id));
             match plugin {
                 Some(p) => McpOwner::Plugin(p.manifest.name.clone().into()),
-                None if id == crate::connectors::NOTION => McpOwner::App,
+                None if crate::connectors::is_notion(server) => McpOwner::App,
                 None => McpOwner::User,
             }
         };
@@ -5725,6 +5726,7 @@ impl PersonalHostBridge {
             Ok(list) => list
                 .into_iter()
                 .map(|srv| {
+                    let owner = owner(&srv);
                     let auth_summary = match srv.auth {
                         RemoteAuth::None => "none".to_owned(),
                         RemoteAuth::BearerToken => "bearer".to_owned(),
@@ -5732,7 +5734,7 @@ impl PersonalHostBridge {
                         RemoteAuth::OAuth { .. } => "oauth".to_owned(),
                     };
                     HostMcpServerSnapshot {
-                        owner: owner(&srv.id),
+                        owner,
                         id: srv.id,
                         name: srv.name,
                         url: srv.url,

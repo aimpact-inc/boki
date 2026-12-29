@@ -2039,6 +2039,20 @@ fn device_subsystems_round_trip_and_restart_persistence() -> Result<(), String> 
     bridge
         .install_plugin(&plugin_dir)
         .map_err(|e| e.to_string())?;
+    // The name of an app does not make a server that the user added the app's.
+    bridge
+        .add_remote_mcp("notion", "https://notes.example/mcp", None)
+        .map_err(|e| e.to_string())?;
+    let named = rt.block_on(bridge.snapshot()).map_err(|e| e.to_string())?;
+    assert!(
+        named
+            .mcp_servers
+            .iter()
+            .any(|s| s.id == "notion" && s.owner == McpOwner::User)
+    );
+    bridge
+        .remove_remote_mcp("notion")
+        .map_err(|e| e.to_string())?;
     drop(bridge);
 
     // Restart on the same root + FileSecrets: verify durable state survives!

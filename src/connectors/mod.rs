@@ -10,7 +10,7 @@ use crate::bridge::{PersonalHostBridge, SharedSecrets};
 use crate::desktop::browser::host::Browsers;
 use byok_device::gateway::{
     OAuthAuthorizationRequest, OAuthLoginOptions, OAuthOpener, RemoteAuth, RemoteSecretChange,
-    RemoteSpec,
+    RemoteServerRecord, RemoteSpec,
 };
 use serde_json::Value;
 use std::{path::PathBuf, sync::Arc, time::Duration};
@@ -185,6 +185,13 @@ impl OAuthOpener for NotionOpener {
     }
 }
 const NOTION_GRANT: &str = "boki.notion.grant.v1";
+/// Whether a server is the one that signing in to Notion made. A user may give a server of their
+/// own the same name.
+pub(crate) fn is_notion(server: &RemoteServerRecord) -> bool {
+    server.id == NOTION
+        && server.url == NOTION_URL
+        && matches!(server.auth, RemoteAuth::OAuth { .. })
+}
 fn notion_state(host: &PersonalHostBridge, keys: &SharedSecrets) -> Result<State> {
     let Some(r) = host
         .remote_mcp()
@@ -193,7 +200,7 @@ fn notion_state(host: &PersonalHostBridge, keys: &SharedSecrets) -> Result<State
     else {
         return Ok(State::Off);
     };
-    if r.url != NOTION_URL || !matches!(r.auth, RemoteAuth::OAuth { .. }) {
+    if !is_notion(&r) {
         return Err(Problem::Conflict);
     }
     Ok(if r.has_secret {
