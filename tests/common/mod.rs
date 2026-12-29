@@ -7,9 +7,9 @@ use async_trait::async_trait;
 use byok_device::runtimes::Candidate;
 use byok_kernel::Executor;
 use byok_runtime::{
-    AccountConfig, AccountStatus, Control, ControlError, Descriptor, Event, Found, Launch,
-    OpenError, Runtime, Session, SessionRef, StillRunning, ToolCall, ToolGate, ToolText, TurnEnd,
-    UserInput, Verdict,
+    AccountConfig, AccountStatus, AccountUsage, Control, ControlError, Descriptor, Event, Found,
+    Launch, OpenError, Runtime, Session, SessionRef, StillRunning, ToolCall, ToolGate, ToolText,
+    TurnEnd, UserInput, Verdict,
 };
 use byok_wire::v9::offer::ExecutionTarget;
 use byok_wire::v9::{MessageType, Payload};
@@ -23,6 +23,7 @@ use tokio::sync::{mpsc, oneshot};
 /// - `[[gate]]`: invokes `tool_gate.authorize` on a synthetic `write` call and emits
 ///   `"Gated turn completed."` when allowed or the denial reason when rejected.
 /// - `[[hold]]`: emits `"Holding turn..."` and waits until interrupted.
+/// - `[[delegate]]`: use the Host result tool to open work with the selected executor.
 /// - `[[who]]`: names this runtime and the agents that its prompt offers for tasks.
 /// - anything else: emits `"Scripted reply."` and completes.
 #[derive(Debug)]
@@ -93,12 +94,13 @@ pub fn agent_with_sign_in(
     runtime.descriptor.read_only = !never_asks;
     runtime.descriptor.only_without_asking = never_asks;
     if !never_asks {
+        runtime.descriptor.subscription = true;
         runtime.descriptor.accounts = Some(AccountConfig {
             config_dir_env: "GATED_HOME".into(),
             keychain_service_prefix: None,
             login_args: vec!["login".into()],
             login_origins: Vec::new(),
-            usage_probe: false,
+            usage_probe: true,
         });
         runtime.status = Some(signed_in);
     }
@@ -175,6 +177,7 @@ enum TurnState {
 
 #[derive(Debug)]
 struct GatedControlState {
+    servers: Vec<byok_runtime::McpServer>,
     turn: Mutex<TurnState>,
     tool_gate: Option<Arc<dyn ToolGate>>,
     id: String,
@@ -227,7 +230,51 @@ impl GatedControlState {
                 .ok()?;
             std::future::pending::<()>().await;
         }
-        let delta = if text.contains("[[who]]") {
+        let host_state = || -> Option<serde_json::Value> {
+            let state = text
+                .split_once("# State of the Host now (data)\n")?
+                .1
+                .lines()
+                .next()?;
+            serde_json::from_str(state).ok()
+        };
+        let delta = if text.trim_end().ends_with("[[delegate]]") {
+            let state = host_state()?;
+            let [model] = state["models"].as_array()?.as_slice() else {
+                return None;
+            };
+            let server = self.servers.iter().find(|s| s.name == "byokagentresult")?;
+            let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+                "name":"submit_result","arguments":{"open_thread":[{
+                    "localId":"totals","title":"Totals","provider":model["id"],
+                    "request":"[[totals]]","reason":"Use the selected task executor"
+                }]}
+            }});
+            let reply: serde_json::Value = reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .ok()?
+                .post(&server.url)
+                .header("MCP-Protocol-Version", "2025-06-18")
+                .header("Accept", "application/json, text/event-stream")
+                .json(&request)
+                .send()
+                .await
+                .ok()?
+                .json()
+                .await
+                .ok()?;
+            assert!(reply.get("result").is_some() && reply["result"]["isError"] != true);
+            format!("Delegated to {}", model["id"])
+        } else if text.contains("# News of your threads (data)") && text.contains("fixture-totals")
+        {
+            let state = host_state()?;
+            let summaries = state["threads"]
+                .as_array()?
+                .iter()
+                .filter_map(|thread| thread["last"].as_str());
+            summaries.collect::<Vec<_>>().join("\n")
+        } else if text.contains("[[who]]") {
             let sees = |id: &&str| text.contains(&format!("agent:{id}"));
             let agents = ["claude", "codex", "grok", "opencode"];
             let sees: Vec<_> = agents.into_iter().filter(sees).collect();
@@ -266,10 +313,20 @@ impl Runtime for GatedRuntime {
         )
     }
 
+    async fn account_usage(&self, _launch: Launch) -> Result<AccountUsage, OpenError> {
+        Ok(AccountUsage::ReauthRequired {
+            reason: Some("expired".into()),
+        })
+    }
+
     async fn start(&self, launch: Launch) -> Result<Session, OpenError> {
+        if self.descriptor.subscription && (!launch.subscription || launch.provider_key.is_some()) {
+            return Err(OpenError::Missing("subscription".into()));
+        }
         let (tx, events) = mpsc::channel(32);
         let state = Arc::new(GatedControlState {
             turn: Mutex::new(TurnState::Idle(tx)),
+            servers: launch.mcp_servers,
             tool_gate: launch.tool_gate,
             id: self.descriptor.id.as_str().to_owned(),
         });

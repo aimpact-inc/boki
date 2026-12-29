@@ -50,6 +50,10 @@ mod smoke {
 
         assert!(by_id.contains_key("codex"), "missing codex descriptor");
         assert!(by_id.contains_key("claude"), "missing claude descriptor");
+        for id in ["grok", "opencode", "agy", "cursor", "dsh", "hermes", "omp"] {
+            let driver = by_id.get(id).expect("missing task driver").descriptor();
+            assert!(driver.mcp_servers && !driver.read_only, "{id}");
+        }
         let pi = by_id.get("pi").expect("missing pi descriptor");
         assert!(pi.descriptor().tool_gate);
         assert!(pi.descriptor().provider);
@@ -57,5 +61,62 @@ mod smoke {
 
         assert_no_worker_process(&program);
         drop(homes);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn acp_tasks_obey_the_worker_lifecycle() {
+        use byok_device::workspaces::Place;
+        use byok_runtime::testing::{Prompts, check_runtime};
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().canonicalize().unwrap();
+        let home = path.join("work");
+        let scratch = path.join("scratch");
+        let state = path.join("state");
+        for dir in [&home, &scratch, &state] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let executable = path.join("fixture");
+        std::fs::write(
+            &executable,
+            include_bytes!("../../../tests/fixtures/task-acp.py"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let place = Place {
+            home,
+            reads: None,
+            scratch,
+            state,
+        };
+        let root = DeviceRoot::open(&path).unwrap().recover().await;
+        let program = PathBuf::from(env!("CARGO_BIN_EXE_boki-worker"));
+        let env = byok_device::environment::of_agents(std::env::vars_os());
+        for runtime in root.workers(program).runtimes(env.clone()).await.unwrap() {
+            if !matches!(
+                runtime.descriptor().id.as_str(),
+                "cursor" | "dsh" | "hermes" | "omp"
+            ) {
+                continue;
+            }
+            let mut launch = place.launch(env.clone());
+            launch.executable = Some(executable.clone());
+            assert!(matches!(
+                byok_runtime::open(&runtime, launch.clone()).await,
+                Err(byok_runtime::OpenError::Missing(_))
+            ));
+            launch.without_asking = true;
+            check_runtime(
+                &runtime,
+                launch,
+                Prompts {
+                    short: "[[short]]",
+                    endless: "[[hold]]",
+                },
+            )
+            .await;
+        }
     }
 }

@@ -10,6 +10,7 @@ use byok_bot_collaboration::{
 };
 use byok_host::schedule::{Fields, Schedule};
 pub(crate) const TOOLS: &str = "boki.tools";
+const TASK_MODEL: &str = "boki.task_provider";
 const SPECIALIST: &str = "boki.specialist_provider";
 const LEAD_MODEL: &str = "boki.lead_model";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,6 +41,10 @@ pub enum Control {
     LeadModel {
         bot: String,
         choice: Option<LeadModel>,
+    },
+    TaskModel {
+        bot: String,
+        provider: Option<String>,
     },
     SpecialistModel {
         bot: String,
@@ -97,6 +102,7 @@ pub struct Automation {
     pub dreams: BTreeMap<BotId, Dream>,
     pub rules: Vec<Rule>,
     pub lead_models: BTreeMap<String, LeadModel>,
+    pub task_models: BTreeMap<String, String>,
     pub specialist_models: BTreeMap<String, String>,
     pub chief_models: BTreeMap<String, String>,
     pub models: BTreeMap<String, String>,
@@ -132,6 +138,12 @@ impl ChannelsStore {
         id: &BotId,
     ) -> Result<Option<Versioned<Option<String>>>, ChannelError> {
         load_json(&*self.store, &self.tenant, MODEL, id.as_str()).await
+    }
+    pub async fn task_model(
+        &self,
+        id: &BotId,
+    ) -> Result<Option<Versioned<Option<String>>>, ChannelError> {
+        load_json(&*self.store, &self.tenant, TASK_MODEL, id.as_str()).await
     }
     async fn specialist(
         &self,
@@ -210,8 +222,22 @@ impl ChannelsStore {
     pub async fn model_and_basis(
         &self,
         id: &BotId,
+        is_main: bool,
         next: Option<(&TurnId, &TurnId)>,
     ) -> Result<(Option<String>, Vec<RowCheck>), ChannelError> {
+        if !is_main
+            && let Some(chosen) = self.task_model(id).await?
+            && chosen.value.is_some()
+        {
+            return Ok((
+                chosen.value,
+                vec![RowCheck {
+                    area: TASK_MODEL.into(),
+                    key: id.to_string(),
+                    revision: chosen.revision,
+                }],
+            ));
+        }
         // Only the exact main turn to which this assignment bound a BBS page
         // can use the briefing profile. Other conversations keep their selection.
         if let Some((turn, _)) = next
@@ -378,6 +404,9 @@ impl Coordinator<'_> {
             if let Some(v) = self.board.lead_config(&id).await?.and_then(|r| r.value) {
                 out.lead_models.insert(a.id.clone(), v);
             }
+            if let Some(v) = self.board.task_model(&id).await?.and_then(|r| r.value) {
+                out.task_models.insert(a.id.clone(), v);
+            }
             if let Some(v) = self.board.specialist(&id).await?.and_then(|r| r.value) {
                 out.specialist_models.insert(a.id.clone(), v);
             }
@@ -486,9 +515,11 @@ impl Coordinator<'_> {
                 return Ok(id.to_string());
             }
             op @ (Control::Model { .. }
+            | Control::TaskModel { .. }
             | Control::ChiefModel { .. }
             | Control::SpecialistModel { .. }) => {
                 let (area, bot, provider) = match op {
+                    Control::TaskModel { bot, provider } => (TASK_MODEL, bot, provider),
                     Control::SpecialistModel { bot, provider } => (SPECIALIST, bot, provider),
                     Control::ChiefModel { bot, provider } => (BRIEFING, bot, provider),
                     Control::Model { bot, provider } => (MODEL, bot, provider),

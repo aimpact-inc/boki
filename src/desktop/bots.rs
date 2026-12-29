@@ -85,8 +85,11 @@ struct Model {
     id: String,
     name: SharedString,
     label: SharedString,
+    task_only: bool,
     /// It can answer in the chat itself.
     chats: bool,
+    /// It can work on tasks.
+    works: bool,
 }
 
 /// Which model answers for the bot of this chat, and which ones do its other work.
@@ -101,30 +104,49 @@ pub fn model_pick(nav: Nav) -> impl IntoElement {
                 id: p.name.to_string(),
                 name: p.name.clone(),
                 label: format!("{} · {}", p.name, p.model).into(),
+                task_only: false,
                 chats: p.key_state != ProviderKeyState::Missing,
+                works: p.key_state != ProviderKeyState::Missing,
             });
-            let local = s.agents.iter().map(|a| Model {
-                id: a.choice(),
-                name: service_name(&a.id),
-                label: service_name(&a.id),
-                chats: a.refusal(true).is_none(),
-            });
+            let local = s
+                .agents
+                .iter()
+                .filter(|a| a.state != crate::store::AgentState::DetectedOnly)
+                .map(|a| Model {
+                    id: a.choice(),
+                    name: service_name(&a.id),
+                    label: service_name(&a.id),
+                    task_only: !a.can_only_read,
+                    chats: a.refusal(true).is_none(),
+                    works: a.refusal(false).is_none(),
+                });
             keyed.chain(local).collect::<Vec<_>>()
         });
-        let (model, tasks, summaries, chief) = nav.board.with(|b| {
+        let (model, worker, tasks, summaries, chief) = nav.board.with(|b| {
             let leads = b
                 .chiefs
                 .iter()
                 .any(|c| c.bot_id.as_ref().is_some_and(|id| id.as_str() == bot.id));
             (
                 b.automation.models.get(&bot.id).cloned(),
+                b.automation.task_models.get(&bot.id).cloned(),
                 b.automation.specialist_models.get(&bot.id).cloned(),
                 b.automation.lead_models.get(&bot.id).cloned(),
                 leads.then(|| b.automation.chief_models.get(&bot.id).cloned()),
             )
         });
         let title = model.clone().map_or_else(
-            || tr("bots.defaultModel"),
+            || {
+                store.read(|s| {
+                    if !s.providers.is_empty() {
+                        return tr("bots.defaultModel");
+                    }
+                    s.agents.iter().find(|a| a.works_unchosen()).map_or_else(
+                        || tr("bots.defaultModel"),
+                        |a| crate::trf!("agents.auto", name = service_name(&a.id)),
+                    )
+                })
+            },
             |m| {
                 let known = models.iter().find(|p| p.id == m);
                 known.map_or_else(
@@ -135,38 +157,39 @@ pub fn model_pick(nav: Nav) -> impl IntoElement {
         );
         let choices = |now: Option<String>,
                        first: SharedString,
-                       may: fn(&Model) -> bool,
+                       for_task: bool,
                        set: fn(String, Option<String>) -> Control| {
             let id = bot.id.clone();
             let mut picks = vec![Pick::choice(first, now.is_none(), move || {
                 nav.manage(set(id.clone(), None));
             })];
-            picks.extend(models.iter().map(|p| {
+            picks.extend(models.iter().filter(|p| for_task || !p.task_only).map(|p| {
                 let (id, name) = (bot.id.clone(), p.id.clone());
                 Pick::choice(
                     p.label.clone(),
                     now.as_deref() == Some(p.id.as_str()),
                     move || nav.manage(set(id.clone(), Some(name.clone()))),
                 )
-                .disabled(!may(p))
+                .disabled(if for_task { !p.works } else { !p.chats })
             }));
             picks
         };
-        let mut picks = choices(
-            model,
-            tr("bots.defaultModel"),
-            |p| p.chats,
-            |bot, provider| Control::Model { bot, provider },
-        );
+        let mut picks = choices(model, tr("bots.defaultModel"), false, |bot, provider| {
+            Control::Model { bot, provider }
+        });
+        picks.push(Pick::More {
+            id: "bot-task-executor",
+            label: tr("bots.taskExecutor"),
+            picks: choices(worker, tr("bots.autoDelegate"), true, |bot, provider| {
+                Control::TaskModel { bot, provider }
+            }),
+        });
         picks.push(Pick::More {
             id: "bot-model-tasks",
             label: tr("bots.modelTasks"),
-            picks: choices(
-                tasks,
-                tr("bots.sameModel"),
-                |p| p.chats,
-                |bot, provider| Control::SpecialistModel { bot, provider },
-            ),
+            picks: choices(tasks, tr("bots.sameModel"), false, |bot, provider| {
+                Control::SpecialistModel { bot, provider }
+            }),
         });
         // The same models, each with a brief way of summing up.
         let id = bot.id.clone();
@@ -180,7 +203,7 @@ pub fn model_pick(nav: Nav) -> impl IntoElement {
                 });
             },
         )];
-        for p in &models {
+        for p in models.iter().filter(|p| !p.task_only) {
             for low_effort in [false, true] {
                 let choice = LeadModel {
                     provider: p.id.clone(),
@@ -216,12 +239,9 @@ pub fn model_pick(nav: Nav) -> impl IntoElement {
             picks.push(Pick::More {
                 id: "bot-model-updates",
                 label: tr("bots.modelUpdates"),
-                picks: choices(
-                    now,
-                    tr("bots.sameModel"),
-                    |p| p.chats,
-                    |bot, provider| Control::ChiefModel { bot, provider },
-                ),
+                picks: choices(now, tr("bots.sameModel"), false, |bot, provider| {
+                    Control::ChiefModel { bot, provider }
+                }),
             });
         }
         picks.push(Pick::link("bots.models", move || {

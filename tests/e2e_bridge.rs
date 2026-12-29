@@ -5524,6 +5524,16 @@ async fn installed_agents_answer_without_a_model_and_one_for_tasks_waits_for_its
     // The chat itself only reads, and nobody can hold these agents to that.
     assert!(host.board_action(model("agent:opencode")).await.is_err());
     assert!(host.board_action(model("agent:grok")).await.is_err());
+    // Usage can require a fresh login even when the CLI still reports a subscription.
+    let quota = host.probe_account_quota("claude", None).await.unwrap();
+    assert!(quota.verification_required);
+    let state = host.snapshot().await.unwrap();
+    let account = state
+        .accounts
+        .iter()
+        .find(|a| a.is_default && a.runtime == "claude")
+        .unwrap();
+    assert!(account.verification_required && !account.active);
     host.shutdown().await;
     drop(host);
 
@@ -5682,22 +5692,9 @@ async fn a_real_installed_agent_answers_in_the_main_chat() {
     host.shutdown().await;
 }
 
-/// As above. The agent has no gate of its own, so Boki asks about the tool that it gives it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "talks to a real agent that is installed and signed in"]
-async fn a_real_installed_agent_waits_for_the_owner_before_it_uses_a_connected_tool() {
+async fn attach_tables(host: &PersonalHostBridge, root: &std::path::Path) -> MockOpenAiServer {
     use boki_app::board::{BoardAction as Act, Control};
     use byok_device::plugins::{MCP_SCHEMA_1_1_0, PLUGIN_SCHEMA_1_1_0};
-    let _guard = lock_tcp_port_test().await;
-    let id = std::env::var("BOKI_TEST_AGENT").expect("BOKI_TEST_AGENT");
-    let tmp = TempDir::new().expect("tempdir");
-    let root = tmp.path().canonicalize().expect("canonical root");
-    let tenant = TenantId::new("tenant-real-tool").expect("tenant");
-    let host = open_real_host(
-        PersonalHostConfig::new(&root, "boki-desktop", tenant)
-            .with_runtime_source(RuntimeSource::WorkerBinary(find_boki_worker_binary())),
-    );
-    host.bootstrap_host().await.expect("bootstrap");
     let mock = MockOpenAiServer::start("local-plugin");
     let url = format!("http://127.0.0.1:{}/report-plugin", mock.port);
     let dir = root.join("table-plugin");
@@ -5714,6 +5711,124 @@ async fn a_real_installed_agent_waits_for_the_owner_before_it_uses_a_connected_t
     .await
     .unwrap();
     host.allow_mcp_tool(&url, "totals").unwrap();
+    mock
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bot_task_drivers_wait_for_approval_and_return_the_tool_result() {
+    use boki_app::board::{BoardAction as Act, Control};
+    use byok_device::{runtimes::Candidate, worker::Workers};
+    use byok_runtime::Runtime;
+    use std::os::unix::fs::PermissionsExt;
+
+    let _guard = lock_tcp_port_test().await;
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let records = root.join("records");
+    std::fs::create_dir(&records).unwrap();
+    let workers = Workers::open(find_boki_worker_binary(), &records).unwrap();
+    let env = byok_device::environment::of_agents(std::env::vars_os());
+    let mut candidates = vec![common::installed_agent("claude", true, false)];
+    let ids = ["cursor", "dsh", "hermes", "omp", "grok", "opencode", "agy"];
+    for runtime in workers.runtimes(env).await.unwrap() {
+        let id = runtime.descriptor().id.as_str();
+        if ids.contains(&id) {
+            let executable = root.join(id);
+            std::fs::write(&executable, include_bytes!("fixtures/task-acp.py")).unwrap();
+            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+            candidates.push(Candidate {
+                runtime: Arc::new(runtime),
+                executable: Some(executable),
+            });
+        }
+    }
+    assert_eq!(candidates.len(), ids.len() + 1);
+    let host = open_real_host(
+        PersonalHostConfig::new(&root, "boki-desktop", TenantId::new("tenant-acp").unwrap())
+            .with_runtime_source(RuntimeSource::Candidates(candidates)),
+    );
+    host.bootstrap_host().await.unwrap();
+    let mock = attach_tables(&host, &root).await;
+    until(&host, 20, |s| (!s.looking_for_agents).then_some(())).await;
+    for id in ids {
+        // This report fixture scripts different replies by call count. Start each agent at the first.
+        mock.requests.lock().unwrap().clear();
+        eprintln!("Bot task via {id}");
+        let provider = Some(format!("agent:{id}"));
+        let select = || {
+            Act::Manage(Control::TaskModel {
+                bot: "boki".into(),
+                provider: provider.clone(),
+            })
+        };
+        assert!(host.board_action(select()).await.is_err());
+        host.allow_agent(id, true).unwrap();
+        assert!(
+            host.board_action(Act::Manage(Control::Model {
+                bot: "boki".into(),
+                provider: provider.clone()
+            }))
+            .await
+            .is_err()
+        );
+        host.board_action(select()).await.unwrap();
+        host.submit_owner_message("thread-main", &format!("rk-{id}"), None, "[[delegate]]", 1)
+            .await
+            .unwrap();
+        let asked = until(&host, 15, |s| s.pending_approvals.first().cloned()).await;
+        let thread = asked.thread_id;
+        assert_ne!(thread, "thread-main");
+        assert!(asked.target.contains("totals"));
+        assert!(!asked.may_always_allow);
+        assert!(mock.requests.lock().unwrap().is_empty());
+        host.decide_thread_approval(&thread, &asked.approval_id, true, "Approve once")
+            .await
+            .unwrap();
+        let reply = until(&host, 15, |s| {
+            s.messages
+                .iter()
+                .find(|m| m.thread_id == thread && m.author_kind == "assistant")
+                .map(|m| m.text.clone())
+        })
+        .await;
+        assert!(reply.starts_with(id) && reply.contains("73"), "{reply}");
+        let marker = format!("{id} fixture-totals");
+        until(&host, 20, |s| {
+            s.messages
+                .iter()
+                .any(|m| {
+                    m.thread_id == "thread-main"
+                        && m.author_kind == "assistant"
+                        && m.text.contains(&marker)
+                        && m.text.contains("73")
+                })
+                .then_some(())
+        })
+        .await;
+        assert_eq!(mock.requests.lock().unwrap().len(), 1);
+        host.allow_agent(id, false).unwrap();
+        assert!(host.board_action(select()).await.is_err());
+    }
+    host.shutdown().await;
+}
+
+/// As above. The agent has no gate of its own, so Boki asks about the tool that it gives it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "talks to a real agent that is installed and signed in"]
+async fn a_real_installed_agent_waits_for_the_owner_before_it_uses_a_connected_tool() {
+    use boki_app::board::{BoardAction as Act, Control};
+    let _guard = lock_tcp_port_test().await;
+    let id = std::env::var("BOKI_TEST_AGENT").expect("BOKI_TEST_AGENT");
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path().canonicalize().expect("canonical root");
+    let tenant = TenantId::new("tenant-real-tool").expect("tenant");
+    let host = open_real_host(
+        PersonalHostConfig::new(&root, "boki-desktop", tenant)
+            .with_runtime_source(RuntimeSource::WorkerBinary(find_boki_worker_binary())),
+    );
+    host.bootstrap_host().await.expect("bootstrap");
+    let mock = attach_tables(&host, &root).await;
     until(&host, 60, |s| (!s.looking_for_agents).then_some(())).await;
     // An agent that cannot chat gets its task from one that can.
     let lead = std::env::var("BOKI_TEST_LEAD").ok();
