@@ -487,18 +487,16 @@ impl CodeStore {
         self.project.get()
     }
 
-    /// Narrows the lists to `project`. What the Inbox then shows was never scrolled.
+    /// Narrows the lists to `project`. That is not a way back, so the Inbox starts at its top.
     pub fn narrow(self, project: Option<String>) {
-        if self.selected.with_untracked(Option::is_some) {
-            self.scrolled.replace(Point::default());
-        }
+        self.scrolled.replace(Point::default());
+        self.opened.replace(None);
         self.project.set(project);
     }
 
-    /// Shows the Inbox of `project` from its top, which is not a way back.
+    /// Shows the Inbox of `project`.
     pub fn to_project(self, project: String) {
         self.narrow(Some(project));
-        self.opened.replace(None);
         self.to_inbox();
     }
 

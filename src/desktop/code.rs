@@ -400,7 +400,7 @@ struct CameFrom {
 
 /// What needs the user, then what they can look at, then what goes on without them. Opening a
 /// terminal gives it the size of this window, so this shows until the user picks one.
-fn inbox(code: CodeStore) -> impl IntoElement {
+fn inbox(nav: Nav, code: CodeStore) -> impl IntoElement {
     let [asks, failed, unknown, results, working] = [
         Class::NeedsYou,
         Class::Failed,
@@ -416,9 +416,23 @@ fn inbox(code: CodeStore) -> impl IntoElement {
         line: element_ref(),
     };
     let line = from.line;
-    // The line is not on screen before this frame ends, and only then takes the focus.
-    request_animation_frame(move |_| line.focus());
+    // The line is not on screen before this frame ends. The search keeps the keyboard when a
+    // connection returns under it.
+    request_animation_frame(move |_| {
+        if !nav.searching.get_untracked() {
+            line.focus();
+        }
+    });
+    let page = element_ref();
+    let shown = stored(code.project());
+    effect(move || {
+        let project = code.project();
+        if shown.replace(project.clone()) != project {
+            page.scroll_to(Point::default(), false);
+        }
+    });
     scroll()
+        .element_ref(&page)
         .test_id("code-inbox-page")
         .content_offset(code.scrolled.get())
         .on_scroll(move |at: &ScrollEvent| {
@@ -696,7 +710,7 @@ pub fn code_page(nav: Nav, code: CodeStore) -> impl IntoElement {
                 Shown::Nothing => {
                     middle(empty("square-terminal", "code.nothing", view()).into_element())
                 }
-                Shown::Inbox => inbox(code).into_element(),
+                Shown::Inbox => inbox(nav, code).into_element(),
                 Shown::Ended => {
                     let back = quiet_btn("code-to-inbox", move || tr("code.back"), false, back);
                     middle(empty("square-terminal", "code.ended", back).into_element())

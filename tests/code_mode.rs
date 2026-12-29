@@ -611,7 +611,51 @@ fn the_way_back_leads_to_the_same_line() -> Result<(), String> {
     t.app.press("text:alpha, waiting for you")?;
     t.app.wait_for("Inbox · alpha")?;
     t.app.settle();
-    assert_ne!(at(&t.app), before);
+    let top = at(&t.app);
+    assert_ne!(top, before);
+    // Also when the Inbox is on screen already.
+    t.app.scroll("id:code-inbox-page", Points(10_000.0))?;
+    assert_ne!(at(&t.app), top);
+    t.app.press("id:code-projects >> text:All")?;
+    t.app.wait_until("the top", SOON, |screen| {
+        screen
+            .layout(LAST)
+            .ok()
+            .flatten()
+            .is_some_and(|line| line.bounds == top)
+    })?;
+    Ok(())
+}
+
+#[test]
+fn a_connection_that_returns_leaves_the_keyboard_to_the_search() -> Result<(), String> {
+    let mut t = open(
+        vec![
+            terminal("t1", Some("codex"), "blocked", "First"),
+            terminal("t2", Some("codex"), "blocked", "Second"),
+        ],
+        |_| {},
+    );
+    t.app.press("id:mode-code")?;
+    t.app.press("id:code-inbox-row >> nth=0")?;
+    let core = t.core.clone();
+    t.app
+        .wait_until("the terminal", SOON, |_| core.opened() == ["t1"])?;
+    core.lock().away = true;
+    core.hang_up();
+    t.app.wait_for_within("id:code-retry", SOON)?;
+    t.app.press("id:code-back")?;
+    t.app.press_key("mod+k")?;
+    core.lock().away = false;
+    t.app.wait_for_within("id:code-inbox-page", SOON)?;
+    t.app.settle();
+    // Key by key, because `type_text` would give the field the keyboard itself.
+    for key in ["s", "e", "c", "o", "n", "d", "enter"] {
+        t.app.press_key(key)?;
+    }
+    t.app.wait_until("the one looked for", SOON, |_| {
+        core.opened() == ["t1", "t2"]
+    })?;
     Ok(())
 }
 
