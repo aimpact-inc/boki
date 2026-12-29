@@ -342,7 +342,7 @@ fn main_sidebar(nav: Nav) -> impl IntoElement {
             .child(code::mode_switch(nav, code))
             .child(dynamic(move || {
                 if in_code.get() {
-                    untracked(|| code::session_list(code).into_element())
+                    untracked(|| code::sidebar(nav, code).into_element())
                 } else {
                     untracked(|| bot_sidebar(nav).into_element())
                 }
@@ -360,7 +360,7 @@ fn bot_sidebar(nav: Nav) -> impl IntoElement {
     let at_home = computed(move || {
         store.read(|s| s.desktop_tab == DesktopTab::Team) && nav.channel.with(Option::is_none)
     });
-    let waiting = computed(move || nav.board.with(|b| b.inbox.len()));
+    let waiting = computed(move || nav.board.with(|b| Some(b.inbox.len())));
     let bots = computed(move || {
         nav.board
             .with(|b| nav::bots(b).cloned().collect::<Vec<_>>())
@@ -592,7 +592,7 @@ fn settings_sidebar(nav: Nav) -> impl IntoElement {
         })))
 }
 
-/// Bots, channels, topics, chats and settings by name.
+/// Bots, channels, topics, chats, coding agents and settings by name.
 fn search_dialog(nav: Nav) -> impl IntoElement {
     let store = nav.store;
     let open = nav.searching;
@@ -600,6 +600,15 @@ fn search_dialog(nav: Nav) -> impl IntoElement {
         let mut items = Vec::new();
         if !open.get() {
             return items;
+        }
+        // First on its own side, so that it opens on them.
+        #[cfg(target_os = "macos")]
+        let coding = nav
+            .code
+            .map(|code| (store.read(|s| s.desktop_tab), code::search_items(code)));
+        #[cfg(target_os = "macos")]
+        if let Some((DesktopTab::Code, found)) = &coding {
+            items.extend(found.iter().cloned());
         }
         nav.board.with(|b| {
             items.extend(nav::bots(b).map(|a| {
@@ -626,6 +635,12 @@ fn search_dialog(nav: Nav) -> impl IntoElement {
                     }),
             );
         });
+        #[cfg(target_os = "macos")]
+        if let Some((tab, found)) = coding
+            && tab != DesktopTab::Code
+        {
+            items.extend(found);
+        }
         items.push(CommandItem::new("home/", tr("nav.home")).group(tr("nav.settings")));
         items.extend(PAGES.iter().copied().flatten().map(|page| {
             CommandItem::new(format!("page/{}", page.tab.id()), tr(page.title))
@@ -647,6 +662,13 @@ fn search_dialog(nav: Nav) -> impl IntoElement {
             let Some((kind, id)) = key.split_once('/') else {
                 return;
             };
+            #[cfg(target_os = "macos")]
+            if nav
+                .code
+                .is_some_and(|code| code::open_found(nav, code, kind, id))
+            {
+                return;
+            }
             match kind {
                 "chat" => nav.open_chat(id),
                 "channel" => nav.open_channel(Some(id.to_owned()), None),

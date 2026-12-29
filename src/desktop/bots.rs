@@ -80,7 +80,7 @@ pub fn bot_row(nav: Nav, bot: Memo<Option<Agent>>) -> impl IntoElement {
         line,
         false,
         crate::ui::nav::bot_face(id, false, Some((line.unread, waiting))),
-        waiting_count(waiting),
+        waiting_count(computed(move || Some(waiting.get()))),
         move || {
             if let Some(main) = bot.with_untracked(|b| b.as_ref().map(|b| b.main.clone())) {
                 nav.open_chat(&main);

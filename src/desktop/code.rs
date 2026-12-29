@@ -1,27 +1,38 @@
-//! Code mode: the coding agents that run in the user's terminals, by project, and the terminal of
-//! the one at hand.
+//! Code mode: what the coding agents in the user's terminals need of the user, the agents by
+//! project, and the terminal of the one at hand.
 
 use nsh_base::{Terminal, TerminalApi};
 use nsh_core::prelude::*;
 use nsh_design::{
-    ButtonVariant, CollapsibleOpen, TabsValue, collapsible, sidebar_content, sidebar_group,
-    sidebar_group_label, spinner, tabs, tabs_list, tabs_trigger,
+    ButtonSize, ButtonVariant, CollapsibleOpen, CollapsibleTriggerLook, CommandItem, TabsValue,
+    ToggleGroupValue, ToggleSize, button, collapsible, collapsible_trigger, sidebar_content,
+    sidebar_group, sidebar_group_label, sidebar_header, sidebar_menu, spinner, tabs, tabs_list,
+    tabs_trigger, toggle, toggle_group,
 };
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 
 use super::nav::{Nav, sidebar_btn};
 use crate::code::hc::{self, Input, Viewer};
-use crate::code::{CodeStore, Link, Row, Session, last};
+use crate::code::{Class, CodeState, CodeStore, Id, Link, Row, Session, last};
 use crate::store::{DesktopTab, ThreadStatus};
 use crate::trf;
 use crate::ui::{
-    Line, bar, bar_title, btn, caption, empty, line_fold, line_row, notice, terminal_colors,
-    terminal_screen, thread_look, tr, waiting_count,
+    Line, StatusLook, bar, bar_title, caption, column, empty, heading, icon_btn, icon_tile,
+    line_fold, line_row, nav_item, notice, open_btn, quiet_btn, search_row, section, section_with,
+    status_glyph, terminal_colors, terminal_screen, thread_look, tr, waiting_count, when_at,
 };
 
 /// Between two tries to open a terminal that is there.
 const RETRY: Duration = Duration::from_secs(1);
+
+/// The least width of a project's name in the filter, in points, and the space between two.
+const CHIP: f32 = 100.0;
+const CHIP_GAP: f32 = 4.0;
+/// A name starts where the names of the rows around it start.
+const CHIP_CLASS: &str = "justify-start px-2";
+/// How many lines of them there are.
+const CHIP_LINES: usize = 3;
 
 /// Boki or Code, over either sidebar.
 pub fn mode_switch(nav: Nav, code: CodeStore) -> impl IntoElement {
@@ -64,54 +75,277 @@ fn status_word(status: Option<ThreadStatus>) -> SharedString {
     status.map_or_else(|| tr("code.unknown"), |status| thread_look(status).word())
 }
 
+/// The way to the Inbox, the projects to choose from, and the sessions.
+pub fn sidebar(nav: Nav, code: CodeStore) -> impl IntoElement {
+    view()
+        .flex_1()
+        .child(
+            sidebar_header()
+                .child(
+                    sidebar_menu()
+                        .child(search_row("code-search", move || nav.searching.set(true)))
+                        .child(nav_item(
+                            "code-inbox",
+                            "inbox",
+                            move || tr("code.inbox"),
+                            computed(move || code.selected().is_none()),
+                            computed(move || code.waiting()),
+                            move || code.to_inbox(),
+                        )),
+                )
+                .child(project_filter(nav, code)),
+        )
+        .child(session_list(code))
+}
+
+/// The name of a project with what its [`mark`] says, for search and for screen readers.
+fn spoken(name: String, waits: bool) -> SharedString {
+    if waits {
+        trf!("code.waitsIn", project = name)
+    } else {
+        name.into()
+    }
+}
+
+/// Stands by the name of a project whose sessions are out of sight while one waits for the user.
+fn mark(waits: Memo<bool>) -> impl IntoElement {
+    when(
+        move || waits.get(),
+        || status_glyph(|| StatusLook::ATTENTION),
+    )
+}
+
+/// All projects or one of them, as many as there is room for; search finds the rest.
+fn project_filter(nav: Nav, code: CodeStore) -> impl IntoElement {
+    const ALL: &str = "all";
+    // What a sidebar of the usual width leaves, until the layout tells.
+    let width = signal(240.0_f32);
+    let in_line =
+        computed(move || (((width.get() + CHIP_GAP) / (CHIP + CHIP_GAP)) as usize).max(1));
+    let chip = move || {
+        let n = in_line.get() as f32;
+        px(((width.get() - (n - 1.0) * CHIP_GAP) / n).floor())
+    };
+    let every = computed(move || {
+        let mut every = code.read(CodeState::projects);
+        // The one at hand stays, also without a session.
+        if let Some(only) = code.project()
+            && !every.contains(&only)
+        {
+            every.push(only);
+        }
+        every
+    });
+    let shown = computed(move || {
+        let mut shown = every.get();
+        let room = in_line.get() * CHIP_LINES - 1;
+        if shown.len() > room {
+            let rest = shown.split_off(room - 1);
+            if let Some(only) = code.project()
+                && rest.contains(&only)
+            {
+                shown.pop();
+                shown.push(only);
+            }
+        }
+        shown
+    });
+    let hidden = computed(move || {
+        let mut rest = every.get();
+        shown.with(|shown| rest.retain(|p| !shown.contains(p)));
+        rest
+    });
+    let hidden_waits =
+        computed(move || code.read(|s| hidden.with(|rest| rest.iter().any(|p| s.waits_in(p)))));
+    let name = |words: Memo<SharedString>| {
+        text(words).app_class("min-w-0 shrink text-xs font-medium text-foreground line-clamp-1")
+    };
+    when(
+        move || every.with(|every| every.len() > 1) || code.project().is_some(),
+        move || {
+            toggle_group()
+                .test_id("code-projects")
+                .accessibility_label(move || Some(tr("code.projects")))
+                .size(ToggleSize::Sm)
+                .app_class("flex-wrap")
+                .value(move || {
+                    ToggleGroupValue::Controlled(vec![
+                        code.project().map_or_else(|| ALL.into(), Into::into),
+                    ])
+                })
+                // A second press on a project lets go of it.
+                .on_value_change(move |chosen: &Vec<SharedString>| {
+                    code.narrow(
+                        chosen
+                            .first()
+                            .filter(|path| path.as_str() != ALL)
+                            .map(ToString::to_string),
+                    );
+                })
+                .on_layout(move |at: &nsh_core::geometry::Bounds<Points>| {
+                    if at.size.width.0 > 0.0 {
+                        width.set(at.size.width.0);
+                    }
+                })
+                .child(
+                    toggle()
+                        .test_id("code-project-all")
+                        .value(SharedString::from(ALL))
+                        .app_class(CHIP_CLASS)
+                        .w(chip)
+                        .child(name(computed(|| tr("code.all")))),
+                )
+                .child(each(shown, String::clone, move |project, _| {
+                    let path = project.get_untracked();
+                    let (at, value) = (path.clone(), path.clone());
+                    let waits = computed(move || code.read(|s| s.waits_in(&at)));
+                    let called =
+                        computed(move || SharedString::from(code.read(|s| s.project_name(&path))));
+                    toggle()
+                        .test_id("code-project")
+                        .value(SharedString::from(value))
+                        .app_class(CHIP_CLASS)
+                        .accessibility_label(move || {
+                            Some(spoken(called.get().to_string(), waits.get()))
+                        })
+                        .w(chip)
+                        .child(name(called))
+                        .child(mark(waits))
+                }))
+                .child(when(
+                    move || hidden.with(|rest| !rest.is_empty()),
+                    move || {
+                        button()
+                            .test_id("code-projects-more")
+                            .variant(ButtonVariant::Ghost)
+                            .size(ButtonSize::Sm)
+                            .app_class(CHIP_CLASS)
+                            .accessibility_label(move || {
+                                let more = trf!("code.more", count = hidden.with(Vec::len));
+                                Some(spoken(more.to_string(), hidden_waits.get()))
+                            })
+                            .w(chip)
+                            .on_press(move |_: &()| nav.searching.set(true))
+                            .child(name(computed(move || {
+                                format!("+{}", hidden.with(Vec::len)).into()
+                            })))
+                            .child(mark(hidden_waits))
+                    },
+                ))
+        },
+    )
+}
+
 /// The sessions that wait for the user, and then the others by project.
-pub fn session_list(code: CodeStore) -> impl IntoElement {
-    let waiting = computed(move || code.read(|s| s.waiting()));
-    let projects = computed(move || code.read(|s| s.projects()));
+fn session_list(code: CodeStore) -> impl IntoElement {
+    let waiting = computed(move || {
+        let mut waiting = code.of_class(Class::NeedsYou);
+        waiting.extend(code.of_class(Class::Failed));
+        waiting
+    });
+    let groups = computed(move || code.groups());
     sidebar_content()
         .test_id("code-sessions")
         .child(when(
             move || waiting.with(|w| !w.is_empty()),
             move || {
-                let rows = each(
-                    waiting,
-                    |s: &Session| s.address.clone(),
-                    move |session, _| {
-                        session_row(code, computed(move || session.get()), move |s| {
-                            Some(code.read(|all| all.project_name(&s.place.project)))
-                        })
-                    },
-                );
-                group(move || tr("status.needsYou"), rows)
+                sidebar_group()
+                    .child(sidebar_group_label().text(move || Some(tr("status.needsYou"))))
+                    .child(view().app_class("gap-0.5").child(each(
+                        waiting,
+                        |s: &Session| s.id.clone(),
+                        move |session, _| {
+                            session_row(code, computed(move || session.get()), move |s| {
+                                Some(code.read(|all| all.project_name(&s.place.project)))
+                            })
+                        },
+                    )))
             },
         ))
-        .child(each(projects, String::clone, move |project, _| {
-            let path = project.get_untracked();
-            let named = path.clone();
-            let rows = computed(move || code.read(|s| s.rows(&path)));
-            group(
-                move || code.read(|s| s.project_name(&named)).into(),
-                each(rows, Row::key, move |row, _| {
-                    let sessions = computed(move || row.with(|row| row.sessions.clone()));
-                    match row.with_untracked(|row| row.copy.clone()) {
-                        Some(copy) => copy_row(code, copy, sessions).into_element(),
-                        None => {
-                            let session = computed(move || sessions.with(|all| all[0].clone()));
-                            session_row(code, session, |s| {
-                                s.place.copy.as_ref().map(|copy| last(copy, 1))
-                            })
-                            .into_element()
-                        }
-                    }
-                }),
-            )
+        .child(each(groups, String::clone, move |project, _| {
+            project_group(code, project.get_untracked())
         }))
 }
 
-fn group(name: impl Fn() -> SharedString + 'static, rows: impl IntoElement) -> impl IntoElement {
-    sidebar_group()
-        .child(sidebar_group_label().text(move || Some(name())))
-        .child(view().app_class("gap-0.5").child(rows))
+/// Puts `path` in the list, or takes it out.
+fn flip(list: Signal<Vec<String>>, path: &str) {
+    list.update(|list| {
+        if let Some(at) = list.iter().position(|there| there == path) {
+            list.remove(at);
+        } else {
+            list.push(path.to_owned());
+        }
+    });
+}
+
+/// The sessions of the project at `path` that do not wait, under its name, which folds them away.
+fn project_group(code: CodeStore, path: String) -> impl IntoElement {
+    let at = path.clone();
+    let open = computed(move || code.folded.with(|folded| !folded.contains(&at)));
+    let at = path.clone();
+    let waits = computed(move || !open.get() && code.read(|s| s.waits_in(&at)));
+    let at = path.clone();
+    let name = computed(move || code.read(|s| s.project_name(&at)));
+    let at = path.clone();
+    let rows = computed(move || code.read(|s| s.rows(&at)));
+    sidebar_group().child(
+        collapsible()
+            .open(move || CollapsibleOpen::Controlled(open.get()))
+            .trigger(
+                view().app_class("h-8 justify-center px-1").child(
+                    collapsible_trigger()
+                        .test_id("code-group")
+                        .look(CollapsibleTriggerLook::Heading)
+                        .accessibility_label(move || Some(spoken(name.get(), waits.get())))
+                        .open(move || CollapsibleOpen::Controlled(open.get()))
+                        .on_open_change(move |_: &bool| flip(code.folded, &path))
+                        .app_class("max-w-full")
+                        .child(text(move || SharedString::from(name.get())).app_class(
+                            "min-w-0 shrink text-xs font-medium text-muted-foreground line-clamp-1",
+                        ))
+                        .child(mark(waits)),
+                ),
+            )
+            .child(
+                view()
+                    .app_class("gap-0.5")
+                    .child(each(rows, Row::key, move |row, _| {
+                        let sessions = computed(move || row.with(|row| row.sessions.clone()));
+                        match row.with_untracked(|row| row.copy.clone()) {
+                            Some(copy) => copy_row(code, copy, sessions).into_element(),
+                            None => {
+                                let session = computed(move || sessions.with(|all| all[0].clone()));
+                                session_row(code, session, |s| {
+                                    s.place.copy.as_ref().map(|copy| last(copy, 1))
+                                })
+                                .into_element()
+                            }
+                        }
+                    })),
+            ),
+    )
+}
+
+/// How a session shows in a list. `more` ends its second line.
+fn session_line(
+    code: CodeStore,
+    session: Memo<Session>,
+    more: impl Fn(&Session) -> Option<String> + 'static,
+) -> Line {
+    let status = computed(move || session.with(|s| code.status(s)));
+    Line {
+        title: computed(move || session.with(|s| s.name().to_owned().into())),
+        detail: computed(move || {
+            let word = status_word(status.get());
+            session.with(|s| {
+                let more = more(s).map_or_else(String::new, |more| format!(" · {more}"));
+                format!("{} · {word}{more}", s.agent).into()
+            })
+        }),
+        look: computed(move || thread_look(status.get().unwrap_or(ThreadStatus::Idle))),
+        unread: computed(move || status.get() == Some(ThreadStatus::ReadyForReview)),
+        selected: computed(move || session.with(|s| code.is_selected(s))),
+    }
 }
 
 /// One session; `place` says where it works, unless what stands around it does.
@@ -120,25 +354,9 @@ fn session_row(
     session: Memo<Session>,
     place: impl Fn(&Session) -> Option<String> + 'static,
 ) -> impl IntoElement {
-    let status = computed(move || session.with(|s| code.status(s)));
-    let line = Line {
-        title: computed(move || session.with(|s| s.name().to_owned().into())),
-        detail: computed(move || {
-            let word = status_word(status.get());
-            session.with(|s| {
-                let place = place(s).map_or_else(String::new, |place| format!(" · {place}"));
-                format!("{} · {word}{place}", s.agent).into()
-            })
-        }),
-        look: computed(move || thread_look(status.get().unwrap_or(ThreadStatus::Idle))),
-        unread: computed(move || status.get() == Some(ThreadStatus::ReadyForReview)),
-        selected: computed(move || {
-            session.with(|s| code.selected.with(|at| at.as_ref() == Some(&s.address)))
-        }),
-    };
+    let line = session_line(code, session, place);
     line_row("code-session", line, false, view(), view(), move || {
-        code.selected
-            .set(Some(session.with_untracked(|s| s.address.clone())));
+        code.choose(session.with_untracked(|s| s.id.clone()));
     })
 }
 
@@ -158,28 +376,234 @@ fn copy_row(code: CodeStore, path: String, inside: Memo<Vec<Session>>) -> impl I
         unread: computed(move || status.get() == Some(ThreadStatus::ReadyForReview)),
         // While it is closed it stands for the one at hand.
         selected: computed(move || {
-            !open.get()
-                && code.selected.with(|at| {
-                    inside.with(|all| all.iter().any(|s| at.as_ref() == Some(&s.address)))
-                })
+            !open.get() && inside.with(|all| all.iter().any(|s| code.is_selected(s)))
         }),
     };
     collapsible()
         .open(move || CollapsibleOpen::Controlled(open.get()))
         .trigger(line_fold("code-copy", line, open, move || {
-            code.open.update(|open| {
-                if let Some(at) = open.iter().position(|open| *open == path) {
-                    open.remove(at);
-                } else {
-                    open.push(path.clone());
-                }
-            });
+            flip(code.open, &path);
         }))
         .child(view().app_class("gap-0.5 pt-0.5 pl-4").child(each(
             inside,
-            |s: &Session| s.address.clone(),
+            |s: &Session| s.id.clone(),
             move |session, _| session_row(code, computed(move || session.get()), |_| None),
         )))
+}
+
+/// The line of the Inbox that the user comes back to.
+#[derive(Clone)]
+struct CameFrom {
+    id: Option<Id>,
+    line: ElementRef,
+}
+
+/// What needs the user, then what they can look at, then what goes on without them. Opening a
+/// terminal gives it the size of this window, so this shows until the user picks one.
+fn inbox(nav: Nav, code: CodeStore) -> impl IntoElement {
+    let [asks, failed, unknown, results, working] = [
+        Class::NeedsYou,
+        Class::Failed,
+        Class::Unknown,
+        Class::Result,
+        Class::Working,
+    ]
+    .map(|class| computed(move || code.of_class(class)));
+    let elsewhere = computed(move || code.waiting_elsewhere());
+    let going_on = move || trf!("code.progress", count = working.with(Vec::len));
+    let from = CameFrom {
+        id: code.back_from(),
+        line: element_ref(),
+    };
+    let line = from.line;
+    // The line is not on screen before this frame ends. The search keeps the keyboard when a
+    // connection returns under it.
+    request_animation_frame(move |_| {
+        if !nav.searching.get_untracked() {
+            line.focus();
+        }
+    });
+    let page = element_ref();
+    let shown = stored(code.project());
+    effect(move || {
+        let project = code.project();
+        if shown.replace(project.clone()) != project {
+            page.scroll_to(Point::default(), false);
+        }
+    });
+    scroll()
+        .element_ref(&page)
+        .test_id("code-inbox-page")
+        .content_offset(code.scrolled.get())
+        .on_scroll(move |at: &ScrollEvent| {
+            code.scrolled.replace(at.offset);
+        })
+        .app_class("flex-1")
+        .child(
+            column("gap-8 py-8")
+                .child(when(
+                    move || {
+                        [asks, failed, unknown]
+                            .iter()
+                            .all(|s| s.with(Vec::is_empty))
+                    },
+                    move || {
+                        view()
+                            .test_id("code-clear")
+                            .app_class("gap-1")
+                            .child(heading(move || match project_at_hand(code) {
+                                Some(project) => trf!("code.clearIn", project = project),
+                                None => tr("code.clear"),
+                            }))
+                            .child(caption(going_on))
+                    },
+                ))
+                .child(inbox_section(code, "status.needsYou", asks, &from))
+                .child(inbox_section(code, "status.failed", failed, &from))
+                .child(when(move || unknown.with(|all| !all.is_empty()), {
+                    let from = from.clone();
+                    move || {
+                        let count = caption(move || {
+                            trf!("code.unknownCount", count = unknown.with(Vec::len))
+                        });
+                        section_with(
+                            "code.unknown",
+                            count,
+                            inbox_rows(code, unknown, from.clone()),
+                        )
+                    }
+                }))
+                .child(when(
+                    move || elsewhere.get() > 0,
+                    move || {
+                        notice(
+                            "code-elsewhere",
+                            "inbox",
+                            false,
+                            move || trf!("code.elsewhere", count = elsewhere.get()),
+                            quiet_btn(
+                                "code-show-all",
+                                move || tr("code.showAll"),
+                                false,
+                                move || code.narrow(None),
+                            ),
+                        )
+                    },
+                ))
+                .child(inbox_section(code, "code.results", results, &from))
+                .child(when(
+                    move || working.with(|all| !all.is_empty()),
+                    move || {
+                        collapsible()
+                            .open(move || CollapsibleOpen::Controlled(code.progress.get()))
+                            .trigger(view().app_class("-ml-2.5 pb-2").child(open_btn(
+                                "code-progress",
+                                going_on,
+                                going_on,
+                                computed(move || code.progress.get()),
+                                move |open| code.progress.set(open),
+                            )))
+                            .child(inbox_rows(code, working, from.clone()))
+                    },
+                )),
+        )
+}
+
+/// The name of the project that the lists are narrowed to.
+fn project_at_hand(code: CodeStore) -> Option<String> {
+    let project = code.project()?;
+    Some(code.read(|s| s.project_name(&project)))
+}
+
+fn inbox_section(
+    code: CodeStore,
+    title: &'static str,
+    sessions: Memo<Vec<Session>>,
+    from: &CameFrom,
+) -> impl IntoElement {
+    let from = from.clone();
+    when(
+        move || sessions.with(|all| !all.is_empty()),
+        move || section(title, inbox_rows(code, sessions, from.clone())),
+    )
+}
+
+/// One line for each session. To list one is not to look at it.
+fn inbox_rows(code: CodeStore, sessions: Memo<Vec<Session>>, from: CameFrom) -> impl IntoElement {
+    view().app_class("-mx-2 gap-0.5").child(each(
+        sessions,
+        |s: &Session| s.id.clone(),
+        move |session, _| {
+            let id = session.with_untracked(|s| s.id.clone());
+            let session = computed(move || session.get());
+            let line = session_line(code, session, move |s| {
+                let project = code.read(|all| all.project_name(&s.place.project));
+                Some(if s.since == 0 {
+                    project
+                } else {
+                    format!(
+                        "{project} · {}",
+                        trf!("code.since", time = when_at(s.since))
+                    )
+                })
+            });
+            let came_from = from.id.as_ref() == Some(&id);
+            let row = line_row(
+                "code-inbox-row",
+                line,
+                false,
+                icon_tile("square-terminal"),
+                view(),
+                move || code.choose(id.clone()),
+            );
+            if came_from {
+                row.element_ref(&from.line)
+            } else {
+                row
+            }
+        },
+    ))
+}
+
+/// The Inbox, the projects and the sessions as search lists them.
+pub fn search_items(code: CodeStore) -> Vec<CommandItem> {
+    code.read(|s| {
+        let mut items = vec![CommandItem::new("inbox/", tr("code.inbox")).group(tr("code.code"))];
+        items.extend(s.projects().into_iter().map(|path| {
+            let label = spoken(s.project_name(&path), s.waits_in(&path));
+            CommandItem::new(format!("project/{path}"), label).group(tr("code.projects"))
+        }));
+        items.extend(s.sessions.iter().map(|session| {
+            let project = s.project_name(&session.place.project);
+            CommandItem::new(
+                format!("session/{}", session.id.address),
+                format!("{} · {project}", session.name()),
+            )
+            .group(tr("code.sessions"))
+            .keywords([session.agent.clone()])
+        }));
+        items
+    })
+}
+
+/// Opens what search found under `kind`, when it is one of [`search_items`].
+pub fn open_found(nav: Nav, code: CodeStore, kind: &str, id: &str) -> bool {
+    match kind {
+        "inbox" => code.to_inbox(),
+        "project" => code.to_project(id.to_owned()),
+        "session" => {
+            let found = code.read(|s| {
+                let mut all = s.sessions.iter();
+                all.find(|s| s.id.address == id).map(|s| s.id.clone())
+            });
+            if let Some(id) = found {
+                code.choose(id);
+            }
+        }
+        _ => return false,
+    }
+    nav.store.set_desktop_tab(DesktopTab::Code);
+    true
 }
 
 #[derive(Clone, PartialEq)]
@@ -189,17 +613,15 @@ enum Shown {
     Outdated,
     /// No agent runs.
     Nothing,
-    /// Nothing is chosen. Opening a terminal gives it the size of this window, so Boki never picks
-    /// one by itself.
-    Choose,
+    Inbox,
     Ended,
-    Terminal(String),
+    Terminal(Id),
 }
 
 pub fn code_page(nav: Nav, code: CodeStore) -> impl IntoElement {
     let session = computed(move || {
-        let address = code.selected.get()?;
-        code.read(|s| s.session(&address).cloned())
+        let id = code.selected()?;
+        code.read(|s| s.session(&id).cloned())
     });
     effect(move || {
         if let Some(session) = session.get() {
@@ -208,15 +630,13 @@ pub fn code_page(nav: Nav, code: CodeStore) -> impl IntoElement {
     });
     let shown = computed(move || {
         let (link, any) = code.read(|s| (s.link, !s.sessions.is_empty()));
-        match (link, code.selected.get()) {
+        match (link, code.selected()) {
             (Link::Connecting, _) => Shown::Connecting,
             (Link::Down, _) => Shown::Down,
             (Link::Outdated, _) => Shown::Outdated,
-            (Link::Ready, Some(address)) if session.with(Option::is_some) => {
-                Shown::Terminal(address)
-            }
+            (Link::Ready, Some(id)) if session.with(Option::is_some) => Shown::Terminal(id),
             (Link::Ready, Some(_)) => Shown::Ended,
-            (Link::Ready, None) if any => Shown::Choose,
+            (Link::Ready, None) if any => Shown::Inbox,
             (Link::Ready, None) => Shown::Nothing,
         }
     });
@@ -226,22 +646,43 @@ pub fn code_page(nav: Nav, code: CodeStore) -> impl IntoElement {
             .child(content)
             .into_element()
     };
-    let retry = move || {
-        btn(
+    // Without a connection there is nothing to count, which must not read as nothing to do.
+    let unreachable = move |why: &'static str| {
+        let retry = quiet_btn(
             "code-retry",
             move || tr("action.retry"),
-            ButtonVariant::Outline,
             false,
             move || code.try_again(),
+        );
+        middle(
+            empty(
+                "square-terminal",
+                why,
+                view()
+                    .app_class("items-center gap-4")
+                    .child(caption(move || tr("code.unsure")))
+                    .child(retry),
+            )
+            .into_element(),
         )
     };
+    let back = move || code.to_inbox();
     view()
         .test_id("code-page")
         .flex_1()
         .child(
             bar()
                 .child(sidebar_btn(nav))
+                .child(when(
+                    move || code.selected().is_some(),
+                    move || icon_btn("code-back", "arrow-left", "code.back", false, back),
+                ))
                 .child(bar_title(move || {
+                    if code.selected().is_none() {
+                        let inbox = tr("code.inbox");
+                        return project_at_hand(code)
+                            .map_or(inbox.clone(), |p| format!("{inbox} · {p}").into());
+                    }
                     session.with(|s| {
                         s.as_ref()
                             .map_or_else(|| tr("code.code"), |s| s.name().to_owned().into())
@@ -264,32 +705,23 @@ pub fn code_page(nav: Nav, code: CodeStore) -> impl IntoElement {
             let shown = shown.get();
             untracked(move || match shown {
                 Shown::Connecting => middle(spinner().into_element()),
-                Shown::Down => {
-                    middle(empty("square-terminal", "code.down", retry()).into_element())
-                }
-                Shown::Outdated => {
-                    middle(empty("square-terminal", "code.outdated", retry()).into_element())
-                }
+                Shown::Down => unreachable("code.down"),
+                Shown::Outdated => unreachable("code.outdated"),
                 Shown::Nothing => {
                     middle(empty("square-terminal", "code.nothing", view()).into_element())
                 }
-                Shown::Choose => {
-                    middle(empty("square-terminal", "code.choose", view()).into_element())
-                }
+                Shown::Inbox => inbox(nav, code).into_element(),
                 Shown::Ended => {
-                    middle(empty("square-terminal", "code.ended", view()).into_element())
+                    let back = quiet_btn("code-to-inbox", move || tr("code.back"), false, back);
+                    middle(empty("square-terminal", "code.ended", back).into_element())
                 }
-                Shown::Terminal(address) => session_terminal(code, session, address).into_element(),
+                Shown::Terminal(id) => session_terminal(code, session, id).into_element(),
             })
         }))
 }
 
-/// The terminal at `address`, open for as long as it shows.
-fn session_terminal(
-    code: CodeStore,
-    session: Memo<Option<Session>>,
-    address: String,
-) -> impl IntoElement {
+/// The terminal of `id`, open for as long as it shows.
+fn session_terminal(code: CodeStore, session: Memo<Option<Session>>, id: Id) -> impl IntoElement {
     let screen = component_ref::<Terminal>();
     let input = stored(None::<mpsc::UnboundedSender<Input>>);
     let send = move |next: Input| {
@@ -312,7 +744,7 @@ fn session_terminal(
                 return;
             };
             let (cols, rows) = cells.expect("waited for");
-            let Some(socket) = code.running(&address).await else {
+            let Some(socket) = code.running(&id).await else {
                 return;
             };
             let [foreground, background] = untracked(terminal_colors);
@@ -323,7 +755,7 @@ fn session_terminal(
                 background,
                 again,
             };
-            let at = address.clone();
+            let at = id.address.clone();
             let opened = background_attach(socket, at, viewer).await;
             if let (Some(mut stream), Some(api)) = (opened, screen.api::<TerminalApi>()) {
                 if again {
