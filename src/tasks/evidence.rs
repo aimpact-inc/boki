@@ -10,7 +10,7 @@ use byok_store::{SqliteStore, StoreError};
 use serde::{Deserialize, Serialize};
 
 use super::verdict::{Asks, Facts, Relation, Rounds, Step, decide};
-use super::{ID_MAX, TEXT_MAX, Task, TaskError, text};
+use super::{ID_MAX, TEXT_MAX, Task, TaskError, names_a_check, text};
 use crate::board::sha256_hex;
 use crate::rows::{MAX_CAS_RETRIES, json_change, keys};
 
@@ -32,6 +32,7 @@ const ENTRIES_KEPT: usize = 100;
 const LIST_MAX: usize = 50;
 
 /// The answer to a version that was sent back and is put up again.
+pub(crate) const RECORD_FULL: &str = "Boki keeps no more about this task.";
 pub(crate) const SAME_AGAIN: &str = "Nothing has changed since this was sent back.";
 
 /// A GitHub repository, whatever it is called now.
@@ -362,7 +363,9 @@ impl Evidence {
             Fact::Check {
                 check, definition, ..
             } => {
-                word(check, ID_MAX)?;
+                if !names_a_check(check) {
+                    return Err(TaskError::Refused("A part of this report is missing."));
+                }
                 word(definition, ID_MAX)
             }
             Fact::Review { opinion, .. } => opinion.check(),
@@ -728,7 +731,7 @@ fn report(record: &Record, evidence: &Evidence, now: u64) -> Result<Next, TaskEr
         Fact::Screenshot => false,
     };
     if record.room() == Room::None || (record.room() == Room::ForFailures && !failure) {
-        return Err(TaskError::Refused("Boki keeps no more about this task."));
+        return Err(TaskError::Refused(RECORD_FULL));
     }
     if record.known(&evidence.candidate).is_none() {
         return Err(TaskError::Refused("Boki doesn’t know this version."));

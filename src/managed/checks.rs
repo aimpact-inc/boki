@@ -26,7 +26,8 @@ use super::{candidate, checkout};
 use crate::command::{Git, Tools, is_ours, working_in};
 use crate::rows::{json_change, keys};
 use crate::tasks::{
-    Basis, By, Check, Evidence, Fact, HostStep, Missing, Outcome, Project, Step, TaskError, decide,
+    Basis, By, Check, Evidence, Fact, HostStep, Missing, Outcome, Project, RECORD_FULL, Step,
+    TaskError, decide,
 };
 
 const AREA: &str = "boki.check_run";
@@ -74,6 +75,8 @@ pub(super) struct Runner {
     environment: Option<Environment>,
     root: PathBuf,
     now: Arc<Mutex<Option<Now>>>,
+    /// The task whose last result could not be kept, and why.
+    unkept: Mutex<Option<(String, String)>>,
     closed: AtomicBool,
 }
 
@@ -99,6 +102,7 @@ impl Runner {
             environment,
             root: root.to_owned(),
             now: Arc::default(),
+            unkept: Mutex::default(),
             closed: AtomicBool::new(false),
         }
     }
@@ -112,6 +116,7 @@ impl Runner {
             if now.is_some() || self.closed.load(Ordering::SeqCst) {
                 return None;
             }
+            self.lose(None);
             let stop = Arc::new(AtomicBool::new(false));
             *now = Some(Now {
                 task: task.to_owned(),
@@ -129,6 +134,16 @@ impl Runner {
         })
     }
 
+    fn lose(&self, unkept: Option<(String, String)>) {
+        *self.unkept.lock().unwrap_or_else(PoisonError::into_inner) = unkept;
+    }
+
+    pub fn unkept(&self, task: &str) -> Option<String> {
+        let unkept = self.unkept.lock().unwrap_or_else(PoisonError::into_inner);
+        let (_, why) = unkept.as_ref().filter(|(of, _)| of == task)?;
+        Some(why.clone())
+    }
+
     pub fn stop(&self, task: &str) {
         self.with(|now| {
             if let Some(now) = now.as_ref().filter(|now| now.task == task) {
@@ -143,12 +158,17 @@ impl Runner {
 }
 
 impl Controller {
-    pub(super) async fn open_check(&self) -> Result<Option<Started>, TaskError> {
-        let open = keys(&*self.db, &self.tenant, AREA, OPEN, "").await?;
-        match open.first() {
-            Some(key) => self.started(key).await.map(Some),
-            None => Ok(None),
+    /// Those that began and have no result, as far as this Boki can read them.
+    pub(super) async fn open_checks(&self) -> Result<Vec<Started>, TaskError> {
+        let mut open = vec![];
+        for key in keys(&*self.db, &self.tenant, AREA, OPEN, "").await? {
+            match self.started(&key).await {
+                Ok(started) => open.push(started),
+                Err(TaskError::NeedsNewerBoki) => {}
+                Err(error) => return Err(error),
+            }
         }
+        Ok(open)
     }
 
     async fn started(&self, key: &str) -> Result<Started, TaskError> {
@@ -207,8 +227,12 @@ impl Controller {
             let mut next = Some((basis, started));
             while let Some((basis, mut started)) = next.take() {
                 let ended = this.run_one(&basis.project, &started, &stop).await;
-                if this.end_check(&mut started, ended).await.is_err()
-                    || stop.load(Ordering::SeqCst)
+                if let Err(why) = this.end_check(&mut started, ended).await {
+                    let unkept = (started.task.clone(), why.to_string());
+                    this.checks.lose(Some(unkept));
+                    return;
+                }
+                if stop.load(Ordering::SeqCst)
                     || this.tasks.verified_task(&started.task).await.is_err()
                 {
                     return;
@@ -266,7 +290,7 @@ impl Controller {
             request,
             version: None,
         };
-        self.save_check(&mut started, true).await?;
+        // Before the row, which is taken for one of a crash unless it is known here.
         self.checks.with(|now| {
             if let Some(now) = now {
                 let checking = Checking {
@@ -277,6 +301,7 @@ impl Controller {
                 now.checking = Some((started.request.clone(), checking));
             }
         });
+        self.save_check(&mut started, true).await?;
         Ok(Some((basis, started)))
     }
 
@@ -312,8 +337,13 @@ impl Controller {
             let evidence = HostStep::Report(evidence);
             let store = self.tasks.evidence();
             match store.host(&started.request, evidence, &facts).await {
-                // The record is full. Then the check stays missing.
-                Ok(_) | Err(TaskError::Refused(_)) => {}
+                // Without room the check stays missing, and the verdict says why.
+                Ok(_) | Err(TaskError::Refused(RECORD_FULL)) => {}
+                Err(error @ TaskError::Refused(_)) => {
+                    // It would be refused again each time.
+                    self.save_check(started, false).await?;
+                    return Err(error);
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -322,7 +352,8 @@ impl Controller {
 
     /// What was running when Boki broke off proves nothing. Its processes are ended first.
     pub(super) async fn recover_checks(&self) -> Result<(), TaskError> {
-        if self.open_check().await?.is_none() {
+        let open = self.open_checks().await?;
+        if open.is_empty() {
             return Ok(());
         }
         let trees = self.checks.trees();
@@ -331,28 +362,31 @@ impl Controller {
             trees.end_orphans(END_WITHIN).map_err(error)
         });
         let ended = ended.await.is_ok();
-        for key in keys(&*self.db, &self.tenant, AREA, OPEN, "").await? {
+        for started in open {
             let mine = self.checks.with(|now| {
                 let checking = now.as_ref().and_then(|now| now.checking.as_ref());
-                checking.is_some_and(|(request, _)| *request == key)
+                checking.is_some_and(|(request, _)| *request == started.request)
             });
-            if mine {
-                continue;
+            // One that can't be put on record must not hold up the checks of all other tasks.
+            if !mine && self.recover_check(started, ended).await.is_err() {
+                log::warn!("A check that broke off could not be put on record");
             }
-            let mut started = self.started(&key).await?;
-            let project = self.tasks.basis(&started.task).await?.project;
-            let (tools, copy) = (self.tools(), started.copy.clone());
-            let gone = blocking(move || {
-                let git = checkout::git(&tools, &project, None)?;
-                Ok(ended && remove(&git, &project, &copy))
-            });
-            let mut result = Ended::unfinished("Boki ended while it ran.");
-            if !gone.await.unwrap_or(false) {
-                result.limits.push(kept(&started.copy));
-            }
-            self.end_check(&mut started, result).await?;
         }
         Ok(())
+    }
+
+    async fn recover_check(&self, mut started: Started, ended: bool) -> Result<(), TaskError> {
+        let project = self.tasks.basis(&started.task).await?.project;
+        let (tools, copy) = (self.tools(), started.copy.clone());
+        let gone = blocking(move || {
+            let git = checkout::git(&tools, &project, None)?;
+            Ok(ended && remove(&git, &project, &copy))
+        });
+        let mut result = Ended::unfinished("Boki ended while it ran.");
+        if !gone.await.unwrap_or(false) {
+            result.limits.push(kept(&started.copy));
+        }
+        self.end_check(&mut started, result).await
     }
 
     /// The end of what a check of the task printed. It is for the window of this computer alone.

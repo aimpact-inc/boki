@@ -980,6 +980,7 @@ impl BoardFixture {
             basis,
             verdict,
             checking,
+            unkept: None,
         }
     }
 }
@@ -1008,6 +1009,7 @@ impl boki_app::store::StoreBackend for BoardFixture {
             totals,
             newer_projects: vec![],
             newer_tasks: vec![],
+            other_runs: vec![],
         }));
     }
 

@@ -23,6 +23,8 @@ const AREA: &str = "boki.code_run";
 const ARCHIVE: &str = "boki.code_previous";
 const ACTIVE: &str = "active";
 const THREAD: &str = "thread";
+/// Any other shape of a [`Run`] needs the next number.
+const FORMAT: u32 = 2;
 
 pub(super) fn error(e: impl ToString) -> TaskError {
     TaskError::Execution(e.to_string())
@@ -167,9 +169,9 @@ impl Controller {
         let Some(r) = self.db.load_row(&self.tenant, AREA, id).await? else {
             return Ok(None);
         };
-        let mut run: Run = serde_json::from_str(&r.value).map_err(|_| TaskError::NeedsNewerBoki)?;
-        if run.format != 1 || run.task != id {
-            return Err(TaskError::NeedsNewerBoki);
+        let mut run: Run = serde_json::from_str(&r.value).map_err(|_| TaskError::OtherBoki)?;
+        if run.format != FORMAT || run.task != id {
+            return Err(TaskError::OtherBoki);
         }
         run.version = Some(r.revision);
         Ok(Some(run))
@@ -235,8 +237,18 @@ impl Controller {
         run.version = Some(run.version.unwrap_or(0) + 1);
         Ok(())
     }
-    async fn pending(&self) -> Result<Vec<String>, TaskError> {
-        Ok(keys(&*self.db, &self.tenant, AREA, ACTIVE, "").await?)
+    /// Those that are open, as far as this Boki can read them. One of another version must not hold
+    /// up all other tasks for good.
+    async fn pending(&self) -> Result<Vec<Run>, TaskError> {
+        let mut runs = vec![];
+        for id in keys(&*self.db, &self.tenant, AREA, ACTIVE, "").await? {
+            match self.load(&id).await {
+                Ok(run) => runs.extend(run),
+                Err(TaskError::OtherBoki) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(runs)
     }
     pub(crate) async fn before_change(
         &self,
@@ -253,7 +265,7 @@ impl Controller {
                 return Err(error("Stop this attempt before editing the task."));
             }
             TaskAction::Rebind { .. }
-                if !self.pending().await?.is_empty() || self.open_check().await?.is_some() =>
+                if !self.pending().await?.is_empty() || !self.open_checks().await?.is_empty() =>
             {
                 return Err(error(
                     "Wait for the running task before moving the project.",
@@ -369,14 +381,12 @@ impl Controller {
                 "Resolve this task’s dependencies before starting it.",
             ));
         }
-        for id in self.pending().await? {
-            if let Some(mut prior) = self.load(&id).await? {
-                self.reconcile(&mut prior).await?;
-                if prior.report.phase.is_active() {
-                    return Err(error(
-                        "Another managed task is running or needs reconciliation.",
-                    ));
-                }
+        for mut prior in self.pending().await? {
+            self.reconcile(&mut prior).await?;
+            if prior.report.phase.is_active() {
+                return Err(error(
+                    "Another managed task is running or needs reconciliation.",
+                ));
             }
         }
         host.require_code_worker().await?;
@@ -415,7 +425,7 @@ impl Controller {
             .join(&thread);
         let mut run = Run {
             task: task.id.clone(),
-            format: 1,
+            format: FORMAT,
             core: ready.core_id,
             common: project.common_dir.clone(),
             revision: task.revision,
@@ -720,20 +730,28 @@ impl Controller {
         let guard = self.gate.lock().await;
         self.tasks.dependencies().readable().await?;
         let mut active = None;
-        let mut phases = BTreeMap::new();
+        let (mut phases, mut other_runs) = (BTreeMap::new(), vec![]);
         for id in keys(&*self.db, &self.tenant, AREA, "runs", "").await? {
-            if let Some(mut run) = self.load(&id).await? {
-                self.reconcile(&mut run).await?;
-                if run.report.phase.is_active() {
-                    active = Some((run.task.clone(), run.revision, run.report.generation));
+            let mut run = match self.load(&id).await {
+                Ok(Some(run)) => run,
+                Ok(None) => continue,
+                Err(TaskError::OtherBoki) => {
+                    other_runs.push(id);
+                    continue;
                 }
-                phases.insert(id, run.report.phase);
+                Err(error) => return Err(error),
+            };
+            self.reconcile(&mut run).await?;
+            if run.report.phase.is_active() {
+                active = Some((run.task.clone(), run.revision, run.report.generation));
             }
+            phases.insert(id, run.report.phase);
         }
         drop(guard);
         let stages = self.stages(phases.keys()).await?;
         let mut view = self.tasks.with_runs(query, phases, stages).await?;
         view.active = active;
+        view.other_runs = other_runs;
         Ok(view)
     }
 
@@ -741,10 +759,8 @@ impl Controller {
     pub(crate) async fn recover(self: &Arc<Self>) -> Result<(), TaskError> {
         self.recover_checks().await?;
         let _guard = self.gate.lock().await;
-        for id in self.pending().await? {
-            if let Some(run) = self.load(&id).await?
-                && run.report.phase == Phase::Collecting
-            {
+        for run in self.pending().await? {
+            if run.report.phase == Phase::Collecting {
                 self.collect(&run);
             }
         }

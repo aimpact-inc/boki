@@ -113,6 +113,7 @@ impl Controller {
         let verdict = decide(&basis.record, &self.facts(&basis).await?);
         Ok(Work {
             checking,
+            unkept: self.checks.unkept(task),
             basis,
             verdict,
         })

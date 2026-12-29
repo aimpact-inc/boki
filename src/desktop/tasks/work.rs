@@ -138,6 +138,9 @@ fn judged(d: Desk, work: &Work) -> impl IntoElement {
             body = body.child(caption(say(limit)));
         }
     }
+    if let Some(why) = &work.unkept {
+        body = body.child(caption(trf!("work.unkept", why = say(why))));
+    }
     if !missing.is_empty() {
         body = body.child(rows().children(missing));
     }

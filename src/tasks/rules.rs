@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::evidence::{Record, Repository, digest};
 use super::verdict::{CheckRule, Facts, Policy, Reviews};
-use super::{NAME_MAX, Project, Task, TaskError, text};
+use super::{Project, Task, TaskError, names_a_check, text};
 
 pub(super) const RULES: &str = "boki.project_policy";
 pub(super) const PROJECTS: &str = "boki.project";
@@ -57,7 +57,7 @@ impl Rules {
             if check.name.is_empty() || check.command.is_empty() {
                 return refused("Give each check a name and a command.");
             }
-            if check.name.chars().count() > NAME_MAX || check.name.contains(char::is_control) {
+            if !names_a_check(&check.name) {
                 return refused("Make the name of the check shorter.");
             }
             if check.command.chars().count() > COMMAND_MAX || check.command.contains('\0') {

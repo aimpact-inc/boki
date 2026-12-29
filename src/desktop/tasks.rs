@@ -808,6 +808,8 @@ fn list(d: Desk) -> impl IntoElement {
                             (Some(stage), Some((Phase::Ended, _))) => Some(stage),
                             (stage, phase) => phase.map(|(_, word)| word).or(stage),
                         };
+                        let other = board.other_runs.contains(&t.id);
+                        let state = if other { Some("code.otherBoki") } else { state };
                         let detail = if let Some(state) = state {
                             format!("{} · {}", tr(state), project).into()
                         } else if t.pause_reason.is_empty() {

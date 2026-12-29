@@ -877,5 +877,9 @@
   "said.rulesTwice": "有两个检查同名。",
   "said.rulesMany": "检查太多了，请减少一些。",
   "said.runOtherGoal": "这次执行之后任务有修改。请按新的目标重新执行。",
-  "said.checkOther": "副本里的文件和这个版本不一致。"
+  "said.checkOther": "副本里的文件和这个版本不一致。",
+  "code.otherBoki": "需要另一个版本的 Boki",
+  "work.unkept": "无法保存最近一次检查的结果：%{why}",
+  "said.otherBoki": "这个任务最近一次由另一个版本的 Boki 执行，请用那个版本继续。",
+  "said.newerBoki": "这是由更新版本的 Boki 保存的，更新 Boki 后才能更改。"
 }

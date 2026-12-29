@@ -877,5 +877,9 @@
   "said.rulesTwice": "Two checks have the same name.",
   "said.rulesMany": "Set fewer checks.",
   "said.runOtherGoal": "The task was edited after this run. Start it again with the new goal.",
-  "said.checkOther": "The files of its copy were not those of this version."
+  "said.checkOther": "The files of its copy were not those of this version.",
+  "code.otherBoki": "Needs another version of Boki",
+  "work.unkept": "Boki could not keep the result of the last check: %{why}",
+  "said.otherBoki": "Another version of Boki ran this task last. Use that one to go on with it.",
+  "said.newerBoki": "This was saved by a newer Boki. Update Boki to change it."
 }

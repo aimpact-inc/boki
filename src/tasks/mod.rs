@@ -13,11 +13,11 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
 pub use deps::{CodeAccess, Dependencies, DependencyError, Ready};
-pub(crate) use evidence::SAME_AGAIN;
 pub use evidence::{
     Acceptance, Agent, By, Candidate, Entry, Evidence, EvidenceStore, Fact, Filed, Finding,
     HostStep, Kept, Opinion, Outcome, Record, Repository, Round, Seat, Seen, Submission, UserStep,
 };
+pub(crate) use evidence::{RECORD_FULL, SAME_AGAIN};
 pub use rules::{Basis, Check, Rules};
 pub use storage::TaskStore;
 pub use verdict::{
@@ -221,6 +221,9 @@ pub struct TaskView {
     /// Ids of what only a newer Boki can read. They are in no other field.
     pub newer_projects: Vec<String>,
     pub newer_tasks: Vec<String>,
+    /// Ids of the tasks whose last run only another version of Boki can read, a newer or an older
+    /// one. They have no phase here.
+    pub other_runs: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -288,6 +291,8 @@ pub enum TaskError {
     Updating,
     #[error("This was saved by a newer Boki. Update Boki to change it.")]
     NeedsNewerBoki,
+    #[error("Another version of Boki ran this task last. Use that one to go on with it.")]
+    OtherBoki,
     #[error("This task has changed since you opened it. Check it, then try again.")]
     Stale,
     #[error("This request was already used for something else.")]
@@ -362,6 +367,11 @@ fn text(text: &str) -> Result<String, TaskError> {
         return Err(TaskError::Refused("Make the text shorter."));
     }
     Ok(text.to_owned())
+}
+
+/// Whether a check can be called this, in the rules and in the evidence.
+fn names_a_check(name: &str) -> bool {
+    !name.trim().is_empty() && name.chars().count() <= NAME_MAX && !name.contains(char::is_control)
 }
 
 /// Only its shape. Whether it exists is for whoever uses it.

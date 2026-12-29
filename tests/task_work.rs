@@ -20,7 +20,7 @@ use boki_app::tasks::{
 };
 use byok_kernel::TenantId;
 use byok_store::SqliteStore;
-use byok_store::runs::write_rows;
+use byok_store::runs::{Place, RowChange, RunStore as _, write_rows};
 use common::code::CodeFixture;
 use common::host::{find_boki_worker_binary, find_pi_runtime_binary, open_real_host};
 use common::model::Model;
@@ -1155,6 +1155,161 @@ async fn a_version_that_waits_is_made_of_the_files_as_they_are_then() {
     let file = format!("{}:a.txt", made.commit);
     assert_eq!(git(&shop.repo, &["show", &file]), "corrected");
     assert!(report.diff.contains("+corrected"), "{}", report.diff);
+    host.shutdown().await;
+}
+
+/// Writes a row as another version of Boki would.
+async fn put(store: &SqliteStore, area: &str, key: &str, body: &Value, places: &[(&str, &str)]) {
+    let row = store.load_row(&tenant(), area, key).await.unwrap();
+    let place = |(index, group): &(&str, &str)| Place {
+        index: (*index).into(),
+        group: (*group).into(),
+        at: 0,
+    };
+    let row = RowChange {
+        area: area.into(),
+        key: key.into(),
+        expected: row.map(|row| row.revision),
+        body: body.to_string(),
+        places: places.iter().map(place).collect(),
+        wake: None,
+    };
+    write_rows(store, &tenant(), vec![], vec![row])
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_of_another_version_of_boki_holds_up_only_its_own_task() {
+    let shop = Shop::new().await;
+    let mut host = shop.open().await;
+    let project = shop.project(&host).await;
+    let calls = [makes("a.txt", "a")];
+    let task = create(&host, &project, "One", None, &calls).await;
+    let other = create(&host, &project, "Two", None, &calls).await;
+    version(&host, &task, Action::Start).await;
+    let store = SqliteStore::open(&shop.root.join("state/host/byok.sqlite")).unwrap();
+    let area = "boki.code_run";
+    let row = async || store.load_row(&tenant(), area, &task.id).await.unwrap();
+    let mut old: Value = serde_json::from_str(&row().await.unwrap().value).unwrap();
+    old["report"]["phase"] = json!("Running");
+    let mut newer = old.clone();
+    newer["format"] = json!(3);
+    // As the first ones were.
+    old["format"] = json!(1);
+    old["report"]["check"] = json!("");
+    for field in ["attempt", "brief", "told", "replaces", "given", "made"] {
+        old.as_object_mut().unwrap().remove(field);
+    }
+    let mut action = Action::Start;
+    for body in [old, newer] {
+        put(
+            &store,
+            area,
+            &task.id,
+            &body,
+            &[("runs", ""), ("active", "")],
+        )
+        .await;
+        host.shutdown().await;
+        drop(host);
+        host = shop.open().await;
+        let query = TaskQuery {
+            limit: 10,
+            ..TaskQuery::default()
+        };
+        let board = host.tasks(query).await.unwrap();
+        assert_eq!(board.tasks.len(), 2);
+        assert_eq!(board.other_runs, [task.id.as_str()]);
+        let report = attempt(&host, &other, action).await;
+        assert_eq!(report.phase, Phase::Ended, "{report:?}");
+        action = Action::Retry(report.generation);
+        // What it did last isn't known, so nothing is done with it.
+        let edit = TaskChange::Edit(Brief {
+            title: "Over it".into(),
+            ..Brief::default()
+        });
+        let edit = TaskAction::Change {
+            task: task.id.clone(),
+            revision: task.revision,
+            change: edit,
+        };
+        let refused = command(&host, "edit", edit).await;
+        assert!(matches!(refused, Err(TaskError::OtherBoki)), "{refused:?}");
+        for action in [Action::Inspect, Action::Start, Action::Retry(1)] {
+            let refused = host.manage(&task.id, task.revision, action).await;
+            assert!(matches!(refused, Err(TaskError::OtherBoki)), "{refused:?}");
+        }
+        assert_eq!(row().await.unwrap().value, body.to_string());
+        send_back(
+            &host,
+            &other,
+            &format!("back-{action:?}"),
+            &doing(&[makes("b.txt", "b")]),
+        )
+        .await;
+    }
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_result_that_is_not_kept_is_named_and_holds_nobody_up() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let project = shop.project(&host).await;
+    let calls = [makes("a.txt", "a")];
+    let task = create(&host, &project, "One", None, &calls).await;
+    let made = version(&host, &task, Action::Start).await;
+    // As long as the rules allow, and it counts.
+    let long = "检".repeat(200);
+    let ran = shop.root.join("ran");
+    let line = format!("echo x >>{}", ran.display());
+    set(&host, &project, 0, vec![check(&long, &line)]).await;
+    let work = checked(&host, &task, &made).await;
+    assert_eq!(results(&work)[&long].0, Outcome::Passed);
+    assert_eq!(std::fs::read_to_string(&ran).unwrap(), "x\n");
+    let more = Rules {
+        checks: vec![check(&format!("{long}检"), "true")],
+        ..Rules::default()
+    };
+    let more = TaskAction::Rules {
+        project: project.clone(),
+        revision: 1,
+        rules: more,
+    };
+    refused(command(&host, "longer", more).await);
+
+    // A newer Boki adds to the record while a check runs.
+    let go = shop.root.join("go");
+    let wait = format!("until [ -e {} ]; do sleep 0.05; done", go.display());
+    set(&host, &project, 1, vec![check("wait", &wait)]).await;
+    check_it(&host, &task, &made).await.unwrap();
+    let store = SqliteStore::open(&shop.root.join("state/host/byok.sqlite")).unwrap();
+    let key = format!("{}/99", task.id);
+    let area = "boki.task_evidence";
+    put(
+        &store,
+        area,
+        &key,
+        &json!({"format": 2}),
+        &[("task", &task.id)],
+    )
+    .await;
+    write(&go, "");
+    let work = rested(&host, &task).await;
+    assert!(!results(&work).contains_key("wait"));
+    assert!(work.unkept.unwrap().contains("a newer Boki"));
+
+    // Neither that check nor one that only a newer Boki can read keeps another from its own.
+    let newer = json!({"format": 9});
+    put(&store, "boki.check_run", "check-9", &newer, &[("open", "")]).await;
+    let other = create(&host, &project, "Two", None, &calls).await;
+    let made = version(&host, &other, Action::Start).await;
+    let work = checked(&host, &other, &made).await;
+    assert_eq!(results(&work)["wait"].0, Outcome::Passed);
+    assert_eq!(work.unkept, None);
+    let row = store.load_row(&tenant(), "boki.check_run", "check-9").await;
+    assert_eq!(row.unwrap().unwrap().value, newer.to_string());
     host.shutdown().await;
 }
 
