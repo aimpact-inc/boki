@@ -23,7 +23,7 @@ use nsh_core::prelude::*;
 use nsh_core::time::{Instant, now};
 
 use crate::store::{NeedsYouReason, ThreadKind, ThreadStatus};
-use crate::ui::{status_glyph, thread_look};
+use crate::ui::{status_glyph, thread_look, tr};
 
 include!(concat!(env!("OUT_DIR"), "/corgi_assets.rs"));
 
@@ -365,6 +365,9 @@ pub struct CorgiIndicatorProps {
     pub review_seq: Prop<u64>,
     #[prop(default)]
     pub status_text: Prop<SharedString>,
+    /// An idle chat can show the larger greeting in the message area instead.
+    #[prop(default)]
+    pub greeting: Prop<bool>,
 }
 
 /// Selects the active frame for [`CorgiIndicator`], ignoring ticks from superseded effect
@@ -489,7 +492,7 @@ pub fn CorgiIndicator(props: CorgiIndicatorProps) -> impl IntoElement {
         .items_center()
         .gap_3()
         .child(when(
-            move || view_state.with(Option::is_some),
+            move || view_state.with(Option::is_some) && !props.greeting.get(),
             move || {
                 view()
                     .w(px(CORGI_DISPLAY_PT))
@@ -556,4 +559,66 @@ pub fn corgi_portrait(side: f32) -> impl IntoElement {
     .h(px(side))
     .accessible(false)
     .accessibility_elements_hidden(true)
+}
+
+/// Decorative scenes have no thread status or approval semantics.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Scene {
+    Wiggle,
+    Love,
+    Welcome,
+    Thinking,
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    Search,
+    Nap,
+}
+
+impl Scene {
+    pub(crate) fn sticker(self, side: f32) -> impl IntoElement {
+        let (name, id) = match self {
+            Self::Wiggle => ("wiggle", "boki-scene-wiggle"),
+            Self::Love => ("love", "boki-scene-love"),
+            Self::Welcome => ("welcome", "boki-scene-welcome"),
+            Self::Thinking => ("thinking", "boki-scene-thinking"),
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            Self::Search => ("search", "boki-scene-search"),
+            Self::Nap => ("nap", "boki-scene-nap"),
+        };
+        image(move || {
+            let ext = if reduce_motion() { "png" } else { "webp" };
+            let path = format!("brand/boki/product/scenes/{name}.{ext}");
+            corgi_image_asset(&path).expect("missing bundled Boki scene")
+        })
+        .test_id(id)
+        .w(px(side))
+        .h(px(side))
+        .accessible(false)
+        .accessibility_elements_hidden(true)
+    }
+}
+
+/// Petting Boki only changes this button. Leaving the greeting cancels the response.
+pub(crate) fn pet_boki(side: f32) -> impl IntoElement {
+    let loved = signal(false);
+    effect(move || {
+        if loved.get() {
+            set_timeout(Duration::from_secs(2), move || loved.set(false));
+        }
+    });
+    nsh_base::button()
+        .test_id("boki-pet")
+        .accessibility_label(move || tr("chat.petBoki"))
+        .app_class(format!(
+            "self-center rounded-2xl focus-visible:outline-2 focus-visible:outline-ring {}",
+            crate::ui::motion::PRESS
+        ))
+        .on_press(move || loved.set(true))
+        .child(dynamic(move || {
+            let scene = if loved.get() {
+                Scene::Love
+            } else {
+                Scene::Wiggle
+            };
+            scene.sticker(side).into_element()
+        }))
 }
