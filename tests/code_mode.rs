@@ -209,17 +209,22 @@ fn read_frame(from: &mut impl std::io::Read) -> Option<(u8, Vec<u8>)> {
 /// The window finds its socket here, so one test runs at a time.
 static SOCKET: Mutex<Option<PathBuf>> = Mutex::new(None);
 static TURN: Mutex<()> = Mutex::new(());
+static ACCESS: Mutex<Option<tokio::sync::watch::Sender<Option<String>>>> = Mutex::new(None);
 
 #[component]
 fn Window() -> impl IntoElement {
     ensure_boki_theme();
-    provide_context(BokiStore::new_with_state(BokiState {
+    let store = BokiStore::new_with_state(BokiState {
         tray_ready: true,
         desktop_tab: DesktopTab::Team,
         ..BokiState::default()
-    }));
+    });
+    store.attach_backend(std::rc::Rc::new(BoardFixture::default()));
+    provide_context(store);
     if let Some(socket) = SOCKET.lock().unwrap().clone() {
-        provide_context(CodeStore::follow(socket));
+        let (access, events) = tokio::sync::watch::channel(None);
+        *ACCESS.lock().unwrap() = Some(access);
+        provide_context(CodeStore::follow_with_access(socket, events));
     }
     nsh_core::element::desktop::window()
         .id("main")
@@ -899,5 +904,160 @@ fn without_a_core_there_is_no_code_mode() -> Result<(), String> {
     let mut app = start();
     app.wait_for("id:home-page")?;
     assert!(app.screen().id("mode-code").is_err());
+    Ok(())
+}
+
+#[test]
+fn github_loss_hides_the_inbox_board_and_search_results() -> Result<(), String> {
+    let mut t = open(
+        vec![terminal("t1", Some("codex"), "blocked", "Separate project")],
+        |_| {},
+    );
+    let access = ACCESS.lock().unwrap().take().unwrap();
+    t.app.press("id:mode-code")?;
+    t.app.wait_for("id:code-inbox-page")?;
+    access.send_replace(Some("code.ghLogin".into()));
+    t.app.wait_for("id:code-unavailable")?;
+    assert!(!t.app.shows("Separate project"));
+    assert!(t.app.screen().id("code-board").is_err());
+    t.app.press_key("mod+k")?;
+    t.app.type_text("text:Go to…", "Separate project")?;
+    assert!(!t.app.shows("Separate project · alpha"));
+    t.app.press_key("escape")?;
+    access.send_replace(None);
+    t.app
+        .wait_for_within("id:code-inbox-row >> text:Separate project", SOON)?;
+    assert!(t.core.opened().is_empty());
+    Ok(())
+}
+
+use boki_app::tasks::{
+    Answer, GitHubBinding, Project, Task, TaskAction, TaskCommand, TaskDone, TaskQuery, TaskState,
+    TaskTotals, TaskView,
+};
+
+#[derive(Default)]
+struct BoardFixture {
+    project: std::cell::RefCell<Option<Project>>,
+    tasks: std::cell::RefCell<Vec<Task>>,
+}
+
+impl boki_app::store::StoreBackend for BoardFixture {
+    fn tasks(&self, query: TaskQuery, answer: Answer<TaskView>) {
+        let projects: Vec<_> = self.project.borrow().iter().cloned().collect();
+        let tasks: Vec<_> = self
+            .tasks
+            .borrow()
+            .iter()
+            .filter(|t| query.project.as_ref().is_none_or(|id| t.project == *id))
+            .cloned()
+            .collect();
+        let totals = TaskTotals {
+            todo: tasks.len(),
+            ..Default::default()
+        };
+        let _ = answer.send(Ok(TaskView {
+            projects,
+            tasks,
+            next: None,
+            totals,
+            newer_projects: vec![],
+            newer_tasks: vec![],
+        }));
+    }
+
+    fn preview_project(
+        &self,
+        folder: String,
+        remote: Option<String>,
+        target: Option<String>,
+        answer: Answer<Project>,
+    ) {
+        let _ = answer.send(Ok(Project {
+            id: "test-project".into(),
+            common_dir: format!("{folder}/.git"),
+            root: folder,
+            binding: Some(GitHubBinding {
+                host: "github.com".into(),
+                account_id: 1,
+                repository_id: 12,
+                full_name: "smith/widgets".into(),
+                remote: remote.unwrap_or_else(|| "origin".into()),
+                base_sha: "ace123".into(),
+            }),
+            target: Some(target.unwrap_or_else(|| "main".into())),
+            created_at: 1,
+            revision: 1,
+        }));
+    }
+
+    fn task_command(&self, command: TaskCommand, answer: Answer<TaskDone>) {
+        let id = match command.action {
+            TaskAction::Confirm { project } => {
+                let id = project.id.clone();
+                self.project.replace(Some(project));
+                id
+            }
+            TaskAction::Create {
+                project,
+                brief,
+                source,
+                parent,
+            } => {
+                assert!(
+                    source.is_none(),
+                    "an external terminal must have no persistent session reference"
+                );
+                assert_eq!(project, "test-project");
+                let id = String::from("task1");
+                self.tasks.borrow_mut().push(Task {
+                    id: id.clone(),
+                    project,
+                    brief,
+                    source,
+                    parent,
+                    dependencies: Default::default(),
+                    order: 1,
+                    state: TaskState::Todo,
+                    pause_reason: String::new(),
+                    created_at: 1,
+                    updated_at: 1,
+                    revision: 1,
+                });
+                id
+            }
+            _ => panic!("the owner did not request this command"),
+        };
+        let _ = answer.send(Ok(TaskDone {
+            id,
+            revision: 1,
+            created: true,
+        }));
+    }
+}
+
+#[test]
+fn a_session_becomes_a_task_only_after_the_owner_confirms_a_project() -> Result<(), String> {
+    let mut t = open(
+        vec![terminal("t1", Some("codex"), "working", "Export dates")],
+        |_| {},
+    );
+    t.app.press("id:mode-code")?;
+    t.app.press("id:code-board")?;
+    t.app.wait_for("id:task-board")?;
+    assert!(t.app.screen().id("task-open").is_err());
+    t.app.press("id:code-session")?;
+    t.app.press("id:task-from-session")?;
+    t.app.wait_for("id:task-draft")?;
+    t.app.press("id:project-add")?;
+    t.app.type_text("id:project-folder", "/tmp/widgets")?;
+    t.app.press("id:project-verify")?;
+    t.app.wait_for("github.com/smith/widgets · #12")?;
+    t.app.press("id:project-confirm")?;
+    t.app.wait_for("id:task-draft")?;
+    t.app.press("id:task-save")?;
+    t.app.wait_for("id:task-open")?;
+    t.app.wait_for("1 to do · 0 paused · 0 cancelled")?;
+    assert!(t.core.heard(DATA).is_empty());
     Ok(())
 }
