@@ -20,10 +20,11 @@ use crate::ui::{
 };
 
 /// The settings page of `tab`.
-pub fn settings_page(store: BokiStore, tab: DesktopTab) -> AnyElement {
+pub fn settings_page(nav: super::nav::Nav, tab: DesktopTab) -> AnyElement {
+    let store = nav.store;
     match tab {
         DesktopTab::Accounts => accounts_page(store).into_element(),
-        DesktopTab::Providers => providers_page(store).into_element(),
+        DesktopTab::Providers => providers_page(nav).into_element(),
         DesktopTab::Skills => skills_page(store).into_element(),
         DesktopTab::Plugins => plugins_page(store).into_element(),
         DesktopTab::Mcp => tools_page(store).into_element(),
@@ -535,7 +536,8 @@ fn login_panel(store: BokiStore) -> impl IntoElement {
 
 // Models
 
-fn providers_page(store: BokiStore) -> impl IntoElement {
+fn providers_page(nav: super::nav::Nav) -> impl IntoElement {
+    let store = nav.store;
     let providers = computed(move || store.read(|s| s.providers.clone()));
     let agents = computed(move || store.read(|s| s.agents.clone()));
     let has_local =
@@ -588,7 +590,7 @@ fn providers_page(store: BokiStore) -> impl IntoElement {
                     }
                     untracked(move || {
                         rows()
-                            .children(agents.into_iter().map(|a| agent_row(store, a)))
+                            .children(agents.into_iter().map(|a| agent_row(nav, a)))
                             .into_element()
                     })
                 }),
@@ -691,6 +693,7 @@ fn providers_page(store: BokiStore) -> impl IntoElement {
 fn agent_label(agent: &LocalAgent) -> &'static str {
     match agent.state {
         AgentState::DetectedOnly => "agents.detected",
+        AgentState::TextOnly(_) => "direct.mode",
         AgentState::Unknown => "agents.unknown",
         AgentState::NonSubscription => "agents.nonSubscription",
         AgentState::Ready if agent.subscribed => "agents.subscription",
@@ -702,7 +705,8 @@ fn agent_label(agent: &LocalAgent) -> &'static str {
     }
 }
 
-fn agent_row(store: BokiStore, agent: LocalAgent) -> impl IntoElement {
+fn agent_row(nav: super::nav::Nav, agent: LocalAgent) -> impl IntoElement {
+    let store = nav.store;
     let name = service_name(&agent.id);
     let label = agent_label(&agent);
     let version = agent.version.unwrap_or_default();
@@ -715,13 +719,29 @@ fn agent_row(store: BokiStore, agent: LocalAgent) -> impl IntoElement {
         .child(row_text(name, version))
         .child(badge_text(
             "desktop-agent-state",
-            if matches!(state, AgentState::Ready | AgentState::DetectedOnly) {
+            if matches!(
+                state,
+                AgentState::Ready | AgentState::DetectedOnly | AgentState::TextOnly(_)
+            ) {
                 BadgeVariant::Secondary
             } else {
                 BadgeVariant::Warning
             },
             move || tr(label),
         ))
+        .child(if let AgentState::TextOnly(profile) = state {
+            Some(
+                quiet_btn(
+                    "direct-open",
+                    || tr("action.open"),
+                    move || store.read(|s| s.maintenance_lock.blocks_mutations()),
+                    move || nav.direct.open(nav, profile),
+                )
+                .into_element(),
+            )
+        } else {
+            None
+        })
         .when(never_asks && state == AgentState::Ready, |el| {
             el.child(toggle(
                 "desktop-agent-allow",

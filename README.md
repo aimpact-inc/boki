@@ -16,6 +16,14 @@ Boki（波奇）是基于 [byok-rust](https://github.com/aimpact-inc/byok-rust) 
 
 Agent 自带的工具遵循各自的权限设置，Boki 提供的工具仍需授权。不能事先询问的 Agent 默认关闭，只能由本机用户逐个允许。
 
+### 本机文本对话
+
+按 **⌘K / Ctrl+K** 搜索 CLI，或在聊天的模型菜单选择 **文本对话**。设置 → 模型中，每个支持文本对话的 CLI 也有「打开」按钮。桌面端支持 Antigravity CLI、OpenCode、Cursor CLI、Grok CLI、DeepSeek Harness、Hermes 和 Oh My Pi。
+
+「检查连接」不发送提示词。检查通过不代表额度充足。发送时使用所选 CLI 的账号、默认模型及计费方式，可能产生费用。只使用你信任的程序。Boki 不向这些会话提供 Bot 工具、MCP 服务或文件权限，CLI 自身仍按本机配置运行。
+
+对话按 CLI 独立存放在桌面窗口的内存中。仅将同一对话已完成的问答附在下次输入之前，退出后清空。可以停止生成，或选择「重新开始」。这些 CLI 不参与 Bot 的自动选择、任务委派或手机远程控制。
+
 ## 架构与工作区
 
 - **`boki-app`（根目录）**：共享 UI、状态存储、四种任务动效和六种波奇贴纸、`PersonalHostBridge`（桌面端进程内 SQLite Host，默认 `0` TCP 端口）与移动远程客户端。

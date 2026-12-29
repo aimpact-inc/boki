@@ -231,6 +231,8 @@ pub enum AgentState {
     TooOld,
     Broken,
     DetectedOnly,
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    TextOnly(oar::local::Agent),
     Unknown,
     NonSubscription,
 }
@@ -269,6 +271,8 @@ impl LocalAgent {
     /// Why it cannot take a turn. These are whole sentences that `said.*` has in every language.
     pub fn refusal(&self, is_main: bool) -> Option<&'static str> {
         match self.state {
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            AgentState::TextOnly(_) => Some("Open a separate text chat with this agent."),
             AgentState::DetectedOnly => Some("This installed agent has no Boki driver."),
             AgentState::Unknown => Some("Boki could not verify this agent’s login."),
             AgentState::NonSubscription => Some("This agent is not using a subscription."),
@@ -399,6 +403,7 @@ pub enum DesktopTab {
     Device,
     Team,
     Chat,
+    TextChat,
     Accounts,
     Providers,
     Skills,
@@ -409,7 +414,8 @@ pub enum DesktopTab {
 }
 
 impl DesktopTab {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
+        Self::TextChat,
         Self::Chat,
         Self::Team,
         Self::General,
@@ -434,6 +440,7 @@ impl DesktopTab {
             Self::General => "general",
             Self::Messaging => "messaging",
             Self::Chat => "chat",
+            Self::TextChat => "text-chat",
             Self::Automation => "automation",
             Self::Device => "device",
             Self::Team => "team",
@@ -454,6 +461,7 @@ impl DesktopTab {
             Self::General => "settings",
             Self::Messaging => "send",
             Self::Chat => "message-square",
+            Self::TextChat => "square-terminal",
             Self::Automation => "calendar-clock",
             Self::Device => "cpu",
             Self::Team => "users-round",

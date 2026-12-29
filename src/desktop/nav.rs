@@ -27,6 +27,7 @@ pub struct Nav {
     pub store: BokiStore,
     pub board: Memo<Board>,
     pub reports: super::reports::Desk,
+    pub direct: super::direct::Chats,
     /// The channel and the topic shown in the main pane; none: home.
     pub channel: Signal<Option<String>>,
     pub topic: Signal<Option<String>>,

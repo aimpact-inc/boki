@@ -2551,3 +2551,133 @@ fn a_new_boki_answers_with_an_installed_agent() -> Result<(), String> {
     eprintln!("local subscriptions verified in Accounts and Models: {accounts}");
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn local_text_chats_use_the_selected_cli_and_keep_turns_apart() -> Result<(), String> {
+    use boki_app::store::{AgentState, LocalAgent};
+    use oar::local::Agent;
+    use std::os::unix::fs::PermissionsExt;
+    const PROFILES: [Agent; 7] = [
+        Agent::Antigravity,
+        Agent::Opencode,
+        Agent::Cursor,
+        Agent::Grok,
+        Agent::Dsh,
+        Agent::Hermes,
+        Agent::Omp,
+    ];
+
+    if std::env::var_os("BOKI_ACP_FIXTURE").is_none() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        for profile in PROFILES {
+            let file = dir.join(profile.exe());
+            std::fs::write(&file, include_str!("fixtures/oar-text.py")).unwrap();
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "local_text_chats_use_the_selected_cli_and_keep_turns_apart",
+                "--nocapture",
+            ])
+            .env_clear()
+            .env("BOKI_ACP_FIXTURE", &dir)
+            .env("HOME", &dir)
+            .env(
+                "PATH",
+                format!(
+                    "{}:/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin",
+                    dir.display()
+                ),
+            )
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr)
+        );
+        return Ok(());
+    }
+    let dir = std::path::PathBuf::from(std::env::var_os("BOKI_ACP_FIXTURE").unwrap());
+    let search = oar::local::SearchPath::new(&Default::default());
+    for a in PROFILES {
+        assert_eq!(search.find(a), Some(dir.join(a.exe())));
+    }
+
+    #[component]
+    fn DirectHarness() -> impl IntoElement {
+        ensure_boki_theme();
+        let mut state = bot_with_a_plugin();
+        state.agents = PROFILES
+            .into_iter()
+            .map(|a| LocalAgent {
+                id: a.id().to_owned(),
+                version: None,
+                state: AgentState::TextOnly(a),
+                subscribed: false,
+                never_asks: false,
+                can_only_read: false,
+                effort: false,
+                without_asking: false,
+            })
+            .collect();
+        provide_context(BokiStore::new_with_state(state));
+        harness_window(|| boki_app::desktop::desktop_shell().into_element())
+    }
+    let mut app = start_harness::<DirectHarness>(Os::MacOs, 1100.);
+    app.wait_for("id:bot-model")?;
+    app.type_text("id:desktop-composer-input", "private-bot-draft")?;
+    app.press("id:bot-model")?;
+    app.press("id:bot-model-direct")?;
+    app.press("Antigravity CLI")?;
+    app.wait_for("id:direct-chat")?;
+    app.press("id:direct-back")?;
+    app.press_key("Meta+k")?;
+    app.wait_for("id:desktop-quick-dialog")?;
+    app.type_text("id:desktop-quick-dialog", "Antigravity")?;
+    app.press_key("Enter")?;
+    app.wait_for("id:direct-chat")?;
+    for a in PROFILES {
+        if a != Agent::Antigravity {
+            app.press("id:direct-agent")?;
+            app.press(a.name())?;
+        }
+        assert_eq!(app.screen().input_text("id:direct-input")?, Some(""));
+        app.type_text("id:direct-input", "first")?;
+        app.press("id:direct-send")?;
+        app.wait_for_within(&format!("reply-{}", a.exe()), Duration::from_secs(15))?;
+        app.wait_for_gone("id:direct-stop", Duration::from_secs(10))?;
+    }
+    app.press("id:direct-check")?;
+    app.wait_for_within(
+        "Local check passed. Billing depends on the CLI.",
+        Duration::from_secs(15),
+    )?;
+    app.type_text("id:direct-input", "hold")?;
+    app.press("id:direct-send")?;
+    app.wait_for_within("streaming", Duration::from_secs(15))?;
+    app.press("id:direct-stop")?;
+    app.wait_for_gone("id:direct-stop", Duration::from_secs(10))?;
+    assert_eq!(app.screen().input_text("id:direct-input")?, Some("hold"));
+    app.clear("id:direct-input")?;
+    app.type_text("id:direct-input", "again")?;
+    app.press("id:direct-send")?;
+    app.wait_for_within("remembered", Duration::from_secs(15))?;
+    app.press("id:direct-back")?;
+    app.wait_for("id:desktop-composer-input")?;
+    assert_eq!(
+        app.screen().input_text("id:desktop-composer-input")?,
+        Some("private-bot-draft")
+    );
+    app.press("id:open-settings")?;
+    app.press("id:nav-tab-providers")?;
+    app.wait_for("Text chat")?;
+    app.press("id:direct-open >> nth=0")?;
+    app.wait_for("reply-agy")?;
+    assert!(!app.screen().shows("reply-omp"));
+    Ok(())
+}

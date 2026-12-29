@@ -74,6 +74,20 @@ where
     S: Fn() + Clone + 'static,
     C: Fn(SharedString) + 'static,
 {
+    composer_when(composer, lead, tools, || true)
+}
+
+/// Some transports have no steering. Keep the draft and Stop available during a turn.
+pub(crate) fn composer_when<S, C>(
+    composer: Composer<S, C>,
+    lead: impl IntoElement,
+    tools: impl IntoElement,
+    accepts_input: impl Fn() -> bool + 'static,
+) -> impl IntoElement
+where
+    S: Fn() + Clone + 'static,
+    C: Fn(SharedString) + 'static,
+{
     let Composer {
         ids,
         placeholder,
@@ -86,7 +100,9 @@ where
         on_key,
     } = composer;
     let compact = untracked(is_compact_layout);
-    let can_send = computed(move || !disabled.get() && draft.with(|d| !d.trim().is_empty()));
+    let can_send = computed(move || {
+        accepts_input() && !disabled.get() && draft.with(|d| !d.trim().is_empty())
+    });
     let submit = on_send.clone();
     let on_stop = std::rc::Rc::new(on_stop);
     let round = if compact {

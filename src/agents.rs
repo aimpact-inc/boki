@@ -4,6 +4,8 @@
 //! to the device, where neither a phone nor the Host database reaches it.
 
 use oar::local::{Agent, SearchPath};
+pub(crate) mod text;
+
 use std::collections::BTreeSet;
 use std::io::{ErrorKind, Read as _};
 use std::path::Path;
@@ -158,7 +160,7 @@ impl LocalAgents {
         let found = futures_util::future::join_all(looks).await;
         let mut found: Vec<_> = found.into_iter().flatten().collect();
         if inventory {
-            // SearchPath only inspects files. Never run an unsupported CLI to infer a login.
+            // Inventory is passive. A text CLI only runs after a desktop action.
             let search = SearchPath::new(&Default::default());
             for &profile in Agent::ALL {
                 if !found
@@ -169,7 +171,7 @@ impl LocalAgents {
                     found.push(LocalAgent {
                         id: profile.id().into(),
                         version: None,
-                        state: AgentState::DetectedOnly,
+                        state: text::mode(profile),
                         subscribed: false,
                         never_asks: false,
                         can_only_read: false,

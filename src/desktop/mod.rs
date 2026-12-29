@@ -9,6 +9,7 @@ mod bots;
 pub(crate) mod browser;
 mod channels;
 mod chat;
+mod direct;
 mod general;
 mod home;
 mod messaging;
@@ -47,6 +48,7 @@ pub fn desktop_shell() -> impl IntoElement {
         store,
         board: computed(move || store.read(|s| s.board.clone())),
         reports: reports::Desk::install(store),
+        direct: direct::Chats::new(),
         channel: signal(None),
         topic: signal(None),
         inspect: signal(false),
@@ -150,7 +152,12 @@ fn follow_receipts(nav: Nav) {
 }
 
 fn panes(nav: Nav, tab: Memo<DesktopTab>) -> impl IntoElement {
-    let in_settings = computed(move || !matches!(tab.get(), DesktopTab::Chat | DesktopTab::Team));
+    let in_settings = computed(move || {
+        !matches!(
+            tab.get(),
+            DesktopTab::Chat | DesktopTab::Team | DesktopTab::TextChat
+        )
+    });
     resizable_panel_group()
         .test_id("desktop-panes")
         .direction(ResizableDirection::Horizontal)
@@ -202,6 +209,7 @@ fn main_pane(nav: Nav, tab: Memo<DesktopTab>) -> impl IntoElement {
             let in_channel = tab == DesktopTab::Team && in_channel.get();
             untracked(move || match tab {
                 DesktopTab::Chat => chat::chat_view(nav, false).into_element(),
+                DesktopTab::TextChat => direct::page(nav).into_element(),
                 DesktopTab::Team if in_channel => channels::channel_view(nav).into_element(),
                 DesktopTab::Team => home::home_page(nav).into_element(),
                 DesktopTab::General => general::general_page(store).into_element(),
@@ -210,7 +218,7 @@ fn main_pane(nav: Nav, tab: Memo<DesktopTab>) -> impl IntoElement {
                 DesktopTab::Abilities => abilities::abilities_page(store).into_element(),
                 DesktopTab::Automation => automation::automation_page(nav).into_element(),
                 DesktopTab::Remote => phones::phones_page(store).into_element(),
-                other => settings::settings_page(store, other).into_element(),
+                other => settings::settings_page(nav, other).into_element(),
             })
         }))
 }
@@ -538,6 +546,11 @@ fn search_dialog(nav: Nav) -> impl IntoElement {
             }));
         });
         store.read(|s| {
+            items.extend(direct::profiles(&s.agents).map(|agent| {
+                CommandItem::new(format!("direct/{}", agent.id()), agent.name())
+                    .keywords(vec![agent.exe().to_owned()])
+                    .group(tr("direct.mode"))
+            }));
             items.extend(
                 s.threads
                     .iter()
@@ -571,6 +584,13 @@ fn search_dialog(nav: Nav) -> impl IntoElement {
             };
             match kind {
                 "chat" => nav.open_chat(id),
+                "direct" => {
+                    if let Some(profile) =
+                        store.read_untracked(|s| direct::profiles(&s.agents).find(|p| p.id() == id))
+                    {
+                        nav.direct.open(nav, profile);
+                    }
+                }
                 "channel" => nav.open_channel(Some(id.to_owned()), None),
                 "topic" => nav.open_topic(id),
                 "home" => nav.open_home(),

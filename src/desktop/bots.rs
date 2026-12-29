@@ -109,7 +109,13 @@ pub fn model_pick(nav: Nav) -> impl IntoElement {
             let local = s
                 .agents
                 .iter()
-                .filter(|a| a.state != crate::store::AgentState::DetectedOnly)
+                .filter(|a| {
+                    !matches!(
+                        a.state,
+                        crate::store::AgentState::DetectedOnly
+                            | crate::store::AgentState::TextOnly(_)
+                    )
+                })
                 .map(|a| Model {
                     id: a.choice(),
                     name: service_name(&a.id),
@@ -173,6 +179,14 @@ pub fn model_pick(nav: Nav) -> impl IntoElement {
             |p| p.chats,
             |bot, provider| Control::Model { bot, provider },
         );
+        let direct = super::direct::choices(nav, None);
+        if !direct.is_empty() {
+            picks.push(Pick::More {
+                id: "bot-model-direct",
+                label: tr("direct.mode"),
+                picks: direct,
+            });
+        }
         picks.push(Pick::More {
             id: "bot-model-tasks",
             label: tr("bots.modelTasks"),
