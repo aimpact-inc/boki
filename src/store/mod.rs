@@ -312,6 +312,16 @@ impl Default for BokiState {
 }
 
 impl BokiState {
+    /// The bot a thread belongs to. Empty where only names are known, as on a phone.
+    pub fn bot_of(&self, thread: &str) -> SharedString {
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        if let Some(bot) = self.board.thread_bots.get(thread) {
+            return bot.clone().into();
+        }
+        let _ = thread;
+        SharedString::default()
+    }
+
     pub fn speaker(&self, id: &str) -> SharedString {
         #[cfg(not(any(target_os = "ios", target_os = "android")))]
         if let Some(bot) = self.board.thread_bots.get(id)

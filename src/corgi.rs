@@ -23,6 +23,7 @@ use nsh_core::prelude::*;
 use nsh_core::time::{Instant, now};
 
 use crate::store::{NeedsYouReason, ThreadKind, ThreadStatus};
+use crate::ui::nav::{peer_face, still_face};
 use crate::ui::{status_glyph, thread_look, tr};
 
 include!(concat!(env!("OUT_DIR"), "/corgi_assets.rs"));
@@ -358,6 +359,9 @@ pub const fn needs_you_reason_slug(reason: NeedsYouReason) -> &'static str {
 #[derive(Debug, Clone, PartialEq, Props)]
 pub struct CorgiIndicatorProps {
     pub thread_id: Prop<SharedString>,
+    /// The bot the thread belongs to. Boki's stickers stand for the default bot only.
+    #[prop(default)]
+    pub bot: Prop<SharedString>,
     #[prop(default)]
     pub is_main: Prop<bool>,
     #[prop(default)]
@@ -402,7 +406,12 @@ pub fn CorgiIndicator(props: CorgiIndicatorProps) -> impl IntoElement {
     // generation so switching `A -> B -> A` mid-animation never resurrects `A`'s stale frame.
     let ticked_frame = signal(None::<(u64, CorgiFrameState)>);
 
+    let peer = peer_face(computed(move || props.bot.get()));
+
     let playback_key = computed(move || {
+        if peer.with(Option::is_some) {
+            return None;
+        }
         let current = CorgiInput {
             thread_id: props.thread_id.get(),
             kind: if props.is_main.get() {
@@ -493,6 +502,11 @@ pub fn CorgiIndicator(props: CorgiIndicatorProps) -> impl IntoElement {
         .flex_row()
         .items_center()
         .gap_3()
+        .child(dynamic(move || {
+            peer.get().filter(|_| !props.greeting.get()).map(|family| {
+                still_face(family, CORGI_BAR_PT).test_id(&format!("bot-header-face-{family}"))
+            })
+        }))
         .child(when(
             move || view_state.with(Option::is_some) && !props.greeting.get(),
             move || {
