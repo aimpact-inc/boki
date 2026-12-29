@@ -742,7 +742,11 @@ async fn checks_run_on_the_version_alone_and_only_their_exit_code_counts() {
 
     let good =
         format!("test -e a.txt && test ! -e ignored && test -z \"${SECRET}\" && git --version");
-    let rules = vec![check("good", &good), check("bad", "echo passed; exit 3")];
+    let rules = vec![
+        check("good", &good),
+        check("bad", "echo passed; exit 3"),
+        check("lines", "false\ntrue"),
+    ];
     set(&host, &project, 0, rules.clone()).await;
     let before = shop.worktrees();
     let work = checked(&host, &task, &a).await;
@@ -751,6 +755,8 @@ async fn checks_run_on_the_version_alone_and_only_their_exit_code_counts() {
         (found["good"].0, found["bad"].0),
         (Outcome::Passed, Outcome::Failed)
     );
+    // Not only that of the last line.
+    assert_eq!(found["lines"].0, Outcome::Failed);
     let missing = &work.verdict.missing;
     assert!(
         matches!(&missing[..], [Missing::Check { check, why: CheckGap::Failed { .. } }, ..] if check == "bad"),

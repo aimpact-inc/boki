@@ -35,7 +35,7 @@ pub struct Rules {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Check {
     pub name: String,
-    /// For bash, in the main folder of a fresh copy.
+    /// For `bash -e`, in the main folder of a fresh copy: the first command that fails ends it.
     pub command: String,
     pub limit_s: u64,
 }
@@ -43,7 +43,7 @@ pub struct Check {
 impl Check {
     /// Kept for good with each result, so it is spelled out. The first word tells how it is run.
     pub fn definition(&self) -> String {
-        digest(&("bash-in-fresh-copy-1", &self.command, self.limit_s))
+        digest(&("bash-e-in-fresh-copy-1", &self.command, self.limit_s))
     }
 }
 

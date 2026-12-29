@@ -485,8 +485,9 @@ fn in_copy(started: &Started, trees: &Path, environment: Environment, stop: &Ato
         return Ended::unfinished("There was no place for its output.");
     };
     let spawned = ProcessTrees::open(trees).map_err(|_| ()).and_then(|trees| {
-        let command = &started.check.command;
-        let root = bash(command, environment, started.copy.clone()).map_err(|_| ())?;
+        // Else a line that fails would count for nothing when the last one ends well.
+        let command = format!("set -e\n{}", started.check.command);
+        let root = bash(&command, environment, started.copy.clone()).map_err(|_| ())?;
         trees.spawn_without_input(root).map_err(|_| ())
     });
     let Ok((mut tree, mut pipes)) = spawned else {
