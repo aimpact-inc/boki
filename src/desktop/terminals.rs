@@ -133,7 +133,7 @@ pub fn not_running(store: BokiStore, hc: HcStore) -> impl IntoElement {
     let shown = computed(move || {
         hc.read(|s| match s.step {
             Step::Looking | Step::Installing | Step::Starting => Shown::Busy,
-            Step::Installed => Shown::Stopped,
+            Step::Installed | Step::Failed(Trouble::NotStarted) => Shown::Stopped,
             Step::Missing | Step::Failed(_) => Shown::Missing,
         })
     });
