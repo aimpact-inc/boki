@@ -382,9 +382,12 @@ impl Desk {
             .with(|r| r.as_ref().is_some_and(|r| r.phase.is_open()))
     }
 
-    fn checking(self) -> bool {
-        self.work
-            .with(|work| work.as_ref().is_some_and(|work| work.checking.is_some()))
+    /// Something goes on beside the run.
+    fn busy(self) -> bool {
+        self.work.with(|work| {
+            work.as_ref()
+                .is_some_and(|work| work.checking.is_some() || delivery::is_busy(work))
+        })
     }
 
     fn look_at(self, task: Task) {
@@ -419,7 +422,11 @@ impl Desk {
                         self.work.set(Some(work));
                         self.manage(task, Action::Inspect);
                     }
-                    Err(error) => self.failure.set(Some(error)),
+                    // Part of it can be done, or the page was behind. The reason stays on it.
+                    Err(error) => {
+                        self.manage(task, Action::Inspect);
+                        self.failure.set(Some(error));
+                    }
                 }
             })
         });
@@ -509,7 +516,7 @@ impl Desk {
                             return;
                         }
                     }
-                    if !untracked(|| self.running() || self.checking()) {
+                    if !untracked(|| self.running() || self.busy()) {
                         return;
                     }
                     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -1226,6 +1233,10 @@ fn run_panel(d: Desk, task: Task) -> impl IntoElement {
         Some((Action::Collect(generation), _)) => Some(generation),
         _ => None,
     });
+    let gone = computed(move || {
+        d.work
+            .with(|it| it.as_ref().is_some_and(delivery::copy_is_gone))
+    });
     let thread =
         computed(move || report.with(|r| r.as_ref().map(|r| r.thread.clone()).unwrap_or_default()));
     view()
@@ -1280,7 +1291,7 @@ fn run_panel(d: Desk, task: Task) -> impl IntoElement {
             if !r.summary.is_empty() {
                 body = body.child(label(say(&r.summary)));
             }
-            if !r.checkout.is_empty() {
+            if !r.checkout.is_empty() && !gone.get() {
                 body = body.child(mono(r.checkout));
             }
             if !r.base.is_empty() {

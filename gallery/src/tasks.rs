@@ -12,6 +12,8 @@ use boki_app::tasks::{
 };
 use serde_json::{from_value, json};
 
+use crate::delivery;
+
 const MINUTE: u64 = 60_000;
 const BASE: &str = "3f1c9a7e52d04b8896aa1c5f0e7d2b4c6a8f9013";
 
@@ -60,7 +62,7 @@ fn rules() -> Rules {
     }
 }
 
-const TASKS: [(&str, &str, Option<Phase>); 9] = [
+const TASKS: [(&str, &str, Option<Phase>); 21] = [
     ("new", "Show prices with tax", None),
     (
         "running",
@@ -86,6 +88,38 @@ const TASKS: [(&str, &str, Option<Phase>); 9] = [
     ("back", "Remember the last address", Some(Phase::Ended)),
     ("reviews", "Name the shop in every mail", Some(Phase::Ended)),
     ("rules", "Write the change log", Some(Phase::Ended)),
+    ("accept", "Keep the cart for a week", Some(Phase::Ended)),
+    ("dirty", "Print the invoice on one page", Some(Phase::Ended)),
+    ("waits", "Read prices from the new list", Some(Phase::Ended)),
+    (
+        "merge",
+        "Ask before an order is deleted",
+        Some(Phase::Ended),
+    ),
+    ("has-it", "Fix the link in the footer", Some(Phase::Ended)),
+    ("lapsed", "Count returns in the report", Some(Phase::Ended)),
+    (
+        "merging",
+        "Show the stock beside the price",
+        Some(Phase::Ended),
+    ),
+    (
+        "broke-off",
+        "把发票编号改成按年份重新计数，并保留旧编号",
+        Some(Phase::Ended),
+    ),
+    ("unknown", "Sort the orders by date", Some(Phase::Ended)),
+    ("merged", "Say when a parcel is late", Some(Phase::Ended)),
+    (
+        "behind",
+        "Shorten the mail about returns",
+        Some(Phase::Ended),
+    ),
+    (
+        "own-filter",
+        "Replace the picture of the shop",
+        Some(Phase::Ended),
+    ),
 ];
 
 fn task(at: usize) -> Task {
@@ -182,12 +216,38 @@ fn entries(id: &str) -> Vec<Entry> {
         "back" => vec![made(1), passed(1, 0), back("Ask before it is stored.")],
         "moved" | "reviews" => vec![made(1), passed(1, 0), passed(1, 1), passed(1, 2)],
         "rules" => vec![made(1)],
+        id if delivery::HANDED.contains(&id) => {
+            let mut all = vec![made(1), passed(1, 0), passed(1, 1), passed(1, 2)];
+            let basis = Basis {
+                task: task_of(id),
+                project: project(),
+                rules: rules_of(id),
+                record: Record::default(),
+            };
+            all.extend(delivery::accepted(
+                id,
+                &basis.facts(None, 1).expect("facts"),
+            ));
+            all
+        }
         _ => vec![],
     }
 }
 
+fn task_of(id: &str) -> Task {
+    task(TASKS.iter().position(|it| it.0 == id).expect("a task"))
+}
+
+fn rules_of(id: &str) -> Option<Rules> {
+    match id {
+        "rules" => None,
+        id if delivery::HANDED.contains(&id) => Some(delivery::rules(rules())),
+        _ => Some(rules()),
+    }
+}
+
 fn work(id: &str) -> Work {
-    let at = TASKS.iter().position(|it| it.0 == id).expect("a task");
+    let handed = delivery::HANDED.contains(&id);
     let mut record = Record::default();
     record.entries = entries(id)
         .into_iter()
@@ -201,9 +261,9 @@ fn work(id: &str) -> Work {
         })
         .collect();
     let basis = Basis {
-        task: task(at),
+        task: task_of(id),
         project: project(),
-        rules: (id != "rules").then(rules),
+        rules: rules_of(id),
         record,
     };
     let tip = if id == "moved" {
@@ -211,10 +271,10 @@ fn work(id: &str) -> Work {
     } else {
         BASE.into()
     };
-    let verdict = decide(
-        &basis.record,
-        &basis.facts(Some(tip), now()).expect("facts"),
-    );
+    let mut facts = basis.facts(Some(tip), now()).expect("facts");
+    facts.delivered = delivery::delivered(id);
+    let verdict = decide(&basis.record, &facts);
+    let handover = handed.then(|| delivery::handover(id, &task_of("unknown"), now()));
     let checking = (id == "checking").then(|| Checking {
         candidate: "version-2".into(),
         check: "Style".into(),
@@ -224,7 +284,7 @@ fn work(id: &str) -> Work {
         basis,
         verdict,
         checking,
-        handover: None,
+        handover,
     }
 }
 
@@ -270,7 +330,8 @@ impl StoreBackend for Tasks {
             next: None,
             totals: TaskTotals {
                 todo: 3,
-                working: 6,
+                working: 16,
+                done: 2,
                 ..TaskTotals::default()
             },
             newer_projects: vec![],

@@ -115,7 +115,7 @@ pub enum Delivered {
 impl Facts {
     /// The digest of what is reviewed and accepted. The title is no part of it. Kept for good, so it
     /// is spelled out.
-    pub(crate) fn brief(&self) -> String {
+    pub fn brief(&self) -> String {
         let brief = &self.task.brief;
         digest(&("brief-1", &brief.goal, &brief.criteria, &brief.delivery))
     }

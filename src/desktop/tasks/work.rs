@@ -141,7 +141,11 @@ fn judged(d: Desk, work: &Work) -> impl IntoElement {
     if !missing.is_empty() {
         body = body.child(rows().children(missing));
     }
-    section_with(stage(verdict.stage), actions(d, work), body)
+    if let Some(facts) = delivery::facts(d, work) {
+        body = body.child(facts);
+    }
+    let stage = delivery::stage(work).unwrap_or(stage(verdict.stage));
+    section_with(stage, actions(d, work), body)
 }
 
 /// Whether the button for it has something to do.
@@ -174,6 +178,9 @@ fn actions(d: Desk, work: &Work) -> impl IntoElement {
                 d.act(&task, WorkAction::RunChecks { candidate })
             },
         ));
+    }
+    if let Some(delivery) = delivery::actions(d, work) {
+        all = all.child(delivery);
     }
     if work.verdict.steps.contains(&Step::SendBack) {
         all = all.child(quiet_btn(

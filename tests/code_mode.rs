@@ -223,10 +223,14 @@ fn Window() -> impl IntoElement {
         desktop_tab: DesktopTab::Team,
         ..BokiState::default()
     });
-    store.attach_backend(std::rc::Rc::new(BoardFixture {
+    let board = BoardFixture {
         store,
         ..Default::default()
-    }));
+    };
+    if let Some(prepare) = BOARD.lock().unwrap().take() {
+        prepare(&board);
+    }
+    store.attach_backend(std::rc::Rc::new(board));
     provide_context(store);
     if let Some(socket) = SOCKET.lock().unwrap().clone() {
         let (access, events) = tokio::sync::watch::channel(None);
@@ -938,10 +942,15 @@ fn github_loss_hides_the_inbox_board_and_search_results() -> Result<(), String> 
     Ok(())
 }
 
+use boki_app::delivery::{
+    Aim, Blocked, Change, Delivery, FolderNow, Kind, Outcome as CameOfIt, Place, Preview,
+    Verdict as Merges,
+};
+use boki_app::managed::{Handover, Leftover, Merge};
 use boki_app::tasks::{
-    Answer, Basis, By, Candidate, Entry, Evidence, Fact, GitHubBinding, Outcome, Project, Record,
-    Repository, Rules, Task, TaskAction, TaskCommand, TaskDone, TaskQuery, TaskState, TaskTotals,
-    TaskView, decide,
+    Acceptance, Answer, Basis, Brief, By, Candidate, Check, Delivered, Entry, Evidence, Fact,
+    GitHubBinding, Outcome, Project, Record, Repository, Reviews, Rules, Task, TaskAction,
+    TaskCommand, TaskDone, TaskError, TaskQuery, TaskState, TaskTotals, TaskView, decide,
 };
 
 #[derive(Default)]
@@ -953,9 +962,158 @@ struct BoardFixture {
     record: std::cell::RefCell<Vec<Entry>>,
     checking: std::cell::Cell<bool>,
     rules: std::cell::RefCell<Option<Rules>>,
+    handover: std::cell::RefCell<Option<Handover>>,
+    /// The ids of the presses that accept or merge.
+    pressed: std::cell::RefCell<Vec<String>>,
+}
+
+/// Given to the next window that opens.
+static BOARD: Mutex<Option<fn(&BoardFixture)>> = Mutex::new(None);
+
+const BASE: &str = "ace123";
+
+fn place() -> Place {
+    Place {
+        folder: "/work/widgets".into(),
+        linked: false,
+    }
+}
+
+fn delivery(folder: FolderNow) -> Delivery {
+    Delivery {
+        request: "merge-1".into(),
+        kind: Kind::LocalFastForward,
+        task: "task1".into(),
+        acceptance: "accept-1".into(),
+        repository: boki_app::delivery::Repository {
+            host: "github.com".into(),
+            id: 12,
+        },
+        aim: Aim {
+            root: "/work/widgets".into(),
+            common_dir: "/work/widgets/.git".into(),
+            target: "refs/heads/main".into(),
+            expected: BASE.into(),
+            candidate: "beef42".into(),
+        },
+        place: Some(place()),
+        checkout: None,
+        outcome: CameOfIt::Delivered {
+            folder,
+            found: false,
+        },
+        created_at: 5,
+        settled_at: Some(5),
+        running: false,
+    }
+}
+
+/// A version that passed, and what a merge of it would do.
+fn to_accept(board: &BoardFixture, verdict: Merges) {
+    let rules = Rules {
+        checks: vec![Check {
+            name: "Tests".into(),
+            command: "make test".into(),
+            limit_s: 60,
+        }],
+        reviews: Some(Reviews::Waived {
+            ground: "Small".into(),
+        }),
+        revision: 1,
+        ..Rules::default()
+    };
+    let check = &rules.checks[0];
+    board.record.replace(vec![
+        Entry::Candidate(Candidate {
+            id: "v1".into(),
+            repository: Repository {
+                host: "github.com".into(),
+                id: 12,
+            },
+            base: BASE.into(),
+            commit: "beef42".into(),
+            target: Some("main".into()),
+            implementers: vec![],
+            limits: String::new(),
+        }),
+        Entry::Evidence(Evidence {
+            candidate: "v1".into(),
+            fact: Fact::Check {
+                check: check.name.clone(),
+                definition: check.definition(),
+                outcome: Outcome::Passed,
+            },
+            by: By::Boki,
+            covers: check.command.clone(),
+            limits: String::new(),
+            at: 5,
+            artifact: "/work/output.log".into(),
+        }),
+    ]);
+    board.rules.replace(Some(rules));
+    board.project.replace(Some(Project {
+        id: "test-project".into(),
+        common_dir: "/work/widgets/.git".into(),
+        root: "/work/widgets".into(),
+        binding: Some(GitHubBinding {
+            host: "github.com".into(),
+            account_id: 1,
+            repository_id: 12,
+            full_name: "smith/widgets".into(),
+            remote: "origin".into(),
+            base_sha: BASE.into(),
+        }),
+        target: Some("main".into()),
+        created_at: 1,
+        revision: 1,
+    }));
+    board.tasks.replace(vec![Task {
+        id: "task1".into(),
+        project: "test-project".into(),
+        brief: Brief {
+            title: "Export dates".into(),
+            delivery: Some("main".into()),
+            ..Brief::default()
+        },
+        source: None,
+        parent: None,
+        dependencies: Default::default(),
+        order: 1,
+        state: TaskState::Todo,
+        pause_reason: String::new(),
+        created_at: 1,
+        updated_at: 1,
+        revision: 1,
+    }]);
+    let blocked = matches!(verdict, Merges::Blocked(_));
+    board.handover.replace(Some(Handover {
+        preview: Some(Preview {
+            verdict,
+            branch: "main".into(),
+            now: Some(BASE.into()),
+            place: Some(place()),
+            change: Some(Change {
+                commits: 2,
+                files: 3,
+                added_lines: 40,
+                removed_lines: 5,
+                binary_files: 0,
+            }),
+            skips_hook: false,
+            files: blocked.then(|| "export.rs".into()).into_iter().collect(),
+            file_count: usize::from(blocked),
+        }),
+        ..Handover::default()
+    }));
 }
 
 impl BoardFixture {
+    fn saw(&self, look: &Work, merge: &Merge) {
+        let preview = look.handover.as_ref().unwrap().preview.as_ref().unwrap();
+        assert_eq!(merge.expected, *preview.now.as_ref().unwrap());
+        assert_eq!(merge.place, preview.place);
+    }
+
     fn look(&self) -> Work {
         let mut record = Record::default();
         let kept = self.record.borrow();
@@ -970,7 +1128,14 @@ impl BoardFixture {
             rules: self.rules.borrow().clone(),
             record,
         };
-        let verdict = decide(&basis.record, &basis.facts(None, 10).unwrap());
+        let handover = self.handover.borrow().clone();
+        let mut facts = basis.facts(handover.as_ref().map(|_| BASE.into()), 10);
+        let facts = facts.as_mut().unwrap();
+        let last = handover.as_ref().and_then(|it| it.last.as_ref());
+        if last.is_some_and(|it| matches!(it.outcome, CameOfIt::Delivered { .. })) {
+            facts.delivered = Delivered::Yes;
+        }
+        let verdict = decide(&basis.record, facts);
         let checking = self.checking.get().then(|| Checking {
             candidate: "v1".into(),
             check: "Tests".into(),
@@ -980,7 +1145,7 @@ impl BoardFixture {
             basis,
             verdict,
             checking,
-            handover: None,
+            handover,
         }
     }
 }
@@ -1148,6 +1313,40 @@ impl boki_app::store::StoreBackend for BoardFixture {
                     reason,
                     by: By::User,
                 });
+            }
+            WorkAction::Accept {
+                request,
+                shown,
+                merge,
+                ..
+            } => {
+                let look = self.look();
+                assert_eq!(shown, look.shown());
+                let merge = merge.expect("one press for both");
+                self.saw(&look, &merge);
+                self.pressed.borrow_mut().extend([request, merge.request]);
+                let facts = look.basis.facts(None, 10).unwrap();
+                self.record.borrow_mut().push(Entry::Accepted(Acceptance {
+                    candidate: "v1".into(),
+                    policy: facts.policy.as_ref().unwrap().fingerprint(),
+                    brief: facts.brief(),
+                }));
+                let why = "Accepted, but not merged. Something changed since this was accepted. \
+                           Check it, then try again.";
+                let _ = answer.send(Err(TaskError::Execution(why.into())));
+                return;
+            }
+            WorkAction::Merge { merge, .. } => {
+                self.saw(&self.look(), &merge);
+                self.pressed.borrow_mut().push(merge.request);
+                let pressed = self.pressed.borrow();
+                let ids: std::collections::BTreeSet<_> = pressed.iter().collect();
+                assert_eq!(ids.len(), 3, "every press has an id of its own");
+                self.handover.replace(Some(Handover {
+                    last: Some(delivery(FolderNow::Candidate)),
+                    leftover: Some(Leftover::Removed),
+                    ..Handover::default()
+                }));
             }
             _ => panic!("the owner did not press this"),
         }
@@ -1321,5 +1520,61 @@ fn a_session_becomes_a_task_only_after_the_owner_confirms_a_project() -> Result<
     assert!(!t.app.screen().matches("id:task-send-back")?);
     // What it had shows on, and says why it doesn't count.
     t.app.wait_for("No longer counts")?;
+    Ok(())
+}
+
+#[test]
+fn one_press_accepts_and_merges_and_what_failed_can_be_done_again() -> Result<(), String> {
+    let mut t = open(vec![], |_| {
+        *BOARD.lock().unwrap() = Some(|board| to_accept(board, Merges::Ready));
+    });
+    t.app.press("id:mode-code")?;
+    t.app.press("id:code-board")?;
+    t.app.press("id:task-open")?;
+    t.app.wait_for("Accept and merge into main")?;
+    t.app.wait_for("Accept only")?;
+    t.app.wait_for("Commits: 2 · files: 3 · lines: +40 −5")?;
+    t.app
+        .wait_for("Changes files in /work/widgets, where main is checked out")?;
+
+    // The acceptance is kept. Why it wasn't merged stays on the page, with a way on.
+    t.app.press("id:task-accept-merge")?;
+    t.app.wait_for("Merge into main")?;
+    t.app
+        .wait_for("Accepted, but not merged. Something changed since this was accepted. Check it, then try again.")?;
+    for gone in ["id:task-accept-merge", "id:task-accept"] {
+        assert!(!t.app.screen().matches(gone)?, "{gone}");
+    }
+
+    t.app.press("id:task-merge")?;
+    t.app.wait_for("Merged into local main")?;
+    t.app.wait_for("The working copy was removed")?;
+    let screen = t.app.screen();
+    assert!(screen.matches("text:/Nothing was pushed to GitHub/")?);
+    for gone in [
+        "id:task-merge",
+        "id:task-send-back",
+        "text:/Accepted, but not merged/",
+    ] {
+        assert!(!screen.matches(gone)?, "{gone}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_version_that_cant_be_merged_can_still_be_accepted() -> Result<(), String> {
+    let mut t = open(vec![], |_| {
+        *BOARD.lock().unwrap() = Some(|board| to_accept(board, Merges::Blocked(Blocked::Dirty)));
+    });
+    t.app.press("id:mode-code")?;
+    t.app.press("id:code-board")?;
+    t.app.press("id:task-open")?;
+    t.app.wait_for("Can’t be merged into main yet")?;
+    t.app
+        .wait_for("That folder has changes that aren’t committed. Commit or stash them first.")?;
+    t.app.wait_for("export.rs")?;
+    let screen = t.app.screen();
+    assert!(screen.enabled("id:task-accept")?);
+    assert!(!screen.matches("id:task-accept-merge")?);
     Ok(())
 }
