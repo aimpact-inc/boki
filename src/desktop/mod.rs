@@ -19,6 +19,7 @@ mod nav;
 pub mod notices;
 mod phones;
 mod profile;
+mod quota;
 mod reports;
 mod settings;
 #[cfg(target_os = "macos")]
