@@ -2458,6 +2458,7 @@ fn desktop_workbench_device_panels_end_to_end() -> Result<(), String> {
 
 #[test]
 fn desktop_accounts_interactive_login_and_quota_ui_flow() -> Result<(), String> {
+    use boki_app::quota::QuotaState;
     use boki_app::store::{AccountLoginUiState, AccountRecord, DesktopTab, StoreBackend};
     use std::rc::Rc;
     use std::sync::{Arc, Mutex};
@@ -2563,6 +2564,7 @@ fn desktop_accounts_interactive_login_and_quota_ui_flow() -> Result<(), String> 
                     supports_login: true,
                     supports_quota_probe: true,
                     quota_summary: None,
+                    quota: QuotaState::default(),
                 },
                 AccountRecord {
                     id: "acct-1".into(),
@@ -2576,6 +2578,7 @@ fn desktop_accounts_interactive_login_and_quota_ui_flow() -> Result<(), String> 
                     supports_login: true,
                     supports_quota_probe: true,
                     quota_summary: None,
+                    quota: QuotaState::default(),
                 },
             ],
             ..BokiState::default()
@@ -2696,6 +2699,142 @@ fn desktop_accounts_interactive_login_and_quota_ui_flow() -> Result<(), String> 
         vec![("demo-rt".to_owned(), Some("acct-1".to_owned()))]
     );
     assert!(recorded.cancels >= 2);
+    Ok(())
+}
+
+/// Seven accounts whose usage stands differently, and what time does to the figures.
+#[test]
+fn desktop_accounts_tell_the_states_of_usage_apart() -> Result<(), String> {
+    use boki_app::quota::{
+        Answer, CheckFailure, Quota, QuotaState, Scope, SignIn, Usage, Used, Window,
+    };
+    use boki_app::store::{AccountRecord, DesktopTab};
+    const MINUTE: u64 = 60_000;
+    const WEEK: u64 = 7 * 24 * 60 * MINUTE;
+
+    fn week(scope: Scope, label: &str, percent: f64, resets_at: Option<u64>) -> Window {
+        Window {
+            scope,
+            label: label.into(),
+            length_ms: Some(WEEK),
+            used: Used::of_ratio(percent / 100.0),
+            resets_at,
+        }
+    }
+    fn usage(windows: Vec<Window>) -> Usage {
+        Usage {
+            read_at: 0,
+            plan: None,
+            limited: false,
+            credits: None,
+            windows,
+        }
+    }
+    fn account(name: &str, answer: Option<Answer>, checking: bool) -> AccountRecord {
+        let last = answer.map(|answer| Quota {
+            runtime: "claude".into(),
+            account: name.to_owned(),
+            sign_in: SignIn::Unknown,
+            checked_at: 0,
+            answer,
+        });
+        AccountRecord {
+            id: name.to_owned().into(),
+            runtime: "claude".into(),
+            display_name: name.to_owned().into(),
+            active: true,
+            paused: false,
+            verification_required: false,
+            is_default: false,
+            host_state: "claude · a@example.com".into(),
+            supports_login: true,
+            supports_quota_probe: true,
+            quota_summary: None,
+            quota: QuotaState { checking, last },
+        }
+    }
+    #[component]
+    fn UsageHarness() -> impl IntoElement {
+        ensure_boki_theme();
+        let failed = |why, before| Some(Answer::Failed { why, before });
+        let store = BokiStore::new_with_state(BokiState {
+            desktop_tab: DesktopTab::Accounts,
+            supported_account_runtimes: vec!["claude".into()],
+            accounts: vec![
+                account(
+                    "told",
+                    Some(Answer::Told(usage(vec![
+                        week(Scope::Model("Opus".into()), "w", 88.0, Some(40 * MINUTE)),
+                        week(Scope::NotStated, "OAuth apps", 12.0, None),
+                    ]))),
+                    false,
+                ),
+                account("never", None, false),
+                account("busy", None, true),
+                account("out", Some(Answer::SignInNeeded), false),
+                account("silent", Some(Answer::NotOffered), false),
+                account("slow", failed(CheckFailure::TimedOut, None), false),
+                account(
+                    "stale",
+                    failed(
+                        CheckFailure::NoAnswer,
+                        Some(usage(vec![week(Scope::Account, "w", 61.0, Some(WEEK))])),
+                    ),
+                    false,
+                ),
+            ],
+            ..BokiState::default()
+        });
+        provide_context(store);
+        nsh_core::element::desktop::window()
+            .id("main")
+            .content(|| view().flex_1().child(boki_app::desktop::desktop_shell()))
+    }
+
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(Points(1280.0), Points(2000.0)),
+        environment: Environment {
+            os: desktop_os(),
+            color_scheme: ColorScheme::Light,
+            ..Environment::default()
+        },
+        clock: Clock::manual(SystemTime::UNIX_EPOCH),
+        ..EngineConfig::new(Root::of::<UsageHarness>())
+    })
+    .expect("start usage harness");
+    app.wait_for("told")?;
+    let count = |app: &Headless, words: &str| {
+        let texts = app.screen().texts();
+        texts.iter().filter(|text| text.contains(words)).count()
+    };
+
+    for words in [
+        "1 week · Opus only",
+        "OAuth apps · scope not given",
+        "Reset time not given",
+        "88% used",
+        "Usage not checked yet",
+        "Checking usage…",
+        "Sign in to see usage",
+        "This sign-in doesn’t report usage",
+        "The usage check took too long",
+        "These figures are from",
+    ] {
+        assert_eq!(count(&app, words), 1, "{words}");
+    }
+    // Only the account that has such a window shows one.
+    assert_eq!(count(&app, "1 week · whole account"), 1);
+    assert_eq!(count(&app, "61% used"), 1);
+    assert_eq!(count(&app, "may have changed"), 0);
+
+    app.run_for(Duration::from_secs(31 * 60))?;
+    assert_eq!(count(&app, "may have changed"), 1);
+    assert_eq!(count(&app, "88% used"), 1);
+
+    app.run_for(Duration::from_secs(10 * 60))?;
+    assert_eq!(count(&app, "88% used"), 0);
+    assert_eq!(count(&app, "check again"), 1);
+    assert_eq!(count(&app, "61% used"), 1);
     Ok(())
 }
 

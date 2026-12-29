@@ -5647,6 +5647,54 @@ async fn a_sign_in_outside_of_boki_counts_with_the_next_message() {
     host.shutdown().await;
 }
 
+/// Somebody signs in outside of Boki and looks at the usage. The turn that waits for the sign-in
+/// goes on with an explicit look for agents, or with the next message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_usage_check_starts_no_waiting_turn() {
+    for with_a_message in [false, true] {
+        let tmp = TempDir::new().expect("tempdir");
+        let root = tmp.path().canonicalize().expect("canonical root");
+        let signed_in = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let agent = common::agent_with_sign_in("codex", signed_in.clone(), false);
+        let tenant = TenantId::new("tenant-usage").expect("tenant");
+        let host = open_real_host(
+            PersonalHostConfig::new(&root, "boki-desktop", tenant)
+                .with_runtime_source(RuntimeSource::Candidates(vec![agent])),
+        );
+        host.bootstrap_host().await.expect("bootstrap");
+        host.submit_owner_message("thread-main", "rk-usage-1", None, "hi", 1)
+            .await
+            .expect("submit");
+        let waits = |snap: &boki_app::bridge::HostUiSnapshot| {
+            let mut threads = snap.threads.iter();
+            threads.any(|t| t.subtitle.contains("or add a model first"))
+        };
+        until(&host, 20, |snap| waits(snap).then_some(())).await;
+        signed_in.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let told = host.probe_account_quota("codex", None).await.unwrap();
+        assert!(matches!(
+            told.quota.sign_in,
+            boki_app::quota::SignIn::In { .. }
+        ));
+        // Longer than the pump of the turns sleeps.
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        let snap = host.snapshot().await.unwrap();
+        assert!(waits(&snap) && replied(&snap, 0).is_none());
+
+        if with_a_message {
+            host.submit_owner_message("thread-main", "rk-usage-2", None, "again", 2)
+                .await
+                .expect("submit");
+            until(&host, 20, |snap| replied(snap, 1)).await;
+        } else {
+            host.look_for_agents().unwrap();
+            until(&host, 20, |snap| replied(snap, 0)).await;
+        }
+        host.shutdown().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn without_a_worker_nobody_waits_for_agents() {
     let tmp = TempDir::new().expect("tempdir");

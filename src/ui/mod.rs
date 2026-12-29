@@ -40,9 +40,9 @@ pub use prose::{PlainLines, prose};
 pub use qr::{qr_code, qr_svg};
 pub use status::{StatusLook, status_glyph, thread_look};
 pub use surface::{
-    badge_text, bar, bar_title, centered_panel, column, empty, empty_pane, icon_tile, inner_row,
-    inset, inset_bar, notice, page, panel, row, row_open, row_state, row_text, rows, section,
-    section_with, title_strip, window_title_bar,
+    badge_text, bar, bar_title, centered_panel, column, empty, empty_pane, figure_line, icon_tile,
+    inner_row, inset, inset_bar, notice, page, panel, row, row_below, row_open, row_state,
+    row_text, rows, section, section_with, title_strip, window_title_bar,
 };
 #[cfg(target_os = "macos")]
 pub use terminal::{terminal_colors, terminal_screen};

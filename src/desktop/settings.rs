@@ -5,8 +5,10 @@ use nsh_core::prelude::*;
 use nsh_design::{BadgeVariant, spinner};
 
 use super::models::add_model_page;
+use super::quota::{clock, usage_lines};
 use super::tools::tools_page;
 use crate::corgi::{CORGI_DISPLAY_PT, Scene, corgi_portrait, pet_boki};
+use crate::quota::SignIn;
 use crate::store::{
     AccountLoginUiState, AccountRecord, AgentState, BokiStore, DesktopTab, LocalAgent,
     MaintenanceLockState, PluginRecord, ProviderKeyState, ProviderRecord, SkillRecord,
@@ -115,6 +117,7 @@ fn accounts_page(store: BokiStore) -> impl IntoElement {
     let renaming = signal(None::<(SharedString, SharedString)>);
     let rename_open = signal(false);
     let new_name = signal(SharedString::default());
+    let now = clock();
 
     let open_add = move || {
         clear(&[name]);
@@ -145,7 +148,7 @@ fn accounts_page(store: BokiStore) -> impl IntoElement {
             .child(list_or_empty(
                 accounts,
                 move |account| {
-                    account_row(store, held, account, move |account| {
+                    account_row(store, held, now, account, move |account| {
                         renaming.set(Some((account.runtime.clone(), account.id.clone())));
                         new_name.set(account.display_name.clone());
                         rename_open.set(true);
@@ -237,6 +240,7 @@ fn accounts_page(store: BokiStore) -> impl IntoElement {
 fn account_row(
     store: BokiStore,
     held: Memo<bool>,
+    now: Signal<u64>,
     account: AccountRecord,
     rename: impl Fn(&AccountRecord) + 'static,
 ) -> impl IntoElement {
@@ -251,14 +255,26 @@ fn account_row(
         .and_then(|rest| rest.strip_prefix(" · "))
         .unwrap_or_default()
         .to_owned();
-    let (is_default, runtime, usage) = (
-        account.is_default,
-        account.runtime.clone(),
-        account.quota_summary.clone(),
-    );
+    let last = account.quota.last.as_ref();
+    // A row that needs a sign-in says so with its button and the line on usage.
+    let summary = account
+        .quota_summary
+        .clone()
+        .filter(|_| !last.is_some_and(|last| last.needs_sign_in()));
+    // The last check knows more about the sign-in than the look for agents before it.
+    let signed_in = last.and_then(|last| match &last.sign_in {
+        SignIn::In { who, .. } => Some(who.as_ref().map(|who| who.email.clone())),
+        SignIn::Out | SignIn::Unknown => None,
+    });
+    let (is_default, runtime) = (account.is_default, account.runtime.clone());
     let detail = move || {
         let who = if is_default && account.verification_required {
             tr("accounts.default")
+        } else if let (true, Some(email)) = (is_default, &signed_in) {
+            let default = tr("accounts.default");
+            email.as_ref().map_or(default.clone(), |email| {
+                SharedString::from(format!("{default} · {email}"))
+            })
         } else if is_default {
             store.read(|s| {
                 if s.looking_for_agents {
@@ -272,8 +288,8 @@ fn account_row(
         } else {
             SharedString::from(format!("{} · {identity}", service_name(&runtime)))
         };
-        match &usage {
-            Some(usage) => SharedString::from(format!("{who}\n{}", say_each(usage))),
+        match &summary {
+            Some(summary) => SharedString::from(format!("{who}\n{}", say_each(summary))),
             None => who,
         }
     };
@@ -383,6 +399,9 @@ fn account_row(
             move || SharedString::from(format!("{} {menu_title}", tr("action.more"))),
             actions,
         ))
+        .when(account.supports_quota_probe, |el| {
+            el.child(usage_lines(account.quota, now))
+        })
 }
 
 /// The sign-in that runs now, and how it ended.

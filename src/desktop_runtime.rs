@@ -409,6 +409,7 @@ fn apply_host_snapshot_to_state(store: BokiStore, state: &mut BokiState, snap: H
             supports_login: a.supports_login,
             supports_quota_probe: a.supports_quota_probe,
             quota_summary: a.quota_summary.map(SharedString::from),
+            quota: a.quota,
         })
         .collect();
     state.supported_account_runtimes = snap

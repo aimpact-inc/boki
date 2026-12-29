@@ -3,6 +3,7 @@
 use nsh_core::prelude::SharedString;
 
 use super::identities::{MessageKey, RequestKey, TurnId};
+use crate::quota::QuotaState;
 
 /// Distinguishes the primary personal thread from delegated task threads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -206,7 +207,9 @@ pub struct AccountRecord {
     pub host_state: SharedString,
     pub supports_login: bool,
     pub supports_quota_probe: bool,
+    /// What the last check says of the account as a whole. The windows are in `quota` only.
     pub quota_summary: Option<SharedString>,
+    pub quota: QuotaState,
 }
 
 /// Desktop model provider entry (never holds raw API keys).
