@@ -1144,46 +1144,22 @@ impl BokiSeat {
         }
     }
 
-    /// The account of the last turn, while `runtime` still has it. Another agent has other accounts.
     fn resolve_account_for_runtime(
         &self,
         runtime: &str,
         thread: &BotThread,
     ) -> Result<(BotAccount, Option<byok_wire::v9::common::Uuid>), String> {
-        let last = match thread.account() {
-            Some(BotAccount::Named(id)) => self.accounts.get(runtime, id).map(|_| id.clone()),
-            None | Some(BotAccount::Default) => None,
-        };
-        let mut found = self.agents.list().into_iter();
-        let signed_out = found.any(|a| a.id == runtime && a.state == AgentState::SignedOut);
-        let id = last.or_else(|| self.usable_account(runtime).filter(|_| signed_out));
-        let Some(id) = id else {
-            return Ok((BotAccount::Default, None));
-        };
-        self.accounts
-            .resolve_for_launch(runtime, &id)
-            .map_err(|e| format!("Account `{id}` for `{runtime}` {}.", e.public_reason()))?;
-        let wire_id = byok_wire::v9::common::Uuid::new(&id)
-            .map_err(|e| format!("Invalid account id `{id}`: {e}"))?;
-        Ok((BotAccount::Named(id), Some(wire_id)))
-    }
-
-    /// The agents of this computer. One that is signed out works with an account that Boki keeps.
-    fn agents(&self) -> Vec<LocalAgent> {
-        let mut agents = self.agents.list();
-        for agent in &mut agents {
-            if agent.state == AgentState::SignedOut && self.usable_account(&agent.id).is_some() {
-                agent.state = AgentState::Ready;
-                agent.subscribed = true;
+        match thread.account() {
+            None | Some(BotAccount::Default) => Ok((BotAccount::Default, None)),
+            Some(BotAccount::Named(id)) => {
+                self.accounts.resolve_for_launch(runtime, id).map_err(|e| {
+                    format!("Account `{id}` for `{runtime}` {}.", e.public_reason())
+                })?;
+                let wire_id = byok_wire::v9::common::Uuid::new(id)
+                    .map_err(|e| format!("Invalid account id `{id}`: {e}"))?;
+                Ok((BotAccount::Named(id.clone()), Some(wire_id)))
             }
         }
-        agents
-    }
-
-    fn usable_account(&self, runtime: &str) -> Option<String> {
-        let mut managed = self.accounts.list_managed(Some(runtime)).into_iter();
-        let usable = managed.find(|a| !a.paused && !a.verification_required);
-        usable.map(|a| a.id)
     }
 
     /// `wanted` is what the owner chose for this turn, if anything.
@@ -1199,7 +1175,7 @@ impl BokiSeat {
             effort: agent.effort,
         };
         if let Some(id) = wanted.and_then(LocalAgent::chosen) {
-            let Some(agent) = self.agents().into_iter().find(|a| a.id == id) else {
+            let Some(agent) = self.agents.list().into_iter().find(|a| a.id == id) else {
                 let why = if self.agents.has_looked() {
                     "This bot’s agent isn’t on this computer any more."
                 } else {
@@ -1211,6 +1187,19 @@ impl BokiSeat {
                 return Ok(Err(why.to_owned()));
             }
             return Ok(Ok(of_agent(agent)));
+        }
+        if wanted.is_none() && self.prefers_local_agent && self.fallback_selection.is_none() {
+            if !self.agents.has_looked() {
+                return Ok(Err(LOOKING.to_owned()));
+            }
+            if let Some(agent) = self
+                .agents
+                .list()
+                .into_iter()
+                .find(LocalAgent::works_unchosen)
+            {
+                return Ok(Ok(of_agent(agent)));
+            }
         }
         let ready = self.ready_profiles()?;
         let profile = match wanted {
@@ -1243,17 +1232,8 @@ impl BokiSeat {
         if let Some(name) = wanted {
             return Ok(Err(format!("This bot’s model isn’t available: {name}")));
         }
-        if self.prefers_local_agent {
-            let mut agents = self.agents().into_iter();
-            if let Some(agent) = agents.find(LocalAgent::works_unchosen) {
-                return Ok(Ok(of_agent(agent)));
-            }
-            if !self.agents.has_looked() {
-                return Ok(Err(LOOKING.to_owned()));
-            }
-        }
         Ok(Err(
-            "Sign in to Claude or Codex on this computer, or add a model first.".to_owned(),
+            "Sign in to a supported agent on this computer, or add a model first.".to_owned(),
         ))
     }
 }
@@ -1418,7 +1398,7 @@ impl TurnProduct for BokiSeat {
             id: p.binding.profile_ref.as_str().to_owned(),
             note: Some(p.provider.model),
         });
-        let agents = self.agents().into_iter();
+        let agents = self.agents.list().into_iter();
         let agents = agents.filter(|agent| agent.refusal(false).is_none());
         let agents = agents.map(|agent| BotModel {
             id: agent.choice(),
@@ -3154,6 +3134,24 @@ impl PersonalHostBridge {
         Ok(())
     }
 
+    pub fn refresh_local_agents(&self) -> Result<(), BridgeError> {
+        let mut handles = self
+            .runtime_handles
+            .lock()
+            .map_err(|_| BridgeError::Bootstrap("Runtime unavailable".into()))?;
+        if let Some(handles) = handles.as_mut()
+            && handles.device.is_some()
+            && handles
+                .agents
+                .as_ref()
+                .is_none_or(|task| task.is_finished())
+        {
+            handles.agents = Some(self.look_for_agents()?);
+            Self::bump_desktop_changes(&self.desktop_changes_tx);
+        }
+        Ok(())
+    }
+
     /// Looks for the agents of this computer, beside all other work.
     fn look_for_agents(&self) -> Result<JoinHandle<()>, BridgeError> {
         let candidates = self.account_candidates.lock();
@@ -3168,9 +3166,14 @@ impl PersonalHostBridge {
         let launch = place.launch(device_env::of_agents(std::env::vars_os()));
         let (agents, accounts) = (Arc::clone(&self.agents), Arc::clone(&self.accounts));
         let retry = self.blocked_turns();
+        let inventory = matches!(
+            self.config.runtime_source,
+            RuntimeSource::WorkerBinary(_) | RuntimeSource::AutoWorker
+        );
+        agents.begin_scan();
         Ok(tokio::spawn(async move {
             let _scratch = scratch;
-            agents.look(candidates, &accounts, &launch).await;
+            agents.look(candidates, &accounts, &launch, inventory).await;
             retry();
         }))
     }
@@ -3266,7 +3269,10 @@ impl PersonalHostBridge {
         let device = self.start_embedded_device().await?;
         let agents = match device {
             Some(_) if self.config.prefers_local_agent => Some(self.look_for_agents()?),
-            _ => None,
+            _ => {
+                self.agents.no_device();
+                None
+            }
         };
 
         // 4. Spawn background `Turns::advance` pump + `store.listen_tenant` / `Live` watcher.
@@ -3367,6 +3373,10 @@ impl PersonalHostBridge {
             .map(|candidate| candidate.runtime.descriptor())
             .filter(|can| !can.tool_gate)
             .map(|can| can.id.clone())
+            .collect();
+        let candidates = candidates
+            .into_iter()
+            .map(crate::agents::for_execution)
             .collect();
         let runtimes = Runtimes::new(candidates, Arc::clone(&self.providers))
             .with_consent(self.agents.consent())
@@ -4161,7 +4171,7 @@ impl PersonalHostBridge {
                     }
                 }
                 Ok(LoginOutcome::DefaultSignedIn(status)) => {
-                    agents.has_signed_in(&runtime_owned, &status);
+                    agents.update_status(&runtime_owned, &status);
                     if let Ok(mut quotas) = account_quotas.lock()
                         && let Some(entry) =
                             quotas.get_mut(&(runtime_owned.clone(), "default".to_owned()))
@@ -4306,6 +4316,10 @@ impl PersonalHostBridge {
             .accounts
             .probe_status(&*candidate.runtime, account_opt, launch.clone())
             .await?;
+        if account_opt.is_none() {
+            self.agents.update_status(runtime, &status);
+            Self::bump_desktop_changes(&self.desktop_changes_tx);
+        }
         let usage = self
             .accounts
             .probe_usage(&*candidate.runtime, account_opt, launch)
@@ -5026,11 +5040,9 @@ impl PersonalHostBridge {
             _ => None,
         };
         if let Some((name, is_main)) = chosen
-            && self.seat.seat(Some(name), is_main)?.is_err()
+            && let Err(reason) = self.seat.seat(Some(name), is_main)?
         {
-            return Err(board::ChannelError::InvalidParams(
-                "Select an available provider".into(),
-            ));
+            return Err(board::ChannelError::InvalidParams(reason));
         }
         let retry = matches!(
             action,
@@ -5162,7 +5174,8 @@ impl PersonalHostBridge {
             }
         }
 
-        let accounts = self.project_accounts(pairing.host_port_count);
+        let agents = self.agents.list();
+        let accounts = self.project_accounts(pairing.host_port_count, &agents);
         let account_login = self
             .active_login
             .lock()
@@ -5225,7 +5238,7 @@ impl PersonalHostBridge {
             supported_account_runtimes: self.supported_account_runtimes.clone(),
             account_login,
             providers,
-            agents: self.seat.agents(),
+            agents,
             looking_for_agents: self.seat.prefers_local_agent && !self.agents.has_looked(),
             skills,
             plugins,
@@ -5234,7 +5247,11 @@ impl PersonalHostBridge {
         })
     }
 
-    fn project_accounts(&self, host_port_count: u16) -> Vec<HostAccountSnapshot> {
+    fn project_accounts(
+        &self,
+        host_port_count: u16,
+        agents: &[LocalAgent],
+    ) -> Vec<HostAccountSnapshot> {
         let quotas = self
             .account_quotas
             .lock()
@@ -5256,12 +5273,17 @@ impl PersonalHostBridge {
         }];
         for rt in &self.supported_account_runtimes {
             let cached = quotas.get(&(rt.clone(), "default".to_owned()));
-            let verification_required = cached.is_some_and(|q| q.verification_required);
+            let local = agents.iter().find(|agent| &agent.id == rt);
+            let verification_required = local.map_or_else(
+                || cached.is_some_and(|q| q.verification_required),
+                |a| a.state == AgentState::SignedOut,
+            );
             out.push(HostAccountSnapshot {
                 id: "default".to_owned(),
                 runtime: rt.clone(),
                 display_name: format!("{rt} · {}", "System default"),
-                active: !verification_required,
+                active: !verification_required
+                    && local.is_some_and(|a| a.state == AgentState::Ready),
                 paused: false,
                 verification_required,
                 is_default: true,

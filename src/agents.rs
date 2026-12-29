@@ -3,17 +3,20 @@
 //! Only this computer's owner changes the second, at this computer. It lies in a file of its own next
 //! to the device, where neither a phone nor the Host database reaches it.
 
+use oar::local::{Agent, SearchPath};
 use std::collections::BTreeSet;
 use std::io::{ErrorKind, Read as _};
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use byok_device::accounts::Accounts;
 use byok_device::runtimes::{Candidate, Consent};
 use byok_kernel::Executor;
 use byok_platform::directory::Directory;
-use byok_runtime::{AccountStatus, Launch, OpenError, UnavailableCause, probe};
+use byok_runtime::{
+    AccountStatus, Descriptor, Found, Launch, OpenError, Runtime, Session, UnavailableCause, probe,
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tokio::time::timeout;
@@ -121,29 +124,62 @@ impl LocalAgents {
         Ok(())
     }
 
-    /// Somebody has signed in to the agent `id` itself.
-    pub fn has_signed_in(&self, id: &str, status: &AccountStatus) {
-        let AccountStatus::SignedIn { subscription, .. } = status else {
-            return;
-        };
+    pub fn update_status(&self, id: &str, status: &AccountStatus) {
         let mut state = self.state();
-        let mut found = state.found.iter_mut().flatten();
-        if let Some(agent) = found.find(|agent| agent.id == id) {
-            agent.subscribed = *subscription;
-            if agent.state == AgentState::SignedOut {
-                agent.state = AgentState::Ready;
-            }
+        if let Some(agent) = state
+            .found
+            .iter_mut()
+            .flatten()
+            .find(|agent| agent.id == id)
+        {
+            set_status(agent, status);
         }
     }
 
-    /// Asks every agent that brings its own model whether it is here and signed in.
-    pub async fn look(&self, candidates: Vec<Candidate>, accounts: &Accounts, launch: &Launch) {
+    pub fn no_device(&self) {
+        self.state().found = Some(Vec::new());
+    }
+
+    pub fn begin_scan(&self) {
+        self.state().found = None;
+    }
+
+    pub async fn look(
+        &self,
+        candidates: Vec<Candidate>,
+        accounts: &Accounts,
+        launch: &Launch,
+        inventory: bool,
+    ) {
         let looks = candidates
             .into_iter()
             .filter(|candidate| !candidate.runtime.descriptor().provider)
             .map(|candidate| look_at(candidate, accounts, launch.clone()));
         let found = futures_util::future::join_all(looks).await;
-        self.state().found = Some(found.into_iter().flatten().collect());
+        let mut found: Vec<_> = found.into_iter().flatten().collect();
+        if inventory {
+            // SearchPath only inspects files. Never run an unsupported CLI to infer a login.
+            let search = SearchPath::new(&Default::default());
+            for &profile in Agent::ALL {
+                if !found
+                    .iter()
+                    .any(|agent| Agent::parse(&agent.id) == Some(profile))
+                    && search.find(profile).is_some()
+                {
+                    found.push(LocalAgent {
+                        id: profile.id().into(),
+                        version: None,
+                        state: AgentState::DetectedOnly,
+                        subscribed: false,
+                        never_asks: false,
+                        can_only_read: false,
+                        effort: false,
+                        without_asking: false,
+                    });
+                }
+            }
+        }
+        self.state().found = Some(found);
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -183,8 +219,8 @@ async fn look_at(
             agent.state = AgentState::TooOld;
             return Some(agent);
         }
-        broken => {
-            log::warn!("{} does not start: {broken:?}", agent.id);
+        _ => {
+            log::warn!("{} did not complete its version probe", agent.id);
             agent.state = AgentState::Broken;
             return Some(agent);
         }
@@ -192,10 +228,8 @@ async fn look_at(
     if can.accounts.is_some() {
         let status = accounts.probe_status(&*candidate.runtime, None, launch);
         match timeout(LOOK_WITHIN, status).await {
-            Ok(Ok(AccountStatus::SignedIn { subscription, .. })) => agent.subscribed = subscription,
-            Ok(Ok(AccountStatus::SignedOut { .. })) => agent.state = AgentState::SignedOut,
-            // It may work all the same, but nobody chooses it for the owner.
-            Ok(Ok(AccountStatus::Unknown { .. }) | Err(_)) | Err(_) => {}
+            Ok(Ok(status)) => set_status(&mut agent, &status),
+            _ => agent.state = AgentState::Unknown,
         }
     }
     Some(agent)
@@ -216,4 +250,63 @@ fn read(directory: &Directory) -> std::io::Result<BTreeSet<Executor>> {
     agents
         .collect::<Result<_, _>>()
         .map_err(std::io::Error::other)
+}
+
+fn set_status(agent: &mut LocalAgent, status: &AccountStatus) {
+    agent.state = match status {
+        AccountStatus::SignedIn {
+            subscription: true, ..
+        } => AgentState::Ready,
+        AccountStatus::SignedIn {
+            subscription: false,
+            ..
+        } => AgentState::NonSubscription,
+        AccountStatus::SignedOut { .. } => AgentState::SignedOut,
+        AccountStatus::Unknown { .. } => AgentState::Unknown,
+    };
+    agent.subscribed = agent.state == AgentState::Ready;
+}
+
+// DeviceDefault preserves the CLI's own model. The worker must still recheck the
+// subscription at session start, even if the account changed since discovery.
+struct SubscriptionRuntime(Arc<dyn Runtime>);
+
+pub(crate) fn for_execution(mut candidate: Candidate) -> Candidate {
+    let descriptor = candidate.runtime.descriptor();
+    if descriptor.subscription && !descriptor.provider {
+        candidate.runtime = Arc::new(SubscriptionRuntime(candidate.runtime));
+    }
+    candidate
+}
+
+#[async_trait::async_trait]
+impl Runtime for SubscriptionRuntime {
+    fn descriptor(&self) -> &Descriptor {
+        self.0.descriptor()
+    }
+
+    async fn probe(&self, launch: Launch) -> Result<Found, OpenError> {
+        self.0.probe(launch).await
+    }
+
+    async fn start(&self, launch: Launch) -> Result<Session, OpenError> {
+        let (_open, ended) = watch::channel(false);
+        self.start_unless(launch, ended).await
+    }
+
+    async fn start_unless(
+        &self,
+        launch: Launch,
+        ended: watch::Receiver<bool>,
+    ) -> Result<Session, OpenError> {
+        byok_runtime::open_unless(
+            &*self.0,
+            Launch {
+                subscription: true,
+                ..launch
+            },
+            ended,
+        )
+        .await
+    }
 }

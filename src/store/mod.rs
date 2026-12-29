@@ -162,6 +162,8 @@ pub trait StoreBackend: 'static {
 
     fn remove_provider(&self, _name: &str) {}
 
+    fn refresh_local_agents(&self) {}
+
     fn let_agent_work_without_asking(&self, _id: &str, _may: bool) {}
 
     fn pin_skill(&self, _id: &str, _path: &str) {}
@@ -983,6 +985,12 @@ impl BokiStore {
     pub fn remove_provider(&self, name: &str) {
         if let Some(backend) = self.backend.with(|b| b.clone()) {
             backend.remove_provider(name);
+        }
+    }
+
+    pub fn refresh_local_agents(&self) {
+        if let Some(backend) = self.backend.with(|b| b.clone()) {
+            backend.refresh_local_agents();
         }
     }
 

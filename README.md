@@ -6,9 +6,15 @@ Boki（波奇）是基于 [byok-rust](https://github.com/aimpact-inc/byok-rust) 
 
 从左侧 **+** 创建独立 Bot，在 **Channels** 新建频道，点击 **@** 选择 Lead 与专家。可在 **All bots** 指派 Chief、查看待办。详见[协作与复验](docs/research/bot-collaboration.md)。
 
-装好并登录过 Claude Code 或 Codex 的电脑上，新装的 Boki 不用再登录或加模型，直接用它们回答。设置中的 **模型** 列出这台电脑上的 agent；它们自带的工具按各自的权限设置走，Boki 交给它们的工具仍然每次先问你。不能事先询问的 agent 默认关闭，要逐个允许。
-
 打开对话顶栏的模型菜单可以为当前 Bot 选择默认模型。线程菜单提供记忆搜索、观察模式与上下文操作。设置中的 **Routines** 管理定时任务和夜间记忆整理。按 Cmd/Ctrl + K 可搜索 Bot、频道、话题及线程。见[原版页面与 Rust 对照](docs/research/desktop-parity.md)。
+
+## 本机 Agent
+
+桌面端启动时通过 OAR-RS 检测已安装的 CLI。打开「设置 → 模型」可查看状态，终端登录或切换账号后点「重新检测」。标记为「仅检测到」的 CLI 没有对应的 Boki 执行驱动，不会进入模型菜单。
+
+在聊天的模型菜单选择 Codex 或 Claude，Boki 使用该 CLI 已登录的订阅，沿用 CLI 自己的模型设置。未明确指定模型时优先选择已确认可用的本机订阅，按 Worker 顺序先 Codex 后 Claude。没有可用订阅时，默认模型仍可使用已配置的服务。明确选择的 Agent 不可用时会提示原因，不会改用 API Key。Boki 不会导入 CLI 的令牌。
+
+Agent 自带的工具遵循各自的权限设置，Boki 提供的工具仍需授权。不能事先询问的 Agent 默认关闭，只能由本机用户逐个允许。
 
 ## 架构与工作区
 

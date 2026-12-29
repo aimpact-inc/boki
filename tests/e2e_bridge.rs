@@ -2573,6 +2573,7 @@ async fn real_host_config(root: &std::path::Path) -> PersonalHostConfig {
     .expect("discover real boki-worker descriptors");
     let tenant = TenantId::new("tenant-boki-p7-real").expect("tenant");
     PersonalHostConfig::new(root, "boki-desktop", tenant)
+        .without_local_agent()
         .with_account_descriptors(discovered)
         .with_runtime_source(RuntimeSource::WorkerBinary(worker_bin))
         .with_runtime_executable("pi", runtime_for_real_host())
@@ -2891,7 +2892,7 @@ async fn real_boki_worker_pi_provider_live_toolgate_and_sqlite_restart_persisten
     let tmp = TempDir::new().expect("tempdir");
     let root = tmp.path().canonicalize().expect("canonicalize tempdir");
     // Nobody may answer before the model is there, whatever this computer has.
-    let config = real_host_config(&root).await.without_local_agent();
+    let config = real_host_config(&root).await;
     let expected_multi_account: Vec<String> = config
         .account_descriptors
         .iter()
@@ -5551,7 +5552,14 @@ async fn a_real_installed_agent_answers_in_the_main_chat() {
     let agents = until(&host, 60, |s| {
         (!s.looking_for_agents).then(|| s.agents.clone())
     });
-    eprintln!("{:#?}", agents.await);
+    let detected = agents.await;
+    for agent in &detected {
+        eprintln!(
+            "{} {:?} subscription={}",
+            agent.id, agent.state, agent.subscribed
+        );
+    }
+    assert!(detected.iter().any(|a| a.id == id && a.works_unchosen()));
     host.board_action(Manage(Control::Model {
         bot: "boki".into(),
         provider: Some(format!("agent:{id}")),

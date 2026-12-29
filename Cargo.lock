@@ -391,6 +391,7 @@ dependencies = [
  "nsh-extra",
  "nsh-testing",
  "nsh-updater",
+ "oar",
  "oauth2",
  "p256",
  "qrcodegen",

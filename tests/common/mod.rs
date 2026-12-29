@@ -69,6 +69,7 @@ pub fn installed_agent(harness_id: &str, signed_in: bool, never_asks: bool) -> C
     runtime.descriptor.read_only = !never_asks;
     runtime.descriptor.only_without_asking = never_asks;
     if !never_asks {
+        runtime.descriptor.subscription = true;
         runtime.descriptor.accounts = Some(AccountConfig {
             config_dir_env: "GATED_HOME".into(),
             keychain_service_prefix: None,
@@ -225,6 +226,9 @@ impl Runtime for GatedRuntime {
     }
 
     async fn start(&self, launch: Launch) -> Result<Session, OpenError> {
+        if self.descriptor.subscription && (!launch.subscription || launch.provider_key.is_some()) {
+            return Err(OpenError::Missing("subscription".into()));
+        }
         let (tx, events) = mpsc::channel(32);
         let state = Arc::new(GatedControlState {
             turn: Mutex::new(TurnState::Idle(tx)),

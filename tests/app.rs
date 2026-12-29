@@ -2261,6 +2261,7 @@ fn a_bot_has_models_for_its_other_work_and_reports_take_plugin_data() -> Result<
     }
     let mut app = start_harness::<PluginHarness>(desktop_os(), 1280.0);
     app.wait_for("id:bot-model")?;
+    app.wait_for("Auto · Claude")?;
     app.press("id:bot-model")?;
     app.press("text:Claude")?;
     assert_eq!(
@@ -2436,6 +2437,9 @@ fn an_agent_that_never_asks_gets_its_switch_only_after_a_question() -> Result<()
                 agent("claude", AgentState::Ready, false),
                 agent("codex", AgentState::SignedOut, false),
                 agent("opencode", AgentState::Ready, true),
+                agent("cursor", AgentState::DetectedOnly, false),
+                agent("kimi", AgentState::Unknown, false),
+                agent("gemini", AgentState::NonSubscription, false),
             ],
             ..BokiState::default()
         });
@@ -2448,6 +2452,10 @@ fn an_agent_that_never_asks_gets_its_switch_only_after_a_question() -> Result<()
     app.wait_for("id:desktop-providers-panel")?;
     app.wait_for("OpenCode")?;
     app.wait_for("Signed out")?;
+    app.wait_for("Signed in · Subscription")?;
+    app.wait_for("Installed only")?;
+    app.wait_for("Could not verify login")?;
+    app.wait_for("Signed in · No active subscription detected")?;
     app.on_dialog(|_| DialogAnswer::Press("Cancel".into()));
     app.press("id:desktop-agent-allow")?;
     assert!(ALLOWED.lock().expect("allowed").is_empty());
@@ -2492,5 +2500,19 @@ fn a_new_boki_answers_with_an_installed_agent() -> Result<(), String> {
         "What is 17 times 3? Reply with only the number.",
     )?;
     app.press("id:desktop-send-btn")?;
-    app.wait_for_within("id:desktop-message-list >> text:51", long)
+    app.wait_for_within("id:desktop-message-list >> text:51", long)?;
+    app.press("id:open-settings")?;
+    app.press("id:nav-tab-accounts")?;
+    app.wait_for_within("Signed in · Subscription", long)?;
+    let accounts = app.screen().count("text:Signed in · Subscription")?;
+    app.press("id:nav-tab-providers")?;
+    app.wait_for_within("Signed in · Subscription", long)?;
+    app.press("id:agents-refresh")?;
+    app.wait_for_within("Signed in · Subscription", long)?;
+    assert_eq!(
+        app.screen().count("text:Signed in · Subscription")?,
+        accounts
+    );
+    eprintln!("local subscriptions verified in Accounts and Models: {accounts}");
+    Ok(())
 }

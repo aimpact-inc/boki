@@ -164,9 +164,11 @@ pub fn service_name(runtime: &str) -> SharedString {
         "codex" => "Codex".to_owned(),
         "gemini" => "Gemini".to_owned(),
         "pi" => "Pi".to_owned(),
-        "grok" => "Grok".to_owned(),
-        "opencode" => "OpenCode".to_owned(),
-        "agy" => "Antigravity".to_owned(),
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        other => oar::local::Agent::parse(other)
+            .map_or(other, |a| a.name())
+            .to_owned(),
+        #[cfg(any(target_os = "ios", target_os = "android"))]
         other => other.to_owned(),
     })
 }

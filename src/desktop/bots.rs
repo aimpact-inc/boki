@@ -106,13 +106,17 @@ pub fn model_pick(nav: Nav) -> impl IntoElement {
                 chats: p.key_state != ProviderKeyState::Missing,
                 works: p.key_state != ProviderKeyState::Missing,
             });
-            let local = s.agents.iter().map(|a| Model {
-                id: a.choice(),
-                name: service_name(&a.id),
-                label: service_name(&a.id),
-                chats: a.refusal(true).is_none(),
-                works: a.refusal(false).is_none(),
-            });
+            let local = s
+                .agents
+                .iter()
+                .filter(|a| a.state != crate::store::AgentState::DetectedOnly)
+                .map(|a| Model {
+                    id: a.choice(),
+                    name: service_name(&a.id),
+                    label: service_name(&a.id),
+                    chats: a.refusal(true).is_none(),
+                    works: a.refusal(false).is_none(),
+                });
             keyed.chain(local).collect::<Vec<_>>()
         });
         let (model, tasks, summaries, chief) = nav.board.with(|b| {
@@ -128,7 +132,14 @@ pub fn model_pick(nav: Nav) -> impl IntoElement {
             )
         });
         let title = model.clone().map_or_else(
-            || tr("bots.defaultModel"),
+            || {
+                store.read(|s| {
+                    s.agents.iter().find(|a| a.works_unchosen()).map_or_else(
+                        || tr("bots.defaultModel"),
+                        |a| crate::trf!("agents.auto", name = service_name(&a.id)),
+                    )
+                })
+            },
             |m| {
                 let known = models.iter().find(|p| p.id == m);
                 known.map_or_else(
