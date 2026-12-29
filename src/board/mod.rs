@@ -1,4 +1,5 @@
 //! Boki coordination over BYOK extension rows. Board semantics follow AiphaBee host-rs groups.
+use crate::rows::{MAX_CAS_RETRIES, STORE_PAGE, json_change};
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL;
@@ -52,8 +53,6 @@ pub const SIMILAR_MIN_CODE_POINTS: usize = 6;
 pub const SIMILAR_THRESHOLD: f64 = 0.35;
 pub const SIMILAR_LIMIT: usize = 3;
 
-const STORE_PAGE: u32 = 256;
-const MAX_CAS_RETRIES: usize = 16;
 const OVERSIZED_SUMMARY_PLACEHOLDER: &str = "… (use bbs_inspect)";
 const SNIPPET_MAX_BYTES: usize = 240;
 const POST_TEXT_BYTES: usize = 32 * 1024;
@@ -706,24 +705,6 @@ async fn load_json<T: serde::de::DeserializeOwned>(
         })
     })
     .transpose()
-}
-
-fn json_change<T: Serialize>(
-    area: &str,
-    key: String,
-    expected: Option<u64>,
-    value: &T,
-    places: Vec<Place>,
-) -> Result<RowChange, ChannelError> {
-    let body = serde_json::to_string(value).map_err(|error| StoreError::Backend(error.into()))?;
-    Ok(RowChange {
-        area: area.into(),
-        key,
-        expected,
-        body,
-        places,
-        wake: None,
-    })
 }
 
 fn normalized_code_points(text: &str) -> Vec<char> {

@@ -17,8 +17,12 @@ pub mod corgi;
 pub mod desktop;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod desktop_runtime;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub mod git;
 pub mod mobile;
 pub mod remote_client;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+mod rows;
 pub mod shell;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 mod startup_keys;
