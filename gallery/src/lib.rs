@@ -9,7 +9,7 @@ use std::collections::HashMap;
 mod board;
 
 #[cfg(target_os = "macos")]
-use boki_app::code::{CodeState, CodeStore};
+use boki_app::code::{CodeState, CodeStore, Link};
 use boki_app::connectors::{Problem, Provider, State};
 use boki_app::shell::shell;
 use boki_app::store::{
@@ -38,7 +38,7 @@ fn native(registry: &mut Registry) {
 const LOCALES: [&str; 3] = ["en", "zh-Hans", "zh-Hant"];
 
 /// The scenes, in the order F2 shows them.
-const SCENES: [fn(&mut BokiState); 25] = [
+const SCENES: [fn(&mut BokiState); 26] = [
     |_| {},
     |s| s.side_thread_id = Some("trip".into()),
     |s| s.side_thread_id = Some("invoice".into()),
@@ -128,6 +128,11 @@ const SCENES: [fn(&mut BokiState); 25] = [
     |s| s.desktop_tab = DesktopTab::Code,
     #[cfg(not(target_os = "macos"))]
     |_| {},
+    // The same page without a connection, see `coding`.
+    #[cfg(target_os = "macos")]
+    |s| s.desktop_tab = DesktopTab::Code,
+    #[cfg(not(target_os = "macos"))]
+    |_| {},
 ];
 
 #[component]
@@ -168,7 +173,7 @@ pub fn Gallery() -> impl IntoElement {
                     store.progress.set(progress());
                     provide_context(store);
                     #[cfg(target_os = "macos")]
-                    provide_context(coding());
+                    provide_context(coding(at + 1 < SCENES.len()));
                     shell().into_element()
                 })
             }))
@@ -556,56 +561,97 @@ fn full() -> BokiState {
     state
 }
 
-/// Coding agents in every state, in two projects of one name and in a worktree; or, with `BOKI_HC_SOCKET`, the ones that run
-/// there, to try a terminal without a Host.
+/// Coding agents in every state, in more projects than the filter has room for, two of them of one
+/// name, and in a worktree; or, with `BOKI_HC_SOCKET`, the ones that run there, to try a terminal
+/// without a Host. Not `connected`: nobody answers.
 #[cfg(target_os = "macos")]
-fn coding() -> CodeStore {
+fn coding(connected: bool) -> CodeStore {
+    if !connected {
+        return CodeStore::new(CodeState {
+            link: Link::Down,
+            sessions: Vec::new(),
+        });
+    }
     if let Some(socket) = boki_app::code::socket(false) {
         return CodeStore::follow(socket);
     }
-    let terminal = |(n, folder, app, state, title): (u64, &str, &str, &str, &str)| {
-        serde_json::from_value(serde_json::json!({
-            "address": format!("t{n}"), "state": "live", "cwd": folder, "created_ms": n,
-            "title": title, "status": {"app": app, "state": state}, "status_ms": n,
-        }))
-        .expect("a terminal")
-    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("after 1970")
+        .as_millis() as u64;
     let copy = worktree();
-    let terminals = [
+    let terminals: Vec<_> = [
         (
-            1,
             "/work/shop/web",
             "claude-code",
             "working",
             "Fix the checkout form",
         ),
         (
-            2,
             "/work/shop/web",
             "codex",
             "blocked",
             "Move the tests to the new runner",
         ),
-        (3, "/work/shop/web", "claude-code", "done", "价格表的单位"),
-        (4, "/work/blog/web", "pi", "idle", ""),
+        ("/work/shop/web", "claude-code", "done", "价格表的单位"),
+        ("/work/blog/web", "pi", "idle", ""),
         (
-            5,
             "/work/notes",
             "antigravity",
             "error",
             "Import the old notes",
         ),
+        ("/work/notes", "codex", "thinking", "A state from tomorrow"),
         (
-            6,
-            "/work/notes",
-            "codex",
-            "thinking",
-            "A state from tomorrow",
+            copy.as_str(),
+            "claude-code",
+            "working",
+            "Write the importer",
         ),
-        (7, &copy, "claude-code", "working", "Write the importer"),
-        (8, &copy, "codex", "done", "Review the importer"),
+        (copy.as_str(), "codex", "done", "Review the importer"),
+        (
+            "/work/atlas",
+            "claude-code",
+            "working",
+            "Draw the map in tiles",
+        ),
+        ("/work/atlas", "codex", "idle", "Name the layers"),
+        (
+            "/work/weather",
+            "claude-code",
+            "blocked",
+            "把预报换成新的接口",
+        ),
+        (
+            "/work/weather",
+            "codex",
+            "working",
+            "Cache the forecasts by region and by hour",
+        ),
+        (
+            "/work/translations-and-glossary",
+            "pi",
+            "working",
+            "Sort the glossary",
+        ),
+        (
+            "/work/website",
+            "claude-code",
+            "done",
+            "Write the release notes",
+        ),
     ]
-    .map(terminal);
+    .into_iter()
+    .zip(1_u64..)
+    .map(|((folder, app, state, title), n)| {
+        serde_json::from_value(serde_json::json!({
+            "address": format!("t{n}"), "state": "live", "cwd": folder, "created_ms": n,
+            "title": title, "status": {"app": app, "state": state},
+            "status_ms": now - n * 7 * 60_000,
+        }))
+        .expect("a terminal")
+    })
+    .collect();
     CodeStore::new(CodeState::ready(&terminals))
 }
 
