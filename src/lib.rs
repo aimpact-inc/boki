@@ -18,6 +18,7 @@ pub mod desktop;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod desktop_runtime;
 pub mod mobile;
+pub mod quota;
 pub mod remote_client;
 pub mod shell;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
