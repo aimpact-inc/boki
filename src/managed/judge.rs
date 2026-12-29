@@ -60,7 +60,7 @@ impl Controller {
             Some(branch) => self.tip(&basis.project, branch).await,
             None => None,
         };
-        basis.facts(tip, now())
+        self.facts_at(basis, tip).await
     }
 
     /// None: it can't be read now.
@@ -100,7 +100,7 @@ impl Controller {
                     tips[&key].clone()
                 }
             };
-            let facts = basis.facts(tip, now())?;
+            let facts = self.facts_at(&basis, tip).await?;
             stages.insert(id.clone(), decide(&basis.record, &facts).stage);
         }
         Ok(stages)
@@ -110,23 +110,25 @@ impl Controller {
         // First, so that a check that ends meanwhile is never gone from both this and the record.
         let checking = self.checks.checking(task);
         let basis = self.tasks.basis(task).await?;
-        let verdict = decide(&basis.record, &self.facts(&basis).await?);
+        let facts = self.facts(&basis).await?;
+        let verdict = decide(&basis.record, &facts);
         Ok(Work {
             checking,
+            handover: self.handover(&basis, &facts, &verdict).await?,
             basis,
             verdict,
         })
     }
 
-    /// Looking needs an answer of `hc` and GitHub from a moment ago, and deciding a new one. Ending a
-    /// check needs neither.
+    /// Deciding needs an answer of `hc` and GitHub. Looking, ending a check and what is about an
+    /// earlier delivery don't.
     pub(crate) async fn work(
         self: &Arc<Self>,
         task: &str,
         action: WorkAction,
     ) -> Result<Work, TaskError> {
         match action {
-            WorkAction::Look => _ = self.tasks.dependencies().readable().await?,
+            WorkAction::Look => {}
             WorkAction::StopChecks => self.checks.stop(task),
             WorkAction::RunChecks { candidate } => self.run_checks(task, &candidate).await?,
             WorkAction::SendBack {
@@ -137,12 +139,35 @@ impl Controller {
             } => {
                 self.tasks.verified_task(task).await?;
                 let _guard = self.gate.lock().await;
+                if self.is_merging(task) {
+                    return Err(TaskError::Refused(super::deliver::MERGING));
+                }
                 let basis = self.tasks.basis(task).await?;
                 let facts = self.facts(&basis).await?;
                 let step = UserStep::SendBack { candidate, reason };
                 let store = self.tasks.evidence();
                 store.user(&request, step, seen, &facts).await?;
             }
+            WorkAction::Accept {
+                request,
+                candidate,
+                shown,
+                merge,
+            } => {
+                self.hand_over(task, candidate, shown, Some(request), merge)
+                    .await?
+            }
+            WorkAction::Merge {
+                candidate,
+                shown,
+                merge,
+            } => {
+                self.hand_over(task, candidate, shown, None, Some(merge))
+                    .await?
+            }
+            WorkAction::Settle { request } => self.settle(task, &request, false).await?,
+            WorkAction::GiveUp { request } => self.settle(task, &request, true).await?,
+            WorkAction::ClearCopy => self.clear_copy(task).await?,
         }
         self.look(task).await
     }

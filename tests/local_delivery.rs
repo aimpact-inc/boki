@@ -196,6 +196,7 @@ impl Stage {
     fn order(&self, request: &str) -> Order {
         Order {
             request: request.into(),
+            task: "task-1".into(),
             acceptance: "acceptance-1".into(),
             repository: Repository {
                 host: "github.com".into(),
@@ -716,6 +717,7 @@ fn stage_order(stage: &Stage, place: Option<Place>) -> Order {
     let id = "0123456789012345678901234567890123456789";
     Order {
         request: "one".into(),
+        task: "task-1".into(),
         acceptance: "acceptance-1".into(),
         repository: Repository {
             host: "github.com".into(),

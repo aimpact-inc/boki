@@ -3960,7 +3960,7 @@ impl PersonalHostBridge {
     /// flushes the device mailbox (bounded to 1s).
     pub async fn shutdown(&self) {
         #[cfg(target_os = "macos")]
-        self.managed.close().await;
+        tokio::join!(self.managed.close(), self.managed.close_deliveries());
         let in_flight_login = self
             .active_login
             .lock()

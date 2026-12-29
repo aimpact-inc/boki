@@ -7,7 +7,7 @@ use byok_store::runs::RowCheck;
 use serde::{Deserialize, Serialize};
 
 use super::evidence::{Record, Repository, digest};
-use super::verdict::{CheckRule, Facts, Policy, Reviews};
+use super::verdict::{CheckRule, Delivered, Facts, Policy, Reviews};
 use super::{NAME_MAX, Project, Task, TaskError, text};
 
 pub(super) const RULES: &str = "boki.project_policy";
@@ -127,6 +127,7 @@ impl Basis {
                 id: binding.repository_id,
             },
             tip,
+            delivered: Delivered::No,
             now,
         })
     }

@@ -103,6 +103,7 @@ impl Records {
             let delivery = Delivery {
                 request: order.request.clone(),
                 kind: Kind::LocalFastForward,
+                task: order.task.clone(),
                 acceptance: order.acceptance.clone(),
                 repository: order.repository.clone(),
                 aim: order.aim.clone(),

@@ -100,6 +100,7 @@ pub(crate) struct Controller {
     /// The tasks whose working copy this process works on without the gate.
     live: Arc<std::sync::Mutex<HashSet<String>>>,
     pub(super) checks: super::checks::Runner,
+    pub(super) handing: super::deliver::Handing,
 }
 
 /// What two runs of the Host for one task must not do at the same time.
@@ -130,6 +131,7 @@ impl Controller {
         Self {
             db: tasks.store.clone(),
             tenant: tasks.tenant.clone(),
+            handing: super::deliver::Handing::new(&tasks, environment.clone()),
             tasks,
             views,
             owner,
@@ -146,13 +148,13 @@ impl Controller {
     }
 
     /// None: it is taken.
-    fn enter(&self, task: &str) -> Option<Live> {
+    pub(super) fn enter(&self, task: &str) -> Option<Live> {
         let mut all = self.live.lock().unwrap_or_else(PoisonError::into_inner);
         all.insert(task.to_owned())
             .then(|| Live(self.live.clone(), task.to_owned()))
     }
 
-    fn is_live(&self, task: &str) -> bool {
+    pub(super) fn is_live(&self, task: &str) -> bool {
         let all = self.live.lock().unwrap_or_else(PoisonError::into_inner);
         all.contains(task)
     }
@@ -242,6 +244,7 @@ impl Controller {
         action: &TaskAction,
     ) -> Result<MutexGuard<'_, ()>, TaskError> {
         let guard = self.gate.lock().await;
+        self.refuse_while_merging(action).await?;
         match action {
             TaskAction::Change { task, .. }
                 if self
@@ -740,6 +743,12 @@ impl Controller {
 
     /// What a crash has left. The checks first: their processes may still be there.
     pub(crate) async fn recover(self: &Arc<Self>) -> Result<(), TaskError> {
+        let this = self.clone();
+        tokio::spawn(async move {
+            if this.settle_left().await.is_err() {
+                log::warn!("A delivery that broke off was not looked at");
+            }
+        });
         self.recover_checks().await?;
         let _guard = self.gate.lock().await;
         for id in self.pending().await? {

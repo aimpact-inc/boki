@@ -75,6 +75,31 @@ pub enum WorkAction {
         reason: String,
         seen: Seen,
     },
+    /// Takes this version. With `merge` it also goes into its branch, and stays accepted when that
+    /// fails.
+    #[cfg(target_os = "macos")]
+    Accept {
+        request: String,
+        candidate: String,
+        shown: Shown,
+        merge: Option<Merge>,
+    },
+    /// Brings the version that was accepted into its branch.
+    #[cfg(target_os = "macos")]
+    Merge {
+        candidate: String,
+        shown: Shown,
+        merge: Merge,
+    },
+    /// Looks again what came of a delivery that broke off. It writes nothing to the repository.
+    #[cfg(target_os = "macos")]
+    Settle { request: String },
+    /// Gives up on finding that out.
+    #[cfg(target_os = "macos")]
+    GiveUp { request: String },
+    /// Removes the working copy of a version that was delivered, if nothing would be lost.
+    #[cfg(target_os = "macos")]
+    ClearCopy,
 }
 
 /// Everything about the work on a task but its run.
@@ -83,6 +108,9 @@ pub struct Work {
     pub basis: Basis,
     pub verdict: Verdict,
     pub checking: Option<Checking>,
+    /// None: there is no version, or it goes nowhere.
+    #[cfg(target_os = "macos")]
+    pub handover: Option<Handover>,
 }
 
 impl Work {
@@ -91,6 +119,15 @@ impl Work {
         Seen {
             task: self.basis.task.revision,
             record: self.basis.record.revision(),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn shown(&self) -> Shown {
+        Shown {
+            seen: self.seen(),
+            project: self.basis.project.revision,
+            rules: self.basis.rules.as_ref().map_or(0, |it| it.revision),
         }
     }
 }
@@ -104,6 +141,9 @@ pub struct Checking {
 }
 
 #[cfg(target_os = "macos")]
+pub use deliver::{Handover, Leftover, Merge, Shown};
+
+#[cfg(target_os = "macos")]
 mod candidate;
 #[cfg(target_os = "macos")]
 mod checkout;
@@ -111,6 +151,8 @@ mod checkout;
 mod checks;
 #[cfg(target_os = "macos")]
 mod controller;
+#[cfg(target_os = "macos")]
+mod deliver;
 #[cfg(target_os = "macos")]
 pub(crate) mod device;
 #[cfg(target_os = "macos")]
