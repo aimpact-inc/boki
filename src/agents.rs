@@ -14,15 +14,15 @@ use byok_device::runtimes::{Candidate, Consent};
 use byok_kernel::Executor;
 use byok_platform::directory::Directory;
 use byok_runtime::{
-    AccountStatus, Descriptor, Found, Launch, OpenError, Runtime, Session, UnavailableCause, probe,
+    AccountStatus, Descriptor, DetectedAgent, Found, Launch, OpenError, Runtime, Session,
+    UnavailableCause, probe,
 };
-use oar::local::{Agent, SearchPath};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tokio::time::timeout;
 
 use crate::bridge::write_private_atomic;
-use crate::store::{AgentAccess, AgentState, LocalAgent};
+use crate::store::{AgentState, LocalAgent};
 
 const FILE: &str = "unattended-agents.json";
 const MOST_BYTES: u64 = 16 * 1024;
@@ -34,11 +34,6 @@ const LOOK_WITHIN: Duration = Duration::from_secs(45);
 struct Stored {
     schema_version: u32,
     agents: BTreeSet<Executor>,
-    #[serde(default)]
-    for_tasks: BTreeSet<Executor>,
-    // Older grants authorized tasks alone. Never infer permission to lead a Bot from them.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    for_main: BTreeSet<Executor>,
 }
 
 pub struct LocalAgents {
@@ -99,47 +94,28 @@ impl LocalAgents {
         let state = self.state();
         let mut agents = state.found.clone().unwrap_or_default();
         for agent in &mut agents {
-            let grants = &state.grants;
-            let allowed = if agent.never_asks {
-                &grants.agents
-            } else {
-                &grants.for_tasks
-            };
-            let contains = |ids: &BTreeSet<Executor>| ids.iter().any(|id| id.as_str() == agent.id);
-            agent.access = if !contains(allowed) {
-                AgentAccess::Off
-            } else if contains(&grants.for_main) {
-                AgentAccess::MainAndTasks
-            } else {
-                AgentAccess::Tasks
-            };
+            agent.allowed =
+                agent.never_asks && state.grants.agents.iter().any(|id| id.as_str() == agent.id);
         }
         agents
     }
 
-    pub fn set_access(&self, id: &str, access: AgentAccess) -> std::io::Result<bool> {
+    /// Enables or disables an agent that cannot ask before acting (covering both main chat and
+    /// tasks). Agents that enforce their own permission rules need no switch and return `false`.
+    pub fn allow(&self, id: &str, may: bool) -> std::io::Result<bool> {
         let mut state = self.state();
-        let mut grants = state.grants.clone();
+        let mut found = state.found.iter().flatten();
+        let Some(_agent) = found.find(|agent| {
+            agent.id == id && agent.never_asks && (!may || agent.state == AgentState::Ready)
+        }) else {
+            return Ok(false);
+        };
         let executor = Executor::new(id).map_err(std::io::Error::other)?;
-        // Never carry unattended consent across a change of driver capabilities.
-        grants.agents.remove(&executor);
-        grants.for_tasks.remove(&executor);
-        grants.for_main.remove(&executor);
-        if access != AgentAccess::Off {
-            let mut found = state.found.iter().flatten();
-            let Some(agent) = found.find(|agent| {
-                agent.id == id && !agent.can_only_read && agent.state == AgentState::Ready
-            }) else {
-                return Ok(false);
-            };
-            if access == AgentAccess::MainAndTasks {
-                grants.for_main.insert(executor.clone());
-            }
-            if agent.never_asks {
-                grants.agents.insert(executor);
-            } else {
-                grants.for_tasks.insert(executor);
-            }
+        let mut grants = state.grants.clone();
+        if may {
+            grants.agents.insert(executor);
+        } else {
+            grants.agents.remove(&executor);
         }
         grants.schema_version = 1;
         let bytes = serde_json::to_vec(&grants)?;
@@ -182,7 +158,7 @@ impl LocalAgents {
         candidates: Vec<Candidate>,
         accounts: &Accounts,
         launch: &Launch,
-        inventory: bool,
+        detected: Vec<DetectedAgent>,
     ) {
         let looks = candidates
             .into_iter()
@@ -190,27 +166,20 @@ impl LocalAgents {
             .map(|candidate| look_at(candidate, accounts, launch.clone()));
         let found = futures_util::future::join_all(looks).await;
         let mut found: Vec<_> = found.into_iter().flatten().collect();
-        if inventory {
-            // SearchPath only inspects files. Never run an unsupported CLI to infer a login.
-            let search = SearchPath::new(&Default::default());
-            for &profile in Agent::ALL {
-                if !found
-                    .iter()
-                    .any(|agent| Agent::parse(&agent.id) == Some(profile))
-                    && search.find(profile).is_some()
-                {
-                    found.push(LocalAgent {
-                        id: profile.id().into(),
-                        version: None,
-                        state: AgentState::DetectedOnly,
-                        subscribed: false,
-                        never_asks: false,
-                        can_only_read: false,
-                        effort: false,
-                        access: AgentAccess::Off,
-                        can_resume: false,
-                    });
-                }
+        for profile in detected {
+            let id = profile.id.as_str();
+            if !found.iter().any(|agent| agent.id == id) {
+                found.push(LocalAgent {
+                    id: id.to_owned(),
+                    version: None,
+                    state: AgentState::DetectedOnly,
+                    subscribed: false,
+                    never_asks: false,
+                    can_only_read: false,
+                    effort: false,
+                    allowed: false,
+                    can_resume: false,
+                });
             }
         }
         self.state().found = Some(found);
@@ -239,7 +208,7 @@ async fn look_at(
         never_asks: can.only_without_asking,
         can_only_read: can.read_only,
         effort: can.effort,
-        access: AgentAccess::Off,
+        allowed: false,
         can_resume: can.resume,
     };
     match timeout(LOOK_WITHIN, probe(&*candidate.runtime, launch.clone())).await {
@@ -280,14 +249,6 @@ fn read(directory: &Directory) -> std::io::Result<Stored> {
     let stored: Stored = serde_json::from_slice(&bytes)?;
     if stored.schema_version != 1 {
         return Err(std::io::Error::other("another version wrote it"));
-    }
-    if !stored.agents.is_disjoint(&stored.for_tasks)
-        || stored
-            .for_main
-            .iter()
-            .any(|id| !stored.agents.contains(id) && !stored.for_tasks.contains(id))
-    {
-        return Err(std::io::Error::other("inconsistent local agent grants"));
     }
     Ok(stored)
 }
@@ -379,7 +340,7 @@ mod tests {
                 can_only_read: true,
                 never_asks: false,
                 effort: false,
-                access: AgentAccess::Off,
+                allowed: false,
                 can_resume: true,
             }]);
             agents.says(

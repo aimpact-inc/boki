@@ -7,16 +7,16 @@ use nsh_design::{BadgeVariant, spinner};
 use super::abilities::{bots_pick, lost_tools};
 use crate::corgi::{CORGI_DISPLAY_PT, Scene, corgi_portrait, pet_boki};
 use crate::store::{
-    AccountLoginUiState, AccountRecord, AgentAccess, AgentState, BokiStore, DesktopTab, LocalAgent,
+    AccountLoginUiState, AccountRecord, AgentState, BokiStore, DesktopTab, LocalAgent,
     MaintenanceLockState, McpServerRecord, PluginRecord, ProviderKeyState, ProviderRecord,
     SkillRecord,
 };
 use crate::trf;
 use crate::ui::{
-    MenuAction, Pick, badge_text, caption, choice_input, confirm, copy_btn, empty, folder_input,
+    MenuAction, badge_text, caption, choice_input, confirm, copy_btn, empty, folder_input,
     form_dialog, form_field, heading, icon_tile, label_strong, may_open, notice, open_link, page,
-    panel, pick_btn, primary_btn, quiet_btn, row, row_menu, row_text, rows, say, say_each,
-    secret_input, section_with, service_name, text_input, tr,
+    panel, primary_btn, quiet_btn, row, row_menu, row_text, rows, say, say_each, secret_input,
+    section_with, service_name, text_input, toggle, tr,
 };
 
 /// The settings page of `tab`.
@@ -707,53 +707,9 @@ fn agent_row(store: BokiStore, agent: LocalAgent) -> impl IntoElement {
     let name = service_name(&agent.id);
     let label = agent_label(&agent);
     let version = agent.version.unwrap_or_default();
-    let (state, never_asks, current) = (agent.state, agent.never_asks, agent.access);
-    let choose = !agent.can_only_read && state == AgentState::Ready;
+    let (state, never_asks, allowed) = (agent.state, agent.never_asks, agent.allowed);
+    let ask = trf!("agents.allowAsk", name = name);
     let id = agent.id;
-    let access_label = |access| {
-        tr(match access {
-            AgentAccess::Off => "agents.off",
-            AgentAccess::Tasks => "agents.tasks",
-            AgentAccess::MainAndTasks => "agents.main",
-        })
-    };
-    let levels = [
-        AgentAccess::Off,
-        AgentAccess::Tasks,
-        AgentAccess::MainAndTasks,
-    ];
-    let picks = levels
-        .into_iter()
-        .map(|access| {
-            let id = id.clone();
-            let name = name.clone();
-            Pick::choice(access_label(access), access == current, move || {
-                if access == current {
-                    return;
-                }
-                let id = id.clone();
-                let apply = move || store.set_agent_access(&id, access);
-                let (ask, note) = match access {
-                    AgentAccess::Off => return apply(),
-                    AgentAccess::Tasks if !never_asks || current == AgentAccess::MainAndTasks => {
-                        return apply();
-                    }
-                    AgentAccess::Tasks => {
-                        (trf!("agents.allowAsk", name = name), tr("agents.allowNote"))
-                    }
-                    AgentAccess::MainAndTasks => (
-                        trf!("agents.mainAsk", name = name),
-                        tr(if never_asks {
-                            "agents.mainUnattended"
-                        } else {
-                            "agents.mainOwnRules"
-                        }),
-                    ),
-                };
-                confirm(ask, Some(note), tr("agents.allowDo"), apply);
-            })
-        })
-        .collect();
     row()
         .test_id("desktop-agent-row")
         .child(icon_tile("square-terminal"))
@@ -767,12 +723,25 @@ fn agent_row(store: BokiStore, agent: LocalAgent) -> impl IntoElement {
             },
             move || tr(label),
         ))
-        .when(choose, |el| {
-            el.child(pick_btn(
+        .when(never_asks && state == AgentState::Ready, |el| {
+            el.child(toggle(
                 "desktop-agent-allow",
+                "agents.allow",
+                allowed,
                 false,
-                access_label(current),
-                picks,
+                move |may| {
+                    let id = id.clone();
+                    if !may {
+                        store.allow_agent(&id, false);
+                        return;
+                    }
+                    confirm(
+                        ask.clone(),
+                        Some(tr("agents.allowNote")),
+                        tr("agents.allowDo"),
+                        move || store.allow_agent(&id, true),
+                    );
+                },
             ))
         })
 }

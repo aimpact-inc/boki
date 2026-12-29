@@ -20,8 +20,8 @@ use boki_app::bridge::{
     MemorySecrets, PersonalHostBridge, PersonalHostConfig, RuntimeSource, decide_send_once,
 };
 use boki_app::store::{
-    AgentAccess, BokiState, HostReceipt, MessageAuthor, ReceiptReply, ThreadKind, ThreadStatus,
-    ThreadSummary, TurnId,
+    BokiState, HostReceipt, MessageAuthor, ReceiptReply, ThreadKind, ThreadStatus, ThreadSummary,
+    TurnId,
 };
 use byok_bot_collaboration::rules::{
     Coalesce, Command as BotCommand, Decision as BotDecision, Reply as BotReply, Row as BotRow,
@@ -1971,6 +1971,12 @@ fn write_chat_sse_chunk(stream: &mut std::net::TcpStream, payload: Value) -> std
     stream.flush()
 }
 
+fn is_worker_request(body: &Value) -> bool {
+    body["messages"]
+        .to_string()
+        .contains("You are another thread.")
+}
+
 fn serve_mock_openai_chat(
     mut stream: std::net::TcpStream,
     expected_key: &str,
@@ -2143,7 +2149,7 @@ fn serve_mock_openai_chat(
 
     let tools = extract_tool_names(&body);
     let shell_name = shell_tool(&tools);
-    let has_bash_tool = shell_name.is_some();
+    let is_worker = is_worker_request(&body);
     let submit_name = tools
         .iter()
         .find(|t| t.ends_with("submit_result"))
@@ -2323,7 +2329,7 @@ fn serve_mock_openai_chat(
             write_chat_sse_chunk(&mut stream, chunk(json!({}), Some("tool_calls")))?;
         }
     } else if saw_submit_result {
-        let final_text = if has_bash_tool {
+        let final_text = if is_worker {
             "P7 persistent answer verified"
         } else {
             "Main coordinated P7 diagnostic"
@@ -2349,7 +2355,7 @@ fn serve_mock_openai_chat(
             ),
         )?;
         write_chat_sse_chunk(&mut stream, chunk(json!({}), Some("tool_calls")))?;
-    } else if let Some(shell_name) = shell_name {
+    } else if let Some(shell_name) = shell_name.filter(|_| is_worker) {
         write_chat_sse_chunk(
             &mut stream,
             chunk(json!({ "content": "Running shell diagnostic" }), None),
@@ -2799,7 +2805,7 @@ async fn killed_personal_host_recovers_the_interrupted_attempt_without_reexecuti
             .lock()
             .unwrap()
             .iter()
-            .filter(|request| shell_tool(&extract_tool_names(request)).is_some())
+            .filter(|request| is_worker_request(request))
             .count()
     };
     let before = worker_requests();
@@ -3014,6 +3020,10 @@ async fn real_boki_worker_pi_provider_live_toolgate_and_sqlite_restart_persisten
         recorded_reqs.len() >= 4,
         "expected >=4 OpenAI Chat SSE turns across main + worker threads, got {}",
         recorded_reqs.len()
+    );
+    assert!(
+        shell_tool(&extract_tool_names(&recorded_reqs[0])).is_some(),
+        "expected Built-in Pi main thread to receive task tools"
     );
     assert!(
         recorded_reqs
@@ -5488,12 +5498,12 @@ async fn installed_agents_answer_without_a_model_and_one_for_tasks_waits_for_its
         .await
         .expect("submit");
     let reply = until(&host, 20, |snap| replied(snap, 0)).await;
-    assert_eq!(reply, "claude sees claude");
+    assert_eq!(reply, "claude sees claude grok");
 
     let agents = host.snapshot().await.unwrap().agents;
     let states: Vec<_> = agents
         .iter()
-        .map(|a| (a.id.as_str(), a.state, a.access != AgentAccess::Off))
+        .map(|a| (a.id.as_str(), a.state, a.allowed))
         .collect();
     assert_eq!(
         states,
@@ -5505,30 +5515,28 @@ async fn installed_agents_answer_without_a_model_and_one_for_tasks_waits_for_its
         ]
     );
     host.board_action(model("agent:claude")).await.unwrap();
+    host.board_action(model("agent:grok")).await.unwrap();
     assert!(host.board_action(model("agent:codex")).await.is_err());
-    assert!(host.set_agent_access("claude", AgentAccess::Tasks).is_err());
-    host.set_agent_access("opencode", AgentAccess::Tasks)
-        .unwrap();
+    assert!(host.allow_agent("claude", true).is_err());
+    assert!(host.allow_agent("grok", true).is_err());
+    assert!(host.board_action(model("agent:opencode")).await.is_err());
+    host.allow_agent("opencode", true).unwrap();
+    host.board_action(model("agent:opencode")).await.unwrap();
     host.submit_owner_message("thread-main", "rk-agent-2", None, "[[who]]", 2)
         .await
         .expect("submit");
     let reply = until(&host, 20, |snap| replied(snap, 1)).await;
-    assert_eq!(reply, "claude sees claude opencode");
-    host.set_agent_access("grok", AgentAccess::Tasks).unwrap();
-    host.set_agent_access("opencode", AgentAccess::Off).unwrap();
+    assert_eq!(reply, "opencode sees claude grok opencode");
+    host.allow_agent("opencode", false).unwrap();
+    assert!(host.board_action(model("agent:opencode")).await.is_err());
+    host.board_action(model("agent:claude")).await.unwrap();
     host.submit_owner_message("thread-main", "rk-agent-3", None, "[[who]]", 3)
         .await
         .expect("submit");
     let reply = until(&host, 20, |snap| replied(snap, 2)).await;
     assert_eq!(reply, "claude sees claude grok");
-    host.set_agent_access("opencode", AgentAccess::Tasks)
-        .unwrap();
-    // Task consent alone does not authorize the main thread.
-    assert!(host.board_action(model("agent:opencode")).await.is_err());
-    assert!(host.board_action(model("agent:grok")).await.is_err());
-    host.set_agent_access("grok", AgentAccess::MainAndTasks)
-        .unwrap();
-    host.board_action(model("agent:grok")).await.unwrap();
+    host.allow_agent("opencode", true).unwrap();
+    host.board_action(model("agent:opencode")).await.unwrap();
     // Usage can require a fresh login even when the CLI still reports a subscription.
     let quota = host.probe_account_quota("claude", None).await.unwrap();
     assert!(quota.verification_required);
@@ -5545,15 +5553,15 @@ async fn installed_agents_answer_without_a_model_and_one_for_tasks_waits_for_its
     let host = open();
     host.bootstrap_host().await.expect("bootstrap again");
     let kept = until(&host, 20, |snap| {
-        let allowed = snap.agents.iter().filter(|a| a.access != AgentAccess::Off);
+        let allowed = snap.agents.iter().filter(|a| a.allowed);
         let ids: Vec<_> = allowed.map(|a| a.id.clone()).collect();
         (!snap.agents.is_empty()).then_some(ids)
     });
-    assert_eq!(kept.await, ["opencode", "grok"]);
+    assert_eq!(kept.await, ["opencode"]);
+    host.board_action(model("agent:opencode")).await.unwrap();
     host.board_action(model("agent:grok")).await.unwrap();
+    host.allow_agent("opencode", false).unwrap();
     assert!(host.board_action(model("agent:opencode")).await.is_err());
-    host.set_agent_access("grok", AgentAccess::Tasks).unwrap();
-    assert!(host.board_action(model("agent:grok")).await.is_err());
     host.shutdown().await;
     drop(host);
 
@@ -5566,7 +5574,7 @@ async fn installed_agents_answer_without_a_model_and_one_for_tasks_waits_for_its
         .expect("bootstrap with a broken file");
     let kept = until(&host, 20, |snap| {
         let found = snap.agents.iter().find(|a| a.id == "opencode");
-        found.map(|a| a.access != AgentAccess::Off)
+        found.map(|a| a.allowed)
     });
     assert!(!kept.await);
     host.shutdown().await;
@@ -5686,6 +5694,7 @@ async fn a_real_installed_agent_answers_in_the_main_chat() {
         (!s.looking_for_agents).then(|| s.agents.clone())
     });
     eprintln!("{:#?}", agents.await);
+    let _ = host.allow_agent(&id, true);
     host.board_action(Manage(Control::Model {
         bot: "boki".into(),
         provider: Some(format!("agent:{id}")),
@@ -5776,9 +5785,14 @@ async fn local_main_agents_call_tools_and_delegate_to_a_different_driver() {
         let child = TASK_DRIVERS[(index + 1) % TASK_DRIVERS.len()];
         eprintln!("Main {id} delegates to {child}");
         mock.requests.lock().unwrap().clear();
-        host.set_agent_access(id, AgentAccess::MainAndTasks)
-            .unwrap();
-        host.set_agent_access(child, AgentAccess::Tasks).unwrap();
+        if id == "grok" {
+            assert!(host.allow_agent(id, true).is_err());
+        } else {
+            host.allow_agent(id, true).unwrap();
+        }
+        if child != "grok" {
+            host.allow_agent(child, true).unwrap();
+        }
         let select = || {
             Manage(Control::Model {
                 bot: "boki".into(),
@@ -5815,8 +5829,10 @@ async fn local_main_agents_call_tools_and_delegate_to_a_different_driver() {
         })
         .await;
         assert_eq!(mock.requests.lock().unwrap().len(), 1);
-        host.set_agent_access(id, AgentAccess::Tasks).unwrap();
-        assert!(host.board_action(select()).await.is_err());
+        if id != "grok" {
+            host.allow_agent(id, false).unwrap();
+            assert!(host.board_action(select()).await.is_err());
+        }
     }
     host.shutdown().await;
 }
@@ -5849,16 +5865,12 @@ async fn bot_task_drivers_wait_for_approval_and_return_the_tool_result() {
                 provider: provider.clone(),
             })
         };
-        assert!(host.board_action(select()).await.is_err());
-        host.set_agent_access(id, AgentAccess::Tasks).unwrap();
-        assert!(
-            host.board_action(Act::Manage(Control::Model {
-                bot: "boki".into(),
-                provider: provider.clone()
-            }))
-            .await
-            .is_err()
-        );
+        if id == "grok" {
+            assert!(host.allow_agent(id, true).is_err());
+        } else {
+            assert!(host.board_action(select()).await.is_err());
+            host.allow_agent(id, true).unwrap();
+        }
         host.board_action(select()).await.unwrap();
         host.submit_owner_message("thread-main", &format!("rk-{id}"), None, "[[delegate]]", 1)
             .await
@@ -5894,8 +5906,10 @@ async fn bot_task_drivers_wait_for_approval_and_return_the_tool_result() {
         })
         .await;
         assert_eq!(mock.requests.lock().unwrap().len(), 1);
-        host.set_agent_access(id, AgentAccess::Off).unwrap();
-        assert!(host.board_action(select()).await.is_err());
+        if id != "grok" {
+            host.allow_agent(id, false).unwrap();
+            assert!(host.board_action(select()).await.is_err());
+        }
     }
     host.shutdown().await;
 }
@@ -5919,9 +5933,7 @@ async fn a_real_installed_agent_waits_for_the_owner_before_it_uses_a_connected_t
     until(&host, 60, |s| (!s.looking_for_agents).then_some(())).await;
     // An agent that cannot chat gets its task from one that can.
     let lead = std::env::var("BOKI_TEST_LEAD").ok();
-    if lead.is_some() {
-        host.set_agent_access(&id, AgentAccess::Tasks).unwrap();
-    }
+    let _ = host.allow_agent(&id, true);
     let chats = lead.as_deref().unwrap_or(&id);
     host.board_action(Act::Manage(Control::Model {
         bot: "boki".into(),
