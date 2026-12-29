@@ -1,7 +1,6 @@
-//! Tasks that Boki keeps for the user, by project. They need neither `hc` nor a bot, and nothing
-//! here runs them. A phone, a bot and a connector neither see nor change one. See
-//! `docs/adr/0006-managed-task-boundary.md`.
+//! Local Code tasks bound to a GitHub repository and a checkout. See ADR-0006 and ADR-0007.
 
+mod deps;
 mod storage;
 
 use std::collections::BTreeSet;
@@ -10,6 +9,7 @@ use byok_store::StoreError;
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
+pub use deps::{CodeAccess, Dependencies, DependencyError, Ready};
 pub use storage::TaskStore;
 
 /// The most tasks of one [`TaskView`].
@@ -20,14 +20,28 @@ const TEXT_MAX: usize = 8_000;
 const CRITERIA_MAX: usize = 50;
 const ID_MAX: usize = 256;
 
+/// A binding verified by GitHub. The target SHA is a receipt, never proof of a current ref.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitHubBinding {
+    pub host: String,
+    pub account_id: u64,
+    pub repository_id: u64,
+    pub full_name: String,
+    pub remote: String,
+    pub base_sha: String,
+}
+
 /// A local Git repository that the user registered.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Project {
     pub id: String,
     /// The main folder, also when a linked worktree or a folder inside was registered.
     pub root: String,
-    /// The Git directory that all worktrees share. It alone tells two projects apart.
+    /// The Git directory that all worktrees share. It identifies the local copy, not its owner.
     pub common_dir: String,
+    /// Version 1 projects require explicit confirmation before use.
+    #[serde(default)]
+    pub binding: Option<GitHubBinding>,
     /// The ref that results usually go into.
     pub target: Option<String>,
     pub created_at: u64,
@@ -102,6 +116,14 @@ pub enum TaskAction {
     Register {
         folder: String,
         target: Option<String>,
+    },
+    /// Confirm exactly the repository and branch that the owner previewed.
+    Confirm { project: Project },
+    /// Explicitly bind an old project or confirm a new location for the same repository.
+    Rebind {
+        project: String,
+        revision: u64,
+        confirmed: Project,
     },
     /// At the end of its project. A source whose task is not cancelled makes no other.
     Create {
@@ -188,6 +210,16 @@ pub type Answer<T> = oneshot::Sender<Result<T, TaskError>>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum TaskError {
+    #[error(transparent)]
+    Dependency(#[from] DependencyError),
+    #[error("{0}")]
+    Execution(String),
+    #[error("Check the project folder, GitHub account and repository before continuing.")]
+    BindingChanged,
+    #[error(
+        "GitHub could not verify the repository and target branch. Check access and the branch name."
+    )]
+    RepositoryUnavailable,
     #[error("Boki is updating. Try again in a moment.")]
     Updating,
     #[error("This was saved by a newer Boki. Update Boki to change it.")]

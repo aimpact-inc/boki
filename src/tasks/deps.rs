@@ -1,0 +1,391 @@
+//! The Host owns the readiness decision. A repository check also reads its viewer and target in
+//! the same GitHub response, so a switch of accounts cannot reuse the earlier identity.
+
+use super::{GitHubBinding, TaskError, git_ref};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::process::Command;
+use tokio::sync::{Mutex, watch};
+
+const HOST: &str = "github.com";
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ready {
+    pub socket: PathBuf,
+    pub core_id: String,
+    pub account_id: u64,
+    pub login: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum CodeAccess {
+    #[default]
+    Checking,
+    Ready(Ready),
+    Unavailable(DependencyError),
+}
+
+#[derive(Clone, Copy, Debug, thiserror::Error, PartialEq, Eq)]
+pub enum DependencyError {
+    #[error("Set up the local terminal service to use Code.")]
+    CoreMissing,
+    #[error("The local terminal service is unavailable.")]
+    CoreUnavailable,
+    #[error("Update the local terminal service to use Code.")]
+    CoreOutdated,
+    #[error("Install the GitHub CLI to connect GitHub.")]
+    GhMissing,
+    #[error("Sign in with gh auth login to use Code.")]
+    GhLogin,
+    #[error("GitHub is unavailable. Check your connection and try again.")]
+    GhOffline,
+    #[error("GitHub’s rate limit was reached. Try again later.")]
+    GhLimited,
+}
+
+impl DependencyError {
+    pub fn key(&self) -> &'static str {
+        match self {
+            Self::CoreMissing => "code.coreMissing",
+            Self::CoreUnavailable => "code.coreUnavailable",
+            Self::CoreOutdated => "code.coreOutdated",
+            Self::GhMissing => "code.ghMissing",
+            Self::GhLogin => "code.ghLogin",
+            Self::GhOffline => "code.ghOffline",
+            Self::GhLimited => "code.ghLimited",
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Dependencies {
+    socket: Option<PathBuf>,
+    gh: PathBuf,
+    state: watch::Sender<CodeAccess>,
+    checked: Arc<Mutex<Option<Instant>>>,
+}
+
+impl Dependencies {
+    pub fn new(socket: Option<PathBuf>, gh: PathBuf) -> Self {
+        // Finder does not include Homebrew in PATH.
+        #[cfg(target_os = "macos")]
+        let gh = if gh == Path::new("gh")
+            && !std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+                .any(|p| p.join("gh").is_file())
+        {
+            ["/opt/homebrew/bin/gh", "/usr/local/bin/gh"]
+                .map(PathBuf::from)
+                .into_iter()
+                .find(|p| p.is_file())
+                .unwrap_or(gh)
+        } else {
+            gh
+        };
+        Self {
+            socket,
+            gh,
+            state: watch::channel(CodeAccess::Checking).0,
+            checked: Arc::default(),
+        }
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<CodeAccess> {
+        self.state.subscribe()
+    }
+
+    fn publish(&self, value: CodeAccess) -> CodeAccess {
+        self.state.send_if_modified(|old| {
+            if *old == value {
+                return false;
+            }
+            *old = value.clone();
+            true
+        });
+        value
+    }
+
+    pub async fn refresh(&self) -> CodeAccess {
+        let began = Instant::now();
+        let mut last = self.checked.lock().await;
+        if last.is_some_and(|at| at >= began) {
+            return self.state.borrow().clone();
+        }
+        let answer = match self.check().await {
+            Ok(ready) => CodeAccess::Ready(ready),
+            Err(error) => CodeAccess::Unavailable(error),
+        };
+        *last = Some(Instant::now());
+        self.publish(answer)
+    }
+
+    pub async fn require(&self) -> Result<Ready, TaskError> {
+        match self.refresh().await {
+            CodeAccess::Ready(ready) => Ok(ready),
+            CodeAccess::Unavailable(error) => Err(error.into()),
+            CodeAccess::Checking => unreachable!("refresh waits for the check"),
+        }
+    }
+
+    async fn check(&self) -> Result<Ready, DependencyError> {
+        let socket = self.socket.as_deref().ok_or(DependencyError::CoreMissing)?;
+        let core_id = core_id(socket).await?;
+        #[derive(Deserialize)]
+        struct Viewer {
+            id: u64,
+            login: String,
+        }
+        let user: Viewer = self.github(&["user"]).await?;
+        if user.id == 0 || user.login.trim().is_empty() {
+            return Err(DependencyError::GhLogin);
+        }
+        Ok(Ready {
+            core_id,
+            socket: socket.to_owned(),
+            account_id: user.id,
+            login: user.login,
+        })
+    }
+
+    async fn github<T: DeserializeOwned>(&self, args: &[&str]) -> Result<T, DependencyError> {
+        use DependencyError::*;
+        let output = Command::new(&self.gh)
+            .args(["api", "--hostname", HOST, "--include"])
+            .args(args)
+            .env("GH_PROMPT_DISABLED", "1")
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output();
+        let reply = tokio::time::timeout(TIMEOUT, output)
+            .await
+            .map_err(|_| GhOffline)?
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => GhMissing,
+                _ => GhOffline,
+            })?;
+        // gh api --include writes the HTTP status even when the request was refused.
+        // Never forward a raw CLI diagnostic, account record or repository response to the UI.
+        let raw = std::str::from_utf8(&reply.stdout).map_err(|_| GhOffline)?;
+        let Some((headers, body)) = raw.split_once("\r\n\r\n") else {
+            return Err(
+                if reply.status.code() == Some(4)
+                    || reply.stderr.windows(13).any(|s| s == b"gh auth login")
+                {
+                    GhLogin
+                } else {
+                    GhOffline
+                },
+            );
+        };
+        let status = headers.split_whitespace().nth(1);
+        if status == Some("401") {
+            return Err(GhLogin);
+        }
+        if status == Some("429")
+            || headers
+                .lines()
+                .any(|h| h.eq_ignore_ascii_case("x-ratelimit-remaining: 0"))
+                && !reply.status.success()
+        {
+            return Err(GhLimited);
+        }
+        if status != Some("200") || !reply.status.success() {
+            return Err(GhOffline);
+        }
+        serde_json::from_str(body).map_err(|_| GhOffline)
+    }
+
+    pub(crate) async fn repository(
+        &self,
+        ready: &Ready,
+        root: &str,
+        remote: Option<&str>,
+        target: Option<&str>,
+    ) -> Result<(GitHubBinding, String), TaskError> {
+        let (remote, owner, name) = remote_name(root, remote).await?;
+        let branch = target.map(|s| git_ref(s.to_owned())).transpose()?;
+        let requested = branch.as_deref().unwrap_or_default();
+        let result = self
+            .github::<Graph>(&[
+                "graphql",
+                "-f",
+                QUERY,
+                "-f",
+                &format!("owner={owner}"),
+                "-f",
+                &format!("name={name}"),
+                "-f",
+                &format!("branch=refs/heads/{requested}"),
+            ])
+            .await;
+        let graph = match result {
+            Ok(graph) => graph.data,
+            Err(DependencyError::GhOffline) => return Err(TaskError::RepositoryUnavailable),
+            Err(error) => {
+                self.publish(CodeAccess::Unavailable(error));
+                return Err(error.into());
+            }
+        };
+        if graph.viewer.database_id != ready.account_id {
+            self.publish(CodeAccess::Unavailable(DependencyError::GhLogin));
+            return Err(TaskError::BindingChanged);
+        }
+        let repo = graph.repository.ok_or(TaskError::RepositoryUnavailable)?;
+        let chosen = if branch.is_some() {
+            repo.requested
+        } else {
+            repo.default_branch_ref
+        };
+        let reference = chosen.ok_or(TaskError::RepositoryUnavailable)?;
+        let oid = reference.target.oid;
+        if repo.database_id == 0
+            || !repo
+                .name_with_owner
+                .eq_ignore_ascii_case(&format!("{owner}/{name}"))
+            || branch.is_some_and(|b| b != reference.name)
+            || oid.len() != 40
+            || !oid.bytes().all(|x| x.is_ascii_hexdigit())
+        {
+            return Err(TaskError::RepositoryUnavailable);
+        }
+        let binding = GitHubBinding {
+            host: HOST.into(),
+            repository_id: repo.database_id,
+            full_name: repo.name_with_owner,
+            account_id: ready.account_id,
+            remote,
+            base_sha: oid,
+        };
+        Ok((binding, git_ref(reference.name)?))
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn core_id(socket: &Path) -> Result<String, DependencyError> {
+    use crate::code::hc;
+    let (_, events) = hc::subscribe(socket).await.map_err(|error| match error {
+        hc::Fault::Outdated => DependencyError::CoreOutdated,
+        _ => DependencyError::CoreUnavailable,
+    })?;
+    Ok(events.core_id().to_owned())
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn core_id(_: &Path) -> Result<String, DependencyError> {
+    Err(DependencyError::CoreMissing)
+}
+
+const QUERY: &str = "query=query($owner:String!, $name:String!, $branch:String!) {
+    viewer { databaseId }
+    repository(owner:$owner, name:$name) {
+        databaseId nameWithOwner
+        defaultBranchRef { name target { oid } }
+        requested:ref(qualifiedName:$branch) { name target { oid } }
+    }
+}";
+
+#[derive(Deserialize)]
+struct Graph {
+    data: Data,
+}
+
+#[derive(Deserialize)]
+struct Data {
+    viewer: Viewer,
+    repository: Option<Repository>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Viewer {
+    database_id: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Repository {
+    database_id: u64,
+    name_with_owner: String,
+    default_branch_ref: Option<Reference>,
+    requested: Option<Reference>,
+}
+
+#[derive(Deserialize)]
+struct Reference {
+    name: String,
+    target: Target,
+}
+
+#[derive(Deserialize)]
+struct Target {
+    oid: String,
+}
+
+async fn git(root: &str, args: &[&str]) -> Result<String, TaskError> {
+    let refused = || TaskError::Refused("Check the project’s Git remotes.");
+    let result = Command::new("git")
+        .args(args)
+        .current_dir(root)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let output = tokio::time::timeout(TIMEOUT, result)
+        .await
+        .map_err(|_| refused())?
+        .map_err(|_| refused())?;
+    if !output.status.success() {
+        return Err(refused());
+    }
+    String::from_utf8(output.stdout).map_err(|_| refused())
+}
+
+/// Resolve the fetch URL as Git sees it. A fork with multiple remotes needs an explicit choice.
+async fn remote_name(
+    root: &str,
+    selected: Option<&str>,
+) -> Result<(String, String, String), TaskError> {
+    let missing = || TaskError::Refused("Choose a GitHub remote for this project.");
+    let remotes = git(root, &["remote"]).await?;
+    let name = match selected {
+        Some(name) if remotes.lines().any(|remote| remote == name) => name,
+        None if remotes.lines().count() == 1 => remotes.trim(),
+        _ => return Err(missing()),
+    };
+    let urls = git(root, &["remote", "get-url", "--all", "--", name]).await?;
+    let mut urls = urls.lines();
+    let url = urls.next().ok_or_else(missing)?;
+    if urls.next().is_some() {
+        return Err(missing());
+    }
+    let path = [
+        "git@github.com:",
+        "https://github.com/",
+        "ssh://git@github.com/",
+    ]
+    .iter()
+    .find_map(|prefix| url.strip_prefix(prefix))
+    .ok_or_else(missing)?;
+    let path = path.trim_end_matches('/');
+    let (owner, repo) = path
+        .strip_suffix(".git")
+        .unwrap_or(path)
+        .split_once('/')
+        .ok_or_else(missing)?;
+    if [owner, repo].iter().any(|s| {
+        s.is_empty()
+            || matches!(*s, "." | "..")
+            || !s
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
+    }) {
+        return Err(missing());
+    }
+    Ok((name.to_owned(), owner.to_owned(), repo.to_owned()))
+}

@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -15,6 +15,8 @@ use crate::git;
 use crate::rows::{MAX_CAS_RETRIES, json_change, keys};
 
 const PROJECTS: &str = "boki.project";
+const REGISTRY: &str = "boki.project_registry";
+const PROJECT_FORMAT: u32 = 2;
 const TASKS: &str = "boki.task";
 const SOURCES: &str = "boki.task_source";
 const REQUESTS: &str = "boki.task_request";
@@ -63,20 +65,36 @@ struct Decision {
 }
 
 /// The rows of projects and tasks. Only [`crate::bridge::PersonalHostBridge`] has one.
+#[derive(Clone)]
 pub struct TaskStore {
+    deps: Dependencies,
     store: Arc<SqliteStore>,
     tenant: TenantId,
     /// The largest order that this run has given to a new task.
-    last: AtomicU64,
+    last: Arc<AtomicU64>,
 }
 
 impl TaskStore {
     pub fn new(store: Arc<SqliteStore>, tenant: TenantId) -> Self {
+        Self::new_with_socket(store, tenant, None, PathBuf::from("gh"))
+    }
+
+    pub fn new_with_socket(
+        store: Arc<SqliteStore>,
+        tenant: TenantId,
+        socket: Option<PathBuf>,
+        gh: PathBuf,
+    ) -> Self {
         Self {
+            deps: Dependencies::new(socket, gh),
             store,
             tenant,
-            last: AtomicU64::new(0),
+            last: Arc::default(),
         }
+    }
+
+    pub fn dependencies(&self) -> &Dependencies {
+        &self.deps
     }
 
     pub async fn command(&self, command: TaskCommand, now: u64) -> Result<TaskDone, TaskError> {
@@ -88,8 +106,9 @@ impl TaskStore {
             return Err(TaskError::Refused("This request has no usable id."));
         }
         let input = digest(&action)?;
+        let ready = self.deps.require().await?;
         for _ in 0..MAX_CAS_RETRIES {
-            let decided = self.decide(&request, &action, now).await;
+            let decided = self.decide(&request, &action, now, &ready).await;
             // Read last: the same request may have been written while this one was decided, and
             // then its own change is what makes this one look stale.
             if let Some(known) = self.load::<Request>(REQUESTS, &request).await? {
@@ -169,11 +188,36 @@ impl TaskStore {
         request: &str,
         action: &TaskAction,
         now: u64,
+        ready: &Ready,
     ) -> Result<Decision, TaskError> {
-        match action {
+        let project_id = match action {
             TaskAction::Register { folder, target } => {
-                self.register(folder, target.clone(), now).await
+                let preview = self.inspect(ready, folder, None, target.as_deref()).await?;
+                return self.register(request, preview, None, now).await;
             }
+            TaskAction::Confirm { project } => {
+                self.confirm(ready, project).await?;
+                return self.register(request, project.clone(), None, now).await;
+            }
+            TaskAction::Rebind {
+                project,
+                revision,
+                confirmed,
+            } => {
+                self.confirm(ready, confirmed).await?;
+                return self
+                    .register(request, confirmed.clone(), Some((project, *revision)), now)
+                    .await;
+            }
+            TaskAction::Create { project, .. } => project.clone(),
+            TaskAction::Change { task, .. } => self.task(task).await?.project,
+        };
+        let owner = self.project(&project_id).await?;
+        self.verify(ready, &owner, None).await?;
+        let mut decision = match action {
+            TaskAction::Register { .. }
+            | TaskAction::Confirm { .. }
+            | TaskAction::Rebind { .. } => unreachable!(),
             TaskAction::Create {
                 project,
                 brief,
@@ -202,45 +246,170 @@ impl TaskStore {
                 revision,
                 change,
             } => self.change(task, *revision, change.clone(), now).await,
-        }
+        }?;
+        decision.checks.push(RowCheck {
+            area: PROJECTS.into(),
+            key: project_id,
+            revision: owner.revision,
+        });
+        Ok(decision)
     }
 
-    async fn register(
+    async fn project(&self, id: &str) -> Result<Project, TaskError> {
+        self.load::<Project>(PROJECTS, id)
+            .await?
+            .map(project)
+            .ok_or(TaskError::NoProject)
+    }
+
+    pub async fn preview(
         &self,
         folder: &str,
-        target: Option<String>,
-        now: u64,
-    ) -> Result<Decision, TaskError> {
-        let target = target.map(git_ref).transpose()?;
+        remote: Option<&str>,
+        target: Option<&str>,
+    ) -> Result<Project, TaskError> {
+        let ready = self.deps.require().await?;
+        self.inspect(&ready, folder, remote, target).await
+    }
+
+    async fn inspect(
+        &self,
+        ready: &Ready,
+        folder: &str,
+        remote: Option<&str>,
+        target: Option<&str>,
+    ) -> Result<Project, TaskError> {
         let folder = folder.to_owned();
-        let found = tokio::task::spawn_blocking(move || repository(&folder)).await;
-        let (root, common_dir) = found.map_err(|error| StoreError::Backend(error.into()))??;
-        let id = format!("project-{}", &sha256_hex(common_dir.as_bytes())[..32]);
-        if let Some(known) = self.load::<Project>(PROJECTS, &id).await? {
-            let known = project(known);
-            if target.is_some() && target != known.target {
-                return Err(TaskError::Refused(
-                    "This project is already in Boki, and its branch can’t be changed here.",
-                ));
-            }
-            return Ok(Decision::there_already(id, known.revision));
-        }
-        let project = Project {
-            id: id.clone(),
+        let (root, common_dir) = tokio::task::spawn_blocking(move || repository(&folder))
+            .await
+            .map_err(|e| StoreError::Backend(e.into()))??;
+        let (binding, target) = self.deps.repository(ready, &root, remote, target).await?;
+        Ok(Project {
+            id: String::new(),
+            revision: 0,
+            created_at: 0,
             root,
             common_dir,
-            target,
-            created_at: now,
-            revision: 1,
+            binding: Some(binding),
+            target: Some(target),
+        })
+    }
+
+    async fn confirm(&self, ready: &Ready, preview: &Project) -> Result<(), TaskError> {
+        let binding = preview.binding.as_ref().ok_or(TaskError::BindingChanged)?;
+        let actual = self
+            .inspect(
+                ready,
+                &preview.root,
+                Some(&binding.remote),
+                preview.target.as_deref(),
+            )
+            .await?;
+        if &actual != preview {
+            return Err(TaskError::BindingChanged);
+        }
+        Ok(())
+    }
+
+    async fn verify(
+        &self,
+        ready: &Ready,
+        bound: &Project,
+        target: Option<&str>,
+    ) -> Result<String, TaskError> {
+        let expected = bound.binding.as_ref().ok_or(TaskError::BindingChanged)?;
+        let current = self
+            .inspect(
+                ready,
+                &bound.root,
+                Some(&expected.remote),
+                target.or(bound.target.as_deref()),
+            )
+            .await?;
+        if !same_binding(bound, &current) {
+            return Err(TaskError::BindingChanged);
+        }
+        Ok(current.binding.ok_or(TaskError::BindingChanged)?.base_sha)
+    }
+
+    /// Use the same identity and GitHub ref authority for dispatch and recovery as for registration.
+    pub async fn verified_task(
+        &self,
+        id: &str,
+    ) -> Result<(Task, Project, Ready, String), TaskError> {
+        let ready = self.deps.require().await?;
+        let task = self.task(id).await?;
+        let project = self.project(&task.project).await?;
+        let sha = self
+            .verify(&ready, &project, task.brief.delivery.as_deref())
+            .await?;
+        Ok((task, project, ready, sha))
+    }
+
+    /// Registrations and relocations share one CAS guard. Only project rows own the path,
+    /// so moving a checkout cannot leave an old copy of that association behind.
+    async fn register(
+        &self,
+        request: &str,
+        mut preview: Project,
+        rebind: Option<(&str, u64)>,
+        now: u64,
+    ) -> Result<Decision, TaskError> {
+        let guard = self
+            .load::<Registry>(REGISTRY, ALL)
+            .await?
+            .map(|r| r.revision);
+        let (known, unknown) = self.list::<Project>(PROJECTS, ALL, "").await?;
+        if !unknown.is_empty() {
+            return Err(TaskError::NeedsNewerBoki);
+        }
+        let known: Vec<_> = known.into_iter().map(project).collect();
+        if let Some(existing) = known.iter().find(|p| p.common_dir == preview.common_dir)
+            && !rebind.is_some_and(|(id, _)| id == existing.id)
+        {
+            if !same_binding(existing, &preview) || existing.target != preview.target {
+                return Err(TaskError::BindingChanged);
+            }
+            return Ok(Decision::there_already(
+                existing.id.clone(),
+                existing.revision,
+            ));
+        }
+        let before = if let Some((id, revision)) = rebind {
+            let old = known
+                .iter()
+                .find(|p| p.id == id)
+                .ok_or(TaskError::NoProject)?;
+            if old.revision != revision {
+                return Err(TaskError::Stale);
+            }
+            let after = preview.binding.as_ref().ok_or(TaskError::BindingChanged)?;
+            if old
+                .binding
+                .as_ref()
+                .is_some_and(|b| b.host != after.host || b.repository_id != after.repository_id)
+            {
+                return Err(TaskError::BindingChanged);
+            }
+            preview.id = old.id.clone();
+            preview.created_at = old.created_at;
+            Some(revision)
+        } else {
+            preview.id = format!("project-{}", &sha256_hex(request.as_bytes())[..32]);
+            preview.created_at = now;
+            None
         };
-        let places = vec![place(ALL, "", now)];
+        let places = vec![place(ALL, "", preview.created_at)];
         Ok(Decision {
-            rows: vec![row(PROJECTS, &id, None, &project, places)?],
+            rows: vec![
+                row(PROJECTS, &preview.id, before, &preview, places)?,
+                row(REGISTRY, ALL, guard, &Registry {}, vec![])?,
+            ],
             checks: vec![],
             done: TaskDone {
-                id,
-                revision: 1,
-                created: true,
+                id: preview.id,
+                revision: before.unwrap_or(0) + 1,
+                created: before.is_none(),
             },
         })
     }
@@ -262,13 +431,6 @@ impl TaskStore {
     }
 
     async fn create(&self, mut task: Task, now: u64) -> Result<Decision, TaskError> {
-        if self
-            .load::<Project>(PROJECTS, &task.project)
-            .await?
-            .is_none()
-        {
-            return Err(TaskError::NoProject);
-        }
         if let Some(parent) = &task.parent {
             self.task_in(parent, &task.project).await?;
         }
@@ -429,7 +591,7 @@ impl TaskStore {
         Ok((order, checks, rows))
     }
 
-    async fn task(&self, id: &str) -> Result<Task, TaskError> {
+    pub(crate) async fn task(&self, id: &str) -> Result<Task, TaskError> {
         let row = self.load(TASKS, id).await?;
         row.map(task).ok_or(TaskError::NoTask)
     }
@@ -476,7 +638,7 @@ impl TaskStore {
             return Ok(None);
         };
         let Format { format } = serde_json::from_str(&row.value).map_err(broken)?;
-        if format > FORMAT {
+        if format > format_for(area) {
             return Err(TaskError::NeedsNewerBoki);
         }
         Ok(Some(Versioned {
@@ -510,6 +672,32 @@ fn repository(folder: &str) -> Result<(String, String), TaskError> {
     word(&root).zip(word(&common)).ok_or(TaskError::Refused(
         "Boki can’t use a folder with this name.",
     ))
+}
+
+#[derive(Serialize, Deserialize)]
+struct Registry {}
+
+fn format_for(area: &str) -> u32 {
+    if area == PROJECTS {
+        PROJECT_FORMAT
+    } else {
+        FORMAT
+    }
+}
+
+fn same_binding(a: &Project, b: &Project) -> bool {
+    a.root == b.root
+        && a.common_dir == b.common_dir
+        && a.binding
+            .as_ref()
+            .zip(b.binding.as_ref())
+            .is_some_and(|(a, b)| {
+                a.host == b.host
+                    && a.repository_id == b.repository_id
+                    && a.account_id == b.account_id
+                    && a.remote == b.remote
+                    && a.full_name.eq_ignore_ascii_case(&b.full_name)
+            })
 }
 
 fn project(row: Versioned<Project>) -> Project {
@@ -558,7 +746,7 @@ fn row<T: Serialize>(
     value: &T,
     places: Vec<Place>,
 ) -> Result<RowChange, StoreError> {
-    let format = FORMAT;
+    let format = format_for(area);
     json_change(area, key.into(), expected, &Row { format, value }, places)
 }
 
