@@ -12,8 +12,8 @@ use crate::conversation::{ChatIds, Conversation, thread_name};
 use crate::corgi::{CORGI_DISPLAY_PT, Scene, corgi_portrait};
 use crate::store::{BokiStore, MobileConnectionState, MobileScreen, boki_store};
 use crate::ui::{
-    ComposerIds, TabItem, caption, confirm, form_field, hairline, icon_btn, icon_tile, line_row,
-    notice, page_title, primary_btn, quiet_btn, row, row_text, rows, say, service_name, tab_bar,
+    ComposerIds, TabItem, caption, confirm, form_field, icon_btn, icon_tile, line_row, notice,
+    page_title, primary_btn, quiet_btn, row, row_text, rows, say, service_name, tab_bar,
     text_input_bound, thread_line, tr, ui_font_class, unread_dot,
 };
 
@@ -434,7 +434,6 @@ fn chat_screen(store: BokiStore) -> impl IntoElement {
                 ))
                 .child(chat.header()),
         )
-        .child(hairline())
         .child(connection_banner(store))
         .child(chat.messages(None))
         .child(

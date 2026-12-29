@@ -2379,7 +2379,7 @@ fn a_bot_has_models_for_its_other_work_and_reports_take_plugin_data() -> Result<
 }
 
 #[test]
-fn the_lines_over_the_chat_and_the_pane_beside_it_meet() -> Result<(), String> {
+fn the_bars_over_the_chat_and_the_pane_beside_it_stand_on_one_line() -> Result<(), String> {
     #[component]
     fn PanesHarness() -> impl IntoElement {
         ensure_boki_theme();
@@ -2391,11 +2391,11 @@ fn the_lines_over_the_chat_and_the_pane_beside_it_meet() -> Result<(), String> {
     app.wait_for("id:report-library")?;
     app.press("id:report-library")?;
     app.wait_for("id:reports-bar")?;
-    let foot = |id: &str| -> Result<Points, String> {
+    let middle = |id: &str| -> Result<Points, String> {
         let at = app.screen().layout(id)?.ok_or("not laid out")?.bounds;
-        Ok(at.origin.y + at.size.height)
+        Ok(at.origin.y + at.size.height / 2.0)
     };
-    assert_eq!(foot("id:conv-header")?, foot("id:reports-bar")?);
+    assert_eq!(middle("id:conv-header")?, middle("id:reports-bar")?);
     Ok(())
 }
 

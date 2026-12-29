@@ -59,7 +59,7 @@ pub fn waiting_count(count: Memo<usize>) -> impl IntoElement {
                 )
                 .child(
                     text(move || count.get().to_string())
-                        .app_class("text-[11px] font-semibold tabular-nums text-background"),
+                        .app_class("text-[11px] font-semibold tabular-nums text-status-unread-foreground"),
                 )
         },
     )
@@ -328,10 +328,10 @@ pub fn tab_bar(
                             move || badge.get() > 0,
                             move || {
                                 view()
-                                    .app_class("absolute -top-1 left-3.5 h-4 min-w-4 items-center justify-center rounded-full bg-link px-1")
+                                    .app_class("absolute -top-1 left-3.5 h-4 min-w-4 items-center justify-center rounded-full bg-status-unread px-1")
                                     .child(
                                         text(move || badge.get().to_string())
-                                            .app_class("text-[10px] font-semibold text-primary-foreground"),
+                                            .app_class("text-[10px] font-semibold text-status-unread-foreground"),
                                     )
                             },
                         )),

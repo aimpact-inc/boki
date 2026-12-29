@@ -21,7 +21,7 @@ pub use action::{
     pick_btn, primary_btn, quiet_btn, row_menu, toggle,
 };
 pub use chat::{
-    Approval, ApprovalAction, Composer, ComposerIds, approval_card, chat_empty, composer, hairline,
+    Approval, ApprovalAction, Composer, ComposerIds, approval_card, chat_empty, composer,
     owner_bubble, remark, turn_progress,
 };
 pub use form::{
@@ -37,8 +37,9 @@ pub use prose::{PlainLines, prose};
 pub use qr::{qr_code, qr_svg};
 pub use status::{StatusLook, status_glyph, thread_look};
 pub use surface::{
-    badge_text, bar, bar_title, centered_panel, column, empty, empty_pane, icon_tile, notice, page,
-    panel, row, row_text, rows, section, section_with,
+    badge_text, bar, bar_title, centered_panel, column, empty, empty_pane, icon_tile, inset,
+    inset_bar, notice, page, panel, row, row_text, rows, section, section_with, title_strip,
+    window_title_bar,
 };
 pub use theme::{
     MOBILE_BREAKPOINT_PT, MOBILE_TOUCH_MIN_PT, ensure_boki_theme, is_compact_layout,

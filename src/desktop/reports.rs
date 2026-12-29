@@ -31,9 +31,9 @@ use crate::connectors::{Provider, State};
 use crate::store::{BokiStore, ThreadStatus};
 use crate::trf;
 use crate::ui::{
-    Line, bar, bar_title, btn, caption, empty_pane, form_dialog, form_field, icon_btn, icon_tile,
-    label, line_row, notice, page_title, primary_btn, quiet_btn, row_text, say, text_area,
-    text_input, thread_look, tr,
+    Line, bar_title, btn, caption, empty_pane, form_dialog, form_field, icon_btn, icon_tile,
+    inset_bar, label, line_row, notice, page_title, primary_btn, quiet_btn, row_text, say,
+    text_area, text_input, thread_look, tr,
 };
 
 #[derive(Clone, PartialEq)]
@@ -425,7 +425,7 @@ fn library(nav: Nav) -> impl IntoElement {
     view()
         .app_class("flex-1")
         .child(
-            bar()
+            inset_bar()
                 .test_id("reports-bar")
                 .child(bar_title(move || tr("reports.title")))
                 .child(icon_btn(
@@ -545,7 +545,7 @@ fn editor(nav: Nav) -> AnyElement {
         .test_id("report-editor")
         .app_class("flex-1")
         .child(
-            bar()
+            inset_bar()
                 .child(back_btn(desk))
                 .child(bar_title(move || tr("reports.editing")))
                 .child(btn(
@@ -652,7 +652,7 @@ fn reader(nav: Nav, id: String) -> impl IntoElement {
         None => view()
             .app_class("flex-1")
             .child(
-                bar()
+                inset_bar()
                     .child(back_btn(desk))
                     .child(bar_title(move || tr("reports.title")))
                     .child(close_btn(desk)),
@@ -695,7 +695,7 @@ fn report_view(nav: Nav, report: Arc<Report>, pinned: bool) -> impl IntoElement 
     view()
         .app_class("flex-1")
         .child(
-            bar()
+            inset_bar()
                 .child(back_btn(desk))
                 .child(view().app_class("flex-1"))
                 .child(

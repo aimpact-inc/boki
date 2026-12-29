@@ -76,6 +76,7 @@ pub fn icon_btn<M>(
         .label(move || tr(label))
         .size(Some(16.0))
         .compact(!untracked(is_compact_layout))
+        .quiet(true)
         .disabled(disabled)
         .on_press(move |_: &()| on_press())
 }
@@ -136,6 +137,7 @@ pub fn copy_icon(test_id: &'static str, value: SharedString) -> impl IntoElement
         .label(move || tr("action.copy"))
         .value(value)
         .compact(true)
+        .quiet(true)
 }
 
 /// Where a service signs people in: the only pages Boki opens in the browser (ADR-0001 D2).
@@ -260,7 +262,12 @@ pub fn row_menu(
                 ButtonSize::IconSm
             })
             .accessibility_label(move || Some(label()))
-            .child(icon().name("ellipsis").size(16.0)),
+            .child(
+                icon()
+                    .name("ellipsis")
+                    .size(16.0)
+                    .icon_class("text-muted-foreground"),
+            ),
     );
     for (at, action) in actions.into_iter().enumerate() {
         if first_destructive == Some(at) {

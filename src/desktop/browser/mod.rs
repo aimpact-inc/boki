@@ -7,7 +7,7 @@ use nsh_core::prelude::*;
 use nsh_design::{TabsValue, input, spinner, tabs, tabs_list, tabs_trigger, toast_error};
 
 use super::nav::Nav;
-use crate::ui::{bar, empty_pane, icon_btn, tr};
+use crate::ui::{empty_pane, icon_btn, inset_bar, tr};
 
 /// Where the words in the address box lead: a page, or a search for them.
 fn destination(value: &str) -> Option<String> {
@@ -95,7 +95,7 @@ pub fn pane(nav: Nav) -> impl IntoElement {
         .test_id("browser-pane")
         .flex_1()
         .child(
-            bar()
+            inset_bar()
                 .child(
                     scroll()
                         .horizontal()

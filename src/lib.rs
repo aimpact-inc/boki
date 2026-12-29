@@ -168,6 +168,7 @@ pub fn App() -> impl IntoElement {
     let mut attributes = WindowAttributes::default();
     if !ui::is_mobile_platform() {
         attributes.close_on_press = Some(false);
+        attributes.title_bar = Some(ui::window_title_bar());
     } else {
         receive_pairing_links(store);
     }
