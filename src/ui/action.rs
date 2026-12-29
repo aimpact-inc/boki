@@ -7,9 +7,10 @@ use std::time::Duration;
 use nsh_core::element::IntoProp;
 use nsh_core::prelude::*;
 use nsh_design::{
-    ButtonSize, ButtonVariant, IconButtonElement, MenuItemVariant, SwitchSize, alert_dialog,
-    button, dropdown_menu, dropdown_menu_checkbox_item, dropdown_menu_item, dropdown_menu_label,
-    dropdown_menu_separator, dropdown_menu_sub, icon, icon_button, show_alert_dialog, switch,
+    ButtonSize, ButtonVariant, IconButtonElement, MENU_DEFAULT_OFFSET, MENU_INDICATOR_CLASS,
+    MenuItemVariant, SwitchSize, alert_dialog, button, dropdown_menu, dropdown_menu_checkbox_item,
+    dropdown_menu_item, dropdown_menu_label, dropdown_menu_separator, dropdown_menu_sub, icon,
+    icon_button, menu_sub_trigger_classes, show_alert_dialog, switch,
 };
 
 use super::i18n::tr;
@@ -332,6 +333,13 @@ pub enum Pick {
         label: SharedString,
         picks: Vec<Pick>,
     },
+    /// One of the choices, which comes in kinds. They are in a menu beside it.
+    Kinds {
+        id: SharedString,
+        label: SharedString,
+        checked: bool,
+        picks: Vec<Pick>,
+    },
     Choice {
         label: SharedString,
         checked: bool,
@@ -385,10 +393,65 @@ impl Pick {
                 .on_select(move |_: &()| on_select())
                 .into_element(),
             Self::Title(title) => dropdown_menu_label().child(text(title)).into_element(),
-            // Menus go one level deep.
-            Self::More { .. } => view().into_element(),
+            Self::More { id, label, picks } => dropdown_menu_sub()
+                .trigger_test_id(id)
+                .label(label)
+                .children(items(picks))
+                .into_element(),
+            // `dropdown_menu_sub` has no place for a check, and its name would not stand below the
+            // names of the other choices.
+            Self::Kinds {
+                id,
+                label,
+                checked,
+                picks,
+            } => nsh_base::submenu()
+                .offset(Points(MENU_DEFAULT_OFFSET))
+                .trigger(
+                    view()
+                        .test_id(&id)
+                        .label(label.clone())
+                        .app_class(menu_sub_trigger_classes())
+                        .child(
+                            view()
+                                .app_class(MENU_INDICATOR_CLASS)
+                                .when(checked, |mark| {
+                                    mark.child(
+                                        icon().name("check").icon_class("text-popover-foreground"),
+                                    )
+                                }),
+                        )
+                        .child(
+                            text(label).app_class("min-w-0 flex-1 text-sm text-popover-foreground"),
+                        )
+                        .child(
+                            icon()
+                                .name("chevron-right")
+                                .icon_class("text-muted-foreground"),
+                        ),
+                )
+                .children(items(picks))
+                .into_element(),
         }
     }
+}
+
+fn items(picks: Vec<Pick>) -> Vec<AnyElement> {
+    let mut items = Vec::new();
+    let mut apart = false;
+    for pick in picks {
+        // The menus of their own stand together, apart from the choices.
+        let is_apart = match pick {
+            Pick::More { .. } => !std::mem::replace(&mut apart, true),
+            Pick::Link(..) => true,
+            Pick::Title(_) | Pick::Kinds { .. } | Pick::Choice { .. } => false,
+        };
+        if is_apart {
+            items.push(dropdown_menu_separator().into_element());
+        }
+        items.push(pick.into_item());
+    }
+    items
 }
 
 /// A choice in place: it shows what is chosen, and opens on the rest.
@@ -409,41 +472,22 @@ pub fn pick_btn_at(
     label: SharedString,
     picks: Vec<Pick>,
 ) -> impl IntoElement {
-    let mut menu = dropdown_menu().align(align).trigger(
-        button()
-            .test_id(test_id)
-            .variant(if quiet {
-                ButtonVariant::Ghost
-            } else {
-                ButtonVariant::Outline
-            })
-            .size(ButtonSize::Sm)
-            .app_class("max-w-56")
-            .child(text(label).app_class("min-w-0 shrink line-clamp-1"))
-            .child(icon().name("chevron-down").size(14.0)),
-    );
-    let mut apart = false;
-    for pick in picks {
-        menu = match pick {
-            Pick::Title(title) => menu.child(dropdown_menu_label().child(text(title))),
-            Pick::More { id, label, picks } => {
-                let mut more = dropdown_menu_sub().trigger_test_id(id).label(label);
-                for pick in picks {
-                    more = more.child(pick.into_item());
-                }
-                // The menus of their own stand together, apart from the choices.
-                if !std::mem::replace(&mut apart, true) {
-                    menu = menu.child(dropdown_menu_separator());
-                }
-                menu.child(more)
-            }
-            Pick::Link(..) => menu
-                .child(dropdown_menu_separator())
-                .child(pick.into_item()),
-            Pick::Choice { .. } => menu.child(pick.into_item()),
-        };
-    }
-    menu
+    dropdown_menu()
+        .align(align)
+        .trigger(
+            button()
+                .test_id(test_id)
+                .variant(if quiet {
+                    ButtonVariant::Ghost
+                } else {
+                    ButtonVariant::Outline
+                })
+                .size(ButtonSize::Sm)
+                .app_class("max-w-56")
+                .child(text(label).app_class("min-w-0 shrink line-clamp-1"))
+                .child(icon().name("chevron-down").size(14.0)),
+        )
+        .children(items(picks))
 }
 
 /// Asks before something that cannot be undone, in the platform's own dialog, then does it.

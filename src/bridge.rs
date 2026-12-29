@@ -95,7 +95,9 @@ use byok_wire::v9::event::{
     AgentEvent, HARNESS_TODO_TOOLS, ReceivedEvent, ToolValue, is_readable_todo_result,
 };
 use byok_wire::v9::lifecycle::{AwaitApproval, Progress};
-use byok_wire::v9::offer::{EgressPolicy, ExecutionTarget, HarnessSelection, HarnessTarget};
+use byok_wire::v9::offer::{
+    EgressPolicy, ExecutionTarget, HarnessSelection, HarnessTarget, ModelId,
+};
 use byok_wire::v9::{Checked, MessageType, Payload, UniqueList};
 use http::request::Parts;
 use serde_json::{Value, json};
@@ -107,8 +109,8 @@ use zeroize::Zeroizing;
 use crate::agents::LocalAgents;
 use crate::board::{self, Agent, Board, BoardAction, ChannelsStore, Coordinator};
 use crate::store::{
-    AgentState, LocalAgent, ProviderAccess, ProviderDraft, ProviderKeyState, ProviderModel,
-    ProviderPreset, ProviderRoute,
+    AgentChoice, AgentState, LocalAgent, ProviderAccess, ProviderDraft, ProviderKeyState,
+    ProviderModel, ProviderPreset, ProviderRoute,
 };
 use byok_bot_collaboration::rules::{Audience, Standing};
 use byok_device::{
@@ -1103,6 +1105,18 @@ struct BokiSeat {
     prefers_local_agent: bool,
 }
 
+/// A search for the agents of this computer. Once it has found them it lists their models.
+struct Looking {
+    task: JoinHandle<()>,
+    has_found: Arc<AtomicBool>,
+}
+
+impl Looking {
+    fn runs(&self) -> bool {
+        !self.task.is_finished() && !self.has_found.load(Ordering::Acquire)
+    }
+}
+
 /// What a turn runs with.
 struct Seat {
     can_resume: bool,
@@ -1186,14 +1200,20 @@ impl BokiSeat {
 
     /// `wanted` is what the owner chose for this turn, if anything.
     fn seat(&self, wanted: Option<&str>) -> Result<Result<Seat, String>, StoreError> {
-        let of_agent = |agent: LocalAgent| Seat {
+        let of_agent = |agent: LocalAgent, model: Option<ModelId>| Seat {
             can_resume: agent.can_resume,
-            provider: agent.choice(),
+            provider: model
+                .as_ref()
+                .map_or_else(|| agent.choice(), |model| agent.choice_of(model.as_str())),
             runtime: agent.id,
-            selection: HarnessSelection::DeviceDefault {},
+            selection: match model {
+                None => HarnessSelection::DeviceDefault {},
+                Some(model_id) if agent.subscribed => HarnessSelection::Subscription { model_id },
+                model_id => HarnessSelection::AdapterModel { model_id },
+            },
             effort: agent.effort,
         };
-        if let Some(id) = wanted.and_then(LocalAgent::chosen) {
+        if let Some(AgentChoice { agent: id, model }) = wanted.and_then(LocalAgent::chosen) {
             if id == LocalAgent::RETIRED_CURSOR {
                 return Ok(Err(
                     "This agent was retired. Select Grok Build or another model for this bot."
@@ -1211,7 +1231,16 @@ impl BokiSeat {
             if let Some(why) = agent.refusal() {
                 return Ok(Err(why.to_owned()));
             }
-            return Ok(Ok(of_agent(agent)));
+            let model = match model.map(|model| (agent.offers(model), ModelId::new(model))) {
+                None => None,
+                Some((true, Ok(model))) => Some(model),
+                Some(_) => {
+                    return Ok(Err(
+                        "This bot’s agent doesn’t offer the chosen model any more.".to_owned(),
+                    ));
+                }
+            };
+            return Ok(Ok(of_agent(agent, model)));
         }
         let ready = self.ready_profiles()?;
         let profile = match wanted {
@@ -1250,7 +1279,7 @@ impl BokiSeat {
         if self.prefers_local_agent && !self.has_profiles()? {
             let mut agents = self.agents.list().into_iter();
             if let Some(agent) = agents.find(LocalAgent::works_unchosen) {
-                return Ok(Ok(of_agent(agent)));
+                return Ok(Ok(of_agent(agent, None)));
             }
             if !self.agents.has_looked() {
                 return Ok(Err(LOOKING.to_owned()));
@@ -1438,17 +1467,27 @@ impl TurnProduct for BokiSeat {
             .await
             .map_err(|e| StoreError::Backend(e.into()))?
             .and_then(|v| v.value);
-        let chosen = preferred.as_deref().and_then(LocalAgent::chosen);
+        let named = |choice: &Option<String>, agent: &LocalAgent| {
+            let choice = choice.as_deref().and_then(LocalAgent::chosen);
+            choice.is_some_and(|choice| choice.agent == agent.id)
+        };
         let unchosen = self.prefers_local_agent && !self.has_profiles()?;
         let agents = self.agents.list().into_iter().filter(|agent| {
-            let is_let = agent.allowed
-                || chosen == Some(&agent.id)
-                || task.as_deref().and_then(LocalAgent::chosen) == Some(&agent.id);
+            let is_let = agent.allowed || named(&preferred, agent) || named(&task, agent);
             agent.refusal().is_none() && (is_let || unchosen && !agent.never_asks)
         });
-        let agents = agents.map(|agent| BotModel {
-            id: agent.choice(),
-            note: agent.version,
+        // The agent as its user has set it, and the models of it that the owner chose here.
+        let agents = agents.flat_map(|agent| {
+            let own = [&preferred, &task].into_iter().flatten().filter(|choice| {
+                LocalAgent::chosen(choice).is_some_and(|choice| {
+                    choice.agent == agent.id && choice.model.is_none_or(|m| agent.offers(m))
+                })
+            });
+            let ids: BTreeSet<_> = own.cloned().chain([agent.choice()]).collect();
+            ids.into_iter().map(move |id| BotModel {
+                id,
+                note: agent.version.clone(),
+            })
         });
         // open_thread requires an explicit provider. A pinned executor must also
         // constrain the choices offered to the coordinator, including after revocation.
@@ -2872,7 +2911,7 @@ pub struct PersonalHostBridge {
     runtime_handles: Mutex<Option<RuntimeHandles>>,
     workers: Mutex<Option<Workers>>,
     /// The search for the agents of this computer.
-    looking: Mutex<Option<JoinHandle<()>>>,
+    looking: Mutex<Option<Looking>>,
     relay_active: AtomicBool,
     lan_direct_active: AtomicBool,
 }
@@ -3198,9 +3237,13 @@ impl PersonalHostBridge {
         let Ok(mut looking) = self.looking.lock() else {
             return Ok(());
         };
-        let runs = looking.as_ref().is_some_and(|look| !look.is_finished());
+        let runs = looking.as_ref().is_some_and(Looking::runs);
         if runs || !self.config.prefers_local_agent {
             return Ok(());
+        }
+        // It only lists models by now, and this look does so again.
+        if let Some(before) = looking.take() {
+            before.task.abort();
         }
         let candidates = self.account_candidates.lock();
         let candidates = candidates.map(|c| c.clone()).unwrap_or_default();
@@ -3215,7 +3258,10 @@ impl PersonalHostBridge {
         let (agents, accounts) = (Arc::clone(&self.agents), Arc::clone(&self.accounts));
         let workers = self.workers.lock().ok().and_then(|guard| guard.clone());
         let retry = self.blocked_turns();
-        *looking = Some(tokio::spawn(async move {
+        let changes = self.desktop_changes_tx.clone();
+        let has_found = Arc::new(AtomicBool::new(false));
+        let found = Arc::clone(&has_found);
+        let task = tokio::spawn(async move {
             let _scratch = scratch;
             let detected = match workers {
                 Some(workers) => match workers.detect_agents(launch.env.clone()).await {
@@ -3227,9 +3273,14 @@ impl PersonalHostBridge {
                 },
                 None => Vec::new(),
             };
+            let asked = candidates.clone();
             agents.look(candidates, &accounts, &launch, detected).await;
+            found.store(true, Ordering::Release);
             retry();
-        }));
+            let changed = || Self::bump_desktop_changes(&changes);
+            agents.list_models(asked, &launch, changed).await;
+        });
+        *looking = Some(Looking { task, has_found });
         Ok(())
     }
 
@@ -3826,8 +3877,8 @@ impl PersonalHostBridge {
         }
         let looking = self.looking.lock().ok().and_then(|mut look| look.take());
         if let Some(looking) = looking {
-            looking.abort();
-            let _ = looking.await;
+            looking.task.abort();
+            let _ = looking.task.await;
         }
         if let Ok(mut guard) = self.workers.lock() {
             guard.take();

@@ -582,6 +582,7 @@
   "said.needsModel": "Sign in to Claude or Codex on this computer, or add a model first.",
   "said.agentLooking": "Boki is looking for the agents on this computer.",
   "said.agentGone": "This bot’s agent isn’t on this computer any more.",
+  "said.agentModelGone": "This bot’s agent doesn’t offer the chosen model any more.",
   "said.agentSignedOut": "Sign in to this bot’s agent first.",
   "said.agentTooOld": "Update this bot’s agent first.",
   "said.agentBroken": "This bot’s agent doesn’t start on this computer.",
