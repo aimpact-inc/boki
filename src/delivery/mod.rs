@@ -9,32 +9,39 @@ mod cleanup;
 mod command;
 mod inspect;
 mod records;
+mod turn;
 mod write;
 
 use std::collections::HashSet;
 use std::ffi::OsString;
+use std::fs::{self, File};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use byok_kernel::TenantId;
+use byok_store::runs::RowCheck;
 use byok_store::{SqliteStore, StoreError};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
-use command::Git;
+use command::Tools;
 use records::{Claim, Records};
+use turn::Turn;
 
 const ID_MAX: usize = 128;
 const PATH_MAX: usize = 4_096;
 const REF_MAX: usize = 250;
+/// How often to ask again for a [`Turn`]. Another delivery to the repository is soon done.
+const TURN_LOOKS: u32 = 20;
+const TURN_PAUSE: Duration = Duration::from_millis(100);
 
 /// Which commit goes where.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Aim {
     /// The main folder of the project.
     pub root: String,
-    /// The canonical Git directory that all its worktrees share.
+    /// The Git directory that all its worktrees share.
     pub common_dir: String,
     /// In full, as in `refs/heads/main`.
     pub target: String,
@@ -71,6 +78,12 @@ pub struct Order {
     /// The [`Preview::place`] that the user saw. Another one is refused.
     pub place: Option<Place>,
     pub checkout: Option<Checkout>,
+}
+
+/// What the user at this computer gave up on. Like an [`Order`], it can't be read from a message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Close {
+    pub request: String,
 }
 
 /// A folder that has the target checked out.
@@ -170,7 +183,8 @@ pub struct Delivery {
     pub outcome: Outcome,
     pub created_at: u64,
     pub settled_at: Option<u64>,
-    /// This Boki works on it right now.
+    /// Somebody works on it right now: this Boki, another one, or a Git command that was left over
+    /// from one that crashed. A list only knows of this Boki.
     #[serde(skip)]
     pub running: bool,
 }
@@ -185,8 +199,8 @@ pub enum Kind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum Outcome {
-    /// It was begun, and nobody has seen yet what came of it. [`Deliveries::reconcile`] looks.
-    Unknown,
+    /// It was begun, and nobody knows yet what came of it. [`Deliveries::reconcile`] looks.
+    Unknown { why: Unclear },
     /// Neither the branch nor a file changed.
     Refused { why: Blocked },
     /// The branch has the candidate.
@@ -200,6 +214,24 @@ pub enum Outcome {
         branch: BranchNow,
         folder: FolderNow,
     },
+    /// The user gave up on finding out. It says nothing about the branch, and isn't a delivery.
+    Closed { why: Unclear },
+}
+
+/// What kept the last look from an answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Unclear {
+    /// Nobody has looked since it was begun.
+    NotLooked,
+    /// Another Git command runs, or one that crashed left its lock.
+    Locked,
+    /// The folder is gone, or isn't the main folder of the repository any more.
+    RepositoryChanged,
+    /// The target only points to another branch by now.
+    TargetIsAlias,
+    /// Git gave no usable answer.
+    Unreadable,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -230,6 +262,7 @@ pub enum FolderNow {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cleanup {
     pub checkout: Checkout,
+    pub root: String,
     pub common_dir: String,
     /// The delivered commit, and the request that delivered it.
     pub candidate: String,
@@ -239,10 +272,10 @@ pub struct Cleanup {
     pub looked_at: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Keep {
-    /// Nobody could look, or not yet.
+    /// Nobody could look at all of it, or not yet. One with a submodule stays like this.
     NotChecked,
     /// It is gone, or not a linked worktree of the project.
     NotAWorktree,
@@ -250,13 +283,19 @@ pub enum Keep {
     InUse,
     /// It has commits, changes or untracked files that the candidate doesn't.
     NotInCandidate,
+    /// It has files that Git ignores. That can be a build, and just as well a `.env`.
+    Ignored,
+    /// Git was told to overlook changes in some of its files.
+    Overlooked,
 }
 
-/// Deliveries in the order they were made, and the ids of those that need a newer Boki.
+/// Deliveries in the order they were made.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Listed {
     pub deliveries: Vec<Delivery>,
+    /// The requests of those that only a newer Boki can read, and of those that nobody can.
     pub newer: Vec<String>,
+    pub damaged: Vec<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -266,13 +305,18 @@ pub enum DeliveryError {
     Refused(&'static str),
     #[error("This request was already used for something else.")]
     RequestReused,
-    /// The request that has to be settled first.
-    #[error("Another delivery to this branch isn’t finished.")]
-    Busy { request: String },
+    /// The request that has to be settled first. None: something else writes to the repository.
+    #[error("Another delivery to this project isn’t finished.")]
+    Busy { request: Option<String> },
+    /// A row that the caller decided on has another revision by now.
+    #[error("Something changed since this was accepted. Check it, then try again.")]
+    AcceptanceChanged,
     #[error("This delivery isn’t in Boki.")]
     NoDelivery,
     #[error("This was saved by a newer Boki. Update Boki to change it.")]
     NeedsNewerBoki,
+    #[error("This delivery can’t be read.")]
+    Damaged,
     #[error("Git gave no usable answer. Try again.")]
     Unreadable,
     #[error(transparent)]
@@ -283,7 +327,7 @@ pub enum DeliveryError {
 #[derive(Clone)]
 pub struct Deliveries {
     records: Arc<Records>,
-    git: Arc<Git>,
+    tools: Arc<Tools>,
     /// The requests that this process works on.
     live: watch::Sender<HashSet<String>>,
 }
@@ -298,70 +342,160 @@ impl Deliveries {
     ) -> Self {
         Self {
             records: Arc::new(Records::new(store, tenant)),
-            git: Arc::new(Git::new(environment)),
+            tools: Arc::new(Tools::new(environment)),
             live: watch::Sender::new(HashSet::new()),
         }
     }
 
     /// It changes nothing, not even an index.
     pub async fn preview(&self, aim: Aim) -> Result<Preview, DeliveryError> {
-        aim.check()?;
-        let git = self.git.clone();
-        blocking(move || inspect::inspect(&git, &aim))
-            .await?
-            .map_err(|_| DeliveryError::Unreadable)
+        let aim = aim.checked()?;
+        let tools = self.tools.clone();
+        let seen = blocking(move || {
+            let git = tools.outside(&aim.root, &aim.common_dir, &[])?;
+            inspect::inspect(&git, &aim)
+        });
+        seen.await?.map_err(|_| DeliveryError::Unreadable)
     }
 
     /// Goes on when the caller stops waiting. A request that is known already writes nothing: the
     /// answer is what came of it, looked up again when that is unknown.
-    pub async fn deliver(&self, order: Order, now: u64) -> Result<Delivery, DeliveryError> {
-        order.check()?;
+    ///
+    /// `checks` are the rows that made the caller sure of the acceptance. When one of them has
+    /// changed, nothing is begun.
+    pub async fn deliver(
+        &self,
+        order: Order,
+        checks: Vec<RowCheck>,
+        now: u64,
+    ) -> Result<Delivery, DeliveryError> {
         let this = self.clone();
-        let done = tokio::spawn(async move { this.run(order, now).await });
+        let done = tokio::spawn(async move { this.run(order, checks, now).await });
         done.await.map_err(stopped)?
     }
 
-    async fn run(&self, order: Order, now: u64) -> Result<Delivery, DeliveryError> {
-        let began = Instant::now();
-        let _live = self.enter(&order.request).await;
-        let delivery = match self.records.claim(&order, now).await? {
-            Claim::Known(known) => return self.look(known, now).await,
-            Claim::New(delivery) => delivery,
-        };
-        let git = self.git.clone();
-        let outcome = blocking(move || write::deliver(&git, &order)).await?;
-        let now = now.saturating_add(began.elapsed().as_millis() as u64);
-        self.settle(delivery, outcome, now).await
-    }
-
-    /// Only reads the repository. What is still unknown afterwards needs another look later, for
-    /// one when a Git command that Boki began still runs.
-    pub async fn reconcile(&self, request: &str, now: u64) -> Result<Delivery, DeliveryError> {
-        let _live = self.enter(request).await;
-        let known = self.records.delivery(request).await?;
-        self.look(known.ok_or(DeliveryError::NoDelivery)?, now)
-            .await
-    }
-
-    async fn look(&self, delivery: Delivery, now: u64) -> Result<Delivery, DeliveryError> {
-        if delivery.outcome != Outcome::Unknown {
-            return Ok(delivery);
-        }
-        let (git, aim) = (self.git.clone(), delivery.aim.clone());
-        let outcome = blocking(move || inspect::read_back(&git, &aim, true)).await?;
-        self.settle(delivery, outcome, now).await
-    }
-
-    async fn settle(
+    async fn run(
         &self,
-        delivery: Delivery,
-        outcome: Outcome,
+        order: Order,
+        checks: Vec<RowCheck>,
         now: u64,
     ) -> Result<Delivery, DeliveryError> {
-        if outcome == Outcome::Unknown {
+        let began = Instant::now();
+        let input = records::digest(&order)?;
+        let order = order.checked()?;
+        let _live = self.enter(&order.request).await;
+        // Before the claim, so that nobody can take this for a delivery that broke off.
+        let turn = match self.turn(&order.aim, &order.request).await? {
+            Turn::Held(turn) => Some(turn),
+            Turn::Unusable => None,
+            Turn::Taken => {
+                return match self.records.known(&order.request, &input).await? {
+                    Some(known) => Ok(known.in_other_hands()),
+                    None => Err(DeliveryError::Busy {
+                        request: self.records.open(&order.aim).await?,
+                    }),
+                };
+            }
+        };
+        let claim = self.records.claim(&order, &input, &checks, now);
+        let delivery = match claim.await? {
+            Claim::Known(known) => return self.look(known, turn, now).await,
+            Claim::New(delivery) => delivery,
+        };
+        let tools = self.tools.clone();
+        // The turn comes back, because it ends after the receipt.
+        let (outcome, _turn) = blocking(move || {
+            let folders = folders(order.place.as_ref(), order.checkout.as_ref());
+            let git = tools.outside(&order.aim.root, &order.aim.common_dir, &folders);
+            let outcome = match (git, &turn) {
+                (Ok(git), Some(turn)) => write::deliver(&git, &order, turn),
+                _ => Outcome::Refused {
+                    why: Blocked::Unreadable,
+                },
+            };
+            (outcome, turn)
+        })
+        .await?;
+        let now = now.saturating_add(began.elapsed().as_millis() as u64);
+        self.records.settle(&delivery.request, outcome, now).await
+    }
+
+    /// Only reads the repository. What is still unknown afterwards needs another look later, or
+    /// [`Self::close`].
+    pub async fn reconcile(&self, request: &str, now: u64) -> Result<Delivery, DeliveryError> {
+        let _live = self.enter(request).await;
+        let known = self.known(request).await?;
+        if known.outcome.is_settled() {
+            return Ok(known);
+        }
+        let turn = match self.turn(&known.aim, request).await? {
+            Turn::Held(turn) => Some(turn),
+            Turn::Unusable => None,
+            Turn::Taken => return Ok(self.known(request).await?.in_other_hands()),
+        };
+        // Whoever had the turn can have settled it.
+        self.look(self.known(request).await?, turn, now).await
+    }
+
+    /// Ends a delivery that stays unknown, so that its branch is free for another. It looks once
+    /// more, and an answer that this gives is recorded instead. It never writes to the repository.
+    /// While somebody works on the delivery it is [`DeliveryError::Busy`].
+    pub async fn close(&self, close: Close, now: u64) -> Result<Delivery, DeliveryError> {
+        let seen = self.reconcile(&close.request, now).await?;
+        if seen.running {
+            let request = Some(close.request);
+            return Err(DeliveryError::Busy { request });
+        }
+        let Outcome::Unknown { why } = seen.outcome else {
+            return Ok(seen);
+        };
+        let closed = Outcome::Closed { why };
+        self.records.settle(&close.request, closed, now).await
+    }
+
+    async fn known(&self, request: &str) -> Result<Delivery, DeliveryError> {
+        let known = self.records.delivery(request).await?;
+        known.ok_or(DeliveryError::NoDelivery)
+    }
+
+    /// `_turn` is held until the answer is saved.
+    async fn look(
+        &self,
+        delivery: Delivery,
+        _turn: Option<File>,
+        now: u64,
+    ) -> Result<Delivery, DeliveryError> {
+        if delivery.outcome.is_settled() {
             return Ok(delivery);
         }
-        self.records.settle(&delivery.request, outcome, now).await
+        let (tools, request) = (self.tools.clone(), delivery.request.clone());
+        let outcome = blocking(move || {
+            let aim = &delivery.aim;
+            let folders = folders(delivery.place.as_ref(), delivery.checkout.as_ref());
+            match tools.outside(&aim.root, &aim.common_dir, &folders) {
+                Ok(git) => inspect::read_back(&git, aim, true),
+                Err(fault) => Outcome::Unknown { why: fault.into() },
+            }
+        });
+        self.records.settle(&request, outcome.await?, now).await
+    }
+
+    /// Waits a moment for others, but not for another delivery to the same branch.
+    async fn turn(&self, aim: &Aim, request: &str) -> Result<Turn, DeliveryError> {
+        for look in 0..TURN_LOOKS {
+            if look > 0 {
+                tokio::time::sleep(TURN_PAUSE).await;
+            }
+            let turn = turn::take(&aim.common_dir);
+            if !matches!(turn, Turn::Taken) {
+                return Ok(turn);
+            }
+            let open = self.records.open(aim).await?;
+            if open.is_some_and(|open| open != request) {
+                break;
+            }
+        }
+        Ok(Turn::Taken)
     }
 
     /// What the Host has to [`Self::reconcile`] after a start and after a lost answer.
@@ -385,9 +519,8 @@ impl Deliveries {
         let Some(known) = self.records.cleanup(checkout).await? else {
             return Ok(None);
         };
-        let git = self.git.clone();
-        let seen = known.clone();
-        let reasons = blocking(move || cleanup::reasons(&git, &seen)).await?;
+        let (tools, seen) = (self.tools.clone(), known.clone());
+        let reasons = blocking(move || cleanup::reasons(&tools, &seen)).await?;
         let found = Cleanup {
             reasons,
             looked_at: now,
@@ -399,8 +532,7 @@ impl Deliveries {
     fn with_running(&self, mut listed: Listed) -> Listed {
         let live = self.live.borrow();
         for delivery in &mut listed.deliveries {
-            delivery.running =
-                delivery.outcome == Outcome::Unknown && live.contains(&delivery.request);
+            delivery.running = !delivery.outcome.is_settled() && live.contains(&delivery.request);
         }
         listed
     }
@@ -447,9 +579,31 @@ fn stopped(error: tokio::task::JoinError) -> DeliveryError {
     StoreError::Backend(error.into()).into()
 }
 
+fn folders<'a>(place: Option<&'a Place>, checkout: Option<&'a Checkout>) -> Vec<&'a str> {
+    let place = place.map(|it| &*it.folder);
+    let checkout = checkout.map(|it| &*it.folder);
+    place.into_iter().chain(checkout).collect()
+}
+
+impl Outcome {
+    /// It stays as it is, and the branch is free for the next delivery.
+    pub fn is_settled(self) -> bool {
+        !matches!(self, Self::Unknown { .. })
+    }
+}
+
+impl Delivery {
+    fn in_other_hands(self) -> Self {
+        Self {
+            running: !self.outcome.is_settled(),
+            ..self
+        }
+    }
+}
+
 impl Order {
-    fn check(&self) -> Result<(), DeliveryError> {
-        self.aim.check()?;
+    fn checked(mut self) -> Result<Self, DeliveryError> {
+        self.aim = self.aim.checked()?;
         let checkout = self.checkout.as_ref();
         let ids = [Some(&self.request), Some(&self.acceptance)]
             .into_iter()
@@ -464,12 +618,13 @@ impl Order {
         for folder in place.into_iter().chain(checkout.map(|it| &it.folder)) {
             check_path(folder)?;
         }
-        Ok(())
+        Ok(self)
     }
 }
 
 impl Aim {
-    fn check(&self) -> Result<(), DeliveryError> {
+    /// With one spelling of the Git directory, because the turn to write goes by it.
+    fn checked(mut self) -> Result<Self, DeliveryError> {
         check_path(&self.root)?;
         check_path(&self.common_dir)?;
         // These go into the input of `git update-ref`, one to a line and parted by spaces.
@@ -495,7 +650,11 @@ impl Aim {
                 ));
             }
         }
-        Ok(())
+        let real = fs::canonicalize(&self.common_dir).ok();
+        if let Some(real) = real.as_ref().and_then(|real| real.to_str()) {
+            self.common_dir = real.into();
+        }
+        Ok(self)
     }
 
     fn branch(&self) -> &str {

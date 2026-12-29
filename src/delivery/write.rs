@@ -6,6 +6,7 @@
 //! breaks off leaves the branch where it was. The other way round, the next commit in that folder
 //! would take the candidate back.
 
+use std::fs::File;
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Stdio};
@@ -20,7 +21,8 @@ use super::*;
 const MOVE_WITHIN: Duration = Duration::from_secs(30);
 const FILES_WITHIN: Duration = Duration::from_secs(120);
 
-pub(super) fn deliver(git: &Git, order: &Order) -> Outcome {
+/// `turn` is the lock from [`super::turn`].
+pub(super) fn deliver(git: &Git, order: &Order, turn: &File) -> Outcome {
     let aim = &order.aim;
     let refused = |why| Outcome::Refused { why };
     match check(git, order) {
@@ -41,7 +43,12 @@ pub(super) fn deliver(git: &Git, order: &Order) -> Outcome {
     if place.is_some() {
         // Without it `read-tree` takes a file for changed that was only touched. It exits with 1
         // for files that did change, and the check tells which.
-        let _ = git.write(folder, &["update-index", "-q", "--refresh"], FILES_WITHIN);
+        let _ = git.write(
+            folder,
+            &["update-index", "-q", "--refresh"],
+            FILES_WITHIN,
+            turn,
+        );
     }
     match check(git, order) {
         Ok(()) => {}
@@ -51,7 +58,7 @@ pub(super) fn deliver(git: &Git, order: &Order) -> Outcome {
     }
     if place.is_some() {
         let update = ["read-tree", "-m", "-u", &aim.expected, &aim.candidate];
-        let updated = git.write(folder, &update, FILES_WITHIN);
+        let updated = git.write(folder, &update, FILES_WITHIN, turn);
         if updated.and_then(|answer| answer.success()).is_err() {
             drop(ready);
             // It can have failed halfway, as with a full disk.

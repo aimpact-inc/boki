@@ -11,12 +11,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use boki_app::delivery::{
-    Aim, Blocked, BranchNow, Change, Checkout, Deliveries, Delivery, DeliveryError, FolderNow,
-    Keep, Kind, Order, Outcome, Place, Preview, Repository, Verdict,
+    Aim, Blocked, BranchNow, Change, Checkout, Close, Deliveries, Delivery, DeliveryError,
+    FolderNow, Keep, Kind, Order, Outcome, Place, Preview, Repository, Unclear, Verdict,
 };
 use byok_kernel::TenantId;
 use byok_store::SqliteStore;
-use byok_store::runs::{RowChange, RunStore as _, write_rows};
+use byok_store::runs::{RowChange, RowCheck, RunStore as _, write_rows};
 use serde_json::json;
 use tempfile::TempDir;
 
@@ -92,10 +92,16 @@ impl Stage {
     /// The environment of Boki. It has a `GIT_DIR` around it, as inside of a hook of another
     /// repository.
     fn environment(&self) -> Vec<(OsString, OsString)> {
-        let bin = self.root.join("bin");
+        self.environment_with(&format!(
+            "{}:/usr/bin:/bin",
+            self.root.join("bin").display()
+        ))
+    }
+
+    fn environment_with(&self, path: &str) -> Vec<(OsString, OsString)> {
         let home = self.root.join("home");
         [
-            ("PATH", format!("{}:/usr/bin:/bin", bin.display())),
+            ("PATH", path.to_owned()),
             ("HOME", home.display().to_string()),
             ("XDG_CONFIG_HOME", home.display().to_string()),
             ("GIT_CONFIG_SYSTEM", "/dev/null".into()),
@@ -138,8 +144,42 @@ impl Stage {
     }
 
     fn open(&self) -> Deliveries {
-        let store = SqliteStore::open(&self.root.join("boki.sqlite")).unwrap();
-        Deliveries::new(Arc::new(store), tenant(), self.environment())
+        Deliveries::new(Arc::new(self.store()), tenant(), self.environment())
+    }
+
+    fn store(&self) -> SqliteStore {
+        SqliteStore::open(&self.root.join("boki.sqlite")).unwrap()
+    }
+
+    /// Writes a row over whatever is there.
+    async fn save(&self, area: &str, key: &str, body: &str, acceptance: Option<&str>) {
+        let store = self.store();
+        let row = store.load_row(&tenant(), area, key).await.unwrap();
+        let places = acceptance.map(|group| byok_store::runs::Place {
+            index: "acceptance".into(),
+            group: group.into(),
+            at: NOW,
+        });
+        let change = RowChange {
+            area: area.into(),
+            key: key.into(),
+            expected: row.map(|row| row.revision),
+            body: body.into(),
+            places: places.into_iter().collect(),
+            wake: None,
+        };
+        write_rows(&store, &tenant(), vec![], vec![change])
+            .await
+            .unwrap();
+    }
+
+    /// Boki dies between the intent and the write.
+    fn broken_off(test: &str) -> Self {
+        let stage = Self::with_candidate();
+        let kill = r#"case "$*" in *update-ref*) kill -9 $PPID; exit 1;; esac"#;
+        stage.around("before", kill);
+        stage.killed_while_delivering(test);
+        stage
     }
 
     /// From `main` to `task` as they are now.
@@ -241,7 +281,7 @@ async fn is_the_killed_one() -> bool {
         return false;
     };
     let stage = Stage::at(root.into());
-    let done = stage.open().deliver(stage.order("one"), NOW).await;
+    let done = stage.open().deliver(stage.order("one"), vec![], NOW).await;
     panic!("it lived on: {done:?}");
 }
 
@@ -284,6 +324,10 @@ async fn until(what: &str, is_so: impl Fn() -> bool) {
 fn refused(why: Blocked) -> Outcome {
     Outcome::Refused { why }
 }
+
+const NOT_LOOKED: Outcome = Outcome::Unknown {
+    why: Unclear::NotLooked,
+};
 
 const DELIVERED: Outcome = Outcome::Delivered {
     folder: FolderNow::Candidate,
@@ -339,7 +383,7 @@ async fn a_delivery_moves_the_branch_and_its_folder_and_nothing_else() {
     let order = stage.order("one");
 
     let boki = stage.open();
-    let done = boki.deliver(order.clone(), NOW).await.unwrap();
+    let done = boki.deliver(order.clone(), vec![], NOW).await.unwrap();
     assert_eq!(done.outcome, DELIVERED);
     assert_eq!(done.kind, Kind::LocalFastForward);
     assert_eq!(
@@ -387,7 +431,7 @@ async fn a_target_in_a_linked_worktree_is_updated_there_once_the_user_saw_that()
     stage.git(&stage.project, &add);
 
     let boki = stage.open();
-    let done = boki.deliver(saw_main, NOW).await.unwrap();
+    let done = boki.deliver(saw_main, vec![], NOW).await.unwrap();
     assert_eq!(done.outcome, refused(Blocked::PlaceChanged));
     assert_eq!(read(linked.join("a.txt")), "one\n");
 
@@ -409,7 +453,7 @@ async fn a_target_in_a_linked_worktree_is_updated_there_once_the_user_saw_that()
         place,
         ..stage.order("two")
     };
-    let done = boki.deliver(order, NOW).await.unwrap();
+    let done = boki.deliver(order, vec![], NOW).await.unwrap();
     assert_eq!(done.outcome, DELIVERED);
     assert_eq!(stage.git(&linked, &["status", "--porcelain"]), "");
     assert_eq!(read(linked.join("a.txt")), "two\n");
@@ -428,7 +472,7 @@ async fn a_target_that_is_checked_out_nowhere_moves_without_a_file() {
         place: None,
         ..stage.order("one")
     };
-    let done = stage.open().deliver(order, NOW).await.unwrap();
+    let done = stage.open().deliver(order, vec![], NOW).await.unwrap();
     let only_the_branch = Outcome::Delivered {
         folder: FolderNow::NotCheckedOut,
         found: false,
@@ -449,7 +493,7 @@ async fn a_target_that_moved_since_the_user_looked_stays_where_it_is() {
     write(stage.project.join("other.txt"), "mine\n");
     stage.commit(&stage.project, "elsewhere");
     let moved = stage.at_ref("main");
-    let done = boki.deliver(old, NOW).await.unwrap();
+    let done = boki.deliver(old, vec![], NOW).await.unwrap();
     assert_eq!(done.outcome, refused(Blocked::NotFastForward));
     assert_eq!(stage.at_ref("main"), moved);
 
@@ -460,7 +504,7 @@ async fn a_target_that_moved_since_the_user_looked_stays_where_it_is() {
     stage.commit(&stage.task, "second");
     let old = stage.order("one");
     stage.git(&stage.project, &["merge", "-q", "--ff-only", &first]);
-    let done = stage.open().deliver(old, NOW).await.unwrap();
+    let done = stage.open().deliver(old, vec![], NOW).await.unwrap();
     assert_eq!(done.outcome, refused(Blocked::TargetMoved));
     assert_eq!(stage.at_ref("main"), first);
 }
@@ -472,7 +516,7 @@ async fn what_the_branch_has_already_is_recorded_without_a_write() {
     stage.git(&stage.project, &["merge", "-q", "--ff-only", "task"]);
     assert_eq!(stage.preview().await.verdict, Verdict::UpToDate);
     stage.calm();
-    let done = stage.open().deliver(order, NOW).await.unwrap();
+    let done = stage.open().deliver(order, vec![], NOW).await.unwrap();
     let found = Outcome::Delivered {
         folder: FolderNow::Candidate,
         found: true,
@@ -495,7 +539,7 @@ async fn a_folder_that_is_gone_keeps_no_delivery_open() {
     for request in ["one", "two"] {
         let mut order = stage.order(request);
         order.aim.expected = base.clone();
-        let done = boki.deliver(order, NOW).await.unwrap();
+        let done = boki.deliver(order, vec![], NOW).await.unwrap();
         let found = Outcome::Delivered {
             folder: FolderNow::Missing,
             found: true,
@@ -509,7 +553,7 @@ type Case = (Blocked, fn(&Stage));
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_repository_that_isn_t_ready_is_refused_and_stays_as_it_is() {
-    let cases: [Case; 14] = [
+    let cases: [Case; 20] = [
         (Blocked::TargetMissing, |stage| {
             stage.git(&stage.project, &["branch", "-qm", "main", "Main2"]);
         }),
@@ -517,6 +561,18 @@ async fn a_repository_that_isn_t_ready_is_refused_and_stays_as_it_is() {
             stage.git(&stage.project, &["branch", "-qm", "main", "trunk"]);
             let alias = ["symbolic-ref", MAIN, "refs/heads/trunk"];
             stage.git(&stage.project, &alias);
+        }),
+        // Both make the candidate look like a child of a commit that it doesn't have.
+        (Blocked::NotFastForward, |stage| {
+            write(stage.project.join("other.txt"), "mine\n");
+            stage.commit(&stage.project, "elsewhere");
+            stage.git(&stage.project, &["replace", "--graft", "task", "main"]);
+        }),
+        (Blocked::NotFastForward, |stage| {
+            write(stage.project.join("other.txt"), "mine\n");
+            stage.commit(&stage.project, "elsewhere");
+            let graft = format!("{} {}\n", stage.at_ref("task"), stage.at_ref("main"));
+            write(stage.project.join(".git/info/grafts"), &graft);
         }),
         (Blocked::PlaceMissing, |stage| {
             let gone = stage.root.join("gone");
@@ -568,6 +624,19 @@ async fn a_repository_that_isn_t_ready_is_refused_and_stays_as_it_is() {
             stage.git(&stage.project, &overlook);
             write(stage.project.join("a.txt"), "mine\n");
         }),
+        (Blocked::Overlooked, |stage| {
+            let overlook = ["update-index", "--skip-worktree", "a.txt"];
+            stage.git(&stage.project, &overlook);
+            write(stage.project.join("a.txt"), "mine\n");
+        }),
+        // Neither is tracked.
+        (Blocked::Filter, |stage| {
+            write(stage.project.join(".gitattributes"), "*.txt filter=lfs\n");
+        }),
+        (Blocked::Filter, |stage| {
+            let attributes = stage.project.join(".git/info/attributes");
+            write(attributes, "*.txt filter=lfs\n");
+        }),
         (Blocked::Filter, |stage| {
             write(stage.task.join(".gitattributes"), "*.bin filter=lfs\n");
             write(stage.task.join("big.bin"), "pointer\n");
@@ -580,13 +649,10 @@ async fn a_repository_that_isn_t_ready_is_refused_and_stays_as_it_is() {
             stage.git(&stage.task, &["commit", "-qm", "submodule"]);
         }),
         (Blocked::SameName, |stage| {
-            let blob = stage.git(&stage.task, &["rev-parse", "HEAD:a.txt"]);
-            for name in ["Twice.txt", "twice.txt"] {
-                let link = format!("100644,{blob},{name}");
-                let add = ["update-index", "--add", "--cacheinfo", &link];
-                stage.git(&stage.task, &add);
-            }
-            stage.git(&stage.task, &["commit", "-qm", "two names"]);
+            add_names(stage, ["Twice.txt", "twice.txt"]);
+        }),
+        (Blocked::SameName, |stage| {
+            add_names(stage, ["Twice", "twice/file"]);
         }),
         (Blocked::CandidateMissing, |stage| {
             let blob = stage.git(&stage.task, &["rev-parse", "HEAD:new.txt"]);
@@ -594,30 +660,49 @@ async fn a_repository_that_isn_t_ready_is_refused_and_stays_as_it_is() {
             fs::remove_file(stage.project.join(object)).unwrap();
         }),
     ];
+    let mut running = tokio::task::JoinSet::new();
     for (why, prepare) in cases {
-        let stage = Stage::with_candidate();
-        let base = stage.at_ref("main");
-        prepare(&stage);
-        let aim = Aim {
-            root: text(&stage.project),
-            common_dir: text(&stage.project.join(".git")),
-            target: MAIN.into(),
-            expected: base,
-            candidate: stage.at_ref("task"),
-        };
-        let before = stage.everything();
-        let boki = stage.open();
-        let seen = boki.preview(aim.clone()).await;
-        let seen = seen.unwrap_or_else(|error| panic!("{why:?}: {error}"));
-        assert_eq!(seen.verdict, Verdict::Blocked(why));
-        let order = Order {
-            aim,
-            ..stage_order(&stage, seen.place)
-        };
-        let done = boki.deliver(order, NOW).await.unwrap();
-        assert_eq!(done.outcome, refused(why));
-        assert!(stage.everything() == before, "{why:?}");
+        running.spawn(is_refused(why, prepare));
     }
+    while let Some(done) = running.join_next().await {
+        done.unwrap();
+    }
+}
+
+async fn is_refused(why: Blocked, prepare: fn(&Stage)) {
+    let stage = Stage::with_candidate();
+    let base = stage.at_ref("main");
+    prepare(&stage);
+    let aim = Aim {
+        root: text(&stage.project),
+        common_dir: text(&stage.project.join(".git")),
+        target: MAIN.into(),
+        expected: base,
+        candidate: stage.at_ref("task"),
+    };
+    let before = stage.everything();
+    let boki = stage.open();
+    let seen = boki.preview(aim.clone()).await;
+    let seen = seen.unwrap_or_else(|error| panic!("{why:?}: {error}"));
+    assert_eq!(seen.verdict, Verdict::Blocked(why));
+    let order = Order {
+        aim,
+        ..stage_order(&stage, seen.place)
+    };
+    let done = boki.deliver(order, vec![], NOW).await.unwrap();
+    assert_eq!(done.outcome, refused(why));
+    assert!(stage.everything() == before, "{why:?}");
+}
+
+/// A commit with names that this disk may not be able to tell apart.
+fn add_names(stage: &Stage, names: [&str; 2]) {
+    let blob = stage.git(&stage.task, &["rev-parse", "HEAD:a.txt"]);
+    for name in names {
+        let link = format!("100644,{blob},{name}");
+        let add = ["update-index", "--add", "--cacheinfo", &link];
+        stage.git(&stage.task, &add);
+    }
+    stage.git(&stage.task, &["commit", "-qm", "two names"]);
 }
 
 /// An order that doesn't ask Git where `main` is.
@@ -682,7 +767,11 @@ async fn files_that_git_does_not_track_are_never_overwritten() {
         let seen = stage.preview().await;
         assert_eq!(seen.verdict, Verdict::Blocked(Blocked::InTheWay));
         assert_eq!((seen.files, seen.file_count), (vec![found.into()], 1));
-        let done = stage.open().deliver(stage.order("one"), NOW).await.unwrap();
+        let done = stage
+            .open()
+            .deliver(stage.order("one"), vec![], NOW)
+            .await
+            .unwrap();
         assert_eq!(done.outcome, refused(Blocked::InTheWay));
         assert!(stage.everything() == before, "{found}");
     }
@@ -720,7 +809,7 @@ async fn no_hook_runs_and_one_that_could_forbid_the_change_is_not_passed_by() {
     stage.git(&stage.project, &["config", "core.hooksPath", &hooks]);
     let _ = fs::remove_file(&ran);
     let boki = stage.open();
-    let done = boki.deliver(stage.order("one"), NOW).await.unwrap();
+    let done = boki.deliver(stage.order("one"), vec![], NOW).await.unwrap();
     assert_eq!(done.outcome, refused(Blocked::Hook));
     assert_eq!(stage.at_ref("main"), done.aim.expected);
 
@@ -737,7 +826,7 @@ async fn no_hook_runs_and_one_that_could_forbid_the_change_is_not_passed_by() {
     // Git runs this one for each index that it writes.
     hook(&own, "post-index-change");
     assert!(stage.preview().await.skips_hook);
-    let done = boki.deliver(stage.order("two"), NOW).await.unwrap();
+    let done = boki.deliver(stage.order("two"), vec![], NOW).await.unwrap();
     assert_eq!(done.outcome, DELIVERED);
     assert!(!ran.exists(), "{}", read(ran));
 }
@@ -760,26 +849,28 @@ async fn after_a_crash_before_the_write_nothing_is_written_for_that_request() {
     let boki = stage.open();
     let open = boki.unsettled().await.unwrap().deliveries;
     assert_eq!(open.len(), 1);
-    assert_eq!(
-        (&*open[0].request, open[0].outcome),
-        ("one", Outcome::Unknown)
-    );
+    assert_eq!((&*open[0].request, open[0].outcome), ("one", NOT_LOOKED));
     // Nobody else writes to this branch before somebody looked.
-    let other = boki.deliver(stage.order("two"), NOW).await;
-    assert!(matches!(other, Err(DeliveryError::Busy { request }) if request == "one"));
+    let other = boki.deliver(stage.order("two"), vec![], NOW).await;
+    assert!(
+        matches!(other, Err(DeliveryError::Busy { request: Some(request) }) if request == "one")
+    );
 
-    let done = boki.deliver(order.clone(), NOW).await.unwrap();
+    let done = boki.deliver(order.clone(), vec![], NOW).await.unwrap();
     let nothing = Outcome::NotDelivered {
         branch: BranchNow::Expected,
         folder: FolderNow::Expected,
     };
     assert_eq!(done.outcome, nothing);
-    assert_eq!(boki.deliver(order, NOW).await.unwrap(), done);
+    assert_eq!(boki.deliver(order, vec![], NOW).await.unwrap(), done);
     assert_eq!(stage.writes(), [""; 0]);
     assert!(stage.everything() == before);
 
     // The user pressed again.
-    let again = boki.deliver(stage.order("three"), NOW).await.unwrap();
+    let again = boki
+        .deliver(stage.order("three"), vec![], NOW)
+        .await
+        .unwrap();
     assert_eq!(again.outcome, DELIVERED);
 }
 
@@ -806,7 +897,7 @@ async fn after_a_crash_before_the_receipt_the_delivery_is_found_and_not_repeated
         found: true,
     };
     assert_eq!(done.outcome, found);
-    assert_eq!(boki.deliver(order, NOW).await.unwrap(), done);
+    assert_eq!(boki.deliver(order, vec![], NOW).await.unwrap(), done);
     assert_eq!(stage.writes(), [""; 0]);
     assert!(stage.everything() == before);
     let left = boki.cleanup("checkout-1", NOW).await.unwrap();
@@ -870,7 +961,7 @@ async fn files_that_git_only_wrote_in_part_are_told() {
     let order = stage.order("one");
     let part = r#"case "$*" in *read-tree*) echo new > new.txt; exit 128;; esac"#;
     stage.around("before", part);
-    let done = stage.open().deliver(order, NOW).await.unwrap();
+    let done = stage.open().deliver(order, vec![], NOW).await.unwrap();
     let part = Outcome::NotDelivered {
         branch: BranchNow::Expected,
         folder: FolderNow::Changed,
@@ -880,7 +971,11 @@ async fn files_that_git_only_wrote_in_part_are_told() {
     // And without a trace of it, it is a refusal.
     let stage = Stage::with_candidate();
     stage.around("before", r#"case "$*" in *read-tree*) exit 128;; esac"#);
-    let done = stage.open().deliver(stage.order("one"), NOW).await.unwrap();
+    let done = stage
+        .open()
+        .deliver(stage.order("one"), vec![], NOW)
+        .await
+        .unwrap();
     assert_eq!(done.outcome, refused(Blocked::GitRefused));
 }
 
@@ -889,17 +984,86 @@ async fn an_unfinished_git_command_leaves_the_outcome_unknown() {
     if is_the_killed_one().await {
         return;
     }
-    let stage = Stage::with_candidate();
-    let kill = r#"case "$*" in *update-ref*) kill -9 $PPID; exit 1;; esac"#;
-    stage.around("before", kill);
-    stage.killed_while_delivering("an_unfinished_git_command_leaves_the_outcome_unknown");
+    let stage = Stage::broken_off("an_unfinished_git_command_leaves_the_outcome_unknown");
+    let boki = stage.open();
+    for lock in ["index.lock", "HEAD.lock", "refs/heads/main.lock"] {
+        let lock = stage.project.join(".git").join(lock);
+        write(&lock, "");
+        let seen = boki.reconcile("one", NOW).await.unwrap();
+        let locked = Outcome::Unknown {
+            why: Unclear::Locked,
+        };
+        assert_eq!((seen.outcome, seen.settled_at), (locked, None), "{lock:?}");
+        // The reason is there for a list, too.
+        assert_eq!(boki.unsettled().await.unwrap().deliveries, [seen]);
+        fs::remove_file(lock).unwrap();
+    }
+    let seen = boki.reconcile("one", NOW).await.unwrap();
+    assert!(matches!(seen.outcome, Outcome::NotDelivered { .. }));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_candidate_that_is_gone_keeps_no_delivery_open() {
+    if is_the_killed_one().await {
+        return;
+    }
+    let stage = Stage::broken_off("a_candidate_that_is_gone_keeps_no_delivery_open");
+    let task = text(&stage.task);
+    for arguments in [
+        &["worktree", "remove", "--force", &task][..],
+        &["branch", "-qD", "task"],
+        &["reflog", "expire", "--expire=now", "--all"],
+        &["gc", "-q", "--prune=now"],
+    ] {
+        stage.git(&stage.project, arguments);
+    }
+    let done = stage.open().reconcile("one", NOW).await.unwrap();
+    // Whether the write had begun can't be told any more.
+    let nothing = Outcome::NotDelivered {
+        branch: BranchNow::Expected,
+        folder: FolderNow::Changed,
+    };
+    assert_eq!(done.outcome, nothing);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_user_can_close_what_stays_unknown_and_that_is_no_delivery() {
+    if is_the_killed_one().await {
+        return;
+    }
+    const NAME: &str = "the_user_can_close_what_stays_unknown_and_that_is_no_delivery";
+    let close = || Close {
+        request: "one".into(),
+    };
+    let stage = Stage::broken_off(NAME);
     let lock = stage.project.join(".git/index.lock");
     write(&lock, "");
+    let before = stage.everything();
     let boki = stage.open();
-    let seen = boki.reconcile("one", NOW).await.unwrap();
-    assert_eq!((seen.outcome, seen.settled_at), (Outcome::Unknown, None));
+    let closed = boki.close(close(), NOW).await.unwrap();
+    let why = Unclear::Locked;
+    assert_eq!(closed.outcome, Outcome::Closed { why });
+    assert_eq!(closed.settled_at, Some(NOW));
+    assert_eq!(boki.close(close(), NOW + 1).await.unwrap(), closed);
+    assert_eq!(boki.cleanup("checkout-1", NOW).await.unwrap(), None);
+    assert_eq!(stage.writes(), [""; 0]);
+    assert!(stage.everything() == before);
+    // The branch is free for the next one.
     fs::remove_file(lock).unwrap();
-    let seen = boki.reconcile("one", NOW).await.unwrap();
+    let order = stage.order("two");
+    let next = boki.deliver(order, vec![], NOW).await.unwrap();
+    assert_eq!(next.outcome, DELIVERED);
+
+    // Also when there is no repository any more.
+    let stage = Stage::broken_off(NAME);
+    fs::rename(stage.project.join(".git"), stage.root.join("moved")).unwrap();
+    let closed = stage.open().close(close(), NOW).await.unwrap();
+    let why = Unclear::RepositoryChanged;
+    assert_eq!(closed.outcome, Outcome::Closed { why });
+
+    // What the last look finds is worth more.
+    let stage = Stage::broken_off(NAME);
+    let seen = stage.open().close(close(), NOW).await.unwrap();
     assert!(matches!(seen.outcome, Outcome::NotDelivered { .. }));
 }
 
@@ -910,7 +1074,7 @@ async fn what_appears_after_the_first_look_still_stops_the_write() {
     let order = stage.order("one");
     let appears = r#"case "$*" in *update-ref*) echo mine > new.txt;; esac"#;
     stage.around("before", appears);
-    let done = stage.open().deliver(order, NOW).await.unwrap();
+    let done = stage.open().deliver(order, vec![], NOW).await.unwrap();
     assert_eq!(done.outcome, refused(Blocked::InTheWay));
     assert_eq!(read(stage.project.join("new.txt")), "mine\n");
     assert_eq!(read(stage.project.join("a.txt")), "one\n");
@@ -931,18 +1095,20 @@ async fn of_two_deliveries_to_one_branch_one_wins_and_the_other_is_told() {
     let first = stage.order("one");
     let running = tokio::spawn({
         let (boki, first) = (boki.clone(), first.clone());
-        async move { boki.deliver(first, NOW).await }
+        async move { boki.deliver(first, vec![], NOW).await }
     });
     until("the first one writes", || stage.root.join("held").exists()).await;
 
     let open = boki.unsettled().await.unwrap().deliveries;
     assert!(open[0].running);
-    let second = boki.deliver(stage.order("two"), NOW).await;
-    assert!(matches!(second, Err(DeliveryError::Busy { request }) if request == "one"));
+    let second = boki.deliver(stage.order("two"), vec![], NOW).await;
+    assert!(
+        matches!(second, Err(DeliveryError::Busy { request: Some(request) }) if request == "one")
+    );
     // The same request again gets the same answer. Whoever asked first has gone meanwhile.
     let again = tokio::spawn({
         let (boki, first) = (boki.clone(), first.clone());
-        async move { boki.deliver(first, NOW).await }
+        async move { boki.deliver(first, vec![], NOW).await }
     });
     running.abort();
     write(stage.root.join("go"), "");
@@ -953,8 +1119,138 @@ async fn of_two_deliveries_to_one_branch_one_wins_and_the_other_is_told() {
     assert_eq!((count("update-ref"), count("read-tree")), (1, 1));
     let mut other = first;
     other.acceptance = "acceptance-2".into();
-    let reused = boki.deliver(other, NOW).await;
+    let reused = boki.deliver(other, vec![], NOW).await;
     assert!(matches!(reused, Err(DeliveryError::RequestReused)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_boki_neither_settles_nor_closes_what_the_first_one_writes() {
+    let stage = Stage::with_candidate();
+    stage.around("before", HOLD);
+    let first = stage.open();
+    let order = stage.order("one");
+    let running = tokio::spawn(async move { first.deliver(order, vec![], NOW).await });
+    until("the first one writes", || stage.root.join("held").exists()).await;
+
+    let second = stage.open();
+    let seen = second.reconcile("one", NOW).await.unwrap();
+    assert_eq!((seen.outcome, seen.running), (NOT_LOOKED, true));
+    let close = Close {
+        request: "one".into(),
+    };
+    let closed = second.close(close, NOW).await;
+    assert!(matches!(closed, Err(DeliveryError::Busy { .. })));
+    write(stage.root.join("go"), "");
+    let done = running.await.unwrap().unwrap();
+    assert_eq!(done.outcome, DELIVERED);
+    assert_eq!(second.reconcile("one", NOW).await.unwrap(), done);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_git_command_that_outlives_boki_is_waited_for() {
+    if is_the_killed_one().await {
+        return;
+    }
+    let stage = Stage::with_candidate();
+    // Boki dies, and the command goes on only later. It has no lock of Git yet.
+    let outlive = format!("case \"$*\" in *read-tree*) kill -9 $PPID;; esac\n{HOLD}");
+    stage.around("before", &outlive);
+    stage.killed_while_delivering("a_git_command_that_outlives_boki_is_waited_for");
+    let boki = stage.open();
+    let seen = boki.reconcile("one", NOW).await.unwrap();
+    assert_eq!((seen.outcome, seen.running), (NOT_LOOKED, true));
+    write(stage.root.join("go"), "");
+    until("the files are written", || {
+        read(stage.project.join("a.txt")) == "two\n"
+    })
+    .await;
+    let done = boki.reconcile("one", NOW).await.unwrap();
+    let ahead = Outcome::NotDelivered {
+        branch: BranchNow::Expected,
+        folder: FolderNow::Candidate,
+    };
+    assert_eq!(done.outcome, ahead);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_spelling_of_the_repository_is_the_same_branch() {
+    if is_the_killed_one().await {
+        return;
+    }
+    let stage = Stage::broken_off("another_spelling_of_the_repository_is_the_same_branch");
+    let link = stage.root.join("link");
+    symlink(stage.project.join(".git"), &link).unwrap();
+    let mut order = stage.order("two");
+    order.aim.common_dir = text(&link);
+    let other = stage.open().deliver(order, vec![], NOW).await;
+    assert!(
+        matches!(&other, Err(DeliveryError::Busy { request: Some(request) }) if request == "one"),
+        "{other:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_that_changed_since_the_acceptance_stops_the_delivery() {
+    let stage = Stage::with_candidate();
+    stage.save("test.head", "task-1", "{}", None).await;
+    let accepted = || RowCheck {
+        area: "test.head".into(),
+        key: "task-1".into(),
+        revision: 1,
+    };
+    // Such as a check that failed meanwhile.
+    stage.save("test.head", "task-1", "{ }", None).await;
+    let boki = stage.open();
+    stage.calm();
+    let late = boki
+        .deliver(stage.order("one"), vec![accepted()], NOW)
+        .await;
+    assert!(matches!(late, Err(DeliveryError::AcceptanceChanged)));
+    assert_eq!(stage.writes(), [""; 0]);
+    assert_eq!(boki.of("acceptance-1").await.unwrap(), Default::default());
+    let mut now = accepted();
+    now.revision = 2;
+    let done = boki.deliver(stage.order("one"), vec![now], NOW).await;
+    assert_eq!(done.unwrap().outcome, DELIVERED);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_that_the_repository_brings_never_runs() {
+    let stage = Stage::with_candidate();
+    let ran = stage.root.join("ran");
+    let brought = format!(
+        "#!/bin/sh\necho \"$0\" >> '{}'\nexec /usr/bin/git \"$@\"\n",
+        ran.display()
+    );
+    let bin = "node_modules/.bin";
+    for folder in [&stage.project, &stage.task] {
+        for name in ["git".into(), format!("{bin}/git")] {
+            write(folder.join(&name), &brought);
+            executable(&folder.join(name));
+        }
+    }
+    // Git runs this one to hear what has changed.
+    let monitor = text(&stage.project.join("git"));
+    let set = ["config", "core.fsmonitor", &monitor];
+    stage.git(&stage.project, &set);
+    let project = stage.project.display();
+    let task = stage.task.display();
+    let path = format!(
+        ":.:{bin}:./{bin}:{project}/{bin}:{task}:{}",
+        "/usr/bin:/bin"
+    );
+    let environment = stage.environment_with(&path);
+    let boki = Deliveries::new(Arc::new(stage.store()), tenant(), environment);
+    let order = stage.order("one");
+    let _ = fs::remove_file(&ran);
+    assert_eq!(
+        boki.preview(order.aim.clone()).await.unwrap().verdict,
+        Verdict::Ready
+    );
+    let done = boki.deliver(order, vec![], NOW).await.unwrap();
+    assert_eq!(done.outcome, DELIVERED);
+    boki.cleanup("checkout-1", NOW).await.unwrap();
+    assert!(!ran.exists(), "{}", read(&ran));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -963,7 +1259,7 @@ async fn while_the_files_change_nobody_moves_the_branch_or_leaves_it() {
     stage.around("before", HOLD);
     let boki = stage.open();
     let order = stage.order("one");
-    let running = tokio::spawn(async move { boki.deliver(order, NOW).await });
+    let running = tokio::spawn(async move { boki.deliver(order, vec![], NOW).await });
     until("it writes", || stage.root.join("held").exists()).await;
     let project = &stage.project;
     assert!(!stage.try_git(project, &["update-ref", MAIN, "task"]).0);
@@ -984,7 +1280,7 @@ async fn the_checkout_of_the_task_stays_and_says_why() {
         .spawn()
         .unwrap();
     let boki = stage.open();
-    let done = boki.deliver(stage.order("one"), NOW).await.unwrap();
+    let done = boki.deliver(stage.order("one"), vec![], NOW).await.unwrap();
     assert_eq!(done.outcome, DELIVERED);
     let look = || async { boki.cleanup("checkout-1", NOW).await.unwrap().unwrap() };
     let left = look().await;
@@ -999,9 +1295,61 @@ async fn the_checkout_of_the_task_stays_and_says_why() {
     assert_eq!(look().await.reasons, [Keep::NotInCandidate]);
     stage.git(&stage.task, &["reset", "-q", "--hard", "main"]);
     assert_eq!(look().await.reasons, []);
+
+    write(stage.project.join(".git/info/exclude"), ".env\n");
+    write(stage.task.join(".env"), "secret\n");
+    assert_eq!(look().await.reasons, [Keep::Ignored]);
+    fs::remove_file(stage.task.join(".env")).unwrap();
+    for mark in ["assume-unchanged", "skip-worktree"] {
+        let set = ["update-index", &format!("--{mark}"), "a.txt"];
+        stage.git(&stage.task, &set);
+        write(stage.task.join("a.txt"), "hidden\n");
+        assert_eq!(look().await.reasons, [Keep::Overlooked], "{mark}");
+        let clear = ["update-index", &format!("--no-{mark}"), "a.txt"];
+        stage.git(&stage.task, &clear);
+        stage.git(&stage.task, &["checkout", "-q", "a.txt"]);
+    }
+    // A filter that the agent has set up. Git would run it to compare the file.
+    let ran = stage.root.join("ran");
+    for setting in ["clean", "process"] {
+        let program = format!("touch '{}'; cat", ran.display());
+        let set = ["config", &format!("filter.own.{setting}"), &program];
+        stage.git(&stage.project, &set);
+    }
+    let required = ["config", "filter.own.required", "true"];
+    stage.git(&stage.project, &required);
+    write(
+        stage.project.join(".git/info/attributes"),
+        "a.txt filter=own\n",
+    );
+    touch(&stage.task.join("a.txt"));
+    assert_eq!(look().await.reasons, []);
+    assert!(!ran.exists());
+    // A repository of its own, with settings of its own.
+    let link = format!("160000,{},sub", done.aim.candidate);
+    let add = ["update-index", "--add", "--cacheinfo", &link];
+    stage.git(&stage.task, &add);
+    stage.git(&stage.task, &["init", "-q", "sub"]);
+    assert_eq!(look().await.reasons, [Keep::NotChecked]);
+
     // Still only a record, and the delivery is what it was.
     assert!(stage.task.join("a.txt").exists());
     assert_eq!(boki.of("acceptance-1").await.unwrap().deliveries, [done]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_receipt_that_could_not_be_saved_stops_the_delivery_before_the_write() {
+    let stage = Stage::with_candidate();
+    let base = stage.at_ref("main");
+    let newer = json!({ "format": 2 }).to_string();
+    stage
+        .save("boki.checkout_cleanup", "checkout-1", &newer, None)
+        .await;
+    let boki = stage.open();
+    let done = boki.deliver(stage.order("one"), vec![], NOW).await;
+    assert!(matches!(done, Err(DeliveryError::NeedsNewerBoki)));
+    assert_eq!(stage.at_ref("main"), base);
+    assert_eq!(boki.unsettled().await.unwrap(), Default::default());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1009,34 +1357,26 @@ async fn what_a_newer_boki_wrote_stays_and_keeps_its_branch() {
     let stage = Stage::with_candidate();
     let boki = stage.open();
     stage.around("before", r#"case "$*" in *read-tree*) exit 128;; esac"#);
-    boki.deliver(stage.order("one"), NOW).await.unwrap();
+    boki.deliver(stage.order("one"), vec![], NOW).await.unwrap();
     stage.calm();
-    let store = SqliteStore::open(&stage.root.join("boki.sqlite")).unwrap();
-    let index = |index: &str, group: &str| byok_store::runs::Place {
-        index: index.into(),
-        group: group.into(),
-        at: NOW,
-    };
     let body = json!({ "format": 2, "delivery": "unlike today" }).to_string();
-    let newer = RowChange {
-        area: "boki.delivery".into(),
-        key: "one".into(),
-        expected: Some(2),
-        body: body.clone(),
-        places: vec![index("unsettled", ""), index("acceptance", "acceptance-1")],
-        wake: None,
-    };
-    write_rows(&store, &tenant(), vec![], vec![newer])
-        .await
-        .unwrap();
+    stage
+        .save("boki.delivery", "one", &body, Some("acceptance-1"))
+        .await;
+    let garbled = "{ \"format\": 1 }";
+    stage
+        .save("boki.delivery", "zero", garbled, Some("acceptance-1"))
+        .await;
 
-    let again = boki.deliver(stage.order("one"), NOW).await;
+    let again = boki.deliver(stage.order("one"), vec![], NOW).await;
     assert!(matches!(again, Err(DeliveryError::NeedsNewerBoki)));
-    let done = boki.deliver(stage.order("two"), NOW).await.unwrap();
+    let done = boki.deliver(stage.order("two"), vec![], NOW).await.unwrap();
     assert_eq!(done.outcome, DELIVERED);
     let listed = boki.of("acceptance-1").await.unwrap();
     assert_eq!(listed.deliveries, [done]);
     assert_eq!(listed.newer, ["one"]);
+    assert_eq!(listed.damaged, ["zero"]);
+    let store = stage.store();
     let kept = store.load_row(&tenant(), "boki.delivery", "one").await;
     assert_eq!(kept.unwrap().unwrap().value, body);
 }

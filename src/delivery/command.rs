@@ -1,7 +1,10 @@
+use std::env;
 use std::ffi::OsString;
+use std::fs::{self, File};
 use std::io::{Read as _, Write as _};
+use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::process::CommandExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::thread;
@@ -17,8 +20,17 @@ const OUTPUT_MAX: u64 = 64 << 20;
 #[derive(Debug)]
 pub(super) struct Fault;
 
+/// The user's environment, before it is known which repository is worked on.
+pub(super) struct Tools {
+    environment: Vec<(OsString, OsString)>,
+    /// The folders of `PATH` that are absolute and exist, without links. An empty one or `.` would
+    /// be whatever folder a command runs in.
+    folders: Vec<PathBuf>,
+}
+
 /// Runs `git` with the user's settings, and with nothing of a repository around Boki itself.
 pub(super) struct Git {
+    program: PathBuf,
     environment: Vec<(OsString, OsString)>,
 }
 
@@ -27,7 +39,7 @@ pub(super) struct Answer {
     pub out: Vec<u8>,
 }
 
-impl Git {
+impl Tools {
     pub fn new(environment: impl IntoIterator<Item = (OsString, OsString)>) -> Self {
         // `GIT_DIR`, `GIT_INDEX_FILE` and their like would aim a command at another repository.
         // These only say where the user's settings are.
@@ -49,13 +61,90 @@ impl Git {
             // A partial clone would fetch what is missing. The second also stops an older Git.
             ("GIT_NO_LAZY_FETCH", "1"),
             ("GIT_ALLOW_PROTOCOL", "none"),
-            // They could make another history look like a fast-forward.
+            // Either could make another history look like a fast-forward.
             ("GIT_NO_REPLACE_OBJECTS", "1"),
+            ("GIT_GRAFT_FILE", "/dev/null"),
         ] {
             environment.retain(|(known, _)| known != name);
             environment.push((name.into(), value.into()));
         }
-        Self { environment }
+        let is_path = |(name, _): &(OsString, OsString)| name == "PATH";
+        let path = environment.iter().find(|it| is_path(it));
+        let folders = path.map_or_else(Vec::new, |(_, path)| {
+            env::split_paths(path)
+                .filter(|folder| folder.is_absolute())
+                .filter_map(|folder| fs::canonicalize(folder).ok())
+                .collect()
+        });
+        environment.retain(|it| !is_path(it));
+        Self {
+            environment,
+            folders,
+        }
+    }
+
+    /// The first `git` that isn't in one of the folders of the repository, for which the common
+    /// Git directory and `more` are looked at too. An agent can have written what is in there.
+    pub fn outside(&self, root: &str, common_dir: &str, more: &[&str]) -> Result<Git, Fault> {
+        let common = Path::new(common_dir);
+        let mut inside: Vec<_> = [root, common_dir]
+            .iter()
+            .chain(more)
+            .map(PathBuf::from)
+            .collect();
+        for worktree in fs::read_dir(common.join("worktrees")).into_iter().flatten() {
+            let git_dir = worktree.map_err(|_| Fault)?.path();
+            let link = fs::read_to_string(git_dir.join("gitdir")).unwrap_or_default();
+            inside.extend(git_dir.join(link.trim_end()).parent().map(Path::to_owned));
+        }
+        let inside: Vec<_> = inside
+            .iter()
+            .filter_map(|folder| fs::canonicalize(folder).ok())
+            .collect();
+        let is_outside = |path: &Path| !inside.iter().any(|folder| path.starts_with(folder));
+        let folders: Vec<_> = self.folders.iter().filter(|it| is_outside(it)).collect();
+        let program = folders
+            .iter()
+            .map(|folder| folder.join("git"))
+            .find(|git| {
+                // The link itself is run, because some tools go by the name.
+                fs::canonicalize(git).is_ok_and(|real| is_outside(&real))
+                    && fs::metadata(git)
+                        .is_ok_and(|it| it.is_file() && it.permissions().mode() & 0o111 != 0)
+            })
+            .ok_or(Fault)?;
+        let mut environment = self.environment.clone();
+        let path = env::join_paths(folders).map_err(|_| Fault)?;
+        environment.push(("PATH".into(), path));
+        Ok(Git {
+            program,
+            environment,
+        })
+    }
+}
+
+impl Git {
+    /// Runs none of the user's filters, whatever a file asks for. `names` are the settings that
+    /// name their programs.
+    pub fn without_filters(&self, names: &[String]) -> Self {
+        let mut environment = self.environment.clone();
+        let mut count = 0;
+        for name in names {
+            let Some((filter, _)) = name.rsplit_once('.') else {
+                continue;
+            };
+            let off = [(name.clone(), ""), (format!("{filter}.required"), "false")];
+            for (key, value) in off {
+                environment.push((format!("GIT_CONFIG_KEY_{count}").into(), key.into()));
+                environment.push((format!("GIT_CONFIG_VALUE_{count}").into(), value.into()));
+                count += 1;
+            }
+        }
+        environment.push(("GIT_CONFIG_COUNT".into(), count.to_string().into()));
+        Self {
+            program: self.program.clone(),
+            environment,
+        }
     }
 
     /// Without hooks: one that is tracked, as in `.husky`, would be code of the candidate.
@@ -67,7 +156,7 @@ impl Git {
 
     /// Only for asking about hooks.
     fn with_hooks(&self, folder: &Path) -> Command {
-        let mut command = self.plain("git", folder);
+        let mut command = self.plain(&self.program, folder);
         command.args([
             // It may name a program, or start a daemon.
             "-c",
@@ -78,7 +167,8 @@ impl Git {
         command
     }
 
-    pub fn plain(&self, program: &str, folder: &Path) -> Command {
+    /// `program` is an absolute path.
+    pub fn plain(&self, program: &Path, folder: &Path) -> Command {
         let mut command = Command::new(program);
         command
             .env_clear()
@@ -120,15 +210,19 @@ impl Git {
     }
 
     /// For a command that writes. Past its time it is asked to end, which lets it remove its lock,
-    /// and is never killed.
+    /// and is never killed. It holds `turn` for as long as it lives, also without Boki.
     pub fn write(
         &self,
         folder: &Path,
         arguments: &[&str],
         within: Duration,
+        turn: &File,
     ) -> Result<Answer, Fault> {
         let mut command = self.command(folder);
-        command.args(arguments);
+        // Any of the three would do. It reads nothing from there.
+        command
+            .args(arguments)
+            .stdin(turn.try_clone().map_err(|_| Fault)?);
         run(command, &[], within, "TERM")
     }
 }

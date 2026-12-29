@@ -160,26 +160,31 @@ fn judge(git: &Git, aim: &Aim, preview: &mut Preview) -> Result<Option<Verdict>,
 
 /// What came of a delivery that was begun. `found` is for [`Outcome::Delivered`].
 pub(super) fn read_back(git: &Git, aim: &Aim, found: bool) -> Outcome {
-    look_back(git, aim, found).unwrap_or(Outcome::Unknown)
+    look_back(git, aim, found).unwrap_or_else(|why| Outcome::Unknown { why })
 }
 
-fn look_back(git: &Git, aim: &Aim, found: bool) -> Result<Outcome, Fault> {
+impl From<Fault> for Unclear {
+    fn from(_: Fault) -> Self {
+        Self::Unreadable
+    }
+}
+
+fn look_back(git: &Git, aim: &Aim, found: bool) -> Result<Outcome, Unclear> {
     let root = Path::new(&aim.root);
     if !same_repository(git, aim) {
-        return Err(Fault);
+        return Err(Unclear::RepositoryChanged);
     }
     let places = places(git, aim)?;
     let mut trees = vec![];
     for place in &places {
         trees.push(tree(git, aim, place)?);
     }
-    // A command that Boki began may still run after Boki itself was killed.
     if !unlocked(aim, trees.iter().flatten()) {
-        return Err(Fault);
+        return Err(Unclear::Locked);
     }
     let now = match target(git, aim)? {
         Target::At(now) => Some(now),
-        Target::Alias => return Err(Fault),
+        Target::Alias => return Err(Unclear::TargetIsAlias),
         Target::Missing => None,
     };
     let delivered = match &now {
@@ -221,14 +226,16 @@ fn folder_now(git: &Git, aim: &Aim, tree: &Tree, after: &str) -> Result<FolderNo
     if entries(&status).any(|entry| entry.get(1) != Some(&b' ')) {
         return Ok(FolderNow::Changed);
     }
+    // Git fails for a commit that is gone, and that is no longer what the index can be compared to.
     let index_is = |commit: &str| {
         let compare = ["diff-index", "--cached", "--quiet", commit, "--"];
-        git.yes(&tree.folder, &compare)
+        let answer = git.ask(&tree.folder, &compare, &[])?;
+        Ok(answer.code == Some(0))
     };
     if index_is(after)? {
         return Ok(FolderNow::Candidate);
     }
-    if !index_is(&aim.expected)? {
+    if !index_is(&aim.expected)? || !is_commit(git, &tree.folder, &aim.candidate)? {
         return Ok(FolderNow::Changed);
     }
     // Git writes the files first and the index last. A new file from a write that broke off is
@@ -511,12 +518,18 @@ fn needs_filter(git: &Git, folder: &Path, aim: &Aim, paths: &Paths) -> Result<bo
         names.extend_from_slice(name.as_os_str().as_bytes());
         names.push(0);
     }
+    // The candidate brings its own `.gitattributes`. The folder can have one that isn't tracked.
+    let source = format!("--source={}", aim.candidate);
+    Ok(any_filter(git, folder, &[&source], &names)? || any_filter(git, folder, &[], &names)?)
+}
+
+/// Whether one of the files, each name with a NUL behind it, is to go through a filter.
+fn any_filter(git: &Git, folder: &Path, options: &[&str], names: &[u8]) -> Result<bool, Fault> {
     if names.is_empty() {
         return Ok(false);
     }
-    let source = format!("--source={}", aim.candidate);
-    let question = ["check-attr", &source, "-z", "--stdin", "filter"];
-    let answer = git.ask(folder, &question, &names)?.success()?;
+    let question = [&["check-attr"], options, &["-z", "--stdin", "filter"]].concat();
+    let answer = git.ask(folder, &question, names)?.success()?;
     // Path, attribute and value. The value can be empty.
     let words: Vec<_> = answer.split(|b| *b == 0).collect();
     let (answers, _) = words.as_chunks::<3>();
@@ -530,13 +543,25 @@ fn one_name_twice(git: &Git, folder: &Path, paths: &Paths) -> Result<bool, Fault
     if answer.out != b"true\n" {
         return Ok(false);
     }
-    let mut seen = HashSet::new();
-    Ok(!paths.added.iter().all(|name| seen.insert(folded(name))))
+    let mut files = HashSet::new();
+    if !paths.added.iter().all(|name| files.insert(folded(name))) {
+        return Ok(true);
+    }
+    // A file `Foo` and a folder `foo`.
+    let mut folders = paths.added.iter().flat_map(|name| name.ancestors().skip(1));
+    Ok(folders.any(|name| files.contains(&folded(name))))
 }
 
 /// Changed files with a mark for Git not to look at them, as far as they are on the disk.
 fn overlooked(git: &Git, folder: &Path, paths: &Paths) -> Result<Vec<PathBuf>, Fault> {
     let changed: HashSet<_> = paths.kept.iter().chain(&paths.removed).collect();
+    let mut marked = marked(git, folder)?;
+    marked.retain(|name| changed.contains(name));
+    Ok(marked)
+}
+
+/// All such files.
+pub(super) fn marked(git: &Git, folder: &Path) -> Result<Vec<PathBuf>, Fault> {
     let answer = git.read(folder, &["ls-files", "-v", "-z"])?;
     Ok(entries(&answer)
         .filter_map(|entry| match entry {
@@ -545,7 +570,7 @@ fn overlooked(git: &Git, folder: &Path, paths: &Paths) -> Result<Vec<PathBuf>, F
             }
             _ => None,
         })
-        .filter(|name| changed.contains(name) && exists(&folder.join(name)))
+        .filter(|name| exists(&folder.join(name)))
         .collect())
 }
 
@@ -622,7 +647,7 @@ fn look(path: &Path) -> Result<Option<Metadata>, Fault> {
     }
 }
 
-fn exists(path: &Path) -> bool {
+pub(super) fn exists(path: &Path) -> bool {
     !matches!(look(path), Ok(None))
 }
 
@@ -631,10 +656,10 @@ fn folded(name: &Path) -> String {
 }
 
 /// The parts of an output that ends each one with a NUL.
-fn entries(answer: &[u8]) -> impl Iterator<Item = &[u8]> {
+pub(super) fn entries(answer: &[u8]) -> impl Iterator<Item = &[u8]> {
     answer.split(|b| *b == 0).filter(|entry| !entry.is_empty())
 }
 
-fn path(name: &[u8]) -> PathBuf {
+pub(super) fn path(name: &[u8]) -> PathBuf {
     OsStr::from_bytes(name).into()
 }
