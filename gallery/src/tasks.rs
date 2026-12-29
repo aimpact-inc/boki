@@ -3,12 +3,12 @@
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use boki_app::managed::{Action, Checking, Phase, Report, Work, WorkAction};
+use boki_app::managed::{Action, Checking, Phase, REVIEWER, Report, Reviewing, Work, WorkAction};
 use boki_app::store::StoreBackend;
 use boki_app::tasks::{
-    Agent, Answer, Basis, Brief, By, Candidate, Check, Entry, Evidence, Fact, GitHubBinding,
-    Outcome, Project, Record, Repository, Reviews, Rules, Stage, Task, TaskQuery, TaskState,
-    TaskTotals, TaskView, decide,
+    Agent, Answer, Basis, Brief, By, Candidate, Check, Entry, Evidence, Fact, Finding,
+    GitHubBinding, Opinion, Outcome, Project, Record, Repository, Reviews, Round, Rules, Seat,
+    Stage, Task, TaskQuery, TaskState, TaskTotals, TaskView, decide,
 };
 use serde_json::{from_value, json};
 
@@ -39,7 +39,8 @@ fn project() -> Project {
     }
 }
 
-fn rules() -> Rules {
+/// Of the tasks whose reviewers are at work, more are wanted.
+fn rules(id: &str) -> Rules {
     let check = |name: &str, command: &str, minutes: u64| Check {
         name: name.into(),
         command: command.into(),
@@ -52,7 +53,11 @@ fn rules() -> Rules {
             check("Prices", "scripts/check-prices.sh", 5),
         ],
         reviews: Some(Reviews::Needed {
-            count: 1,
+            count: match id {
+                "reading" => 3,
+                "blocks" | "last" => 2,
+                _ => 1,
+            },
             other_model: false,
         }),
         valid_ms: None,
@@ -60,7 +65,7 @@ fn rules() -> Rules {
     }
 }
 
-const TASKS: [(&str, &str, Option<Phase>); 9] = [
+const TASKS: [(&str, &str, Option<Phase>); 12] = [
     ("new", "Show prices with tax", None),
     (
         "running",
@@ -85,6 +90,17 @@ const TASKS: [(&str, &str, Option<Phase>); 9] = [
     ),
     ("back", "Remember the last address", Some(Phase::Ended)),
     ("reviews", "Name the shop in every mail", Some(Phase::Ended)),
+    (
+        "reading",
+        "Send one mail for each order",
+        Some(Phase::Ended),
+    ),
+    (
+        "blocks",
+        "退款金额按原汇率计算，并写进对账单",
+        Some(Phase::Ended),
+    ),
+    ("last", "Keep the cart for a week", Some(Phase::Ended)),
     ("rules", "Write the change log", Some(Phase::Ended)),
 ];
 
@@ -131,7 +147,7 @@ fn version(n: usize, limits: &str) -> Candidate {
 }
 
 fn result(n: usize, check: usize, outcome: Outcome, limits: &str) -> Entry {
-    let check = &rules().checks[check];
+    let check = &rules("").checks[check];
     Entry::Evidence(Evidence {
         candidate: format!("version-{n}"),
         fact: Fact::Check {
@@ -145,6 +161,83 @@ fn result(n: usize, check: usize, outcome: Outcome, limits: &str) -> Entry {
         at: now() - 9 * MINUTE,
         artifact: "/Users/sample/Library/Application Support/Boki/check-output/a.log".into(),
     })
+}
+
+fn finding(problem: &str, evidence: &str, advice: &str) -> Finding {
+    Finding {
+        problem: problem.into(),
+        evidence: evidence.into(),
+        advice: advice.into(),
+    }
+}
+
+/// Reviewers who are asked about a version together, and what those have said who are done.
+fn round(id: &str, n: usize, since: Option<usize>, answers: Vec<Option<Opinion>>) -> Vec<Entry> {
+    let (project, rules) = (project(), rules(id));
+    let task = task(TASKS.iter().position(|it| it.0 == id).expect("a task"));
+    let basis = Basis {
+        task,
+        project,
+        rules: Some(rules),
+        record: Record::default(),
+    };
+    let facts = basis.facts(None, now()).expect("facts");
+    let seat = |at: usize| format!("review-{n}-{at}");
+    let seats = (0..answers.len()).map(|at| Seat {
+        id: seat(at),
+        reviewer: format!("{REVIEWER}{}", at + 1),
+        model: None,
+        input: "f".repeat(64),
+    });
+    let policy = facts.policy.clone().expect("rules");
+    let mut all = vec![Entry::Asked(Round {
+        candidate: format!("version-{n}"),
+        since: since.map(|n| format!("version-{n}")),
+        policy: policy.fingerprint(),
+        brief: facts.brief(),
+        count: answers.len() as u8,
+        other_model: false,
+        seats: seats.collect(),
+    })];
+    let covers = match since {
+        None => {
+            "The goal, the conditions, the project rules, the check results and all changes of this version, as text."
+        }
+        Some(_) => {
+            "What changed since version 1b7e2d9, what that touches, and the earlier findings. All changes were there to read."
+        }
+    };
+    let no_tools = "The reviewer had no tools. Files that didn’t change and the output of the checks were not given.";
+    for (at, opinion) in answers.into_iter().enumerate() {
+        let Some(opinion) = opinion else { continue };
+        let ended = opinion == Opinion::Ended;
+        let limits = match ended {
+            true => format!(
+                "{no_tools}\nThe answer was not in the form that Boki asked for, so it counts for nothing."
+            ),
+            false => format!("{no_tools}\nOnly named, because it isn’t text: assets/stamp.png"),
+        };
+        all.push(Entry::Evidence(Evidence {
+            candidate: format!("version-{n}"),
+            fact: Fact::Review {
+                review: seat(at),
+                opinion,
+            },
+            by: match ended {
+                true => By::Boki,
+                false => By::Agent(Agent {
+                    id: format!("{REVIEWER}{}", at + 1),
+                    run: seat(at),
+                    model: None,
+                }),
+            },
+            covers: covers.into(),
+            limits,
+            at: now() - 4 * MINUTE,
+            artifact: "/Users/sample/Library/Application Support/Boki/review-answer/a.txt".into(),
+        }));
+    }
+    all
 }
 
 fn entries(id: &str) -> Vec<Entry> {
@@ -181,6 +274,66 @@ fn entries(id: &str) -> Vec<Entry> {
         ],
         "back" => vec![made(1), passed(1, 0), back("Ask before it is stored.")],
         "moved" | "reviews" => vec![made(1), passed(1, 0), passed(1, 1), passed(1, 2)],
+        "reading" => {
+            let remark = finding(
+                "The subject repeats the name of the shop.",
+                "src/mail.rs:41 `format!(\"{shop} - {shop} order\")`",
+                "Name it once.",
+            );
+            let first = Opinion::Passes {
+                remarks: vec![remark],
+            };
+            let mut all = vec![made(1), passed(1, 0), passed(1, 1), passed(1, 2)];
+            all.extend(round(id, 1, None, vec![Some(first), None, None]));
+            all
+        }
+        "blocks" => {
+            let findings = vec![
+                finding(
+                    "部分退款仍然使用当天的汇率。订单创建后汇率有变化时，退款金额会和付款金额对不上，对账单里会出现无法解释的差额。",
+                    "src/refund.rs:88 `let rate = rates.today(order.currency)`",
+                    "改用订单上保存的汇率，并加一个汇率变化后部分退款的测试。",
+                ),
+                finding(
+                    "对账单没有写明使用了哪个汇率。",
+                    "src/statement.rs:27",
+                    "在退款一行加上汇率和它的日期。",
+                ),
+            ];
+            let mut all = vec![made(1), passed(1, 0), passed(1, 1), passed(1, 2)];
+            let answers = vec![Some(Opinion::Blocks { findings }), Some(Opinion::Ended)];
+            all.extend(round(id, 1, None, answers));
+            all
+        }
+        "last" => {
+            let blocks = |problem: &str| Opinion::Blocks {
+                findings: vec![finding(
+                    problem,
+                    "src/cart.rs:112",
+                    "Compare the times in UTC.",
+                )],
+            };
+            let passes = Opinion::Passes { remarks: vec![] };
+            let mut all = vec![made(1), passed(1, 0), passed(1, 1), passed(1, 2)];
+            let first = vec![
+                Some(blocks("The cart is emptied an hour early in summer.")),
+                Some(passes.clone()),
+            ];
+            all.extend(round(id, 1, None, first));
+            all.extend([
+                back("- The cart is emptied an hour early in summer."),
+                made(2),
+                passed(2, 0),
+                passed(2, 1),
+                passed(2, 2),
+            ]);
+            let second = vec![
+                Some(passes),
+                Some(blocks("Now it is emptied an hour late in winter.")),
+            ];
+            all.extend(round(id, 2, Some(1), second));
+            all
+        }
         "rules" => vec![made(1)],
         _ => vec![],
     }
@@ -203,7 +356,7 @@ fn work(id: &str) -> Work {
     let basis = Basis {
         task: task(at),
         project: project(),
-        rules: (id != "rules").then(rules),
+        rules: (id != "rules").then(|| rules(id)),
         record,
     };
     let tip = if id == "moved" {
@@ -220,10 +373,16 @@ fn work(id: &str) -> Work {
         check: "Style".into(),
         since: now() - 2 * MINUTE,
     });
+    let reviewing = (id == "reading").then(|| Reviewing {
+        candidate: "version-1".into(),
+        seat: "review-1-1".into(),
+        since: now() - MINUTE,
+    });
     Work {
         basis,
         verdict,
         checking,
+        reviewing,
     }
 }
 
@@ -269,7 +428,7 @@ impl StoreBackend for Tasks {
             next: None,
             totals: TaskTotals {
                 todo: 3,
-                working: 6,
+                working: 9,
                 ..TaskTotals::default()
             },
             newer_projects: vec![],
@@ -286,12 +445,17 @@ impl StoreBackend for Tasks {
         let _ = answer.send(Ok(work(&id)));
     }
 
-    fn check_output(&self, _: String, _: String, answer: Answer<String>) {
+    fn check_output(&self, task: String, _: String, answer: Answer<String>) {
+        if ["reading", "blocks", "last"].contains(&&*task) {
+            let said = r#"{"verdict": "pass", "findings": []}"#;
+            let _ = answer.send(Ok(said.into()));
+            return;
+        }
         let lines = "[…]\nerror: this expression creates a reference which is immediately dereferenced\n  --> src/total.rs:14:22\nerror: could not compile `shop` (lib) due to 1 previous error";
         let _ = answer.send(Ok(lines.into()));
     }
 
     fn project_rules(&self, _: String, answer: Answer<Option<Rules>>) {
-        let _ = answer.send(Ok(Some(rules())));
+        let _ = answer.send(Ok(Some(rules(""))));
     }
 }

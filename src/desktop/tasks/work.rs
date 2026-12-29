@@ -38,7 +38,7 @@ fn outcome(outcome: Outcome) -> &'static str {
     }
 }
 
-fn worth(worth: Worth) -> &'static str {
+pub(super) fn worth_words(worth: Worth) -> &'static str {
     match worth {
         Worth::Counts => "work.worthCounts",
         Worth::ToLookAt => "work.worthToLookAt",
@@ -92,7 +92,10 @@ pub(super) fn panel(d: Desk, task: Task) -> impl IntoElement {
             if let Some(checks) = checks(d, &work) {
                 all = all.child(checks);
             }
-            if let Some(old) = old(&work) {
+            if let Some(reviews) = review::panel(d, &work) {
+                all = all.child(reviews);
+            }
+            if let Some(old) = old(d, &work) {
                 all = all.child(old);
             }
             all.into_element()
@@ -180,7 +183,7 @@ fn actions(d: Desk, work: &Work) -> impl IntoElement {
             "task-send-back",
             move || tr("work.sendBack"),
             d.pending,
-            move || d.back.set(d.work.get_untracked().map(Box::new)),
+            move || d.open_back(),
         ));
     }
     all
@@ -248,7 +251,9 @@ fn check_state(work: &Work, name: &str) -> (StatusLook, SharedString) {
         Some(CheckGap::NotRun) => (StatusLook::QUIET, tr("work.notRun")),
         Some(CheckGap::Failed { .. }) => (StatusLook::ATTENTION, tr("work.failed")),
         Some(CheckGap::Unfinished { .. }) => (StatusLook::ATTENTION, tr("work.unfinished")),
-        Some(CheckGap::NotCounted { worth: it, .. }) => (StatusLook::ATTENTION, tr(worth(*it))),
+        Some(CheckGap::NotCounted { worth: it, .. }) => {
+            (StatusLook::ATTENTION, tr(worth_words(*it)))
+        }
         // Not named as missing is not enough to call it passed.
         None => {
             let judged = |id: &str| work.verdict.evidence.iter().find(|it| it.evidence == id);
@@ -262,7 +267,7 @@ fn check_state(work: &Work, name: &str) -> (StatusLook, SharedString) {
                     };
                     (look, tr(outcome(*it)))
                 }
-                Some((it, _)) => (StatusLook::ATTENTION, tr(worth(it))),
+                Some((it, _)) => (StatusLook::ATTENTION, tr(worth_words(it))),
                 None => (StatusLook::QUIET, tr("work.notRun")),
             }
         }
@@ -336,33 +341,37 @@ fn output(d: Desk, evidence: Evidence) -> impl IntoElement {
     for limit in evidence.limits.lines() {
         all = all.child(label(say(limit)));
     }
-    all.child(dynamic(move || {
+    all.child(printed(d, "work.noOutput"))
+        .child(
+            inner_row().child(copy_btn("check-copy-path", "work.copyPath", move || {
+                Some(path.clone().into())
+            })),
+        )
+}
+
+/// What was read for the result that is open. `nothing` is for an empty one.
+pub(super) fn printed(d: Desk, nothing: &'static str) -> impl IntoElement {
+    dynamic(move || {
         let printed = d
             .opened
             .with(|it| it.as_ref().and_then(|(_, it)| it.clone()));
         match printed {
             None => caption(move || tr("work.reading")).into_element(),
             Some(Err(error)) => caption(error).into_element(),
-            Some(Ok(printed)) if printed.is_empty() => {
-                caption(move || tr("work.noOutput")).into_element()
-            }
+            Some(Ok(printed)) if printed.is_empty() => caption(move || tr(nothing)).into_element(),
             Some(Ok(printed)) => mono(printed).into_element(),
         }
-    }))
-    .child(
-        inner_row().child(copy_btn("check-copy-path", "work.copyPath", move || {
-            Some(path.clone().into())
-        })),
-    )
+    })
 }
 
 /// What there was and doesn't count now, with the reason.
-fn old(work: &Work) -> Option<impl IntoElement> {
+fn old(d: Desk, work: &Work) -> Option<impl IntoElement> {
     let all: std::collections::BTreeMap<_, _> = work.basis.record.evidence().collect();
     let rules = work.basis.rules.iter().flat_map(|rules| &rules.checks);
-    // The list of checks has these.
+    // The lists of checks and reviewers have these.
     let shown: Vec<_> = rules
         .filter_map(|it| Some(last(work, &it.name)?.0))
+        .chain(review::shown(work))
         .collect();
     let lines = work.verdict.evidence.iter().rev().filter_map(|judged| {
         let evidence = all.get(judged.evidence.as_str())?;
@@ -373,18 +382,22 @@ fn old(work: &Work) -> Option<impl IntoElement> {
             Fact::Check {
                 check, outcome: it, ..
             } => (check.clone().into(), tr(outcome(*it))),
-            Fact::Review { opinion, .. } => review::answer(evidence, opinion),
+            Fact::Review { .. } => {
+                let line = review::line(d, work, &judged.evidence, evidence);
+                return Some(line.into_element());
+            }
             Fact::Screenshot => (tr("work.screenshot"), SharedString::default()),
         };
-        let facts = [result, when_at(evidence.at), tr(worth(judged.worth))];
+        let facts = [result, when_at(evidence.at), tr(worth_words(judged.worth))];
         let facts: Vec<_> = facts.iter().filter(|it| !it.is_empty()).collect();
         let facts = facts.iter().map(|it| it.as_str()).collect::<Vec<_>>();
         let look = || StatusLook::QUIET;
-        Some(row().child(row_state(
+        let line = row().child(row_state(
             title,
             look,
             SharedString::from(facts.join(" · ")),
-        )))
+        ));
+        Some(line.into_element())
     });
     let lines: Vec<_> = lines.take(OLD_MAX).collect();
     (!lines.is_empty()).then(|| section("work.old", rows().children(lines)))

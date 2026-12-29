@@ -5,13 +5,14 @@ use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
 use boki_app::code::CodeStore;
 use boki_app::desktop::desktop_shell;
-use boki_app::managed::{Action, Checking, Phase, Report, Work, WorkAction};
+use boki_app::managed::{Action, Checking, Phase, REVIEWER, Report, Reviewing, Work, WorkAction};
 use boki_app::store::{
     ApprovalChoice, ApprovalTier, BokiState, BokiStore, DesktopTab, NeedsYouReason,
     PendingApproval, ThreadKind, ThreadStatus, ThreadSummary, TurnId,
@@ -213,6 +214,8 @@ fn read_frame(from: &mut impl std::io::Read) -> Option<(u8, Vec<u8>)> {
 /// The window finds its socket here, so one test runs at a time.
 static SOCKET: Mutex<Option<PathBuf>> = Mutex::new(None);
 static TURN: Mutex<()> = Mutex::new(());
+/// Whether the board has a version that only lacks a review.
+static CHECKED: AtomicBool = AtomicBool::new(false);
 static ACCESS: Mutex<Option<tokio::sync::watch::Sender<Option<String>>>> = Mutex::new(None);
 
 #[component]
@@ -223,10 +226,14 @@ fn Window() -> impl IntoElement {
         desktop_tab: DesktopTab::Team,
         ..BokiState::default()
     });
-    store.attach_backend(std::rc::Rc::new(BoardFixture {
+    let board = BoardFixture {
         store,
         ..Default::default()
-    }));
+    };
+    if CHECKED.swap(false, Ordering::SeqCst) {
+        board.put_up();
+    }
+    store.attach_backend(std::rc::Rc::new(board));
     provide_context(store);
     if let Some(socket) = SOCKET.lock().unwrap().clone() {
         let (access, events) = tokio::sync::watch::channel(None);
@@ -939,9 +946,9 @@ fn github_loss_hides_the_inbox_board_and_search_results() -> Result<(), String> 
 }
 
 use boki_app::tasks::{
-    Answer, Basis, By, Candidate, Entry, Evidence, Fact, GitHubBinding, Outcome, Project, Record,
-    Repository, Rules, Task, TaskAction, TaskCommand, TaskDone, TaskQuery, TaskState, TaskTotals,
-    TaskView, decide,
+    Agent, Answer, Basis, Brief, By, Candidate, Check, Entry, Evidence, Fact, Finding,
+    GitHubBinding, Opinion, Outcome, Project, Record, Repository, Reviews, Round, Rules, Seat,
+    Task, TaskAction, TaskCommand, TaskDone, TaskQuery, TaskState, TaskTotals, TaskView, decide,
 };
 
 #[derive(Default)]
@@ -952,6 +959,8 @@ struct BoardFixture {
     active: std::cell::Cell<bool>,
     record: std::cell::RefCell<Vec<Entry>>,
     checking: std::cell::Cell<bool>,
+    /// The seat at which somebody reads.
+    reading: std::cell::RefCell<Option<String>>,
     rules: std::cell::RefCell<Option<Rules>>,
 }
 
@@ -976,12 +985,147 @@ impl BoardFixture {
             check: "Tests".into(),
             since: 1,
         });
+        let reviewing = self.reading.borrow().clone().map(|seat| Reviewing {
+            candidate: "v1".into(),
+            seat,
+            since: 1,
+        });
         Work {
             basis,
             verdict,
             checking,
-            reviewing: None,
+            reviewing,
         }
+    }
+
+    fn put_up(&self) {
+        let check = Check {
+            name: "Tests".into(),
+            command: "make test".into(),
+            limit_s: 60,
+        };
+        self.rules.replace(Some(Rules {
+            checks: vec![check.clone()],
+            reviews: Some(Reviews::Needed {
+                count: 1,
+                other_model: false,
+            }),
+            ..Rules::default()
+        }));
+        self.project
+            .replace(Some(verified("/tmp/widgets", None, None)));
+        let brief = Brief {
+            title: "Export dates".into(),
+            ..Brief::default()
+        };
+        self.tasks
+            .replace(vec![new_task("test-project".into(), brief)]);
+        let passed = Fact::Check {
+            check: check.name.clone(),
+            definition: check.definition(),
+            outcome: Outcome::Passed,
+        };
+        self.record
+            .replace(vec![first_version(), evidence(passed, By::Boki, "")]);
+    }
+
+    fn ask(&self) {
+        let work = self.look();
+        let facts = work.basis.facts(None, 10).unwrap();
+        let seat = format!("seat{}", self.record.borrow().len());
+        self.record.borrow_mut().push(Entry::Asked(Round {
+            candidate: "v1".into(),
+            since: None,
+            policy: facts.policy.as_ref().unwrap().fingerprint(),
+            brief: facts.brief(),
+            count: 1,
+            other_model: false,
+            seats: vec![Seat {
+                id: seat.clone(),
+                reviewer: format!("{REVIEWER}1"),
+                model: None,
+                input: "all".into(),
+            }],
+        }));
+        self.reading.replace(Some(seat));
+    }
+
+    fn answer(&self, opinion: Opinion) {
+        let review = self.reading.take().unwrap();
+        let by = match opinion {
+            Opinion::Ended => By::Boki,
+            _ => By::Agent(Agent {
+                id: format!("{REVIEWER}1"),
+                run: review.clone(),
+                model: None,
+            }),
+        };
+        let fact = Fact::Review { review, opinion };
+        let limits = "The reviewer had no tools. Files that didn’t change and the output of the checks were not given.";
+        self.record.borrow_mut().push(evidence(fact, by, limits));
+    }
+}
+
+fn first_version() -> Entry {
+    Entry::Candidate(Candidate {
+        id: "v1".into(),
+        repository: Repository {
+            host: "github.com".into(),
+            id: 12,
+        },
+        base: "ace123".into(),
+        commit: "beef42".into(),
+        target: None,
+        implementers: vec![],
+        limits: String::new(),
+    })
+}
+
+fn evidence(fact: Fact, by: By, limits: &str) -> Entry {
+    Entry::Evidence(Evidence {
+        candidate: "v1".into(),
+        fact,
+        by,
+        covers: "make test".into(),
+        limits: limits.into(),
+        at: 5,
+        artifact: "/work/output.log".into(),
+    })
+}
+
+fn new_task(project: String, brief: Brief) -> Task {
+    Task {
+        id: "task1".into(),
+        project,
+        brief,
+        source: None,
+        parent: None,
+        dependencies: Default::default(),
+        order: 1,
+        state: TaskState::Todo,
+        pause_reason: String::new(),
+        created_at: 1,
+        updated_at: 1,
+        revision: 1,
+    }
+}
+
+fn verified(folder: &str, remote: Option<String>, target: Option<String>) -> Project {
+    Project {
+        id: "test-project".into(),
+        common_dir: format!("{folder}/.git"),
+        root: folder.into(),
+        binding: Some(GitHubBinding {
+            host: "github.com".into(),
+            account_id: 1,
+            repository_id: 12,
+            full_name: "smith/widgets".into(),
+            remote: remote.unwrap_or_else(|| "origin".into()),
+            base_sha: "ace123".into(),
+        }),
+        target: Some(target.unwrap_or_else(|| "main".into())),
+        created_at: 1,
+        revision: 1,
     }
 }
 
@@ -1082,18 +1226,7 @@ impl boki_app::store::StoreBackend for BoardFixture {
                 assert!(!self.active.get());
                 let mut record = self.record.borrow_mut();
                 if record.is_empty() {
-                    record.push(Entry::Candidate(Candidate {
-                        id: "v1".into(),
-                        repository: Repository {
-                            host: "github.com".into(),
-                            id: 12,
-                        },
-                        base: "ace123".into(),
-                        commit: "beef42".into(),
-                        target: None,
-                        implementers: vec![],
-                        limits: String::new(),
-                    }));
+                    record.push(first_version());
                 }
                 Phase::Ended
             }
@@ -1114,7 +1247,27 @@ impl boki_app::store::StoreBackend for BoardFixture {
         assert_eq!(id, "task1");
         match action {
             WorkAction::Look => {}
-            WorkAction::AskReviews { .. } | WorkAction::StopReviews => {}
+            WorkAction::AskReviews { candidate } => {
+                assert_eq!(candidate, "v1");
+                // Whoever is asked again answers before anybody looks.
+                let again = self
+                    .record
+                    .borrow()
+                    .iter()
+                    .any(|it| matches!(it, Entry::Asked(_)));
+                self.ask();
+                if again {
+                    let finding = Finding {
+                        problem: "It loses the time zone.".into(),
+                        advice: "Store the offset.".into(),
+                        evidence: "src/export.rs:14".into(),
+                    };
+                    self.answer(Opinion::Blocks {
+                        findings: vec![finding],
+                    });
+                }
+            }
+            WorkAction::StopReviews => self.answer(Opinion::Ended),
             WorkAction::RunChecks { candidate } => {
                 assert_eq!(candidate, "v1");
                 self.checking.set(true);
@@ -1122,20 +1275,14 @@ impl boki_app::store::StoreBackend for BoardFixture {
             WorkAction::StopChecks => {
                 assert!(self.checking.replace(false));
                 let check = self.rules.borrow().as_ref().unwrap().checks[0].clone();
-                let evidence = Entry::Evidence(Evidence {
-                    candidate: "v1".into(),
-                    fact: Fact::Check {
-                        check: check.name.clone(),
-                        definition: check.definition(),
-                        outcome: Outcome::Unfinished,
-                    },
-                    by: By::Boki,
-                    covers: check.command.clone(),
-                    limits: "It was stopped before it was done.".into(),
-                    at: 5,
-                    artifact: "/work/output.log".into(),
-                });
-                self.record.borrow_mut().push(evidence);
+                let fact = Fact::Check {
+                    check: check.name.clone(),
+                    definition: check.definition(),
+                    outcome: Outcome::Unfinished,
+                };
+                let limits = "It was stopped before it was done.";
+                let stopped = evidence(fact, By::Boki, limits);
+                self.record.borrow_mut().push(stopped);
             }
             WorkAction::SendBack {
                 candidate,
@@ -1155,8 +1302,11 @@ impl boki_app::store::StoreBackend for BoardFixture {
     }
 
     fn check_output(&self, task: String, evidence: String, answer: Answer<String>) {
-        assert_eq!((task.as_str(), evidence.as_str()), ("task1", "e1"));
-        let _ = answer.send(Ok("half of the tests".into()));
+        assert_eq!(task, "task1");
+        let _ = answer.send(Ok(match evidence.as_str() {
+            "e1" => "half of the tests".into(),
+            _ => "all that was said".into(),
+        }));
     }
 
     fn project_rules(&self, project: String, answer: Answer<Option<Rules>>) {
@@ -1171,22 +1321,7 @@ impl boki_app::store::StoreBackend for BoardFixture {
         target: Option<String>,
         answer: Answer<Project>,
     ) {
-        let _ = answer.send(Ok(Project {
-            id: "test-project".into(),
-            common_dir: format!("{folder}/.git"),
-            root: folder,
-            binding: Some(GitHubBinding {
-                host: "github.com".into(),
-                account_id: 1,
-                repository_id: 12,
-                full_name: "smith/widgets".into(),
-                remote: remote.unwrap_or_else(|| "origin".into()),
-                base_sha: "ace123".into(),
-            }),
-            target: Some(target.unwrap_or_else(|| "main".into())),
-            created_at: 1,
-            revision: 1,
-        }));
+        let _ = answer.send(Ok(verified(&folder, remote, target)));
     }
 
     fn task_command(&self, command: TaskCommand, answer: Answer<TaskDone>) {
@@ -1206,23 +1341,9 @@ impl boki_app::store::StoreBackend for BoardFixture {
                     source.is_none(),
                     "an external terminal must have no persistent session reference"
                 );
-                assert_eq!(project, "test-project");
-                let id = String::from("task1");
-                self.tasks.borrow_mut().push(Task {
-                    id: id.clone(),
-                    project,
-                    brief,
-                    source,
-                    parent,
-                    dependencies: Default::default(),
-                    order: 1,
-                    state: TaskState::Todo,
-                    pause_reason: String::new(),
-                    created_at: 1,
-                    updated_at: 1,
-                    revision: 1,
-                });
-                id
+                assert_eq!((project.as_str(), &parent), ("test-project", &None));
+                self.tasks.borrow_mut().push(new_task(project, brief));
+                "task1".into()
             }
             TaskAction::Rules {
                 project,
@@ -1321,5 +1442,39 @@ fn a_session_becomes_a_task_only_after_the_owner_confirms_a_project() -> Result<
     assert!(!t.app.screen().matches("id:task-send-back")?);
     // What it had shows on, and says why it doesn't count.
     t.app.wait_for("No longer counts")?;
+    Ok(())
+}
+
+#[test]
+fn a_review_is_asked_for_read_and_sent_back() -> Result<(), String> {
+    let mut t = open(vec![], |_| CHECKED.store(true, Ordering::SeqCst));
+    t.app.press("id:mode-code")?;
+    t.app.press("id:code-board")?;
+    t.app.press("id:task-open")?;
+    // What leaves this computer, and whose allowance it takes, is said before the press.
+    t.app.wait_for("The goal, the project rules and all changes go as text to the service of the model chosen for tasks, once for each reviewer. This uses that account’s allowance. Reviewers have no tools and can’t reach your files.")?;
+    t.app.press("id:task-reviews-ask")?;
+    t.app.wait_for("Reviewer 1")?;
+    t.app.wait_for("id:task-reviews-stop")?;
+    assert!(!t.app.screen().matches("id:task-reviews-ask")?);
+    t.app.press("id:task-reviews-stop")?;
+    t.app.wait_for("id:task-reviews-ask")?;
+    assert_eq!(t.app.screen().count("id:review-open")?, 1);
+
+    // One row for each reviewer. What came of the first try no longer counts.
+    t.app.press("id:task-reviews-ask")?;
+    t.app
+        .wait_for("It loses the time zone. — Store the offset.")?;
+    t.app.wait_for("No longer counts")?;
+    assert_eq!(t.app.screen().count("id:review-open")?, 2);
+    t.app.press("id:review-open >> nth=0")?;
+    t.app.wait_for("Has to change")?;
+    t.app.wait_for("src/export.rs:14")?;
+    t.app.wait_for("Advice: Store the offset.")?;
+    t.app.wait_for("all that was said")?;
+    t.app.press("id:task-send-back")?;
+    t.app.wait_for("- It loses the time zone.")?;
+    t.app.press("id:send-back-confirm")?;
+    t.app.wait_for("No version to check yet")?;
     Ok(())
 }

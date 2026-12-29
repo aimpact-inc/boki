@@ -470,10 +470,19 @@ impl Controller {
     }
 
     /// All that this reviewer said, also when it was not in the form. For the window alone.
-    pub(super) async fn answer(&self, evidence: &str) -> Result<String, TaskError> {
-        let path = self.answer_of(evidence);
-        let gone = TaskError::Refused("The output is no longer here.");
-        blocking(move || std::fs::read_to_string(path).map_err(|_| gone)).await
+    pub(super) async fn answer(
+        &self,
+        evidence: &str,
+        opinion: &Opinion,
+    ) -> Result<String, TaskError> {
+        let (path, ended) = (self.answer_of(evidence), *opinion == Opinion::Ended);
+        blocking(move || match std::fs::read_to_string(path) {
+            Err(error) if ended && error.kind() == std::io::ErrorKind::NotFound => {
+                Ok(String::new())
+            }
+            read => read.map_err(|_| TaskError::Refused("The output is no longer here.")),
+        })
+        .await
     }
 
     fn answer_of(&self, seat: &str) -> PathBuf {

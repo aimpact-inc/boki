@@ -363,8 +363,8 @@ impl Controller {
         let record = self.tasks.evidence().record(task).await?;
         let mut all = record.evidence();
         let found = all.find(|(id, _)| *id == evidence);
-        if found.is_some_and(|(_, it)| matches!(it.fact, Fact::Review { .. })) {
-            return self.answer(evidence).await;
+        if let Some((_, Fact::Review { opinion, .. })) = found.map(|(id, it)| (id, &it.fact)) {
+            return self.answer(evidence, opinion).await;
         }
         // Only a file that Boki wrote for this result.
         let name = Path::new(&format!("{evidence}.log")).to_owned();
