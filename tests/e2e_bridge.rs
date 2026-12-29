@@ -5662,7 +5662,8 @@ async fn a_sign_in_outside_of_boki_counts_with_the_next_message() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_usage_check_starts_no_waiting_turn() {
     use byok_device::providers::{Capabilities, KeyChange, ProviderKey};
-    for with_a_message in [false, true] {
+    // In the first case another model could run the turn already, so any retry shows.
+    for (has_model, with_a_message) in [(true, false), (false, false), (false, true)] {
         let tmp = TempDir::new().expect("tempdir");
         let root = tmp.path().canonicalize().expect("canonical root");
         let signed_in = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -5693,8 +5694,8 @@ async fn a_usage_check_starts_no_waiting_turn() {
         // The look at the start tries the turn again when it ends.
         tokio::time::sleep(Duration::from_secs(2)).await;
         signed_in.store(true, std::sync::atomic::Ordering::SeqCst);
-        if !with_a_message {
-            // Put there without a word to the turns, so any retry would run this one.
+        if has_model {
+            // Without a word to the turns.
             let none = Capabilities::new(Vec::new()).unwrap();
             let key = KeyChange::Set(ProviderKey::new("key".to_owned()));
             let (id, provider) = (&model.binding.profile_ref, model.provider.clone());
