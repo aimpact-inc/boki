@@ -240,6 +240,9 @@ pub struct Submission {
     pub replaces: Option<String>,
     pub base: String,
     pub commit: String,
+    /// The [`Record::revision`] whose findings its makers were given. When one has come in since, they
+    /// have to look at it first, because this version will be taken for one that puts it right.
+    pub told: u64,
     /// Everyone who changed the work since then.
     pub implementers: Vec<By>,
 }
@@ -372,6 +375,21 @@ impl Evidence {
     pub(super) fn blocks(&self) -> bool {
         !self.findings().is_empty()
     }
+
+    /// Whether it is about this seat, also when nobody answered.
+    pub(super) fn answers(&self, seat: &str) -> bool {
+        matches!(&self.fact, Fact::Review { review, .. } if review == seat)
+    }
+
+    pub(super) fn ended(&self) -> bool {
+        matches!(
+            self.fact,
+            Fact::Review {
+                opinion: Opinion::Ended,
+                ..
+            }
+        )
+    }
 }
 
 impl Repository {
@@ -436,6 +454,13 @@ impl Record {
             revision: self.revision,
         };
         [head, unchanged(task)]
+    }
+
+    fn after(&self, revision: u64) -> Result<&[Filed], TaskError> {
+        let after = usize::try_from(revision).ok();
+        after
+            .and_then(|after| self.entries.get(after..))
+            .ok_or(TaskError::Stale)
     }
 
     pub(super) fn room(&self) -> Room {
@@ -558,6 +583,10 @@ fn next(record: &Record, asked: &Asked, facts: &Facts) -> Result<Next, TaskError
             if submission.replaces.as_ref() != last {
                 return Err(TaskError::Stale);
             }
+            let news = record.after(submission.told)?;
+            if news.iter().any(|filed| filed.entry.blocks()) {
+                return Err(TaskError::Stale);
+            }
             // Not even for another target: what was said about it would be lost.
             let back = |filed: &Filed| matches!(filed.entry, Entry::SentBack { .. });
             let before = record.entries.iter().rposition(back).unwrap_or(0);
@@ -581,8 +610,7 @@ fn next(record: &Record, asked: &Asked, facts: &Facts) -> Result<Next, TaskError
             let (UserStep::Accept { candidate } | UserStep::SendBack { candidate, .. }) = step;
             current(candidate)?;
             // What came in for another version changes nothing here, unless it has to change first.
-            let since = usize::try_from(seen.record).unwrap_or(usize::MAX);
-            let news = record.entries.get(since..).ok_or(TaskError::Stale)?;
+            let news = record.after(seen.record)?;
             if seen.task != facts.task.revision
                 || news
                     .iter()

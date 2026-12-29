@@ -3,11 +3,12 @@
 
 use std::path::Path;
 use std::process::Command;
+use std::slice;
 use std::sync::Arc;
 
 use boki_app::tasks::{
     Agent, Brief, By, CheckGap, CheckRule, Entry, Evidence, EvidenceStore, Fact, Facts, Finding,
-    HostStep, Kept, Lapse, Missing, Opinion, Outcome, Policy, Record, Relation, Repository,
+    Fix, HostStep, Kept, Lapse, Missing, Opinion, Outcome, Policy, Record, Relation, Repository,
     Reviews, Seat, Seen, Stage, Step, Submission, Task, TaskAction, TaskChange, TaskCommand,
     TaskError, TaskQuery, TaskStore, UserStep, Verdict, Worth, decide,
 };
@@ -281,6 +282,7 @@ impl Desk {
         Submission {
             attempt: record.attempt(),
             replaces: record.candidates().next_back().map(|last| last.id.clone()),
+            told: record.revision(),
             base: base.into(),
             commit: commit.into(),
             implementers: vec![By::Agent(by)],
@@ -508,10 +510,10 @@ async fn what_round_2_still_finds_stops_the_work() {
 
     let verdict = desk.verdict().await;
     assert_eq!((verdict.stage, verdict.round), (Stage::Blocked, Some(2)));
-    let blocking = Missing::Blocking {
+    let blocking = Missing::Blocking(Fix {
         evidence: found.clone(),
         finding: finding("Wrong day"),
-    };
+    });
     assert!(verdict.missing.contains(&blocking), "{verdict:?}");
     assert_eq!(verdict.steps, []);
     assert!(refused(desk.accept(&two).await));
@@ -594,10 +596,10 @@ async fn a_late_finding_of_round_2_stops_the_work_whenever_it_comes() {
             assert_eq!(verdict.stage, Stage::Blocked, "{case}");
             assert_eq!(verdict.steps, [], "{case}");
             assert_eq!(worth(&verdict, &late), Worth::Counts, "{case}");
-            let blocking = Missing::Blocking {
+            let blocking = Missing::Blocking(Fix {
                 evidence: late,
                 finding: finding("Loses money"),
-            };
+            });
             assert!(verdict.missing.contains(&blocking), "{case}");
             assert!(steps < 3 || verdict.round == Some(2), "{case}");
             assert!(refused(desk.submit(FOURTH, dev()).await), "{case}");
@@ -607,25 +609,13 @@ async fn a_late_finding_of_round_2_stops_the_work_whenever_it_comes() {
 
 #[tokio::test]
 async fn a_late_finding_that_nobody_sent_back_waits_for_the_user() {
-    for (sent_back, asked, late_first) in [
-        (false, false, false),
-        (false, true, false),
-        (true, false, false),
-        (true, true, false),
-        (true, false, true),
-    ] {
-        let case = format!("{sent_back} {asked} {late_first}");
+    for (sent_back, asked) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("{sent_back} {asked}");
         let mut desk = Desk::new(Some("main")).await;
         let one = desk.verified(FIRST).await;
         desk.ask(&one, vec![seat("r1", reader())]).await.unwrap();
         if sent_back {
             desk.send_back(&one).await.unwrap();
-        }
-        let late = answer(&one, reader(), "r1", blocks("Loses money"));
-        if late_first {
-            desk.report(late.clone()).await;
-            // The next version may be on its way. The finding is shown, and waits for it.
-            assert_eq!(desk.stage().await, Stage::Working, "{case}");
         }
         let two = desk.verified(SECOND).await;
         if asked {
@@ -633,13 +623,12 @@ async fn a_late_finding_that_nobody_sent_back_waits_for_the_user() {
             assert_eq!(desk.stage().await, Stage::ToAccept, "{case}");
             desk.accept(&two).await.unwrap();
         }
-        if !late_first {
-            desk.report(late).await;
-        }
+        let late = answer(&one, reader(), "r1", blocks("Loses money"));
+        desk.report(late).await;
         let verdict = desk.verdict().await;
         assert_eq!(verdict.steps, [Step::SendBack], "{case}");
         assert_eq!(verdict.stage, Stage::InReview, "{case}");
-        let blocking = |missing: &Missing| matches!(missing, Missing::Blocking { finding: its, .. } if *its == finding("Loses money"));
+        let blocking = |missing: &Missing| matches!(missing, Missing::Blocking(fix) if fix.finding == finding("Loses money"));
         assert!(verdict.missing.iter().any(blocking), "{case}");
         assert!(refused(desk.accept(&two).await), "{case}");
 
@@ -655,34 +644,110 @@ async fn a_late_finding_that_nobody_sent_back_waits_for_the_user() {
 }
 
 #[tokio::test]
-async fn two_versions_that_were_both_blocked_are_two_rounds_in_any_order() {
-    // When the first finding comes in: before the work is sent back, while the second version is
-    // read, or after that one was sent back as well.
-    for when in 0..3 {
-        let mut desk = Desk::new(Some("main")).await;
-        let one = desk.verified(FIRST).await;
-        desk.ask(&one, vec![seat("r1", reader())]).await.unwrap();
-        let first = answer(&one, reader(), "r1", blocks("Wrong zone"));
-        if when == 0 {
-            desk.report(first.clone()).await;
+async fn a_late_answer_does_not_change_a_round_that_is_over() {
+    // The first version goes back while it is read. The second is blocked in round 1 and fixed.
+    let mut desk = Desk::new(Some("main")).await;
+    let one = desk.verified(FIRST).await;
+    desk.ask(&one, vec![seat("r1", reader())]).await.unwrap();
+    desk.send_back(&one).await.unwrap();
+    let two = desk.verified(SECOND).await;
+    let fixed = desk.review(&two, "r2", blocks("Wrong day")).await;
+    assert_eq!(desk.verdict().await.round, Some(1));
+    desk.send_back(&two).await.unwrap();
+    let three = desk.verified(THIRD).await;
+    desk.review(&three, "r3", passes()).await;
+    desk.accept(&three).await.unwrap();
+    let late = answer(&one, reader(), "r1", blocks("Wrong zone"));
+    let late = desk.report(late).await;
+    let verdict = desk.verdict().await;
+    assert_eq!(verdict.stage, Stage::InReview);
+    assert_eq!(verdict.steps, [Step::SendBack]);
+    assert_eq!(worth(&verdict, &late), Worth::Counts);
+    assert_eq!(worth(&verdict, &fixed), Worth::OtherCandidate);
+
+    // What round 2 has stopped is not opened again by a pass of the version before.
+    let (mut desk, two) = in_round_2().await;
+    let three = desk.verified(THIRD).await;
+    let stop = desk.review(&three, "r3", blocks("Wrong day")).await;
+    assert_eq!(desk.stage().await, Stage::Blocked);
+    desk.report(answer(&two, reader(), "r2", passes())).await;
+    let verdict = desk.verdict().await;
+    assert_eq!((verdict.stage, verdict.round), (Stage::Blocked, Some(2)));
+    assert_eq!(verdict.steps, []);
+    assert_eq!(worth(&verdict, &stop), Worth::Counts);
+}
+
+#[tokio::test]
+async fn a_finding_that_comes_while_the_work_goes_on_is_handed_over_with_the_next_version() {
+    let mut desk = Desk::new(Some("main")).await;
+    let one = desk.verified(FIRST).await;
+    desk.ask(&one, vec![seat("r1", reader())]).await.unwrap();
+    desk.send_back(&one).await.unwrap();
+    // Made without knowing what comes in now.
+    let unaware = desk.submission(BASE, SECOND, dev()).await;
+    let late = answer(&one, reader(), "r1", blocks("Wrong zone"));
+    let fix = Fix {
+        evidence: desk.report(late).await,
+        finding: finding("Wrong zone"),
+    };
+    let verdict = desk.verdict().await;
+    assert_eq!(verdict.stage, Stage::Working);
+    assert!(verdict.missing.contains(&Missing::Blocking(fix.clone())));
+    assert!(stale(desk.host(HostStep::Submit(unaware)).await));
+
+    let two = desk.verified(SECOND).await;
+    let verdict = desk.verdict().await;
+    assert!(verdict.allows(Step::AskReview), "{verdict:?}");
+    assert_eq!(verdict.fixes, slice::from_ref(&fix));
+    desk.review(&two, "r2", passes()).await;
+    let verdict = desk.verdict().await;
+    assert_eq!((verdict.stage, verdict.round), (Stage::ToAccept, Some(2)));
+    assert_eq!(desk.scopes().await, [None, Some(one)]);
+
+    // The next one is not made for it any more.
+    desk.verified(THIRD).await;
+    assert_eq!(desk.verdict().await.fixes, []);
+
+    // What the user sends back is there to look at in the same way.
+    let (desk, _) = in_round_2().await;
+    let fixes = desk.verdict().await.fixes;
+    assert_eq!(fixes.len(), 1);
+    assert_eq!(fixes[0].finding, finding("Wrong zone"));
+}
+
+#[tokio::test]
+async fn what_passed_is_read_anew_when_something_else_is_asked_for() {
+    for stricter in [false, true] {
+        let (mut desk, two) = in_round_2().await;
+        desk.report(answer(&two, reader(), "r2", passes())).await;
+        desk.accept(&two).await.unwrap();
+        if stricter {
+            desk.facts.policy.as_mut().unwrap().reviews = Some(other_models(1));
+        } else {
+            desk.edit(|brief| brief.goal = "Export all of it".into())
+                .await;
         }
-        desk.send_back(&one).await.unwrap();
-        let two = desk.verified(SECOND).await;
-        desk.ask(&two, vec![seat("r2", reader())]).await.unwrap();
-        if when == 1 {
-            desk.report(first.clone()).await;
-        }
-        let second = answer(&two, reader(), "r2", blocks("Wrong day"));
-        let second = desk.report(second).await;
-        if when == 2 {
-            desk.send_back(&two).await.unwrap();
-            desk.report(first).await;
-        }
+        desk.review(&two, "r3", blocks("Not all of it")).await;
+        assert_eq!(desk.scopes().await.last(), Some(&None));
         let verdict = desk.verdict().await;
-        assert_eq!(verdict.stage, Stage::Blocked, "{when}");
-        assert_eq!(verdict.steps, [], "{when}");
-        assert_eq!(worth(&verdict, &second), Worth::Counts, "{when}");
+        assert_eq!((verdict.stage, verdict.round), (Stage::InReview, Some(1)));
+        assert_eq!(verdict.steps, [Step::SendBack]);
+        assert_eq!(verdict.fixes, []);
+        desk.send_back(&two).await.unwrap();
+        let three = desk.verified(THIRD).await;
+        desk.review(&three, "r4", blocks("Still not")).await;
+        let verdict = desk.verdict().await;
+        assert_eq!((verdict.stage, verdict.round), (Stage::Blocked, Some(2)));
     }
+
+    // Asked again for the same, it is still round 2.
+    let (mut desk, two) = in_round_2().await;
+    desk.report(answer(&two, reader(), "r2", passes())).await;
+    desk.facts.policy.as_mut().unwrap().valid_ms = Some(10);
+    desk.facts.now = 111;
+    desk.report(check(&two, 111, Outcome::Passed)).await;
+    desk.review(&two, "r3", blocks("Wrong day")).await;
+    assert_eq!(desk.stage().await, Stage::Blocked);
 }
 
 #[tokio::test]
@@ -1089,11 +1154,11 @@ async fn late_and_repeated_reports_change_nothing_now() {
     let other = send(&HostStep::Report(check(&one, 90, Outcome::Passed))).await;
     assert!(matches!(other, Err(TaskError::RequestReused)), "{other:?}");
 
-    // Of two runs the one reported last counts, also when the clock was set back in between.
+    // Of two runs the one reported last counts, whatever the clock says.
     let passed = desk.report(check(&one, 100, Outcome::Passed)).await;
     assert_eq!(desk.stage().await, Stage::InReview);
-    desk.facts.now = 50;
-    let failure = desk.report(check(&one, 50, Outcome::Failed)).await;
+    desk.facts.now = 95;
+    let failure = desk.report(check(&one, 95, Outcome::Failed)).await;
     let verdict = desk.verdict().await;
     assert_eq!(worth(&verdict, &passed), Worth::Replaced);
     let failed = Missing::Check {
@@ -1101,9 +1166,14 @@ async fn late_and_repeated_reports_change_nothing_now() {
         why: CheckGap::Failed { evidence: failure },
     };
     assert!(verdict.missing.contains(&failed), "{verdict:?}");
-    desk.report(check(&one, 40, Outcome::Passed)).await;
+    // But a pass that is reported late does not hide a run that failed after it.
+    let older = desk.report(check(&one, 94, Outcome::Passed)).await;
+    let verdict = desk.verdict().await;
+    assert!(verdict.missing.contains(&failed), "{verdict:?}");
+    assert_eq!(worth(&verdict, &older), Worth::Replaced);
+    desk.report(check(&one, 95, Outcome::Passed)).await;
     assert_eq!(desk.stage().await, Stage::InReview);
-    let to_come = HostStep::Report(check(&one, 51, Outcome::Passed));
+    let to_come = HostStep::Report(check(&one, 96, Outcome::Passed));
     assert!(refused(desk.host(to_come).await));
     desk.facts.now = 100;
 

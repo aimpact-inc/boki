@@ -18,8 +18,8 @@ pub use evidence::{
 };
 pub use storage::TaskStore;
 pub use verdict::{
-    Accepted, CheckGap, CheckRule, Facts, Judged, Lapse, Missing, Policy, Relation, Reviews, Stage,
-    Step, Verdict, Worth, decide,
+    Accepted, CheckGap, CheckRule, Facts, Fix, Judged, Lapse, Missing, Policy, Relation, Reviews,
+    Stage, Step, Verdict, Worth, decide,
 };
 
 /// The most tasks of one [`TaskView`].

@@ -118,6 +118,9 @@ pub struct Verdict {
     pub steps: Vec<Step>,
     /// All evidence of the task, the oldest first, and what each piece is worth now.
     pub evidence: Vec<Judged>,
+    /// What whoever works on it was given to put right. Reviewers have to look at each of these too,
+    /// also when they only read what changed.
+    pub fixes: Vec<Fix>,
     /// The version that is being judged. None while there is work to do.
     pub candidate: Option<Candidate>,
     /// 1, and one more each time the work was sent back.
@@ -174,16 +177,19 @@ pub enum Missing {
     /// can ever count.
     ImplementerModelUnknown,
     /// It has to change, whatever other reviewers say. It can also be about a version before.
-    Blocking {
-        /// The evidence that says so.
-        evidence: String,
-        finding: Finding,
-    },
+    Blocking(Fix),
     Reviews {
         needed: u8,
         have: u8,
         other_model: bool,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fix {
+    /// The evidence that asks for it.
+    pub evidence: String,
+    pub finding: Finding,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -295,7 +301,7 @@ impl Missing {
         matches!(
             self,
             Self::OpenReview(_)
-                | Self::Blocking { .. }
+                | Self::Blocking(_)
                 | Self::Reviews { .. }
                 | Self::ImplementerModelUnknown
         )
@@ -344,153 +350,238 @@ impl<'a> Asks<'a> {
     }
 }
 
-/// The reviews of a task. All of it is worked out anew each time from what was said about which
-/// version, so that it makes no difference when an answer arrives.
+/// The reviews of a task, followed from the first entry to the last. What is over by then is not
+/// changed by an answer that comes later: a round keeps its number, and a finding that was handed
+/// over stays so.
 pub(super) struct Rounds<'a> {
-    record: &'a Record,
-    /// Each candidate with the number of its round, in the order in which they were put up.
-    numbers: Vec<(&'a str, u8)>,
-    /// The number of a candidate that would be put up now.
+    /// In the order in which they were put up, or put up again.
+    versions: Vec<Version<'a>>,
+    /// Everyone who worked on them, in the same order.
+    makers: Vec<&'a By>,
+    /// The number of a version that would be put up now.
     next: u8,
-    /// The findings that nobody has sent back since they came in.
-    waiting: Vec<(&'a str, &'a Evidence)>,
+    /// The findings that nobody was given yet.
+    waiting: Vec<Found<'a>>,
+    /// What the versions of this count have to put right, and the next reviewer looks at.
+    fixes: Vec<Found<'a>>,
+    /// The findings of a last round. They stay for good.
+    last: Vec<Found<'a>>,
+}
+
+struct Version<'a> {
+    id: &'a str,
+    number: u8,
+    /// So many of the makers worked on it.
+    makers: usize,
+    /// Each with the number that it had when it was asked for.
+    rounds: Vec<(&'a Round, u8)>,
+    answers: Vec<&'a Evidence>,
+}
+
+#[derive(Clone, Copy)]
+struct Found<'a> {
+    id: &'a str,
+    evidence: &'a Evidence,
+    number: u8,
+}
+
+impl Found<'_> {
+    fn all(found: &[Self]) -> impl Iterator<Item = Fix> {
+        found.iter().flat_map(|found| {
+            let findings = found.evidence.findings().iter();
+            findings.map(|finding| Fix {
+                evidence: found.id.to_owned(),
+                finding: finding.clone(),
+            })
+        })
+    }
+}
+
+impl<'a> Version<'a> {
+    fn open(&self) -> impl Iterator<Item = &'a Seat> {
+        let seats = self.rounds.iter().flat_map(|(round, _)| &round.seats);
+        seats.filter(|seat| self.answers.iter().all(|e| !e.answers(&seat.id)))
+    }
+
+    /// As many independent reviewers as asked for have answered in a round that asked for the same,
+    /// and no one is left.
+    fn is_read(&self, asks: Asks, makers: &[&By]) -> bool {
+        let same = self.rounds.iter().map(|(round, _)| round);
+        let same: Vec<_> = same.filter(|round| Asks::of(round) == asks).collect();
+        let mut independent = vec![];
+        for evidence in &self.answers {
+            if let By::Agent(agent) = &evidence.by
+                && !evidence.ended()
+                && same
+                    .iter()
+                    .any(|round| round.seats.iter().any(|seat| evidence.answers(&seat.id)))
+                && Relation::of(agent, &makers[..self.makers]).counts(asks.other_model)
+            {
+                add(&mut independent, agent, asks.other_model);
+            }
+        }
+        independent.len() >= usize::from(asks.count) && self.open().next().is_none()
+    }
+
+    /// Its reviews are over, and found nothing.
+    fn passed(&self, makers: &[&By]) -> bool {
+        self.rounds
+            .last()
+            .is_some_and(|(last, _)| self.is_read(Asks::of(last), makers))
+            && !self.answers.iter().any(|evidence| evidence.blocks())
+    }
+
+    /// The number of a round that would be asked for now. What passed was right for what was asked
+    /// for then. When something else is asked for, the count begins again.
+    fn number_for(&self, asks: Asks, makers: &[&By]) -> u8 {
+        let last = self.rounds.last().map(|(round, _)| Asks::of(round));
+        if last.is_some_and(|last| last != asks) && self.passed(makers) {
+            1
+        } else {
+            self.number
+        }
+    }
 }
 
 impl<'a> Rounds<'a> {
     pub fn of(record: &'a Record) -> Self {
         let mut rounds = Self {
-            record,
-            numbers: vec![],
+            versions: vec![],
+            makers: vec![],
             next: 1,
             waiting: vec![],
+            fixes: vec![],
+            last: vec![],
         };
-        let findings: Vec<_> = record
-            .evidence()
-            .filter(|(_, evidence)| evidence.blocks())
-            .collect();
-        // Where the present attempt begins in `numbers`.
-        let mut attempt = 0;
+        let mut working = true;
         for filed in &record.entries {
             match &filed.entry {
                 Entry::Candidate(candidate) => {
-                    if rounds.numbers.len() > attempt {
-                        rounds.next = rounds.after_last();
+                    // What came in while there was nothing to send back was told to whoever made
+                    // this one. The store has seen to that.
+                    if !working || !rounds.waiting.is_empty() {
+                        rounds.hand_over();
                     }
-                    rounds.numbers.push((&candidate.id, rounds.next));
+                    working = false;
+                    rounds.put_up(candidate);
                 }
-                Entry::Evidence(evidence) if evidence.blocks() => {
-                    rounds.waiting.push((&filed.request, evidence));
-                }
-                // The fix is for what is sent back now, and for what is still to come about the
-                // same versions.
                 Entry::SentBack { .. } => {
-                    let ours = &rounds.numbers[attempt..];
-                    let about = |id: &str| ours.iter().any(|(ours, _)| *ours == id);
-                    let late = findings.iter().filter(|(_, e)| about(&e.candidate));
-                    let found = rounds.waiting.iter().chain(late);
-                    let worst = found.map(|(_, e)| rounds.number(&e.candidate)).max();
-                    rounds.next = match worst {
-                        Some(number) => ROUNDS_MAX.min(number + 1),
-                        None => rounds.after_last(),
-                    };
-                    rounds.waiting.clear();
-                    attempt = rounds.numbers.len();
+                    rounds.hand_over();
+                    working = true;
                 }
-                _ => {}
+                Entry::Asked(round) => rounds.ask(round),
+                Entry::Evidence(evidence) => rounds.answer(&filed.request, evidence),
+                Entry::Accepted(_) => {}
             }
         }
         rounds
     }
 
-    /// A round that everybody passed ends the count, so that a target which moves later does not use
-    /// it up. One that was cut short keeps it.
-    fn after_last(&self) -> u8 {
-        match self.numbers.last() {
-            Some((id, number)) if !self.passed(id) => *number,
-            _ => 1,
+    /// What is known by now goes to whoever makes the next version. A round that everybody passed
+    /// ends the count, so that a target which moves later does not use it up. One that was cut short
+    /// keeps it.
+    fn hand_over(&mut self) {
+        let Some(last) = self.versions.last() else {
+            return;
+        };
+        self.next = last.number;
+        if last.passed(&self.makers) {
+            self.next = 1;
+            self.fixes.clear();
+        }
+        if let Some(worst) = self.waiting.iter().map(|found| found.number).max() {
+            self.next = ROUNDS_MAX.min(worst + 1);
+            self.fixes.append(&mut self.waiting);
         }
     }
 
-    pub fn number(&self, candidate: &str) -> u8 {
-        let its = self.numbers.iter().filter(|(id, _)| *id == candidate);
-        its.map(|(_, number)| *number).max().unwrap_or(self.next)
+    fn put_up(&mut self, candidate: &'a Candidate) {
+        self.makers.extend(&candidate.implementers);
+        let before = self.versions.iter().position(|v| v.id == candidate.id);
+        let (rounds, answers) = before
+            .map(|before| self.versions.remove(before))
+            .map_or_else(Default::default, |known| (known.rounds, known.answers));
+        self.versions.push(Version {
+            id: &candidate.id,
+            number: self.next,
+            makers: self.makers.len(),
+            rounds,
+            answers,
+        });
     }
 
-    /// What has to change before anything goes on. A finding of the last round stays for good.
-    fn blocking(&self) -> impl Iterator<Item = (&'a str, &'a Evidence)> {
-        self.record.evidence().filter(|(id, evidence)| {
-            let waits = self.waiting.iter().any(|(waiting, _)| waiting == id);
-            evidence.blocks() && (waits || self.is_last(evidence))
-        })
+    fn ask(&mut self, round: &'a Round) {
+        let known = |version: &Version| version.id == round.candidate;
+        let Some(at) = self.versions.iter().position(known) else {
+            return;
+        };
+        let version = &mut self.versions[at];
+        let number = version.number_for(Asks::of(round), &self.makers);
+        if number < version.number {
+            self.fixes.clear();
+        }
+        version.number = number;
+        version.rounds.push((round, number));
     }
 
-    fn is_last(&self, evidence: &Evidence) -> bool {
-        self.number(&evidence.candidate) >= ROUNDS_MAX
+    fn answer(&mut self, id: &'a str, evidence: &'a Evidence) {
+        let known = |version: &&mut Version| version.id == evidence.candidate;
+        let Some(version) = self.versions.iter_mut().find(known) else {
+            return;
+        };
+        let asked = |round: &Round| round.seats.iter().any(|seat| evidence.answers(&seat.id));
+        let Some((_, number)) = version.rounds.iter().find(|(round, _)| asked(round)) else {
+            return;
+        };
+        let found = Found {
+            id,
+            evidence,
+            number: *number,
+        };
+        version.answers.push(evidence);
+        if evidence.blocks() {
+            let last = found.number >= ROUNDS_MAX;
+            let list = if last {
+                &mut self.last
+            } else {
+                &mut self.waiting
+            };
+            list.push(found);
+        }
     }
 
-    fn rounds(&self, candidate: &str) -> impl Iterator<Item = &'a Round> {
-        let rounds = self.record.rounds();
-        rounds.filter(move |round| round.candidate == candidate)
+    fn version(&self, candidate: &str) -> Option<&Version<'a>> {
+        self.versions.iter().find(|v| v.id == candidate)
     }
 
     /// The seats that have no answer yet.
     pub fn open(&self, candidate: &str) -> Vec<&'a Seat> {
-        let answered = |seat: &&Seat| {
-            self.record
-                .evidence()
-                .any(|(_, e)| matches!(&e.fact, Fact::Review { review, .. } if *review == seat.id))
-        };
-        self.rounds(candidate)
-            .flat_map(|round| &round.seats)
-            .filter(|seat| !answered(seat))
-            .collect()
+        let version = self.version(candidate);
+        version.into_iter().flat_map(Version::open).collect()
     }
 
-    /// As many independent reviewers as asked for have answered, and no one is left.
-    fn complete(&self, candidate: &str, asks: Asks, rounds: &[&Round]) -> bool {
-        let implementers = self.record.implementers(candidate);
-        let mut independent = vec![];
-        for (_, evidence) in self.record.evidence() {
-            if let Fact::Review { review, opinion } = &evidence.fact
-                && let By::Agent(agent) = &evidence.by
-                && *opinion != Opinion::Ended
-                && rounds
-                    .iter()
-                    .any(|r| r.seats.iter().any(|s| s.id == *review))
-                && Relation::of(agent, &implementers).counts(asks.other_model)
-            {
-                add(&mut independent, agent, asks.other_model);
-            }
-        }
-        independent.len() >= usize::from(asks.count) && self.open(candidate).is_empty()
+    /// The round of a version that was reviewed.
+    fn number(&self, candidate: &str) -> Option<u8> {
+        let version = self.version(candidate)?;
+        (!version.rounds.is_empty()).then_some(version.number)
     }
 
-    /// Its reviews are over, and found nothing.
-    fn passed(&self, candidate: &str) -> bool {
-        let found = |evidence: &Evidence| evidence.candidate == candidate && evidence.blocks();
-        let rounds: Vec<_> = self.rounds(candidate).collect();
-        let last = rounds.last();
-        last.is_some_and(|last| self.complete(candidate, Asks::of(last), &rounds))
-            && !self.record.evidence().any(|(_, evidence)| found(evidence))
-    }
-
-    /// All of `candidate` has been read in the way that is asked for. A round that started from
-    /// another version did so because that one had been read in the same way.
-    fn is_read(&self, candidate: &str, asks: Asks) -> bool {
-        let same = self.rounds(candidate).filter(|r| Asks::of(r) == asks);
-        self.complete(candidate, asks, &same.collect::<Vec<_>>())
+    /// What has to change before anything goes on.
+    fn blocking(&self) -> Vec<Found<'a>> {
+        self.last.iter().chain(&self.waiting).copied().collect()
     }
 
     /// The version that a review of `candidate` can start from: only what changed since then, and
-    /// what that touches, has to be read. None: all of it.
+    /// what that touches, has to be read. None: all of it. A version that was itself read from
+    /// another one on was so because that one had been read in the same way.
     pub fn since(&self, candidate: &str, asks: Asks) -> Option<String> {
-        if self.number(candidate) == 1 {
+        if self.version(candidate)?.number_for(asks, &self.makers) == 1 {
             return None;
         }
-        let mut before = self.numbers.iter().rev().map(|(id, _)| *id);
+        let mut before = self.versions.iter().rev();
         before
-            .find(|id| *id != candidate && self.is_read(id, asks))
-            .map(ToOwned::to_owned)
+            .find(|version| version.id != candidate && version.is_read(asks, &self.makers))
+            .map(|version| version.id.to_owned())
     }
 }
 
@@ -537,7 +628,7 @@ impl<'a> Case<'a> {
     /// `counted` are the reviewers whose pass counts already.
     fn worth(&self, id: &str, evidence: &'a Evidence, counted: &mut Vec<&'a Agent>) -> Worth {
         // What has to change stays so, whatever became of the target, the policy or the time.
-        if self.rounds.blocking().any(|(blocking, _)| blocking == id) {
+        if self.rounds.blocking().iter().any(|found| found.id == id) {
             return Worth::Counts;
         }
         let Some(current) = self.current.filter(|c| c.id == evidence.candidate) else {
@@ -616,14 +707,29 @@ impl<'a> Case<'a> {
         if !rules.any(|rule| rule.definition == definition) {
             return Worth::OtherDefinition;
         }
-        // The one that was reported last, because a clock can be set back.
-        let last = self.record.evidence().filter(|(_, other)| {
-            other.candidate == evidence.candidate
-                && other.by == By::Boki
-                && matches!(&other.fact, Fact::Check { check: its, definition: defined, .. }
-                    if its == check && defined == definition)
+        let runs = self.record.evidence().filter_map(|(id, other)| {
+            let same = other.candidate == evidence.candidate && other.by == By::Boki;
+            match &other.fact {
+                Fact::Check {
+                    check: its,
+                    definition: defined,
+                    outcome,
+                } if same && its == check && defined == definition => {
+                    Some((id, other.at, *outcome))
+                }
+                _ => None,
+            }
         });
-        if last.last().map(|(last, _)| last) != Some(id) {
+        let runs: Vec<_> = runs.collect();
+        // The one that was reported last. But a report can be late, so a pass does not take the place
+        // of a run that ended after it without passing.
+        let valid = runs.last().map(|last| {
+            let later = runs.iter().filter(|(_, ended, outcome)| {
+                last.2 == Outcome::Passed && *outcome != Outcome::Passed && *ended > last.1
+            });
+            later.last().unwrap_or(last).0
+        });
+        if valid != Some(id) {
             Worth::Replaced
         } else if outcome == Outcome::Passed && self.expired(evidence) {
             Worth::Expired
@@ -752,21 +858,17 @@ pub fn decide(record: &Record, facts: &Facts) -> Verdict {
     let accepted = accepted(record, &case);
     let holds = accepted.as_ref().is_some_and(|it| it.lapsed.is_none());
     let finished = holds && current.is_some_and(|candidate| candidate.target.is_none());
-    let blocking = !finished && rounds.blocking().next().is_some();
-    let blocked = blocking && rounds.blocking().any(|(_, e)| rounds.is_last(e));
+    let blocking = !finished && !rounds.blocking().is_empty();
+    let blocked = blocking && !rounds.last.is_empty();
 
     let mut missing = vec![];
     let mut steps = vec![];
     if !record.newer.is_empty() {
         missing.push(Missing::NewerBoki);
     }
-    let findings = rounds.blocking().flat_map(|(id, evidence)| {
-        let findings = evidence.findings().iter();
-        findings.map(|finding| Missing::Blocking {
-            evidence: id.to_owned(),
-            finding: finding.clone(),
-        })
-    });
+    let findings = Found::all(&rounds.blocking())
+        .map(Missing::Blocking)
+        .collect::<Vec<_>>();
     if current.is_none() {
         missing.push(Missing::NoCandidate);
         missing.extend(findings);
@@ -872,9 +974,8 @@ pub fn decide(record: &Record, facts: &Facts) -> Verdict {
         missing,
         steps,
         evidence,
-        round: current
-            .filter(|now| record.rounds().any(|round| round.candidate == now.id))
-            .map(|now| rounds.number(&now.id)),
+        fixes: Found::all(&rounds.fixes).collect(),
+        round: current.and_then(|now| rounds.number(&now.id)),
         candidate: current.cloned(),
         attempt: record.attempt(),
         accepted,
