@@ -12,7 +12,7 @@
   - `byok-sdk/examples/mobile-remote-app/src/transport/origin-gate.ts:1-154`
   - `byok-sdk/examples/mobile-remote-app/src/platform/lifecycle.ts:1-23`
   - `byok-sdk/examples/mobile-remote-app/src/state/store.ts:382,477,776`
-- **实现位置**：D1–D3 与 D5 的监听、限流、会话和撤销在 SDK 的 `byok-remote`（[SDK ADR-0026](https://github.com/aimpact-inc/byok-rust/blob/b25603e0a12913a1821ff04f5d82a4275fcd8223/docs/adr/0026-remote-crates.md)）。D4 的方法清单和 D6 的过滤在本仓 `crates/boki-remote`，由 `BokiPhones` 接上
+- **实现位置**：D1–D3 与 D5 的监听、限流、会话和撤销在 SDK 的 `byok-remote`（[SDK ADR-0026](https://github.com/aimpact-inc/byok-rust/blob/e41adf55705a5fa72b69da00271436309a6c374e/docs/adr/0026-remote-crates.md)）。D4 的方法清单和 D6 的过滤在本仓 `crates/boki-remote`，由 `BokiPhones` 接上
 - **加密权威**：`byok-rust/crates/byok-wire/src/direct_channel.rs:1-67`（**零修改复用**）
 - **关联文档**：[p0-capability-baseline.md](../research/p0-capability-baseline.md)、[ADR-0001](0001-pure-rust-nsh-and-shell.md)、[ADR-0002](0002-client-identities-and-testing.md)。
 

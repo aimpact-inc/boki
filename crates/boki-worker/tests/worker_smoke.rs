@@ -50,7 +50,10 @@ mod smoke {
 
         assert!(by_id.contains_key("codex"), "missing codex descriptor");
         assert!(by_id.contains_key("claude"), "missing claude descriptor");
-        assert!(!by_id.contains_key("cursor"));
+        assert!(
+            !by_id.contains_key("cursor"),
+            "cursor driver should be removed"
+        );
         for id in ["grok", "opencode", "agy", "dsh", "hermes", "omp"] {
             let driver = by_id.get(id).expect("missing task driver").descriptor();
             assert!(driver.mcp_servers && !driver.read_only, "{id}");
