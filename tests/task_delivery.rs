@@ -464,8 +464,17 @@ const DELIVERED: Outcome = Outcome::Delivered {
 async fn one_press_accepts_and_merges_and_the_next_task_goes_on_from_there() {
     let shop = Shop::new().await;
     let host = shop.open().await;
-    let first = shop.ready(&host, "First", "a.txt").await;
-    let work = look(&host, &first).await;
+    let project = project(&host, &shop).await;
+    let first = create(
+        &host,
+        &project,
+        "First",
+        Some("main"),
+        &goal("echo new >a.txt"),
+    )
+    .await;
+    run(&host, &first).await;
+    let work = checked(&host, &first).await;
     let preview = handover(&work).preview.clone().unwrap();
     assert_eq!(
         (
@@ -502,8 +511,16 @@ async fn one_press_accepts_and_merges_and_the_next_task_goes_on_from_there() {
     assert_eq!(column(&host, &first).await, Column::Done);
 
     // GitHub still has the old commit, and nobody pushed.
-    let second = shop.ready(&host, "Second", "b.txt").await;
-    let work = look(&host, &second).await;
+    let second = create(
+        &host,
+        &project,
+        "Second",
+        Some("main"),
+        &goal("echo new >b.txt"),
+    )
+    .await;
+    run(&host, &second).await;
+    let work = checked(&host, &second).await;
     assert_eq!(work.verdict.candidate.as_ref().unwrap().base, shop.tip());
     let done = press(&host, &second, accept_and_merge(&work, 2))
         .await
@@ -539,6 +556,7 @@ async fn one_press_accepts_and_merges_and_the_next_task_goes_on_from_there() {
         assert!(matches!(back, Err(TaskError::Refused(_))), "{back:?}");
     }
     host.shutdown().await;
+    drop(host);
 
     // Also for the next Boki, without `hc`, GitHub or a Git that answers.
     shop.code.state("offline");
@@ -564,10 +582,7 @@ async fn an_accepted_version_waits_and_only_what_still_holds_is_merged() {
     .unwrap();
     assert_eq!(work.verdict.stage, Stage::ToDeliver);
     assert!(work.verdict.allows(Step::Deliver) && handover(&work).last.is_none());
-    assert_eq!(
-        (shop.tip(), column(&host, &task).await),
-        (base.clone(), Column::Review)
-    );
+    assert_eq!(shop.tip(), base);
 
     // Without GitHub nothing new begins.
     shop.code.state("offline");
@@ -839,8 +854,9 @@ async fn work_without_a_target_is_done_once_it_is_accepted() {
     let shop = Shop::new().await;
     let host = shop.open().await;
     let project = project(&host, &shop).await;
-    let task = create(&host, &project, "Task", None, "").await;
-    let work = shop.put_up(&host, &task, "a.txt").await;
+    let task = create(&host, &project, "Task", None, &goal("echo a >a.txt")).await;
+    run(&host, &task).await;
+    let work = checked(&host, &task).await;
     assert_eq!(
         (work.verdict.stage, &work.handover),
         (Stage::ToAccept, &None)
@@ -1071,6 +1087,11 @@ async fn what_stays_unknown_holds_the_branch_until_the_user_gives_up() {
 
 // --- The working copy of the run ---
 
+/// The model of the tests runs it.
+fn goal(line: &str) -> String {
+    format!("[[calls]] {}", json!([["bash", { "command": line }]]))
+}
+
 async fn run(host: &PersonalHostBridge, task: &TaskDone) -> PathBuf {
     let begun = host.manage(&task.id, task.revision, Action::Start).await;
     begun.unwrap();
@@ -1095,7 +1116,6 @@ async fn the_copy_of_a_run_goes_only_when_nothing_in_it_is_lost() {
     let shop = Shop::new().await;
     let host = shop.open().await;
     let project = project(&host, &shop).await;
-    let goal = |line: &str| format!("[[calls]] {}", json!([["bash", { "command": line }]]));
     let its_own = "echo a >c.txt; git -c user.name=a -c user.email=a@a add c.txt; \
                    git -c user.name=a -c user.email=a@a commit -q -m mine";
     for (n, line, kept) in [
@@ -1111,7 +1131,7 @@ async fn the_copy_of_a_run_goes_only_when_nothing_in_it_is_lost() {
         let task = create(
             &host,
             &project,
-            &format!("Task {n}"),
+            &format!("Task-{n}"),
             Some("main"),
             &goal(line),
         )

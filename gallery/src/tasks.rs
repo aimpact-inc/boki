@@ -224,6 +224,7 @@ fn work(id: &str) -> Work {
         basis,
         verdict,
         checking,
+        handover: None,
     }
 }
 

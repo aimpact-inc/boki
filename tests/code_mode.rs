@@ -980,6 +980,7 @@ impl BoardFixture {
             basis,
             verdict,
             checking,
+            handover: None,
         }
     }
 }
@@ -1148,6 +1149,7 @@ impl boki_app::store::StoreBackend for BoardFixture {
                     by: By::User,
                 });
             }
+            _ => panic!("the owner did not press this"),
         }
         let _ = answer.send(Ok(self.look()));
     }
