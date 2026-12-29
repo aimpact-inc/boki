@@ -11,7 +11,7 @@ use std::time::Duration;
 use boki_app::bridge::{PersonalHostBridge, PersonalHostConfig, RuntimeSource};
 use boki_app::tasks::{
     Brief, Source, TaskAction, TaskChange, TaskCommand, TaskDone, TaskError, TaskQuery, TaskState,
-    TaskTotals, TaskView,
+    TaskStore, TaskTotals, TaskView,
 };
 use byok_kernel::TenantId;
 use byok_remote::{
@@ -112,6 +112,18 @@ fn depend(on: &[&TaskDone]) -> TaskChange {
     }
 }
 
+fn from_message(project: &TaskDone, title: &str, message: &str) -> TaskAction {
+    TaskAction::Create {
+        project: project.id.clone(),
+        brief: brief(title),
+        source: Some(Source::Message {
+            thread: "thread-main".into(),
+            message: message.into(),
+        }),
+        parent: None,
+    }
+}
+
 /// Each action under a request of its own.
 async fn run(host: &PersonalHostBridge, action: TaskAction) -> Result<TaskDone, TaskError> {
     let mut id = [0u8; 8];
@@ -208,21 +220,13 @@ async fn a_repository_is_one_project_and_a_clone_another() {
     let roots: Vec<_> = view.projects.iter().map(|p| Path::new(&p.root)).collect();
     assert_eq!(roots, [&shop, &clone]);
 
-    // The same issue number in both. Within a project it makes one task.
-    let issue = |project: &TaskDone, title: &str| TaskAction::Create {
-        project: project.id.clone(),
-        brief: brief(title),
-        source: Some(Source::Issue {
-            host: "github.com".into(),
-            repository: "example/shop".into(),
-            number: 7,
-        }),
-        parent: None,
-    };
-    let here = run(&host, issue(&first, "Here")).await.unwrap();
-    let there = run(&host, issue(&second, "There")).await.unwrap();
-    assert_ne!(here.id, there.id);
-    let again = run(&host, issue(&first, "Here again")).await.unwrap();
+    // The same message for both. Within a project it makes one task.
+    let here = run(&host, from_message(&first, "Here", "m7")).await;
+    let there = run(&host, from_message(&second, "There", "m7")).await;
+    let here = here.unwrap();
+    assert_ne!(here.id, there.unwrap().id);
+    let again = run(&host, from_message(&first, "Here again", "m7")).await;
+    let again = again.unwrap();
     assert_eq!((again.id, again.created), (here.id, false));
     assert_eq!(titles(&all(&host).await), ["Here", "There"]);
     let only = TaskQuery {
@@ -232,9 +236,123 @@ async fn a_repository_is_one_project_and_a_clone_another() {
     };
     assert_eq!(titles(&host.tasks(only).await.unwrap()), ["There"]);
 
+    // Without the file that names its repository a worktree belongs to none.
+    std::fs::remove_file(shop.join(".git/worktrees/shop-export/commondir")).unwrap();
+    let lost = run(&host, register(&copy)).await;
+    assert!(matches!(lost, Err(TaskError::NoRepository)), "{lost:?}");
     std::fs::create_dir(home.root.join("notes")).unwrap();
     let none = run(&host, register(&home.root.join("notes"))).await;
     assert!(matches!(none, Err(TaskError::NoRepository)), "{none:?}");
+}
+
+#[tokio::test]
+async fn the_root_of_a_project_is_a_work_tree() {
+    let home = Home::new();
+    let host = home.open();
+    let part = home.repository("part");
+    git(&part, &["commit", "-q", "--allow-empty", "-m", "first"]);
+    let app = home.repository("app");
+    let from = part.to_str().unwrap();
+    let allow = "protocol.file.allow=always";
+    let add = [
+        "-c",
+        allow,
+        "submodule",
+        "--quiet",
+        "add",
+        from,
+        "a #1 part",
+    ];
+    git(&app, &add);
+    let module = app.join("a #1 part");
+    git(&module, &["worktree", "add", "-q", "../../module-copy"]);
+    let store = home.root.join("store");
+    let apart = home.root.join("apart");
+    std::fs::create_dir(&apart).unwrap();
+    let separate = format!("--separate-git-dir={}", store.display());
+    git(&apart, &["init", "-q", &separate]);
+    git(&apart, &["commit", "-q", "--allow-empty", "-m", "first"]);
+    git(&apart, &["worktree", "add", "-q", "../apart-copy"]);
+    let bare = home.root.join("bare");
+    std::fs::create_dir(&bare).unwrap();
+    git(&bare, &["clone", "-q", "--bare", from, ".git"]);
+    git(&bare, &["worktree", "add", "-q", "../bare-copy"]);
+
+    // Git writes down where a submodule is, and nothing about the other two.
+    let copy = home.root.join("module-copy");
+    let known = run(&host, register(&copy)).await.unwrap();
+    for untold in ["apart-copy", "bare-copy", "bare"] {
+        let refused = run(&host, register(&home.root.join(untold))).await;
+        assert!(
+            matches!(refused, Err(TaskError::NoMainFolder)),
+            "{untold}: {refused:?}"
+        );
+    }
+    assert_eq!(run(&host, register(&module)).await.unwrap().id, known.id);
+    run(&host, register(&apart)).await.unwrap();
+    let view = all(&host).await;
+    let roots: Vec<_> = view.projects.iter().map(|p| Path::new(&p.root)).collect();
+    assert_eq!(roots, [&module, &apart]);
+}
+
+#[tokio::test]
+async fn a_new_task_goes_last_whatever_the_clock_says() {
+    let home = Home::new();
+    let folder = home.repository("shop");
+    let file = home.root.join("tasks.sqlite");
+    let open = || {
+        let store = SqliteStore::open(&file).unwrap();
+        TaskStore::new(Arc::new(store), Home::tenant())
+    };
+    let shown = async |tasks: &TaskStore| {
+        let query = TaskQuery {
+            limit: 100,
+            ..TaskQuery::default()
+        };
+        let view = tasks.view(query).await.unwrap();
+        titles(&view).concat()
+    };
+    let tasks = open();
+    let project = tasks.command(command("shop", register(&folder)), 1_000);
+    let project = project.await.unwrap().id;
+    let make = |title: &str| command(title, create(&project, title));
+    let a = tasks.command(make("a"), 1_000).await.unwrap();
+    let b = tasks.command(make("b"), 1_000).await.unwrap();
+    let to_the_end = TaskChange::Move { after: Some(b.id) };
+    let moved = command("move", change(&a, to_the_end));
+    tasks.command(moved, 1_000).await.unwrap();
+    tasks.command(make("c"), 1_000).await.unwrap();
+    assert_eq!(shown(&tasks).await, "bac");
+    drop(tasks);
+
+    let tasks = open();
+    tasks.command(make("d"), 10).await.unwrap();
+    assert_eq!(shown(&tasks).await, "bacd");
+}
+
+#[tokio::test]
+async fn a_cancelled_task_gives_its_source_back() {
+    let home = Home::new();
+    let host = home.open();
+    let project = run(&host, register(&home.repository("shop")))
+        .await
+        .unwrap();
+    let old = run(&host, from_message(&project, "Old", "m1")).await;
+    let old = old.unwrap();
+    run(&host, change(&old, TaskChange::Cancel)).await.unwrap();
+    let new = run(&host, from_message(&project, "New", "m1")).await;
+    let new = new.unwrap();
+    assert!(new.created);
+    assert_ne!(new.id, old.id);
+    let again = run(&host, from_message(&project, "Third", "m1")).await;
+    let again = again.unwrap();
+    assert_eq!((again.id, again.created), (new.id, false));
+    assert_eq!(titles(&all(&host).await), ["Old", "New"]);
+
+    for unusable in [String::new(), "m".repeat(257)] {
+        let refused = run(&host, from_message(&project, "None", &unusable)).await;
+        assert!(matches!(refused, Err(TaskError::Refused(_))), "{refused:?}");
+    }
 }
 
 #[tokio::test]
@@ -335,21 +453,27 @@ async fn what_a_newer_boki_wrote_stays_as_it_is_and_hides_nothing_else() {
             "{refused:?}"
         );
     }
-    run(&host, change(&mine, TaskChange::Edit(brief("Still mine"))))
+    let edit = TaskChange::Edit(brief("Still mine"));
+    let mine = run(&host, change(&mine, edit)).await.unwrap();
+    // To the end and back to the front, so past the newer one at least once.
+    let last = run(&host, create(&project.id, "Last")).await.unwrap();
+    let to_the_end = TaskChange::Move {
+        after: Some(last.id),
+    };
+    let mine = run(&host, change(&mine, to_the_end)).await.unwrap();
+    assert_eq!(titles(&all(&host).await), ["Last", "Still mine"]);
+    run(&host, change(&mine, TaskChange::Move { after: None }))
         .await
         .unwrap();
     let kept = store.load_row(&tenant, area, &newer.id).await.unwrap();
-    assert_eq!(kept.unwrap().value, body);
+    let kept = kept.unwrap();
+    assert_eq!((kept.revision, kept.value), (newer.revision, body));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn of_changes_at_the_same_time_one_wins() {
     let home = Home::new();
     let host = Arc::new(home.open());
-    let project = run(&host, register(&home.repository("shop")))
-        .await
-        .unwrap();
-    let task = run(&host, create(&project.id, "Export")).await.unwrap();
     let send = |commands: Vec<TaskCommand>| {
         let host = Arc::clone(&host);
         async move {
@@ -361,6 +485,24 @@ async fn of_changes_at_the_same_time_one_wins() {
             running.join_all().await
         }
     };
+
+    // Each under a request of its own, for the same repository and then for the same message.
+    let shop = home.repository("shop");
+    let several = |action: TaskAction, name: &str| {
+        let commands = (0..8).map(|n| command(format!("{name}-{n}"), action.clone()));
+        commands.collect::<Vec<_>>()
+    };
+    let made_once = |done: Vec<Result<TaskDone, TaskError>>| {
+        let done: Vec<_> = done.into_iter().map(Result::unwrap).collect();
+        assert_eq!(done.iter().filter(|done| done.created).count(), 1);
+        assert!(done.iter().all(|other| other.id == done[0].id), "{done:?}");
+        done[0].clone()
+    };
+    let project = made_once(send(several(register(&shop), "register")).await);
+    let from = from_message(&project, "Export", "m1");
+    let task = made_once(send(several(from, "create")).await);
+    let view = all(&host).await;
+    assert_eq!((view.projects.len(), view.tasks.len()), (1, 1));
 
     let edit = |n: usize| change(&task, TaskChange::Edit(brief(&format!("Edit {n}"))));
     let edits = (0..8).map(|n| command(format!("edit-{n}"), edit(n)));

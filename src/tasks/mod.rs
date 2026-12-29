@@ -18,6 +18,7 @@ pub const PAGE_MAX: usize = 200;
 const NAME_MAX: usize = 200;
 const TEXT_MAX: usize = 8_000;
 const CRITERIA_MAX: usize = 50;
+const ID_MAX: usize = 256;
 
 /// A local Git repository that the user registered.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,17 +69,12 @@ pub struct Brief {
     pub delivery: Option<String>,
 }
 
-/// One source makes at most one task in a project.
+/// One source has at most one task in a project that is not cancelled.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Source {
     /// A message of a chat in Boki.
     Message { thread: String, message: String },
-    Issue {
-        host: String,
-        repository: String,
-        number: u64,
-    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,7 +103,7 @@ pub enum TaskAction {
         folder: String,
         target: Option<String>,
     },
-    /// At the end of its project. A source that has a task already makes no other.
+    /// At the end of its project. A source whose task is not cancelled makes no other.
     Create {
         project: String,
         brief: Brief,
@@ -202,6 +198,8 @@ pub enum TaskError {
     RequestReused,
     #[error("This folder isn’t in a Git repository.")]
     NoRepository,
+    #[error("Boki can’t find the main folder of this repository. Choose that folder instead.")]
+    NoMainFolder,
     #[error("This project isn’t in Boki.")]
     NoProject,
     #[error("This task isn’t in Boki.")]
@@ -215,6 +213,21 @@ pub enum TaskError {
     Refused(&'static str),
     #[error(transparent)]
     Store(#[from] StoreError),
+}
+
+impl Source {
+    fn checked(self) -> Result<Self, TaskError> {
+        let Self::Message { thread, message } = &self;
+        if [thread, message]
+            .iter()
+            .any(|id| id.is_empty() || id.len() > ID_MAX)
+        {
+            return Err(TaskError::Refused(
+                "Boki can’t tell which message this is from.",
+            ));
+        }
+        Ok(self)
+    }
 }
 
 impl Brief {

@@ -2120,7 +2120,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let shop = root.join("shop");
-        std::fs::create_dir_all(shop.join(".git")).unwrap();
+        for part in ["objects", "refs"] {
+            std::fs::create_dir_all(shop.join(".git").join(part)).unwrap();
+        }
         std::fs::write(shop.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
         let place = root.join("personal-host");
         std::fs::create_dir(&place).unwrap();

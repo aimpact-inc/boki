@@ -41,7 +41,7 @@ struct Row<'a, T> {
     value: &'a T,
 }
 
-/// The task that a source has made.
+/// The newest task that a source has made.
 #[derive(Serialize, Deserialize)]
 struct Made {
     task: String,
@@ -49,7 +49,8 @@ struct Made {
 
 #[derive(Serialize, Deserialize)]
 struct Request {
-    /// The digest of the action.
+    /// The digest of the action. A later Boki may word an action differently. Then a repeat from
+    /// before the update is refused, and never done twice.
     input: String,
     done: TaskDone,
 }
@@ -65,7 +66,7 @@ struct Decision {
 pub struct TaskStore {
     store: Arc<SqliteStore>,
     tenant: TenantId,
-    /// The order of the newest task that this run has made.
+    /// The largest order that this run has given to a new task.
     last: AtomicU64,
 }
 
@@ -184,17 +185,17 @@ impl TaskStore {
                     id: format!("task-{}", &sha256_hex(request.as_bytes())[..32]),
                     project: project.clone(),
                     brief: brief.clone().checked()?,
-                    source: source.clone(),
+                    source: source.clone().map(Source::checked).transpose()?,
                     parent: parent.clone(),
                     dependencies: BTreeSet::new(),
-                    order: self.behind_all(now),
+                    order: 0,
                     state: TaskState::Todo,
                     pause_reason: String::new(),
                     created_at: now,
                     updated_at: now,
                     revision: 1,
                 };
-                self.create(task).await
+                self.create(task, now).await
             }
             TaskAction::Change {
                 task,
@@ -213,9 +214,7 @@ impl TaskStore {
         let target = target.map(git_ref).transpose()?;
         let folder = folder.to_owned();
         let found = tokio::task::spawn_blocking(move || repository(&folder)).await;
-        let (root, common_dir) = found
-            .map_err(|error| StoreError::Backend(error.into()))?
-            .ok_or(TaskError::NoRepository)?;
+        let (root, common_dir) = found.map_err(|error| StoreError::Backend(error.into()))??;
         let id = format!("project-{}", &sha256_hex(common_dir.as_bytes())[..32]);
         if let Some(known) = self.load::<Project>(PROJECTS, &id).await? {
             let known = project(known);
@@ -246,15 +245,23 @@ impl TaskStore {
         })
     }
 
-    /// The clock gives it, so that nobody has to read all tasks for a new one. Those of the same
-    /// millisecond still come one after the other.
-    fn behind_all(&self, now: u64) -> u64 {
-        let clock = now.saturating_mul(GAP);
-        let next = move |last: u64| clock.max(last + 1);
-        next(self.last.update(Ordering::Relaxed, Ordering::Relaxed, next))
+    /// Behind every task of the project. The clock is not enough: it can go back, and a task that
+    /// was moved to the end is ahead of it. Creates at the same time come one after the other.
+    async fn end_of(&self, project: &str, now: u64) -> Result<u64, TaskError> {
+        let (tasks, _) = self.tasks(PROJECT, project).await?;
+        let tail = tasks
+            .last()
+            .map_or(0, |last| last.order.saturating_add(GAP));
+        let floor = tail.max(now.saturating_mul(GAP));
+        let next = move |last: u64| floor.max(last + 1);
+        Ok(next(self.last.update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            next,
+        )))
     }
 
-    async fn create(&self, task: Task) -> Result<Decision, TaskError> {
+    async fn create(&self, mut task: Task, now: u64) -> Result<Decision, TaskError> {
         if self
             .load::<Project>(PROJECTS, &task.project)
             .await?
@@ -265,18 +272,25 @@ impl TaskStore {
         if let Some(parent) = &task.parent {
             self.task_in(parent, &task.project).await?;
         }
-        let mut rows = vec![task_row(&task, None)?];
+        let mut rows = vec![];
         if let Some(source) = &task.source {
-            let key = digest(&(&task.project, source))?;
-            if let Some(made) = self.load::<Made>(SOURCES, &key).await? {
+            let key = source_key(&task.project, source)?;
+            let made = self.load::<Made>(SOURCES, &key).await?;
+            if let Some(made) = &made {
                 let known = self.task(&made.value.task).await?;
-                return Ok(Decision::there_already(known.id, known.revision));
+                // A cancelled one stays cancelled, so nothing can take the source back from it.
+                if known.state != TaskState::Cancelled {
+                    return Ok(Decision::there_already(known.id, known.revision));
+                }
             }
+            let before = made.map(|made| made.revision);
             let made = Made {
                 task: task.id.clone(),
             };
-            rows.push(row(SOURCES, &key, None, &made, vec![])?);
+            rows.push(row(SOURCES, &key, before, &made, vec![])?);
         }
+        task.order = self.end_of(&task.project, now).await?;
+        rows.push(task_row(&task, None)?);
         Ok(Decision {
             done: TaskDone {
                 id: task.id,
@@ -486,16 +500,16 @@ impl Decision {
     }
 }
 
-/// The main folder and the common Git directory. Unlike the terminals of Code mode, a project needs
-/// a repository that is really there.
-fn repository(folder: &str) -> Option<(String, String)> {
-    let found = git::repository(&fs::canonicalize(folder).ok()?)?;
-    let common = fs::canonicalize(found.common).ok()?;
-    if !common.join("HEAD").is_file() {
-        return None;
-    }
+/// The main folder and the common Git directory.
+fn repository(folder: &str) -> Result<(String, String), TaskError> {
+    let folder = fs::canonicalize(folder).map_err(|_| TaskError::NoRepository)?;
+    let found = git::repository(&folder).ok_or(TaskError::NoRepository)?;
+    let common = found.git_dir().ok_or(TaskError::NoRepository)?;
+    let root = found.main_folder().ok_or(TaskError::NoMainFolder)?;
     let word = |path: &Path| path.to_str().map(ToOwned::to_owned);
-    Some((word(&found.root)?, word(&common)?))
+    word(&root).zip(word(&common)).ok_or(TaskError::Refused(
+        "Boki can’t use a folder with this name.",
+    ))
 }
 
 fn project(row: Versioned<Project>) -> Project {
@@ -553,6 +567,13 @@ fn place(index: &str, group: &str, at: u64) -> Place {
         index: index.into(),
         group: group.into(),
         at,
+    }
+}
+
+/// Kept for good, so it is spelled out and does not follow the shape of [`Source`].
+fn source_key(project: &str, source: &Source) -> Result<String, StoreError> {
+    match source {
+        Source::Message { thread, message } => digest(&("message", project, thread, message)),
     }
 }
 
