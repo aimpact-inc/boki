@@ -399,8 +399,13 @@ impl Drop for Killed {
 }
 
 impl Shop {
-    /// Runs another Host for `task` until the file is there, and kills it.
-    pub async fn crash(&self, task: &TaskDone, candidate: Option<&Candidate>, file: &Path) {
+    /// Runs another Host for `task` until it is `there`, and kills it.
+    pub async fn crash(
+        &self,
+        task: &TaskDone,
+        candidate: Option<&Candidate>,
+        there: impl Fn() -> bool,
+    ) {
         let words = |path: &Path| path.to_str().unwrap().to_owned();
         let mut given = vec![
             words(&self.root),
@@ -420,7 +425,7 @@ impl Shop {
         let mut other = Killed(other);
         until("the place to crash", async || {
             assert!(other.0.try_wait().unwrap().is_none(), "it ended by itself");
-            file.exists().then_some(())
+            there().then_some(())
         })
         .await;
     }

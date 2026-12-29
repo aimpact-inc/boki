@@ -368,6 +368,7 @@ impl Controller {
                 );
             }
             let store = self.tasks.evidence();
+            let at = now();
             let evidence = |opinion: Opinion, limits: Vec<String>| Evidence {
                 candidate: asked.candidate.clone(),
                 by: match opinion {
@@ -384,10 +385,10 @@ impl Controller {
                 },
                 covers: asked.covers.clone(),
                 limits: limits.join("\n"),
-                at: now(),
+                at,
                 artifact: self.answer_of(&asked.seat).to_string_lossy().into_owned(),
             };
-            let facts = basis.facts(None, now())?;
+            let facts = basis.facts(None, at)?;
             let first = evidence(opinion.unwrap_or(Opinion::Ended), limits.clone());
             let mut kept = store
                 .host(&asked.seat, HostStep::Report(first), &facts)

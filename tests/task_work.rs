@@ -670,7 +670,7 @@ async fn a_crash_while_the_version_is_made_leaves_one_version() {
             here.display()
         );
         program(&bin.join("git"), &stops);
-        shop.crash(&task, None, &here).await;
+        shop.crash(&task, None, || here.exists()).await;
         std::fs::remove_file(bin.join("git")).unwrap();
 
         let host = shop.open().await;
@@ -712,7 +712,7 @@ async fn a_crash_while_a_check_runs_proves_nothing() {
     host.shutdown().await;
     drop(host);
     let before = shop.worktrees();
-    shop.crash(&task, Some(&a), &pid).await;
+    shop.crash(&task, Some(&a), || pid.exists()).await;
     let running = std::fs::read_to_string(&pid).unwrap();
     assert!(shop.worktrees() > before);
 
