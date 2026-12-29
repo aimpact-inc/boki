@@ -1,7 +1,9 @@
 //! Local Code tasks bound to a GitHub repository and a checkout. See ADR-0006 and ADR-0007.
 
 mod deps;
+mod evidence;
 mod storage;
+mod verdict;
 
 use std::collections::BTreeSet;
 
@@ -10,7 +12,15 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
 pub use deps::{CodeAccess, Dependencies, DependencyError, Ready};
+pub use evidence::{
+    Acceptance, Agent, By, Candidate, Entry, Evidence, EvidenceStore, Fact, Filed, Finding,
+    HostStep, Kept, Opinion, Outcome, Record, Repository, Round, Seat, Seen, Submission, UserStep,
+};
 pub use storage::TaskStore;
+pub use verdict::{
+    Accepted, CheckGap, CheckRule, Facts, Fix, Judged, Lapse, Missing, Policy, Relation, Reviews,
+    Stage, Step, Verdict, Worth, decide,
+};
 
 /// The most tasks of one [`TaskView`].
 pub const PAGE_MAX: usize = 200;
