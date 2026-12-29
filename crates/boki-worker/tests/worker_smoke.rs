@@ -120,4 +120,70 @@ mod smoke {
             .await;
         }
     }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn managed_worker_uses_only_the_verified_private_pipe() {
+        use std::process::Stdio;
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::UnixListener;
+        use tokio::time::{Duration, timeout};
+
+        let directory = tempfile::tempdir_in("/tmp").unwrap();
+        let path = directory.path().canonicalize().unwrap();
+        // The ordinary discovery test checks that no copies of its executable remain.
+        let worker = path.join("managed-worker");
+        std::fs::copy(env!("CARGO_BIN_EXE_boki-worker"), &worker).unwrap();
+        let root = DeviceRoot::open(&path.join("device"))
+            .unwrap()
+            .recover()
+            .await;
+        let workers = root.workers(worker.clone());
+        for matches in [true, false] {
+            let dir = tempfile::tempdir_in(&path).unwrap();
+            let start = UnixListener::bind(dir.path().join("start")).unwrap();
+            let mut env = byok_device::environment::of_agents(std::env::vars_os());
+            env.insert("BYOK_BOKI_RENDEZVOUS".into(), dir.path().as_os_str().into());
+            let begin = async {
+                let (mut start, _) = start.accept().await.unwrap();
+                let proxy = start.peer_cred().unwrap().pid().unwrap();
+                let child = std::process::Command::new(&worker)
+                    .arg("--hc-worker")
+                    .arg(dir.path())
+                    .arg(proxy.to_string())
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap();
+                let pid = if matches {
+                    child.id()
+                } else {
+                    std::process::id()
+                };
+                start.write_u32(pid).await.unwrap();
+                tokio::task::spawn_blocking(move || child.wait_with_output().unwrap())
+                    .await
+                    .unwrap()
+            };
+            let (answer, child) = timeout(Duration::from_secs(30), async {
+                tokio::join!(workers.runtimes(env), begin)
+            })
+            .await
+            .expect("both ends must close");
+            assert!(child.stdout.is_empty(), "the terminal saw worker frames");
+            if matches {
+                assert!(
+                    answer
+                        .unwrap()
+                        .iter()
+                        .any(|r| r.descriptor().id.as_str() == "pi")
+                );
+                assert!(child.status.success());
+            } else {
+                assert!(answer.is_err());
+                assert!(!child.status.success());
+            }
+        }
+    }
 }
