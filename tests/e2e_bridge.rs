@@ -16,6 +16,11 @@ use std::time::Duration;
 
 mod common;
 
+use common::host::{
+    find_boki_worker_binary, find_pi_runtime_binary, open_real_host, pi_runtime_manifest_entry,
+    sha256_file_hex, until,
+};
+
 use boki_app::bridge::{
     MemorySecrets, PersonalHostBridge, PersonalHostConfig, RuntimeSource, decide_send_once,
 };
@@ -1824,121 +1829,6 @@ async fn desktop_restart_preserves_host_identity_phones_revocation_and_device_st
     reopened.shutdown().await;
 }
 
-fn find_boki_worker_binary() -> std::path::PathBuf {
-    let exe_name = format!("boki-worker{}", std::env::consts::EXE_SUFFIX);
-    if let Some(raw) = std::env::var_os("BOKI_WORKER_BIN")
-        && !raw.is_empty()
-    {
-        let p = std::path::PathBuf::from(raw);
-        if p.is_file() {
-            return p.canonicalize().unwrap_or(p);
-        }
-    }
-    let current = std::env::current_exe()
-        .expect("current_exe")
-        .canonicalize()
-        .expect("canonicalize current_exe");
-    let mut tried = Vec::new();
-    if let Some(p) = current
-        .parent()
-        .and_then(|p| p.parent())
-        .map(|p| p.join(&exe_name))
-    {
-        if p.is_file() {
-            return p.canonicalize().unwrap_or(p);
-        }
-        tried.push(p);
-    }
-    // Cargo split `build-dir` places test executables outside `<workspace>/target/<profile>`.
-    let profile = if cfg!(debug_assertions) {
-        "debug"
-    } else {
-        "release"
-    };
-    let workspace_bin = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
-        .join(profile)
-        .join(&exe_name);
-    if workspace_bin.is_file() {
-        return workspace_bin.canonicalize().unwrap_or(workspace_bin);
-    }
-    tried.push(workspace_bin);
-    panic!(
-        "boki-worker binary not found (tried {tried:?}; run `cargo build -p boki-worker` first)"
-    );
-}
-
-fn pi_runtime_manifest_entry() -> (String, String, String) {
-    let manifest_raw = include_str!("../scripts/pi-runtime-manifest.json");
-    let manifest: Value =
-        serde_json::from_str(manifest_raw).expect("parse scripts/pi-runtime-manifest.json");
-    let version = manifest["version"]
-        .as_str()
-        .expect("manifest version")
-        .to_owned();
-    let target = match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("macos", "aarch64") => "aarch64-apple-darwin",
-        ("macos", "x86_64") => "x86_64-apple-darwin",
-        ("linux", "x86_64") => "x86_64-unknown-linux-gnu",
-        ("windows", "x86_64") => "x86_64-pc-windows-msvc",
-        (os, arch) => panic!("unsupported platform for pinned pi-runtime: {os}/{arch}"),
-    };
-    let exe_sha = manifest["archives"]
-        .as_object()
-        .expect("manifest archives")
-        .values()
-        .find(|entry| entry["target"].as_str() == Some(target))
-        .and_then(|entry| entry["executableSha256"].as_str())
-        .unwrap_or_else(|| panic!("no manifest entry for target {target}"))
-        .to_owned();
-    (version, target.to_owned(), exe_sha)
-}
-
-fn sha256_file_hex(path: &std::path::Path) -> String {
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(std::fs::read(path).expect("read pinned pi-runtime"));
-    use std::fmt::Write as _;
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        write!(&mut hex, "{byte:02x}").unwrap();
-    }
-    hex
-}
-
-fn find_pi_runtime_binary() -> std::path::PathBuf {
-    let (version, target, expected_sha) = pi_runtime_manifest_entry();
-    let resolved = if let Some(raw) = std::env::var_os("BOKI_PI_RUNTIME_BIN")
-        && !raw.is_empty()
-    {
-        let p = std::path::PathBuf::from(raw);
-        assert!(
-            p.is_file(),
-            "BOKI_PI_RUNTIME_BIN points to missing file: {}",
-            p.display()
-        );
-        p.canonicalize().unwrap_or(p)
-    } else {
-        let home = std::env::var_os("HOME").expect("HOME env var required to locate pi-runtime");
-        let candidate = std::path::PathBuf::from(home).join(format!(
-            ".cache/boki/pi-runtime-{version}-{target}/pi-runtime"
-        ));
-        assert!(
-            candidate.is_file(),
-            "pinned pi-runtime v{version} not found at {} (set BOKI_PI_RUNTIME_BIN)",
-            candidate.display()
-        );
-        candidate.canonicalize().unwrap_or(candidate)
-    };
-    let actual_sha = sha256_file_hex(&resolved);
-    assert_eq!(
-        actual_sha,
-        expected_sha,
-        "pi-runtime SHA-256 mismatch at {} against scripts/pi-runtime-manifest.json v{version}",
-        resolved.display()
-    );
-    resolved
-}
-
 fn read_chunked_body(reader: &mut impl std::io::BufRead) -> std::io::Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut line = String::new();
@@ -2603,15 +2493,6 @@ async fn real_host_config(root: &std::path::Path) -> PersonalHostConfig {
         .with_account_descriptors(discovered)
         .with_runtime_source(RuntimeSource::WorkerBinary(worker_bin))
         .with_runtime_executable("pi", runtime_for_real_host())
-}
-
-fn open_real_host(cfg: PersonalHostConfig) -> PersonalHostBridge {
-    use boki_app::bridge::{FileSecrets, SharedSecrets, load_or_generate_host_keys};
-    let secrets_dir = cfg.storage_root.join("secrets");
-    let file_secrets = Arc::new(FileSecrets::open(&secrets_dir).expect("open FileSecrets"));
-    let shared = SharedSecrets::new(file_secrets);
-    let (sign_key, host_keys) = load_or_generate_host_keys(&shared).expect("load host keys");
-    PersonalHostBridge::open(cfg, host_keys, sign_key, Box::new(shared)).expect("open bridge")
 }
 
 async fn wait_for_tool_gate(bridge: &PersonalHostBridge) -> boki_app::bridge::HostApprovalSnapshot {
@@ -5490,28 +5371,6 @@ async fn report_plugin_replays_the_pinned_mcp_request_after_restart() {
         assert_eq!(call["arguments"], json!(request.input));
     }
     host.shutdown().await;
-}
-
-async fn until<T>(
-    host: &PersonalHostBridge,
-    secs: u64,
-    find: impl Fn(&boki_app::bridge::HostUiSnapshot) -> Option<T>,
-) -> T {
-    let looking = async {
-        loop {
-            if let Some(found) = find(&host.snapshot().await.expect("snapshot")) {
-                return found;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    };
-    match tokio::time::timeout(Duration::from_secs(secs), looking).await {
-        Ok(found) => found,
-        Err(_) => {
-            let snap = host.snapshot().await.expect("snapshot");
-            panic!("not in {secs} s: {:#?} {:#?}", snap.threads, snap.messages)
-        }
-    }
 }
 
 fn replied(snap: &boki_app::bridge::HostUiSnapshot, to: usize) -> Option<String> {
