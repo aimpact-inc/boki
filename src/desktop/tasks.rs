@@ -1,6 +1,7 @@
 //! The desktop task board. Only the owning window may submit a command. A conversation
 //! contributes a draft; choosing its project and saving it are separate user actions.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use nsh_core::prelude::*;
@@ -18,8 +19,8 @@ use crate::code::CodeStore;
 use crate::managed::{Action, Phase, Report, Work, WorkAction};
 use crate::store::{BokiStore, DesktopTab};
 use crate::tasks::{
-    Answer, Brief, Column, Project, Source, Step, Task, TaskAction, TaskChange, TaskCommand,
-    TaskQuery, TaskState, TaskView,
+    Answer, ApprovalOwner, Brief, Column, Project, Source, Step, Task, TaskAction, TaskChange,
+    TaskCommand, TaskQuery, TaskState, TaskView,
 };
 use crate::trf;
 use crate::ui::{
@@ -95,8 +96,8 @@ pub struct Desk {
     opened: Signal<Option<(String, Option<Printed>)>>,
     rules: rules::Form,
     active: Signal<Option<(String, u64, u64)>>,
-    /// The active task when the board does not list it.
-    beyond: Signal<Option<Box<(Task, Project)>>>,
+    approval_owners: Signal<BTreeMap<String, ApprovalOwner>>,
+    approval_projects: Signal<BTreeMap<String, String>>,
     inspected: Signal<bool>,
     generation: Stored<u64>,
 }
@@ -161,7 +162,8 @@ impl Desk {
             opened: signal(None),
             rules: rules::Form::new(),
             active: signal(None),
-            beyond: signal(None),
+            approval_owners: signal(BTreeMap::new()),
+            approval_projects: signal(BTreeMap::new()),
             inspected: signal(false),
             generation: stored(0),
         }
@@ -309,10 +311,6 @@ impl Desk {
                         }
                         self.active.set(view.active.clone());
                         self.board.set(Some(view));
-                        if untracked(|| self.waiting() > 0) {
-                            // Without its title the row still leads to it.
-                            let _ = self.look_beyond().await;
-                        }
                     }
                     Err(error) => self.failure.set(Some(error)),
                 }
@@ -621,203 +619,154 @@ impl Desk {
         });
     }
 
-    pub fn waiting(self) -> usize {
-        self.store.read(|s| {
-            s.pending_approvals
-                .keys()
-                .filter(|id| crate::managed::owns(id))
-                .count()
-        })
-    }
-
-    fn pending_approval(self) -> Option<(SharedString, crate::store::PendingApproval)> {
+    fn pending_approval_threads(self) -> BTreeMap<String, String> {
         self.store.read(|s| {
             s.pending_approvals
                 .iter()
-                .find(|(id, _)| crate::managed::owns(id))
-                .map(|(id, ask)| (id.clone(), ask.clone()))
+                .filter(|(thread, _)| crate::managed::owns(thread))
+                .map(|(thread, ask)| (thread.to_string(), ask.attempt_id.to_string()))
+                .collect()
         })
     }
 
-    fn active_task(self) -> Option<(Task, Project)> {
-        let (id, _, _) = self.active.get()?;
-        let listed = self.board.with(|board| {
-            let board = board.as_ref()?;
-            let task = board.tasks.iter().find(|t| t.id == id)?;
-            let project = board.projects.iter().find(|p| p.id == task.project)?;
-            Some((task.clone(), project.clone()))
+    pub(super) fn track_approvals(self, code: CodeStore) {
+        let pending = computed(move || self.pending_approval_threads());
+        effect(move || {
+            let expected = pending.get();
+            if expected.is_empty() || !super::code::tasks_ready(code) {
+                return;
+            }
+            self.owner.run(|| {
+                spawn(async move {
+                    let answer = ask(|answer| {
+                        self.store.tasks(
+                            TaskQuery {
+                                limit: 1,
+                                ..TaskQuery::default()
+                            },
+                            answer,
+                        )
+                    })
+                    .await;
+                    if pending.get_untracked() != expected
+                        || !untracked(|| super::code::tasks_ready(code))
+                    {
+                        return;
+                    }
+                    if let Ok(view) = answer {
+                        self.approval_projects
+                            .set(view.projects.into_iter().map(|p| (p.id, p.root)).collect());
+                        self.approval_owners.set(view.approval_owners);
+                    }
+                })
+            });
         });
-        listed.or_else(|| {
-            self.beyond
-                .with(|it| it.as_deref().filter(|(task, _)| task.id == id).cloned())
+    }
+
+    fn waiting_tasks(self) -> BTreeMap<String, (Task, usize, SharedString)> {
+        self.approval_owners.with(|owners| {
+            self.store.read(|state| {
+                let mut waiting = BTreeMap::new();
+                for (thread, owner) in owners {
+                    let Some(ask) = state
+                        .pending_approvals
+                        .get(thread.as_str())
+                        .filter(|ask| ask.attempt_id.as_ref() == owner.attempt)
+                    else {
+                        continue;
+                    };
+                    let (_, count, _) = waiting
+                        .entry(owner.task.id.clone())
+                        .or_insert_with(|| (owner.task.clone(), 0, ask.target.clone()));
+                    *count += 1;
+                }
+                waiting
+            })
         })
     }
 
-    /// The board lists one page of the tasks, of one project at times. Asks for the active task when
-    /// it is not there.
-    async fn look_beyond(self) -> Result<(), SharedString> {
-        let Some((id, _, _)) = self.active.get_untracked() else {
-            return Ok(());
-        };
-        if untracked(|| self.active_task().is_some()) {
-            return Ok(());
-        }
-        let work = ask(|answer| self.store.work(id, WorkAction::Look, answer)).await?;
-        let found = (work.basis.task, work.basis.project);
-        self.beyond.set(Some(Box::new(found)));
-        Ok(())
+    pub fn waiting(self) -> usize {
+        self.waiting_tasks().len()
     }
 
-    fn active_project_root(self) -> Option<String> {
-        self.active_task().map(|(_, project)| project.root)
+    fn waiting_project(self, task: &Task, project: Option<&str>) -> bool {
+        project.is_none_or(|only| {
+            self.approval_projects
+                .with(|projects| projects.get(&task.project).is_some_and(|root| root == only))
+        })
     }
 
     pub(super) fn waiting_in_filter(self, project: Option<String>) -> bool {
-        self.waiting() > 0
-            && match (project, self.active_project_root()) {
-                (Some(only), Some(root)) => only == root,
-                _ => true,
-            }
+        self.waiting_tasks()
+            .into_values()
+            .any(|(task, _, _)| self.waiting_project(&task, project.as_deref()))
     }
 
     pub(super) fn waiting_elsewhere(self, project: Option<String>) -> usize {
-        if self.waiting() > 0 && !self.waiting_in_filter(project) {
-            self.waiting()
-        } else {
-            0
-        }
+        self.waiting_tasks()
+            .into_values()
+            .filter(|(task, _, _)| !self.waiting_project(task, project.as_deref()))
+            .count()
     }
 
-    pub(super) fn sync_waiting(self, code: CodeStore) {
-        if self.waiting() == 0
-            || self.pending.get_untracked()
-            || !untracked(|| super::code::tasks_ready(code))
-        {
-            return;
-        }
-        if self.board.with_untracked(Option::is_none) {
-            self.load(false);
-        }
-        let generation = self.generation.get();
-        self.owner.run(|| {
-            spawn(async move {
-                if self.active.with_untracked(Option::is_none) {
-                    let Ok(active) = ask(|answer| self.store.active_code_task(answer)).await else {
-                        return;
-                    };
-                    if generation == self.generation.get()
-                        && self.active.with_untracked(Option::is_none)
-                    {
-                        self.active.set(active);
-                    }
-                }
-                // A board that is still to come looks by itself.
-                if self.board.with_untracked(Option::is_some) {
-                    let _ = self.look_beyond().await;
-                }
-            })
-        });
-    }
-
-    pub fn open_waiting(self, code: CodeStore) {
-        code.to_inbox();
-        self.open.set(true);
-        self.store.set_desktop_tab(DesktopTab::Code);
-        if let Some((task, _)) = untracked(|| self.active_task()) {
-            self.look_at(task);
-            return;
-        }
-        if self.pending.get_untracked() {
-            return;
-        }
-        let generation = self.generation.get() + 1;
-        self.generation.replace(generation);
-        self.pending.set(true);
-        self.failure.set(None);
-        self.owner.run(|| {
-            spawn(async move {
-                let active = ask(|answer| self.store.active_code_task(answer)).await;
-                let board = ask(|answer| {
-                    self.store.tasks(
-                        TaskQuery {
-                            limit: PAGE,
-                            ..Default::default()
-                        },
-                        answer,
-                    )
-                })
-                .await;
-                if self.generation.get() != generation {
-                    return;
-                }
-                if let Ok(active) = active {
-                    self.active.set(active);
-                }
-                let view = match board {
-                    Ok(view) => view,
-                    Err(error) => {
-                        self.pending.set(false);
-                        self.failure.set(Some(error));
-                        return;
-                    }
-                };
-                if view.active.is_some() {
-                    self.active.set(view.active.clone());
-                }
-                self.board.set(Some(view));
-                let looked = self.look_beyond().await;
-                if self.generation.get() != generation {
-                    return;
-                }
-                self.pending.set(false);
-                match untracked(|| self.active_task()) {
-                    Some((task, _)) => self.look_at(task),
-                    None => {
-                        self.go(Screen::Board);
-                        self.failure.set(looked.err());
-                    }
-                }
-            })
-        });
-    }
-
-    pub(super) fn inbox_row(self, code: CodeStore) -> impl IntoElement {
-        when(
-            move || super::code::tasks_ready(code) && self.waiting_in_filter(code.project()),
-            move || {
-                let title = computed(move || {
-                    self.active_task()
-                        .map_or_else(|| tr("code.task"), |(task, _)| task.brief.title.into())
-                });
-                let detail = computed(move || {
-                    let mut parts = vec![tr("status.needsYou").to_string()];
-                    if let Some((_, ask)) = self.pending_approval()
-                        && !ask.target.is_empty()
-                    {
-                        parts.push(say(&ask.target).to_string());
-                    }
-                    if let Some(root) = self.active_project_root() {
-                        parts.push(code.read(|s| s.project_name(&root)));
-                    }
-                    SharedString::from(parts.join(" · "))
-                });
-                let line = crate::ui::Line {
-                    title,
-                    detail,
-                    look: computed(|| crate::ui::thread_look(crate::store::ThreadStatus::NeedsYou)),
-                    unread: computed(|| false),
-                    selected: computed(|| false),
-                };
-                crate::ui::line_row(
-                    "code-task-inbox-row",
-                    line,
-                    false,
-                    crate::ui::icon_tile("square-kanban"),
-                    view(),
-                    move || self.open_waiting(code),
+    pub(super) fn inbox_rows(self, code: CodeStore) -> impl IntoElement {
+        dynamic(move || {
+            let project = code.project();
+            view()
+                .children(
+                    self.waiting_tasks()
+                        .into_values()
+                        .filter(|(task, _, _)| self.waiting_project(task, project.as_deref()))
+                        .map(|(task, count, target)| {
+                            let mut detail = vec![tr("status.needsYou").to_string()];
+                            if count > 1 {
+                                detail
+                                    .push(trf!("code.pendingApprovals", count = count).to_string());
+                            } else if !target.is_empty() {
+                                detail.push(say(&target).to_string());
+                            }
+                            let root = self
+                                .approval_projects
+                                .with(|projects| projects.get(&task.project).cloned());
+                            if let Some(root) = root {
+                                detail.push(code.read(|s| s.project_name(&root)));
+                            }
+                            let line = crate::ui::Line {
+                                title: computed({
+                                    let title = task.brief.title.clone();
+                                    move || title.clone().into()
+                                }),
+                                detail: computed({
+                                    let detail = SharedString::from(detail.join(" · "));
+                                    move || detail.clone()
+                                }),
+                                look: computed(|| {
+                                    crate::ui::thread_look(crate::store::ThreadStatus::NeedsYou)
+                                }),
+                                unread: computed(|| false),
+                                selected: computed(|| false),
+                            };
+                            crate::ui::line_row(
+                                "code-task-inbox-row",
+                                line,
+                                false,
+                                crate::ui::icon_tile("square-kanban"),
+                                view(),
+                                move || {
+                                    if self.pending.get_untracked() {
+                                        return;
+                                    }
+                                    code.to_inbox();
+                                    self.open.set(true);
+                                    self.store.set_desktop_tab(DesktopTab::Code);
+                                    self.look_at(task.clone());
+                                },
+                            )
+                        })
+                        .collect::<Vec<_>>(),
                 )
-            },
-        )
+                .into_element()
+        })
     }
 
     /// Recovery belongs to the unavailable page. Do not load the board or replace a
@@ -1164,9 +1113,7 @@ fn list(d: Desk) -> impl IntoElement {
                     cancelled = counts.cancelled
                 )
             }));
-            let waiting_task = (d.waiting() > 0)
-                .then(|| d.active.get().map(|(id, _, _)| id))
-                .flatten();
+            let waiting_tasks = d.waiting_tasks();
             for word in [
                 "status.working",
                 "code.review",
@@ -1189,7 +1136,7 @@ fn list(d: Desk) -> impl IntoElement {
                         // Once there is a version, that tells more than its run.
                         let stage = board.stages.get(&t.id).map(|it| work::stage(*it));
                         let phase = board.phases.get(&t.id).map(|it| (*it, phase(*it)));
-                        let waits = waiting_task.as_deref() == Some(t.id.as_str());
+                        let waits = waiting_tasks.contains_key(&t.id);
                         let state = match (stage, phase) {
                             (_, Some((Phase::Running, _))) if waits => Some("status.needsYou"),
                             (Some(stage), Some((Phase::Ended, _))) => Some(stage),

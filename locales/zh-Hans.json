@@ -775,6 +775,7 @@
   "code.pickProject": "选择项目",
   "code.preparing": "准备工作副本",
   "code.rebind": "核对目录",
+  "code.pendingApprovals": "%{count} 项待审批",
   "code.projectUnverified": "需要重新核验仓库访问权限",
   "code.refresh": "刷新",
   "code.remote": "Git 远端",

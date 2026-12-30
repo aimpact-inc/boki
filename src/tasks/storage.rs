@@ -216,6 +216,7 @@ impl TaskStore {
             phases,
             stages,
             active: None,
+            approval_owners: Default::default(),
             projects,
             projects_needing_verification,
             tasks,

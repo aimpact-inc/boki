@@ -57,6 +57,7 @@ pub fn mode_switch(nav: Nav, code: CodeStore) -> impl IntoElement {
         }
     });
     let waiting = waiting(nav, code);
+    nav.tasks.track_approvals(code);
     view().app_class("px-2 pb-1").child(
         tabs()
             .value(move || TabsValue::Controlled(Some(shown.get().into())))
@@ -465,11 +466,6 @@ fn inbox(nav: Nav, code: CodeStore) -> impl IntoElement {
         code.waiting_elsewhere() + tasks
     });
     let task_waits = computed(move || tasks.get() && nav.tasks.waiting_in_filter(code.project()));
-    effect(move || {
-        if tasks.get() && nav.tasks.waiting() > 0 {
-            nav.tasks.sync_waiting(code);
-        }
-    });
     let going_on = move || trf!("code.progress", count = working.with(Vec::len));
     let from = CameFrom {
         id: code.back_from(),
@@ -537,7 +533,7 @@ fn inbox(nav: Nav, code: CodeStore) -> impl IntoElement {
                                 view()
                                     .app_class("gap-0.5")
                                     .child(
-                                        view().app_class("-mx-2").child(nav.tasks.inbox_row(code)),
+                                        view().app_class("-mx-2").child(nav.tasks.inbox_rows(code)),
                                     )
                                     .child(when(move || asks.with(|all| !all.is_empty()), {
                                         let from = from.clone();

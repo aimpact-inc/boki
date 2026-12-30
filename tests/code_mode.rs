@@ -2081,6 +2081,28 @@ impl boki_app::store::StoreBackend for BoardFixture {
                 Default::default()
             },
             active: self.active.get().then(|| ("task1".into(), 1, 7)),
+            approval_owners: self
+                .active
+                .get()
+                .then(|| {
+                    self.tasks
+                        .borrow()
+                        .iter()
+                        .find(|task| task.id == "task1")
+                        .cloned()
+                })
+                .flatten()
+                .map(|task| {
+                    (
+                        "code-123".into(),
+                        boki_app::tasks::ApprovalOwner {
+                            task,
+                            attempt: "attempt-1".into(),
+                        },
+                    )
+                })
+                .into_iter()
+                .collect(),
             phases,
             projects,
             tasks,
@@ -2769,12 +2791,21 @@ fn a_waiting_task_beyond_the_first_page_opens_with_its_approval() -> Result<(), 
                 Action::Start,
                 tokio::sync::oneshot::channel().0,
             );
+            board.store.update(|state| {
+                let mut old = state.pending_approvals["code-123"].clone();
+                old.attempt_id = "old-attempt".into();
+                old.target = "Wrong attempt".into();
+                state.pending_approvals.insert("code-old".into(), old);
+            });
         });
     });
     t.enter_code()?;
     t.app
         .wait_for("id:code-task-inbox-row >> text:Export dates")?;
     t.app.wait_for("id:code-task-inbox-row >> text:/widgets/")?;
+    assert_eq!(t.app.screen().count("id:code-task-inbox-row")?, 1);
+    assert!(!t.app.shows("Wrong attempt"));
+    assert!(t.app.shows("Write tests"));
     t.app.press("id:code-task-inbox-row")?;
     t.app.wait_for("id:task-detail >> text:Export dates")?;
     t.app.wait_for("id:side-approval-bar")?;

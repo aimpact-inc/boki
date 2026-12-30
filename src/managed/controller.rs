@@ -793,6 +793,7 @@ impl Controller {
         let guard = self.gate.lock().await;
         self.tasks.dependencies().readable().await?;
         let mut active = None;
+        let mut approval_owners = BTreeMap::new();
         let (mut phases, mut other_runs) = (BTreeMap::new(), vec![]);
         for id in keys(&*self.db, &self.tenant, AREA, "runs", "").await? {
             let mut run = match self.load(&id).await {
@@ -808,12 +809,24 @@ impl Controller {
             if run.report.phase.is_active() {
                 active = Some((run.task.clone(), run.revision, run.report.generation));
             }
+            if run.report.phase == Phase::Running
+                && let Some(launch) = &run.launch
+            {
+                approval_owners.insert(
+                    run.report.thread.clone(),
+                    crate::tasks::ApprovalOwner {
+                        task: self.tasks.task(&id).await?,
+                        attempt: launch.attempt.clone(),
+                    },
+                );
+            }
             phases.insert(id, run.report.phase);
         }
         drop(guard);
         let stages = self.stages(phases.keys()).await?;
         let mut view = self.tasks.with_runs(query, phases, stages).await?;
         view.active = active;
+        view.approval_owners = approval_owners;
         view.other_runs = other_runs;
         Ok(view)
     }

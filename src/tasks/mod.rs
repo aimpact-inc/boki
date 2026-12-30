@@ -208,12 +208,20 @@ pub struct TaskCursor {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApprovalOwner {
+    pub task: Task,
+    pub attempt: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskView {
     /// How the last run of a task stands.
     pub phases: std::collections::BTreeMap<String, crate::managed::Phase>,
     /// Of the tasks that have had a version to judge.
     pub stages: std::collections::BTreeMap<String, Stage>,
     pub active: Option<(String, u64, u64)>,
+    /// The registered task and attempt for each running managed thread, across all projects.
+    pub approval_owners: std::collections::BTreeMap<String, ApprovalOwner>,
     /// All of them, the oldest first.
     pub projects: Vec<Project>,
     /// Bound projects whose repository or target could not be verified for this view.
