@@ -29,12 +29,16 @@ pub fn text(content: &Value) -> String {
 impl Model {
     /// The base URL. It ends with the test.
     pub async fn serve(&self) -> String {
+        self.serve_reporting(Some("test")).await
+    }
+
+    pub async fn serve_reporting(&self, served: Option<&'static str>) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/v1", listener.local_addr().unwrap());
         let model = self.clone();
         let answer = move |body: String| {
             let model = model.clone();
-            async move { model.answer(&body).await }
+            async move { model.answer(&body, served).await }
         };
         let app = axum::Router::new().fallback(answer);
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -65,7 +69,7 @@ impl Model {
         self.1.lock().unwrap().push_back(Said::Status(status));
     }
 
-    async fn answer(&self, body: &str) -> axum::http::Response<String> {
+    async fn answer(&self, body: &str, served: Option<&str>) -> axum::http::Response<String> {
         let body: Value = serde_json::from_str(body).unwrap();
         if !has_tools(&body) {
             self.0.lock().unwrap().push(body);
@@ -74,7 +78,7 @@ impl Model {
                 match said {
                     Some(Said::Words(words, usage)) => {
                         let delta = json!({"role": "assistant", "content": words});
-                        return stream(delta, "stop", usage);
+                        return stream(delta, "stop", usage, served);
                     }
                     Some(Said::Status(status)) => {
                         let answer = axum::http::Response::builder().status(status);
@@ -120,7 +124,7 @@ impl Model {
             }
         };
         self.0.lock().unwrap().push(body);
-        stream(delta, finish, None)
+        stream(delta, finish, None, served)
     }
 
     pub fn requests(&self) -> Vec<Value> {
@@ -139,16 +143,27 @@ fn has_tools(body: &Value) -> bool {
     body["tools"].as_array().is_some_and(|it| !it.is_empty())
 }
 
-fn stream(delta: Value, finish: &str, usage: Option<Value>) -> axum::http::Response<String> {
+fn stream(
+    delta: Value,
+    finish: &str,
+    usage: Option<Value>,
+    served: Option<&str>,
+) -> axum::http::Response<String> {
     let chunk = |delta: Value, finish: Option<&str>| {
         let choice = json!({"index": 0, "delta": delta, "finish_reason": finish});
-        let chunk = json!({"id": "chat", "object": "chat.completion.chunk", "created": 0,
-            "model": "test", "choices": [choice]});
+        let mut chunk = json!({"id": "chat", "object": "chat.completion.chunk", "created": 0,
+            "choices": [choice]});
+        if let Some(model) = served {
+            chunk["model"] = json!(model);
+        }
         format!("data: {chunk}\n\n")
     };
     let usage = usage.map(|usage| {
-        let chunk = json!({"id": "chat", "object": "chat.completion.chunk", "created": 0,
-            "model": "test", "choices": [], "usage": usage});
+        let mut chunk = json!({"id": "chat", "object": "chat.completion.chunk", "created": 0,
+            "choices": [], "usage": usage});
+        if let Some(model) = served {
+            chunk["model"] = json!(model);
+        }
         format!("data: {chunk}\n\n")
     });
     let body = chunk(delta, None)

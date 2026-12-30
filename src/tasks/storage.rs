@@ -19,7 +19,7 @@ use crate::rows::{MAX_CAS_RETRIES, json_change, keys};
 const REGISTRY: &str = "boki.project_registry";
 const PROJECT_FORMAT: u32 = 3;
 const TASK_FORMAT: u32 = 2;
-const RULES_FORMAT: u32 = 3;
+const RULES_FORMAT: u32 = 5;
 const TASKS: &str = "boki.task";
 const SOURCES: &str = "boki.task_source";
 const REQUESTS: &str = "boki.task_request";
@@ -813,7 +813,8 @@ impl TaskStore {
             return Ok(None);
         };
         let Format { format } = serde_json::from_str(&row.value).map_err(broken)?;
-        if format > format_for(area) || (area == RULES && format == 2) {
+        // Only formats 1 and 3 have known defaults for the missing rule fields.
+        if format > format_for(area) || (area == RULES && !matches!(format, 1 | 3 | RULES_FORMAT)) {
             return Err(TaskError::NeedsNewerBoki);
         }
         Ok(Some(Versioned {
