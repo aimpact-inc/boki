@@ -7,8 +7,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -16,6 +16,17 @@ use tempfile::TempDir;
 pub struct CodeFixture {
     root: TempDir,
     done: Arc<AtomicBool>,
+    launches: Arc<AtomicUsize>,
+    launch: Arc<Mutex<Launched>>,
+}
+
+/// What becomes of `terminal.run`.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Launched {
+    Answered,
+    Refused,
+    /// It runs, and nobody hears of it.
+    Lost,
 }
 
 struct Terminal {
@@ -87,7 +98,14 @@ impl CodeFixture {
     pub fn on_core(core: &'static str) -> Self {
         let root = tempfile::tempdir_in("/tmp").unwrap();
         let done = Arc::new(AtomicBool::new(false));
-        let fixture = Self { root, done };
+        let launches = Arc::new(AtomicUsize::new(0));
+        let fixture = Self {
+            root,
+            done,
+            launches: launches.clone(),
+            launch: Arc::new(Mutex::new(Launched::Answered)),
+        };
+        let launch = fixture.launch.clone();
         let socket = UnixListener::bind(fixture.socket()).unwrap();
         let done = fixture.done.clone();
         std::thread::spawn(move || {
@@ -105,6 +123,16 @@ impl CodeFixture {
                     }
                     let message: Value = serde_json::from_str(&line).unwrap();
                     let method = message["method"].as_str().unwrap();
+                    let launch = *launch.lock().unwrap();
+                    if method == "terminal.run" {
+                        launches.fetch_add(1, Ordering::SeqCst);
+                    }
+                    if method == "terminal.run" && launch == Launched::Refused {
+                        let error = json!({"code":-32000,"message":"launch refused"});
+                        let error = json!({"jsonrpc":"2.0","id":1,"error":error});
+                        let _ = writeln!(stream, "{error}");
+                        break;
+                    }
                     let result = if step == 0 {
                         assert_eq!(method, "hello");
                         json!({
@@ -114,6 +142,9 @@ impl CodeFixture {
                     } else {
                         answer(&mut terminals, method, &message["params"])
                     };
+                    if method == "terminal.run" && launch == Launched::Lost {
+                        break;
+                    }
                     let reply = json!({"jsonrpc":"2.0","id":1, "result":result});
                     let _ = writeln!(stream, "{reply}");
                 }
@@ -141,6 +172,14 @@ impl CodeFixture {
             "fixture did not start: {probe:?}"
         );
         fixture
+    }
+
+    pub fn launch(&self, launched: Launched) {
+        *self.launch.lock().unwrap() = launched;
+    }
+
+    pub fn launches(&self) -> usize {
+        self.launches.load(Ordering::SeqCst)
     }
 
     pub fn socket(&self) -> PathBuf {
