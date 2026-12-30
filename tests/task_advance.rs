@@ -712,6 +712,7 @@ async fn a_finished_run_is_checked_without_a_press_once_the_user_allows_it() {
     );
     assert!(!board(&host).await.automatic[&project].on);
 
+    let of_a_run = shop.model.requests().len();
     switch_on(&host, &project).await;
     switch_on(&host, &project).await;
     let late = command(&host, "late", automatic(&project, 0, true)).await;
@@ -747,12 +748,11 @@ async fn a_finished_run_is_checked_without_a_press_once_the_user_allows_it() {
         (ended(&record(&shop, &second).await).len() == 2).then_some(())
     })
     .await;
-    let asked = shop.model.requests().len();
     rests().await;
     assert_eq!(ended(&record(&shop, &second).await), both);
     assert_eq!(lines(&ran), 2);
-    // Nothing of this has asked a model: neither for reviews nor for another run.
-    assert_eq!(shop.model.requests().len(), asked);
+    // Only the two runs that the user started have asked a model.
+    assert_eq!(shop.model.requests().len(), 2 * of_a_run);
     assert_eq!(shop.model.questions(), Vec::<Value>::new());
 
     // By hand all is as before, and switching it on again repeats nothing.

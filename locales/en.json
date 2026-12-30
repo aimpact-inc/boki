@@ -1077,7 +1077,7 @@
   "auto.yoursHint": "They start when the check that Boki is running now has ended.",
   "auto.needsYou": "Waiting for you",
   "auto.idle": "Nothing to start now",
-  "auto.needStopped": "You stopped the checks. Run them yourself, and Boki goes on by itself after that.",
+  "auto.needStopped": "You stopped this. Run the checks yourself, and Boki goes on by itself after that.",
   "auto.needStoppedRun": "You stopped the agent. Only you can start it again.",
   "auto.needTries": "%{check} didn’t finish in %{max} attempts, so Boki doesn’t run it again for this version. You still can.",
   "auto.needUnkept": "Boki ran %{check} but has no result of it. Run the checks to try again.",

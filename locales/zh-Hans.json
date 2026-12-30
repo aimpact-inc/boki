@@ -1077,7 +1077,7 @@
   "auto.yoursHint": "Boki 正在运行的那项结束后就开始。",
   "auto.needsYou": "等你处理",
   "auto.idle": "现在没有要开始的",
-  "auto.needStopped": "你停止了检查。你自己运行一次后，Boki 才会继续自动推进。",
+  "auto.needStopped": "你停止过这里的工作。你自己运行一次检查后，Boki 才会继续自动推进。",
   "auto.needStoppedRun": "你停止了代理，只有你能让它重新开始。",
   "auto.needTries": "%{check} 跑了 %{max} 次都没有跑完，这个版本 Boki 不会再自己运行它。你仍然可以运行。",
   "auto.needUnkept": "Boki 运行过 %{check}，但没有留下结果。要再试，请运行检查。",
