@@ -473,9 +473,11 @@ fn state(work: &Work) -> (StatusLook, SharedString, SharedString) {
     }
     let facts = |due: &Due| [ground(due.ground), attempt(due.attempt)];
     let until = |at: u64| {
-        let why = work.automatic.failed.as_deref().map(say);
         let again = trf!("auto.waitsUntilHint", time = when_at(at));
-        each(&why.into_iter().chain([again]).collect::<Vec<_>>())
+        match work.automatic.failed.as_deref() {
+            Some(why) => format!("{}\n{again}", say(why)).into(),
+            None => again,
+        }
     };
     match &work.automatic.next {
         Next::Now(due) if due.step == AutoStep::Run => {

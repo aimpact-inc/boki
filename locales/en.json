@@ -1234,7 +1234,7 @@
   "said.rebaseJoins": "The .git/info/attributes of this repository joins both sides of a conflict without asking, so Boki can’t tell whether the change is right on the new base.",
   "auto.title": "Automatic progress",
   "auto.switch": "Run checks automatically",
-  "auto.consent": "With this on, you no longer press “Run checks” each time. Whenever a task that you started has a new version, Boki runs the commands above by itself, as they are saved then. They run with your user rights, on code that an agent has changed and that you may not have seen. Versions that are already there and not yet checked are included.",
+  "auto.consent": "With this on, you no longer press “Run checks” each time. Whenever a task has a new version, Boki runs the commands above by itself, as they are saved then. They run with your user rights, on code that an agent has changed and that you may not have seen. Versions that are already there and not yet checked are included.",
   "auto.limits": "This takes effect at once, without Save. One check runs at a time; one that doesn’t finish is run at most %{max} times for a version. This switch doesn’t let Boki start an agent, ask reviewers, accept or merge. If the project moves to another folder or repository, this turns off.",
   "auto.projectOn": "Checks run automatically",
   "auto.onIn": "Checks run automatically in %{projects}",

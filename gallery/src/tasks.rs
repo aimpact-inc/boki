@@ -269,7 +269,10 @@ fn task(at: usize) -> Task {
         },
         source: None,
         parent: None,
-        dependencies: Default::default(),
+        dependencies: match id {
+            "queue-behind" => ["auto-runs".into()].into(),
+            _ => Default::default(),
+        },
         order: at as u64,
         state: TaskState::Todo,
         pause_reason: String::new(),
