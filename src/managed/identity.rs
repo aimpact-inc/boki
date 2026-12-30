@@ -164,7 +164,10 @@ async fn managed_completions_keep_the_payload_with_or_without_a_model() {
             "executor": {"id":"pi"}, "summary":"completed work", "sessionRef":"session"
         });
         if let Some(id) = model {
-            payload["usage"] = serde_json::json!({"runtime":"pi", "model":id});
+            payload["usage"] = serde_json::json!({
+                "runtime":"pi", "model":id, "clientVersion":"0.1.5",
+                "reportedAt":"2026-01-02T00:05:00.000Z"
+            });
         }
         let body = payload.to_string();
         let digest = Digest::new(format!(
