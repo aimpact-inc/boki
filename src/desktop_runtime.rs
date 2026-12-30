@@ -67,6 +67,13 @@ enum DesktopCmd {
         crate::managed::WorkAction,
         Answer<crate::managed::Work>,
     ),
+    #[cfg(target_os = "macos")]
+    Screenshot(
+        String,
+        Option<String>,
+        bool,
+        Answer<Option<crate::managed::Picture>>,
+    ),
     CheckOutput(String, String, Answer<String>),
     ProjectRules(String, Answer<Option<crate::tasks::Rules>>),
     PreviewProject(
@@ -652,6 +659,18 @@ impl StoreBackend for DesktopHostBackend {
         answer: Answer<crate::managed::Work>,
     ) {
         let _ = self.tx.send(DesktopCmd::Work(task, action, answer));
+    }
+    #[cfg(target_os = "macos")]
+    fn screenshot(
+        &self,
+        task: String,
+        evidence: Option<String>,
+        original: bool,
+        answer: Answer<Option<crate::managed::Picture>>,
+    ) {
+        let _ = self
+            .tx
+            .send(DesktopCmd::Screenshot(task, evidence, original, answer));
     }
     fn check_output(&self, task: String, evidence: String, answer: Answer<String>) {
         let _ = self
@@ -1272,6 +1291,11 @@ fn attach_backend(store: BokiStore, ask: bool) {
                                     let _=answer.send(Err(TaskError::Updating));
                                     continue;
                                 }
+                                #[cfg(target_os="macos")]
+                                DesktopCmd::Screenshot(_,_,_,answer)=>{
+                                    let _=answer.send(Err(TaskError::Updating));
+                                    continue;
+                                }
                                 DesktopCmd::CheckOutput(_,_,answer)=>{
                                     let _=answer.send(Err(TaskError::Updating));
                                     continue;
@@ -1794,6 +1818,14 @@ fn attach_backend(store: BokiStore, ask: bool) {
                                 let bridge = Arc::clone(&bridge);
                                 tokio::spawn(async move {
                                     let _ = answer.send(bridge.work(&task, action).await);
+                                });
+                                continue;
+                            }
+                            #[cfg(target_os="macos")]
+                            DesktopCmd::Screenshot(task,evidence,original,answer)=>{
+                                let bridge=Arc::clone(&bridge);
+                                tokio::spawn(async move{
+                                    let _=answer.send(bridge.screenshot(&task,evidence.as_deref(),original).await);
                                 });
                                 continue;
                             }

@@ -77,6 +77,8 @@ pub struct Checkout {
 pub struct Order {
     /// Made by the caller for one press of the button. It writes at most once, whatever comes of it.
     pub request: String,
+    /// The task that was accepted, and the request that did it.
+    pub task: String,
     pub acceptance: String,
     pub repository: Repository,
     pub aim: Aim,
@@ -181,6 +183,7 @@ pub enum Blocked {
 pub struct Delivery {
     pub request: String,
     pub kind: Kind,
+    pub task: String,
     pub acceptance: String,
     pub repository: Repository,
     pub aim: Aim,
@@ -293,6 +296,10 @@ pub enum Keep {
     Ignored,
     /// Git was told to overlook changes in some of its files.
     Overlooked,
+    /// Its `HEAD` was at commits that no branch has. Only the log in there still names them.
+    TakenBack,
+    /// Its index is locked: a Git command runs there, or one was killed.
+    Locked,
 }
 
 /// Deliveries in the order they were made.
@@ -544,6 +551,11 @@ impl Deliveries {
         Ok(self.with_running(listed))
     }
 
+    /// What [`Self::cleanup`] found last, without another look.
+    pub async fn left(&self, checkout: &str) -> Result<Option<Cleanup>, DeliveryError> {
+        self.records.cleanup(checkout).await
+    }
+
     /// Looks whether the checkout could go, and saves that. A delivery only notes that nobody has
     /// looked yet. None: nothing from it was delivered.
     pub async fn cleanup(
@@ -642,7 +654,8 @@ impl Order {
     fn checked(mut self) -> Result<Self, DeliveryError> {
         self.aim = self.aim.checked()?;
         let checkout = self.checkout.as_ref();
-        let ids = [Some(&self.request), Some(&self.acceptance)]
+        let ids = [&self.request, &self.task, &self.acceptance]
+            .map(Some)
             .into_iter()
             .chain([Some(&self.repository.host), checkout.map(|it| &it.id)])
             .flatten();
@@ -694,7 +707,7 @@ impl Aim {
         Ok(self)
     }
 
-    fn branch(&self) -> &str {
+    pub fn branch(&self) -> &str {
         self.target
             .strip_prefix("refs/heads/")
             .unwrap_or(&self.target)

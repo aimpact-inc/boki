@@ -3969,7 +3969,7 @@ impl PersonalHostBridge {
     /// flushes the device mailbox (bounded to 1s).
     pub async fn shutdown(&self) {
         #[cfg(target_os = "macos")]
-        self.managed.close().await;
+        tokio::join!(self.managed.close(), self.managed.close_deliveries());
         let in_flight_login = self
             .active_login
             .lock()
@@ -5560,6 +5560,17 @@ impl PersonalHostBridge {
             let _ = (task, action);
             Err(TaskError::Refused("Managed Code needs hc on macOS."))
         }
+    }
+
+    /// Screenshot evidence for the desktop only. No filesystem path is accepted.
+    #[cfg(target_os = "macos")]
+    pub async fn screenshot(
+        &self,
+        task: &str,
+        evidence: Option<&str>,
+        original: bool,
+    ) -> Result<Option<crate::managed::Picture>, TaskError> {
+        self.managed.screenshot(task, evidence, original).await
     }
 
     /// The end of what a check of the task printed, or what a reviewer said. For the window of this

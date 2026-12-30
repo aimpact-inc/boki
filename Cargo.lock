@@ -382,6 +382,7 @@ dependencies = [
  "getrandom 0.4.4",
  "http",
  "http-body-util",
+ "image",
  "log",
  "markdown",
  "nsh-base",

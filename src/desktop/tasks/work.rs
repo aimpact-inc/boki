@@ -141,13 +141,18 @@ fn judged(d: Desk, work: &Work) -> impl IntoElement {
             body = body.child(caption(say(limit)));
         }
     }
+    body = body.child(super::pictures::attachments(d, work));
     if let Some(why) = &work.unkept {
         body = body.child(caption(trf!("work.unkept", why = say(why))));
     }
     if !missing.is_empty() {
         body = body.child(rows().children(missing));
     }
-    section_with(stage(verdict.stage), actions(d, work), body)
+    if let Some(facts) = delivery::facts(d, work) {
+        body = body.child(facts);
+    }
+    let stage = delivery::stage(work).unwrap_or(stage(verdict.stage));
+    section_with(stage, actions(d, work), body)
 }
 
 /// Whether the button for it has something to do.
@@ -181,7 +186,13 @@ fn actions(d: Desk, work: &Work) -> impl IntoElement {
             },
         ));
     }
-    if work.basis.task.state == TaskState::Todo && work.verdict.steps.contains(&Step::SendBack) {
+    if work.basis.task.state != TaskState::Todo {
+        return all;
+    }
+    if let Some(delivery) = delivery::actions(d, work) {
+        all = all.child(delivery);
+    }
+    if work.verdict.steps.contains(&Step::SendBack) {
         all = all.child(quiet_btn(
             "task-send-back",
             move || tr("work.sendBack"),
@@ -389,6 +400,7 @@ fn old(d: Desk, work: &Work) -> Option<impl IntoElement> {
                 let line = review::line(d, work, &judged.evidence, evidence);
                 return Some(line.into_element());
             }
+            Fact::Screenshot if judged.worth == Worth::ToLookAt => return None,
             Fact::Screenshot => (tr("work.screenshot"), SharedString::default()),
         };
         let facts = [result, when_at(evidence.at), tr(worth_words(judged.worth))];

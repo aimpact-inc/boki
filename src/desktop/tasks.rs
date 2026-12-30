@@ -8,6 +8,7 @@ use nsh_design::{ButtonVariant, spinner, toast_error, toast_info};
 use tokio::sync::oneshot;
 
 mod delivery;
+mod pictures;
 mod review;
 mod rules;
 mod work;
@@ -36,6 +37,16 @@ enum Screen {
     Write,
     Detail(Box<Task>),
     Rules(Box<Project>),
+}
+
+impl Screen {
+    /// The task may have changed in between.
+    fn is_same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Detail(a), Self::Detail(b)) => a.id == b.id,
+            (a, b) => a == b,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -393,11 +404,12 @@ impl Desk {
             .with(|r| r.as_ref().is_some_and(|r| r.phase.is_open()))
     }
 
-    /// A check or a reviewer goes on by itself.
+    /// Something goes on beside the run: a check, a reviewer, a merge or the end of a working copy.
     fn verifying(self) -> bool {
         self.work.with(|work| {
-            work.as_ref()
-                .is_some_and(|work| work.checking.is_some() || review::is_open(work))
+            work.as_ref().is_some_and(|work| {
+                work.checking.is_some() || review::is_open(work) || delivery::is_busy(work)
+            })
         })
     }
 
@@ -865,6 +877,8 @@ impl Desk {
 
 pub fn page(nav: Nav) -> impl IntoElement {
     let d = nav.tasks;
+    let page = element_ref();
+    let shown = stored(d.screen.get_untracked());
     view()
         .test_id("task-board")
         .flex_1()
@@ -935,6 +949,10 @@ pub fn page(nav: Nav) -> impl IntoElement {
         ))
         .child(dynamic(move || {
             let screen = d.screen.get();
+            // One scroll view shows them all, so another screen would begin where the last one was.
+            if !shown.replace(screen.clone()).is_same(&screen) {
+                request_animation_frame(move |_| page.scroll_to(Point::default(), false));
+            }
             untracked(move || {
                 let content = match screen {
                     Screen::Board => list(d).into_element(),
@@ -944,6 +962,7 @@ pub fn page(nav: Nav) -> impl IntoElement {
                     Screen::Rules(project) => rules::page(d, *project).into_element(),
                 };
                 scroll()
+                    .element_ref(&page)
                     .test_id("task-scroll")
                     .app_class("flex-1")
                     .child(column("gap-5 py-5").child(content))
@@ -1002,7 +1021,7 @@ fn projects(d: Desk, filter: bool) -> impl IntoElement {
 }
 
 fn controls() -> View {
-    view().app_class("flex-row flex-wrap items-center gap-2")
+    view().app_class("max-w-full flex-row flex-wrap items-center gap-2")
 }
 
 fn more(d: Desk) -> impl IntoElement {
@@ -1145,8 +1164,11 @@ fn list(d: Desk) -> impl IntoElement {
                         } else {
                             format!("{} · {}", project, t.pause_reason).into()
                         };
-                        row()
-                            .child(row_text(t.brief.title.clone(), detail))
+                        let mut line = row();
+                        if matches!(board.stages.get(&t.id), Some(crate::tasks::Stage::ToAccept)) {
+                            line = line.child(pictures::preview(d, t.id.clone(), None));
+                        }
+                        line.child(row_text(t.brief.title.clone(), detail))
                             .child(quiet_btn(
                                 "task-open",
                                 move || tr("action.open"),
@@ -1566,6 +1588,10 @@ fn run_panel(d: Desk, task: Task) -> impl IntoElement {
         Some((Action::Collect(generation), _)) => Some(generation),
         _ => None,
     });
+    let gone = computed(move || {
+        d.work
+            .with(|it| it.as_ref().is_some_and(delivery::copy_is_gone))
+    });
     let thread =
         computed(move || report.with(|r| r.as_ref().map(|r| r.thread.clone()).unwrap_or_default()));
     view()
@@ -1620,7 +1646,7 @@ fn run_panel(d: Desk, task: Task) -> impl IntoElement {
             if !r.summary.is_empty() {
                 body = body.child(label(say(&r.summary)));
             }
-            if !r.checkout.is_empty() {
+            if !r.checkout.is_empty() && !gone.get() {
                 body = body.child(mono(r.checkout));
             }
             if !r.base.is_empty() {

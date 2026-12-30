@@ -196,6 +196,7 @@ impl Stage {
     fn order(&self, request: &str) -> Order {
         Order {
             request: request.into(),
+            task: "task-1".into(),
             acceptance: "acceptance-1".into(),
             repository: Repository {
                 host: "github.com".into(),
@@ -716,6 +717,7 @@ fn stage_order(stage: &Stage, place: Option<Place>) -> Order {
     let id = "0123456789012345678901234567890123456789";
     Order {
         request: "one".into(),
+        task: "task-1".into(),
         acceptance: "acceptance-1".into(),
         repository: Repository {
             host: "github.com".into(),
@@ -1445,6 +1447,9 @@ async fn the_checkout_of_the_task_stays_and_says_why() {
     stage.commit(&stage.task, "later");
     assert_eq!(look().await.reasons, [Keep::NotInCandidate]);
     stage.git(&stage.task, &["reset", "-q", "--hard", "main"]);
+    // Only the log of its `HEAD` still names that commit, until a branch does.
+    assert_eq!(look().await.reasons, [Keep::TakenBack]);
+    stage.git(&stage.task, &["branch", "rescued", "HEAD@{1}"]);
     assert_eq!(look().await.reasons, []);
 
     write(stage.project.join(".git/info/exclude"), ".env\n");

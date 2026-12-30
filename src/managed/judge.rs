@@ -61,7 +61,7 @@ impl Controller {
             Some(branch) => self.tip(&basis.project, branch).await,
             None => None,
         };
-        basis.facts(tip, now())
+        self.facts_at(basis, tip).await
     }
 
     /// None: it can't be read now.
@@ -101,7 +101,7 @@ impl Controller {
                     tips[&key].clone()
                 }
             };
-            let facts = basis.facts(tip, now())?;
+            let facts = self.facts_at(&basis, tip).await?;
             stages.insert(id.clone(), decide(&basis.record, &facts).stage);
         }
         Ok(stages)
@@ -116,20 +116,22 @@ impl Controller {
         let basis = self.tasks.basis(task).await?;
         // Again, for those who were asked meanwhile.
         seats_held.extend(self.reviews.held(task));
-        let verdict = decide(&basis.record, &self.facts(&basis).await?);
+        let facts = self.facts(&basis).await?;
+        let verdict = decide(&basis.record, &facts);
         Ok(Work {
             checking,
             reviewing,
             seats_held,
             unkept: self.checks.unkept(task),
             unkept_reviews,
+            handover: self.handover(&basis, &facts, &verdict).await?,
             basis,
             verdict,
         })
     }
 
-    /// Looking needs an answer of `hc` and GitHub from a moment ago, and deciding a new one. Ending a
-    /// check or a review needs neither.
+    /// Deciding needs an answer of `hc` and GitHub. Looking, ending a check or a review, and what is
+    /// about an earlier delivery don't.
     pub(crate) async fn work(
         self: &Arc<Self>,
         host: &PersonalHostBridge,
@@ -137,13 +139,22 @@ impl Controller {
         action: WorkAction,
     ) -> Result<Work, TaskError> {
         match action {
-            WorkAction::Look => _ = self.tasks.dependencies().readable().await?,
+            WorkAction::Look => {}
             WorkAction::StopChecks => self.checks.stop(task),
             WorkAction::StopReviews => self.stop_reviews(task).await?,
             WorkAction::AskReviews { candidate } => {
                 self.ask_reviews(host, task, &candidate).await?;
             }
             WorkAction::RunChecks { candidate } => self.run_checks(task, &candidate).await?,
+            WorkAction::AttachScreenshot {
+                request,
+                candidate,
+                seen,
+                picture,
+            } => {
+                self.attach_screenshot(task, &request, candidate, seen, picture)
+                    .await?;
+            }
             WorkAction::SendBack {
                 request,
                 candidate,
@@ -158,6 +169,26 @@ impl Controller {
                 let store = self.tasks.evidence();
                 store.user(&request, step, seen, &facts).await?;
             }
+            WorkAction::Accept {
+                request,
+                candidate,
+                shown,
+                merge,
+            } => {
+                self.hand_over(task, candidate, shown, Some(request), merge)
+                    .await?
+            }
+            WorkAction::Merge {
+                candidate,
+                shown,
+                merge,
+            } => {
+                self.hand_over(task, candidate, shown, None, Some(merge))
+                    .await?
+            }
+            WorkAction::Settle { request } => self.settle_merge(task, &request, false).await?,
+            WorkAction::GiveUp { request } => self.settle_merge(task, &request, true).await?,
+            WorkAction::ClearCopy => self.clear_copy(task).await?,
         }
         self.look(task).await
     }

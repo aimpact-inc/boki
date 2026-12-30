@@ -74,6 +74,7 @@ byok-relay-wire = { git = "https://github.com/aimpact-inc/byok-rust", rev = "037
 [target.'cfg(target_os = "macos")'.dependencies]
 nsh-base = { version = "0.11.1", default-features = false, features = ["term"] }
 security-framework = "3.7"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
 
 [workspace]
 resolver = "3"

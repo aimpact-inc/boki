@@ -250,6 +250,25 @@ async fn a_version_has_the_files_as_they_are_and_names_what_it_leaves_out() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn keeping_a_version_moves_no_branch() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let project = shop.project(&host).await;
+    let task = create(&host, &project, "Task", None, &[runs("echo a >a.txt")]).await;
+    let made = version(&host, &task, Action::Start).await;
+    // The same files make the same commit, so whoever works there can know the name of its ref.
+    let name = format!("refs/boki/candidates/{}/{}", task.id, made.commit);
+    git(&shop.repo, &["branch", "side"]);
+    git(&shop.repo, &["symbolic-ref", &name, "refs/heads/side"]);
+    send_back(&host, &task, "back", "Again").await;
+    let retry = Action::Retry(inspect(&host, &task).await.generation);
+    attempt(&host, &task, retry).await;
+    assert_eq!(git(&shop.repo, &["rev-parse", "side"]), made.base);
+    assert_eq!(git(&shop.repo, &["rev-parse", &name]), made.commit);
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_name_that_changes_only_its_case_is_a_change() {
     let shop = Shop::new().await;
     std::fs::create_dir(shop.repo.join("Old")).unwrap();

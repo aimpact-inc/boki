@@ -36,7 +36,9 @@ pub fn btn<M>(
         })
         .disabled(disabled)
         .on_press(move |_: &()| on_press())
-        .child(text(label));
+        // A name in it, as of a branch, can be longer than the page is wide.
+        .max_w_full()
+        .child(text(label).app_class("min-w-0 shrink truncate"));
     if compact {
         el.min_h(px(MOBILE_TOUCH_MIN_PT))
     } else {

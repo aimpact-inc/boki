@@ -260,6 +260,7 @@ pub struct Submission {
 /// phone can be read as one.
 #[derive(Clone, Debug, Serialize)]
 pub enum UserStep {
+    Screenshot { candidate: String, artifact: String },
     Accept { candidate: String },
     SendBack { candidate: String, reason: String },
 }
@@ -619,7 +620,9 @@ fn next(record: &Record, asked: &Asked, facts: &Facts) -> Result<Next, TaskError
             Entry::Asked(round(record, candidate, seats, facts)?)
         }
         Asked::User(step, seen) => {
-            let (UserStep::Accept { candidate } | UserStep::SendBack { candidate, .. }) = step;
+            let (UserStep::Accept { candidate }
+            | UserStep::SendBack { candidate, .. }
+            | UserStep::Screenshot { candidate, .. }) = step;
             current(candidate)?;
             // What came in for another version changes nothing here, unless it has to change first.
             let news = record.after(seen.record)?;
@@ -631,6 +634,25 @@ fn next(record: &Record, asked: &Asked, facts: &Facts) -> Result<Next, TaskError
                 return Err(TaskError::Stale);
             }
             match step {
+                UserStep::Screenshot {
+                    candidate,
+                    artifact,
+                } => {
+                    allowed(Step::Accept)?;
+                    return report(
+                        record,
+                        &Evidence {
+                            candidate: candidate.clone(),
+                            by: By::User,
+                            fact: Fact::Screenshot,
+                            covers: "Desktop screenshot".into(),
+                            limits: String::new(),
+                            artifact: artifact.clone(),
+                            at: facts.now,
+                        },
+                        facts.now,
+                    );
+                }
                 UserStep::Accept { candidate } => {
                     allowed(Step::Accept)?;
                     let policy = facts.policy.as_ref().ok_or(TaskError::Stale)?;

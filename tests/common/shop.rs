@@ -12,8 +12,8 @@ use std::time::Duration;
 use boki_app::bridge::{PersonalHostBridge, PersonalHostConfig, RuntimeSource};
 use boki_app::managed::{Action, Phase, Report, Work, WorkAction};
 use boki_app::tasks::{
-    Brief, Candidate, Check, Evidence, EvidenceStore, Fact, Outcome, Reviews, Rules, TaskAction,
-    TaskChange, TaskCommand, TaskDone, TaskError,
+    Brief, Candidate, Check, Evidence, EvidenceStore, Fact, Opinion, Outcome, Reviews, Rules,
+    TaskAction, TaskChange, TaskCommand, TaskDone, TaskError, Worth,
 };
 use byok_kernel::TenantId;
 use byok_store::SqliteStore;
@@ -387,6 +387,57 @@ pub fn refused(result: Result<impl Sized, TaskError>) -> String {
         Err(error) => panic!("{error:?}"),
         Ok(_) => panic!("it was not refused"),
     }
+}
+
+// --- Reviewers ---
+
+pub const PASS: &str = r#"{"verdict": "pass", "findings": []}"#;
+
+pub fn finding(blocking: bool, problem: &str) -> Value {
+    json!({"blocking": blocking, "problem": problem, "evidence": "a.txt:1", "advice": "Change it"})
+}
+
+pub fn says(verdict: &str, findings: &[Value]) -> String {
+    json!({"verdict": verdict, "findings": findings}).to_string()
+}
+
+pub async fn ask(
+    host: &PersonalHostBridge,
+    task: &TaskDone,
+    version: &Candidate,
+) -> Result<Work, TaskError> {
+    let candidate = version.id.clone();
+    let action = WorkAction::AskReviews { candidate };
+    host.work(&task.id, action).await
+}
+
+/// So many were sent to the model.
+pub async fn asked(shop: &Shop, count: usize) -> Vec<Value> {
+    until("the model is asked", async || {
+        let questions = shop.model.questions();
+        (questions.len() >= count).then_some(questions)
+    })
+    .await
+}
+
+/// Every seat of the task has an answer, or is known to get none.
+pub async fn over(host: &PersonalHostBridge, task: &TaskDone) -> Work {
+    until("the reviewers are done", async || {
+        let work = look(host, task).await;
+        let answers = reviews(&work).len();
+        let seats: usize = work.basis.record.rounds().map(|it| it.seats.len()).sum();
+        (work.reviewing.is_none() && answers == seats).then_some(work)
+    })
+    .await
+}
+
+pub fn reviews(work: &Work) -> Vec<(Opinion, Evidence, Worth)> {
+    let judged = work.basis.record.evidence().zip(&work.verdict.evidence);
+    let reviews = judged.filter_map(|((_, evidence), judged)| match &evidence.fact {
+        Fact::Review { opinion, .. } => Some((opinion.clone(), evidence.clone(), judged.worth)),
+        _ => None,
+    });
+    reviews.collect()
 }
 
 /// Also when a test fails.

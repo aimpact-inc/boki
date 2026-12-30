@@ -104,6 +104,7 @@ pub(crate) struct Controller {
     live: Arc<std::sync::Mutex<HashSet<String>>>,
     pub(super) checks: super::checks::Runner,
     pub(super) reviews: super::review::Reviews,
+    pub(super) handing: super::deliver::Handing,
 }
 
 /// While it is held, nobody else works on the working copy of this run.
@@ -134,6 +135,7 @@ impl Controller {
         Self {
             db: tasks.store.clone(),
             tenant: tasks.tenant.clone(),
+            handing: super::deliver::Handing::new(&tasks, environment.clone()),
             tasks,
             views,
             owner,
@@ -151,13 +153,13 @@ impl Controller {
     }
 
     /// None: it is taken.
-    fn enter(&self, run: &str) -> Option<Live> {
+    pub(super) fn enter(&self, run: &str) -> Option<Live> {
         let mut all = self.live.lock().unwrap_or_else(PoisonError::into_inner);
         all.insert(run.to_owned())
             .then(|| Live(self.live.clone(), run.to_owned()))
     }
 
-    fn is_live(&self, run: &str) -> bool {
+    pub(super) fn is_live(&self, run: &str) -> bool {
         let all = self.live.lock().unwrap_or_else(PoisonError::into_inner);
         all.contains(run)
     }
@@ -275,6 +277,7 @@ impl Controller {
         action: &TaskAction,
     ) -> Result<MutexGuard<'_, ()>, TaskError> {
         let guard = self.gate.lock().await;
+        self.refuse_while_merging(action).await?;
         match action {
             TaskAction::Change { task, .. }
                 if self
@@ -809,6 +812,12 @@ impl Controller {
 
     /// What a crash has left. The checks first: their processes may still be there.
     pub(crate) async fn recover(self: &Arc<Self>) -> Result<(), TaskError> {
+        let this = self.clone();
+        tokio::spawn(async move {
+            if this.settle_left().await.is_err() {
+                log::warn!("A delivery that broke off was not looked at");
+            }
+        });
         self.recover_checks().await?;
         self.recover_reviews(None).await?;
         let _guard = self.gate.lock().await;

@@ -187,6 +187,7 @@ impl Desk {
                     id: 7,
                 },
                 tip: delivery.map(|_| BASE.into()),
+                delivered: Default::default(),
                 now: 100,
             },
             code,

@@ -14,6 +14,8 @@ use boki_app::tasks::{
 };
 use serde_json::{from_value, json};
 
+use crate::delivery;
+
 const MINUTE: u64 = 60_000;
 const BASE: &str = "3f1c9a7e52d04b8896aa1c5f0e7d2b4c6a8f9013";
 
@@ -72,7 +74,7 @@ fn rules(id: &str) -> Rules {
     }
 }
 
-const TASKS: [(&str, &str, Option<Phase>); 14] = [
+const TASKS: [(&str, &str, Option<Phase>); 26] = [
     ("new", "Show prices with tax", None),
     (
         "running",
@@ -115,6 +117,42 @@ const TASKS: [(&str, &str, Option<Phase>); 14] = [
         Some(Phase::Ended),
     ),
     ("rules", "Write the change log", Some(Phase::Ended)),
+    (
+        "accept",
+        "Show the parcel weight in the cart",
+        Some(Phase::Ended),
+    ),
+    ("dirty", "Print the invoice on one page", Some(Phase::Ended)),
+    ("waits", "Read prices from the new list", Some(Phase::Ended)),
+    (
+        "merge",
+        "Ask before an order is deleted",
+        Some(Phase::Ended),
+    ),
+    ("has-it", "Fix the link in the footer", Some(Phase::Ended)),
+    ("lapsed", "Count returns in the report", Some(Phase::Ended)),
+    (
+        "merging",
+        "Show the stock beside the price",
+        Some(Phase::Ended),
+    ),
+    (
+        "broke-off",
+        "把发票编号改成按年份重新计数，并保留旧编号",
+        Some(Phase::Ended),
+    ),
+    ("unknown", "Sort the orders by date", Some(Phase::Ended)),
+    ("merged", "Say when a parcel is late", Some(Phase::Ended)),
+    (
+        "behind",
+        "Shorten the mail about returns",
+        Some(Phase::Ended),
+    ),
+    (
+        "own-filter",
+        "Replace the picture of the shop",
+        Some(Phase::Ended),
+    ),
 ];
 
 fn task(at: usize) -> Task {
@@ -126,7 +164,14 @@ fn task(at: usize) -> Task {
             title: title.into(),
             goal: "The cart, the invoice and the export show the same total to the cent.".into(),
             criteria: vec!["The totals of last month don’t change".into()],
-            delivery: Some("main".into()),
+            delivery: Some(
+                if id == "lapsed" {
+                    delivery::LONG
+                } else {
+                    "main"
+                }
+                .into(),
+            ),
         },
         source: None,
         parent: None,
@@ -140,7 +185,7 @@ fn task(at: usize) -> Task {
     }
 }
 
-fn version(n: usize, limits: &str) -> Candidate {
+fn version(n: usize, target: &str, limits: &str) -> Candidate {
     Candidate {
         id: format!("version-{n}"),
         repository: Repository {
@@ -149,7 +194,7 @@ fn version(n: usize, limits: &str) -> Candidate {
         },
         base: BASE.into(),
         commit: format!("{n}b7e2d91c4f05a63d8e1f2a7b9c0d4e5f6a78123"),
-        target: Some("main".into()),
+        target: Some(target.into()),
         implementers: vec![By::Agent(Agent {
             id: "boki".into(),
             run: "attempt-1".into(),
@@ -211,12 +256,12 @@ fn said(opinion: &Opinion) -> String {
 
 /// Reviewers who are asked about a version together, and what those have said who are done.
 fn round(id: &str, n: usize, since: Option<usize>, answers: Vec<Option<Opinion>>) -> Vec<Entry> {
-    let (project, rules) = (project(), rules(id));
+    let project = project();
     let task = task(TASKS.iter().position(|it| it.0 == id).expect("a task"));
     let basis = Basis {
         task,
         project,
-        rules: Some(rules),
+        rules: rules_of(id),
         record: Record::default(),
     };
     let facts = basis.facts(None, now()).expect("facts");
@@ -279,7 +324,15 @@ fn round(id: &str, n: usize, since: Option<usize>, answers: Vec<Option<Opinion>>
 }
 
 fn entries(id: &str) -> Vec<Entry> {
-    let made = |n| Entry::Candidate(version(n, "Ignored by Git and not in it: target/, .env"));
+    let target = task_of(id).brief.delivery.unwrap_or_default();
+    let target = &*target;
+    let made = |n| {
+        Entry::Candidate(version(
+            n,
+            target,
+            "Ignored by Git and not in it: target/, .env",
+        ))
+    };
     let passed = |n, check| result(n, check, Outcome::Passed, "");
     let back = |reason: &str| Entry::SentBack {
         candidate: "version-1".into(),
@@ -378,12 +431,52 @@ fn entries(id: &str) -> Vec<Entry> {
             all
         }
         "rules" => vec![made(1)],
+        id if delivery::HANDED.contains(&id) => {
+            let mut all = vec![made(1), passed(1, 0), passed(1, 1), passed(1, 2)];
+            let passes = Opinion::Passes { remarks: vec![] };
+            if id == "accept" {
+                let findings = vec![finding(
+                    "A cart without a parcel shows 0 kg.",
+                    "src/cart.rs:64 `format!(\"{weight} kg\")`",
+                    "Leave the line out.",
+                )];
+                let blocks = Opinion::Blocks { findings };
+                all.extend(round(id, 1, None, vec![Some(blocks)]));
+                all.extend([back(""), made(2), passed(2, 0), passed(2, 1), passed(2, 2)]);
+                all.extend(round(id, 2, Some(1), vec![Some(passes)]));
+            } else if delivery::REVIEWED.contains(&id) {
+                all.extend(round(id, 1, None, vec![Some(passes)]));
+            }
+            let basis = Basis {
+                task: task_of(id),
+                project: project(),
+                rules: rules_of(id),
+                record: Record::default(),
+            };
+            all.extend(delivery::accepted(
+                id,
+                &basis.facts(None, 1).expect("facts"),
+            ));
+            all
+        }
         _ => vec![],
     }
 }
 
+fn task_of(id: &str) -> Task {
+    task(TASKS.iter().position(|it| it.0 == id).expect("a task"))
+}
+
+fn rules_of(id: &str) -> Option<Rules> {
+    match id {
+        "rules" => None,
+        id if delivery::HANDED.contains(&id) => Some(delivery::rules(id, rules(id))),
+        _ => Some(rules(id)),
+    }
+}
+
 fn work(id: &str) -> Work {
-    let at = TASKS.iter().position(|it| it.0 == id).expect("a task");
+    let handed = delivery::HANDED.contains(&id);
     let mut record = Record::default();
     record.entries = entries(id)
         .into_iter()
@@ -397,9 +490,9 @@ fn work(id: &str) -> Work {
         })
         .collect();
     let basis = Basis {
-        task: task(at),
+        task: task_of(id),
         project: project(),
-        rules: (id != "rules").then(|| rules(id)),
+        rules: rules_of(id),
         record,
     };
     let tip = if id == "moved" {
@@ -407,10 +500,10 @@ fn work(id: &str) -> Work {
     } else {
         BASE.into()
     };
-    let verdict = decide(
-        &basis.record,
-        &basis.facts(Some(tip), now()).expect("facts"),
-    );
+    let mut facts = basis.facts(Some(tip), now()).expect("facts");
+    facts.delivered = delivery::delivered(id);
+    let verdict = decide(&basis.record, &facts);
+    let handover = handed.then(|| delivery::handover(id, &task_of("unknown"), now()));
     let checking = (id == "checking").then(|| Checking {
         candidate: "version-2".into(),
         check: "Style".into(),
@@ -438,6 +531,7 @@ fn work(id: &str) -> Work {
         reviewing,
         unkept: None,
         unkept_reviews,
+        handover,
     }
 }
 
@@ -483,7 +577,9 @@ impl StoreBackend for Tasks {
             next: None,
             totals: TaskTotals {
                 todo: 3,
-                working: 11,
+                working: 10,
+                review: 11,
+                done: 2,
                 ..TaskTotals::default()
             },
             newer_projects: vec![],

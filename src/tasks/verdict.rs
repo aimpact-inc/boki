@@ -93,11 +93,23 @@ pub struct Facts {
     pub policy: Option<Policy>,
     /// What the project is bound to.
     pub repository: Repository,
-    /// The commit that the task's target is at, read where the delivery will write. None: it could
-    /// not be read, or the task has no target. Work that was delivered needs no verdict any more:
-    /// once others build on it, this would call the target moved.
+    /// The commit that the task's target is at, read where the delivery will write, or the version
+    /// itself once the target has it under later commits. None: it could not be read, or the task has
+    /// no target.
     pub tip: Option<String>,
+    pub delivered: Delivered,
     pub now: u64,
+}
+
+/// What the record of the deliveries says about the last acceptance, while its version is the one to
+/// judge. Once it is not [`Self::No`], neither a target that moves on nor other rules undo it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Delivered {
+    #[default]
+    No,
+    /// It was begun, and what came of it is not known yet. Nothing else may happen meanwhile.
+    Unsettled,
+    Yes,
 }
 
 impl Facts {
@@ -144,7 +156,8 @@ pub enum Stage {
     ToDeliver,
     /// The last round of reviews found something that has to change. This is for good.
     Blocked,
-    /// Accepted, and it goes nowhere. Only the user can undo it, by asking for something else.
+    /// Accepted, and delivered or without a target. Only the user can undo it, by asking for
+    /// something else.
     Finished,
 }
 
@@ -782,6 +795,9 @@ fn target_gap(candidate: &Candidate, facts: &Facts) -> Option<Missing> {
         return Some(Missing::OtherTarget);
     }
     candidate.target.as_ref()?;
+    if facts.delivered != Delivered::No {
+        return None;
+    }
     match &facts.tip {
         None => Some(Missing::TargetUnknown),
         // At the candidate itself: it was delivered.
@@ -814,8 +830,9 @@ fn accepted(record: &Record, case: &Case) -> Option<Accepted> {
     let replaced = since
         .iter()
         .any(|filed| matches!(filed.entry, Entry::Candidate(_) | Entry::SentBack { .. }));
-    // Work that goes nowhere is done with, whatever becomes of the project.
-    let goes_on = case.current.is_some_and(|now| now.target.is_some());
+    // Work that goes nowhere, or is there, is done with, whatever becomes of the project.
+    let goes_on =
+        facts.delivered == Delivered::No && case.current.is_some_and(|now| now.target.is_some());
     let policy = facts.policy.as_ref().map(Policy::fingerprint);
     let lapsed = if replaced {
         Some(Lapse::OtherCandidate)
@@ -858,7 +875,9 @@ pub fn decide(record: &Record, facts: &Facts) -> Verdict {
     let have = u8::try_from(reviewers.len()).unwrap_or(u8::MAX);
     let accepted = accepted(record, &case);
     let holds = accepted.as_ref().is_some_and(|it| it.lapsed.is_none());
-    let finished = holds && current.is_some_and(|candidate| candidate.target.is_none());
+    let is_there =
+        |candidate: &Candidate| candidate.target.is_none() || facts.delivered == Delivered::Yes;
+    let finished = holds && current.is_some_and(is_there);
     let blocking = !finished && !rounds.blocking().is_empty();
     let blocked = blocking && !rounds.last.is_empty();
 
@@ -954,6 +973,7 @@ pub fn decide(record: &Record, facts: &Facts) -> Verdict {
     }
     if !record.newer.is_empty()
         || record.room() == Room::None
+        || facts.delivered == Delivered::Unsettled
         || matches!(facts.task.state, TaskState::Paused | TaskState::Cancelled)
     {
         steps.clear();
