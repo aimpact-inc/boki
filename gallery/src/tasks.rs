@@ -13,10 +13,10 @@ use boki_app::managed::{
 };
 use boki_app::store::StoreBackend;
 use boki_app::tasks::{
-    Agent, Allowance, Answer, Basis, Brief, By, Candidate, Carried, Check, Entry, Evidence, Fact, Finding,
-    GitHubBinding, Opinion, Origin, Outcome, Project, Record, Repository, ReviewProfile, Reviews, Round, Rules,
-    Seat, Sender, Stage, StoredRules, Switch, Task, TaskAction, TaskCommand, TaskDone, TaskQuery,
-    TaskState, TaskTotals, TaskView, decide,
+    Agent, Allowance, Answer, Basis, Brief, By, Candidate, Carried, Check, Entry, Evidence, Fact,
+    Finding, GitHubBinding, Opinion, Origin, Outcome, Project, Record, Repository, ReviewProfile,
+    Reviews, Round, Rules, Seat, Sender, Stage, StoredRules, Switch, Task, TaskAction, TaskCommand,
+    TaskDone, TaskQuery, TaskState, TaskTotals, TaskView, decide,
 };
 use serde_json::{from_value, json};
 
@@ -761,7 +761,9 @@ fn work(id: &str) -> Work {
         basis: &basis,
         verdict: &verdict,
         phase: match id {
-            id if id.starts_with("queue-") => TASKS.iter().find(|it| it.0 == id).and_then(|it| it.2),
+            id if id.starts_with("queue-") => {
+                TASKS.iter().find(|it| it.0 == id).and_then(|it| it.2)
+            }
             _ => Some(Phase::Ended),
         },
         on,
@@ -798,9 +800,8 @@ fn work(id: &str) -> Work {
     let automatic = Automation {
         on,
         next: boki_app::managed::advance::next(&snapshot),
-        failed: (id == "queue-failed").then(|| {
-            "The local delivery branch is behind GitHub. Update it first.".to_owned()
-        }),
+        failed: (id == "queue-failed")
+            .then(|| "The local delivery branch is behind GitHub. Update it first.".to_owned()),
         has_room: true,
         queued,
         starts,
