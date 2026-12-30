@@ -42,6 +42,17 @@ pub(crate) struct Paths {
     contents: Vec<u8>,
 }
 
+impl Paths {
+    /// Includes both ends of a move and paths that the candidate removes.
+    pub(crate) fn touches(&self, paths: &[String]) -> bool {
+        self.added
+            .iter()
+            .chain(&self.kept)
+            .chain(&self.removed)
+            .any(|changed| paths.iter().any(|path| changed.starts_with(path)))
+    }
+}
+
 /// The folder of a [`Place`], once Git agrees that it is one.
 struct Tree {
     folder: PathBuf,

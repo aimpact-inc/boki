@@ -221,15 +221,19 @@ impl Controller {
         // This process works on none, so what is open is from before.
         self.recover_reviews(Some(task)).await?;
         let not_now = TaskError::Refused("This can’t be done with this task now.");
-        let model = host.code_model().await?;
-
         let basis = self.tasks.basis(task).await?;
-        let verdict = decide(&basis.record, &self.facts(&basis).await?);
+        let verdict = decide(&basis.record, &self.verified_facts(&basis).await?);
         let version = verdict.candidate.clone().filter(|it| it.id == candidate);
         let version = version.ok_or(TaskError::Stale)?;
+        if verdict.missing.contains(&Missing::ReviewerModelUnknown) {
+            return Err(TaskError::Refused(
+                "A cross-model review needs a runtime that reports which model answered.",
+            ));
+        }
         if !verdict.allows(Step::AskReview) {
             return Err(not_now);
         }
+        let model = host.code_model().await?;
         let seen = basis.checks()?;
         let input = {
             let (tools, basis) = (self.tools(), basis.clone());
@@ -289,6 +293,7 @@ impl Controller {
         });
         let ask = HostStep::Ask {
             candidate: candidate.to_owned(),
+            since: input.since.clone(),
             seats: seats.collect(),
         };
         let request = format!("ask-{}", all.first().ok_or(not_now)?.seat);
@@ -376,25 +381,30 @@ impl Controller {
     async fn is_wanted(&self, asked: &Asked) -> Result<(), &'static str> {
         const CHANGED: &str =
             "The task, its rules or its target changed before this reviewer was asked.";
-        if let Err(why) = self.tasks.verified_task(&asked.task).await {
-            return Err(match why {
-                TaskError::Dependency(_) => {
-                    "Your coding terminals or GitHub could not be reached, so this reviewer was not asked."
-                }
-                _ => CHANGED,
-            });
-        }
         let looked = async {
             let basis = self.tasks.basis(&asked.task).await?;
-            let facts = self.facts(&basis).await?;
+            let facts = self.verified_facts(&basis).await?;
             Ok::<_, TaskError>((decide(&basis.record, &facts), basis, facts))
         };
-        let (verdict, basis, facts) = looked.await.map_err(|_| CHANGED)?;
+        let (verdict, basis, facts) = looked.await.map_err(|why| match why {
+            TaskError::Dependency(_) => {
+                "Your coding terminals or GitHub could not be reached, so this reviewer was not asked."
+            }
+            _ => CHANGED,
+        })?;
         let mut rounds = basis.record.rounds();
         let round = rounds.find(|round| round.seats.iter().any(|seat| seat.id == asked.seat));
         let policy = facts.policy.as_ref().map(|policy| policy.fingerprint());
         let same = round.is_some_and(|round| {
-            Some(&round.policy) == policy.as_ref() && round.brief == facts.brief()
+            Some(&round.policy) == policy.as_ref()
+                && round.brief == facts.brief()
+                && (round.since.is_none()
+                    || (round.since == verdict.since
+                        && round.incremental_policy
+                            == facts
+                                .policy
+                                .as_ref()
+                                .and_then(crate::tasks::Policy::incremental_policy)))
         });
         let here = verdict.candidate.is_some_and(|it| it.id == asked.candidate);
         let moved = verdict.missing.iter().any(|missing| {
@@ -477,6 +487,7 @@ impl Controller {
             },
             fact: Fact::Review {
                 review: asked.seat.clone(),
+                full_input: reply.full_input && opinion != Opinion::Ended,
                 opinion,
             },
             covers: asked.covers.clone(),
@@ -532,10 +543,12 @@ impl Controller {
             answer if asked.unkept.is_some() => Reply {
                 answer,
                 limits: asked.unkept.take().map_or(vec![], |it| it.limits),
+                full_input: false,
             },
             Some(answer) => Reply {
                 answer: Some(answer),
                 limits: vec!["Boki ended while this answer was put on record.".to_owned()],
+                full_input: false,
             },
             None if asked.begun => Reply::none(
                 "Boki ended while this reviewer worked. It is not known whether the model answered.",

@@ -40,6 +40,8 @@ pub(super) struct Reply {
     pub answer: Option<String>,
     /// Why there is none, or what is not certain about it.
     pub limits: Vec<String>,
+    /// The runtime accounted for a full textual diff supplied by the Host.
+    pub full_input: bool,
 }
 
 impl Reply {
@@ -47,6 +49,7 @@ impl Reply {
         Self {
             answer: None,
             limits: vec![why.to_owned()],
+            full_input: false,
         }
     }
 }
@@ -164,7 +167,7 @@ impl Model {
             if control.prompt(input.prompt.clone().into()).await.is_err() {
                 return failed();
             }
-            self.read(&mut session.events, input.tokens_min()).await
+            self.read(&mut session.events, input).await
         };
         let mut reply = tokio::select! {
             biased;
@@ -186,7 +189,7 @@ impl Model {
         reply
     }
 
-    async fn read(&self, events: &mut Receiver<Event>, tokens_min: u64) -> Reply {
+    async fn read(&self, events: &mut Receiver<Event>, input: &Input) -> Reply {
         let (mut answer, mut used) = (String::new(), None);
         loop {
             match events.recv().await {
@@ -211,7 +214,7 @@ impl Model {
                     used = input_tokens
                         .map(|input| {
                             if cached > input {
-                                input + cached
+                                input.saturating_add(cached)
                             } else {
                                 input
                             }
@@ -230,21 +233,26 @@ impl Model {
             }
         }
         let provider = self.launch.provider.as_ref();
-        let limits = match used {
-            None => vec!["The service didn’t say how much of the text the model read.".to_owned()],
+        let tokens_min = input.tokens_min();
+        let (limits, full_input) = match used {
+            None => (
+                vec!["The service didn’t say how much of the text the model read.".to_owned()],
+                false,
+            ),
             Some((input, _)) if input < tokens_min => {
                 return Reply::none("The model read only a part of the text.");
             }
             Some((input, output))
-                if provider.is_some_and(|it| input + output >= it.context_tokens) =>
+                if provider.is_some_and(|it| input.saturating_add(output) >= it.context_tokens) =>
             {
                 return Reply::none("There was more to read than the model has room for.");
             }
-            Some(_) => vec![],
+            Some(_) => (vec![], input.full_diff),
         };
         Reply {
             answer: Some(answer),
             limits,
+            full_input,
         }
     }
 }
