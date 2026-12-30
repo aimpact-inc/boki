@@ -47,6 +47,19 @@ impl Run {
             Phase::Preparing | Phase::Running | Phase::Stopping | Phase::Uncertain
         )
     }
+    /// The worker has ended, but Git cannot read what it left. Only a result can be checked again.
+    fn unread(&mut self, result: Phase, why: &TaskError) {
+        match result {
+            Phase::Review => {
+                self.pending_check = Some(why.to_string());
+                self.set(
+                    Phase::Failed,
+                    format!("Cannot verify the working copy. Refresh or retry. {why}"),
+                );
+            }
+            ended => self.set(ended, format!("Cannot read the working copy. {why}")),
+        }
+    }
     pub fn set(&mut self, phase: Phase, why: impl Into<String>) {
         self.report.phase = phase;
         self.report.summary = why.into();
@@ -350,9 +363,10 @@ impl Controller {
             .thread(&self.tenant, &self.owner, &thread)
             .await
             .map_err(error)?;
+        let turn_open = tv.thread.running().is_some() || tv.thread.next().is_some();
         if let Some(launch) = &run.launch {
             match execution::inspect(launch).await.map_err(error)? {
-                Some(receipt) => {
+                Some(mut receipt) => {
                     if let Some(old) = &run.receipt
                         && (old.address != receipt.address
                             || old.created_ms != receipt.created_ms
@@ -362,23 +376,39 @@ impl Controller {
                     }
                     run.report.terminal = Some(receipt.address.clone());
                     let finished = receipt.finished;
-                    run.receipt = Some(receipt);
                     if !finished {
-                        if run.report.phase != Phase::Stopping {
-                            run.set(Phase::Running, "Worker running");
+                        if run.report.phase == Phase::Stopping && tv.thread.running().is_none() {
+                            execution::stop(launch, &receipt).await.map_err(error)?;
+                            receipt.finished = true;
+                            run.receipt = Some(receipt);
+                        } else {
+                            run.receipt = Some(receipt);
+                            if run.report.phase != Phase::Stopping {
+                                run.set(Phase::Running, "Worker running");
+                            }
+                            return Ok(());
                         }
-                        return Ok(());
+                    } else {
+                        run.receipt = Some(receipt);
                     }
                 }
                 None if tv.thread.running().is_some() && run.receipt.is_none() => return Ok(()),
-                None => {
+                None if turn_open => {
                     return Err(error(
                         "The Worker receipt is missing. Do not restart this task yet.",
                     ));
                 }
+                // The core forgets only terminals that have finished, after a day. One that it
+                // does not list any more, or never made, cannot be at work.
+                None => {
+                    self.unused(run).await?;
+                    if let Some(receipt) = &mut run.receipt {
+                        receipt.finished = true;
+                    }
+                }
             }
         }
-        if tv.thread.running().is_some() || tv.thread.next().is_some() {
+        if turn_open {
             if tv.thread.next().is_some_and(|q| q.block.is_some()) {
                 return Err(error(
                     "Execution is blocked. Check your model or stop this task.",
@@ -387,6 +417,10 @@ impl Controller {
             return Ok(());
         }
         let Some(last) = tv.thread.last() else {
+            if run.launch.is_some() && run.report.phase == Phase::Stopping {
+                run.set(Phase::Stopped, "Stopped. The working copy is retained.");
+                return Ok(());
+            }
             return Err(error(
                 "No confirmed execution. Stop to close this request without replaying it.",
             ));
@@ -403,11 +437,23 @@ impl Controller {
             Ending::Cancelled => Phase::Stopped,
             _ => Phase::Failed,
         };
-        // The remote target can move independently of a worker's exit. A stale
-        // candidate must not hold the device's only background slot forever.
-        self.collect(run, result).await?;
+        self.unused(run).await?;
+        // The remote target can move independently of a worker's exit, and a working copy can be
+        // unreadable. Neither may hold the device's only background slot forever.
+        if let Err(e) = self.collect(run, result).await {
+            run.unread(result, &e);
+            return Ok(());
+        }
         self.check_candidate(run).await;
         Ok(())
+    }
+
+    /// Ending a turn does not prove that its processes have left the working copy.
+    async fn unused(&self, run: &Run) -> Result<(), TaskError> {
+        let dir = PathBuf::from(&run.report.checkout);
+        tokio::task::spawn_blocking(move || checkout::idle(&dir))
+            .await
+            .map_err(error)?
     }
 
     async fn check_candidate(&self, run: &mut Run) {
@@ -494,7 +540,9 @@ impl Controller {
             if run.launch.is_none() {
                 run.set(Phase::Stopped, "Stopped before execution.");
                 self.save(&mut run, None).await?;
-            } else if !cancelled && let (Some(launch), Some(receipt)) = (&run.launch, &run.receipt)
+            } else if !cancelled
+                && let (Some(launch), Some(receipt)) = (&run.launch, &run.receipt)
+                && execution::inspect(launch).await.map_err(error)?.is_some()
             {
                 execution::stop(launch, receipt).await.map_err(error)?;
             }
@@ -504,17 +552,14 @@ impl Controller {
         } else if run.report.phase == Phase::Review || run.pending_check.is_some() {
             let old = run.report.clone();
             if let Err(e) = self.collect(&mut run, Phase::Review).await {
-                run.pending_check = Some(e.to_string());
-                run.set(
-                    Phase::Failed,
-                    format!("Cannot verify the working copy. Refresh or retry. {e}"),
-                );
+                run.unread(Phase::Review, &e);
                 if run.report != old {
                     self.save(&mut run, None).await?;
                 }
                 return Ok(Some(run.report));
             }
-            if old.check != run.report.check || old.diff != run.report.diff {
+            let read_before = !old.check.is_empty();
+            if read_before && (old.check != run.report.check || old.diff != run.report.diff) {
                 run.set(
                     Phase::Failed,
                     "The working copy changed after verification. Previous evidence is stale.",

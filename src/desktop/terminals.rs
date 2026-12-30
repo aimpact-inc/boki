@@ -185,12 +185,11 @@ pub fn retry(code: CodeStore) -> impl IntoElement {
 
 /// The page of Code while no core can be used, as `link` says.
 pub fn unusable(code: CodeStore, link: Link) -> impl IntoElement {
-    let what = if link == Link::Outdated {
-        "code.outdated"
-    } else {
-        "code.down"
-    };
     let Some(hc) = use_context::<HcStore>() else {
+        let what = match link {
+            Link::Outdated => "code.coreOutdated",
+            _ => "code.coreUnavailable",
+        };
         return blocked(tr(what), Some(tr("code.unsure")), retry(code)).into_element();
     };
     hc.look();
@@ -203,14 +202,12 @@ pub fn unusable(code: CodeStore, link: Link) -> impl IntoElement {
             }
             let (_, key, act) = standing(&state, link);
             let (what, why) = match (link, state.step) {
-                (Link::Outdated, _) => (what, Some(key)),
-                (_, Step::Missing) if act.is_some() => ("code.missing", None),
-                (_, Step::Missing | Step::Failed(Trouble::Damaged | Trouble::NotInstalled)) => {
-                    ("code.missing", Some(key))
-                }
+                (Link::Outdated, _) => ("code.coreOutdated", Some(key)),
                 (_, Step::Elsewhere) => ("code.another", None),
-                (_, Step::Installed) => (what, Some("code.unsure")),
-                _ => (what, Some(key)),
+                (_, Step::Installed) => ("code.coreUnavailable", Some("code.unsure")),
+                (_, Step::Failed(Trouble::NotStarted)) => ("code.coreUnavailable", Some(key)),
+                (_, Step::Missing) if act.is_some() => ("code.coreMissing", None),
+                _ => ("code.coreMissing", Some(key)),
             };
             let helps = view()
                 .app_class("flex-row items-center gap-2")

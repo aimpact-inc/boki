@@ -34,7 +34,7 @@ ADR-0005 和 ADR-0007 允许缺少 `hc` 时隐藏 Code。安装的 Boki 不隐�
 - 升级随包版本时改 `scripts/hc-manifest.json`，然后在临时目录里跑一遍安装，见下。
 - 卸载 Boki 不会带走 `hc`：`~/.local/share/herdr-core`、`~/.local/bin` 里的 `hc` 和 `herdr-core`、`~/.local/state/herdr-core` 都会留下，正在运行的终端继续运行。要删除时先运行 `hc server stop`。
 - 系统询问权限时显示的是「Herdr Core」，不是 Boki。
-- `docs/code-mode.md` 规定界面不出现 `hc`。设置 › 通用的这一行是例外：用户要知道装了什么、什么版本、用哪条命令更新。Code 能用以后，页面里仍然不出现；检查、安装和更新的说明除外。
+- `docs/code-mode.md` 规定界面不出现 `hc`。设置 › 通用的这一行是例外：用户要知道装了什么、什么版本、用哪条命令更新。Code 页叫它编码终端，只在要运行的命令和链接的路径里出现。
 
 ## 核对随包的 hc
 

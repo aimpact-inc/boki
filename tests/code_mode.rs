@@ -857,7 +857,8 @@ fn a_core_that_lacks_something_is_not_used() -> Result<(), String> {
         |core| core.features.retain(|f| *f != "automatic_input"),
     );
     t.app.press("id:mode-code")?;
-    t.app.wait_for("Your coding terminals need an update")?;
+    t.app
+        .wait_for("Update your coding terminals to continue.")?;
     assert_eq!(rows(&t.app), 0);
     Ok(())
 }
@@ -1058,7 +1059,7 @@ fn a_build_without_a_copy_says_so_in_code() -> Result<(), String> {
     let mut app = start();
     app.wait_for("id:home-page")?;
     app.press("id:mode-code")?;
-    app.wait_for_within("Your coding terminals aren’t installed", FIRST_RUN)?;
+    app.wait_for_within("Set up coding terminals to use Code.", FIRST_RUN)?;
     app.wait_for("Not installed, and this version of Boki can’t install it.")?;
     assert!(app.screen().id("hc-install").is_err());
     // A later build that has one still gets its first start.
@@ -1129,7 +1130,7 @@ fn code_follows_the_core_that_the_users_terminals_have() -> Result<(), String> {
     app.wait_for("id:home-page")?;
     app.press("id:mode-code")?;
     app.wait_for("id:code-setting-up")?;
-    app.wait_for("Checking hc and GitHub…")?;
+    app.wait_for("Checking coding terminals and GitHub…")?;
     drop(shell);
     app.wait_for_within("No coding agent is running", FIRST_RUN)?;
     Ok(())
@@ -1293,7 +1294,7 @@ fn code_starts_hc_in_place_and_then_waits_for_github() -> Result<(), String> {
     let access = ACCESS.lock().unwrap().take().unwrap();
     access.send_replace(Some(DependencyError::GhLogin));
     app.press("id:mode-code")?;
-    app.wait_for_within("Your coding terminals aren’t running", FIRST_RUN)?;
+    app.wait_for_within("Start your coding terminals to continue.", FIRST_RUN)?;
     app.press("id:hc-start")?;
     app.wait_until("a start", FIRST_RUN, |_| home.asked() == "server status\n")?;
     let _core = Fake::start(&state.join("default.sock"), Vec::new());
@@ -1542,6 +1543,7 @@ struct BoardFixture {
     tasks: std::cell::RefCell<Vec<Task>>,
     cold: bool,
     active: std::cell::Cell<bool>,
+    stopping: std::cell::Cell<bool>,
 }
 
 impl boki_app::store::StoreBackend for BoardFixture {
@@ -1563,9 +1565,24 @@ impl boki_app::store::StoreBackend for BoardFixture {
             todo: tasks.len(),
             ..Default::default()
         };
+        let phases = self
+            .active
+            .get()
+            .then(|| {
+                (
+                    "task1".into(),
+                    if self.stopping.get() {
+                        Phase::Stopping
+                    } else {
+                        Phase::Running
+                    },
+                )
+            })
+            .into_iter()
+            .collect();
         let _ = answer.send(Ok(TaskView {
-            active: None,
-            phases: Default::default(),
+            active: self.active.get().then(|| ("task1".into(), 1, 7)),
+            phases,
             projects,
             tasks,
             next: None,
@@ -1578,6 +1595,12 @@ impl boki_app::store::StoreBackend for BoardFixture {
     fn manage(&self, id: String, revision: u64, action: Action, answer: Answer<Option<Report>>) {
         assert_eq!((id.as_str(), revision), ("task1", 1));
         let phase = match action {
+            Action::Inspect if self.stopping.get() => {
+                self.stopping.set(false);
+                self.active.set(false);
+                self.store.update(|state| state.pending_approvals.clear());
+                Phase::Stopped
+            }
             Action::Inspect if self.active.get() => Phase::Running,
             Action::Inspect => {
                 let _ = answer.send(Ok(None));
@@ -1635,9 +1658,15 @@ impl boki_app::store::StoreBackend for BoardFixture {
             }
             Action::Stop(generation) => {
                 assert_eq!(generation, 7);
-                assert!(self.active.replace(false));
-                self.store.update(|state| state.pending_approvals.clear());
-                Phase::Stopped
+                assert!(self.active.get());
+                if self.cold {
+                    self.stopping.set(true);
+                    Phase::Stopping
+                } else {
+                    self.active.set(false);
+                    self.store.update(|state| state.pending_approvals.clear());
+                    Phase::Stopped
+                }
             }
             Action::Retry(generation) => {
                 assert_eq!(generation, 7);
@@ -1771,5 +1800,46 @@ fn a_session_becomes_a_task_only_after_the_owner_confirms_a_project() -> Result<
     t.app.press("id:task-start")?;
     t.app.wait_for("Fixture Review")?;
     assert!(t.core.heard(DATA).is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_managed_task_approval_waits_in_code_inbox_and_stays_out_of_boki_chats() -> Result<(), String> {
+    let mut t = open(vec![], |_| {});
+    t.app.press("id:mode-code")?;
+    t.app.press("id:code-board")?;
+    t.app.wait_for("id:task-board")?;
+    t.app.press("id:task-new")?;
+    t.app.wait_for("id:task-draft")?;
+    t.app.press("id:project-add")?;
+    t.app.type_text("id:project-folder", "/tmp/widgets")?;
+    t.app.press("id:project-verify")?;
+    t.app.wait_for("github.com/smith/widgets · #12")?;
+    t.app.press("id:project-confirm")?;
+    t.app.wait_for("id:task-draft")?;
+    t.app.type_text("id:task-title", "Test task")?;
+    t.app.press("id:task-save")?;
+    t.app.wait_for("id:task-open")?;
+    t.app.press("id:task-open")?;
+    t.app.wait_for("id:task-start")?;
+    t.app.press("id:task-start")?;
+    t.app.wait_for("id:side-approval-bar")?;
+    t.app.press("id:mode-boki")?;
+    t.app.wait_for("id:home-page")?;
+    assert!(!t.app.shows("Test task"));
+    t.app.press_key("mod+k")?;
+    t.app.wait_for("id:desktop-quick-dialog")?;
+    assert!(!t.app.shows("Test task"));
+    t.app.press_key("escape")?;
+    t.app.wait_for_within("id:mode-code >> text:1", SOON)?;
+    t.app.press("id:mode-code")?;
+    t.app.press("id:code-inbox")?;
+    t.app.wait_for("id:code-inbox-page")?;
+    t.app.wait_for("id:code-task-inbox-row")?;
+    assert!(t.app.screen().id("code-clear").is_err());
+    t.app.press("id:code-task-inbox-row")?;
+    t.app.wait_for("id:task-detail")?;
+    t.app.wait_for("id:side-approval-bar")?;
+    assert!(t.app.screen().enabled("id:side-approve-once")?);
     Ok(())
 }

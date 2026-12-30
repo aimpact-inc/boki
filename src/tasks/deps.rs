@@ -71,13 +71,13 @@ pub enum CodeAccess {
 #[derive(Clone, Copy, Debug, thiserror::Error, PartialEq, Eq)]
 pub enum DependencyError {
     /// Boki has not settled on a core yet, so nothing is known to be missing.
-    #[error("Boki is still checking hc. Try again in a moment.")]
+    #[error("Checking coding terminals and GitHub…")]
     Checking,
-    #[error("Set up the local terminal service to use Code.")]
+    #[error("Set up coding terminals to use Code.")]
     CoreMissing,
-    #[error("The local terminal service is unavailable.")]
+    #[error("Start your coding terminals to continue.")]
     CoreUnavailable,
-    #[error("Update the local terminal service to use Code.")]
+    #[error("Update your coding terminals to continue.")]
     CoreOutdated,
     #[error("Install the GitHub CLI to connect GitHub.")]
     GhMissing,
@@ -93,9 +93,9 @@ impl DependencyError {
     pub fn key(&self) -> &'static str {
         match self {
             Self::Checking => "code.checking",
-            Self::CoreMissing => "code.missing",
-            Self::CoreUnavailable => "code.down",
-            Self::CoreOutdated => "code.outdated",
+            Self::CoreMissing => "code.coreMissing",
+            Self::CoreUnavailable => "code.coreUnavailable",
+            Self::CoreOutdated => "code.coreOutdated",
             Self::GhMissing => "code.ghMissing",
             Self::GhLogin => "code.ghLogin",
             Self::GhOffline => "code.ghOffline",

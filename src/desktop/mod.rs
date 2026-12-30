@@ -640,7 +640,7 @@ fn search_dialog(nav: Nav) -> impl IntoElement {
             items.extend(
                 s.threads
                     .iter()
-                    .filter(|t| t.kind != ThreadKind::Main)
+                    .filter(|t| t.kind != ThreadKind::Main && !crate::managed::owns(t.id.as_ref()))
                     .map(|t| {
                         CommandItem::new(format!("chat/{}", t.id), thread_name(s, t))
                             .group(tr("nav.chats"))
