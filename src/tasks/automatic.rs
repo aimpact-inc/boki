@@ -6,7 +6,7 @@ use byok_store::Versioned;
 use byok_store::runs::{RowChange, RowCheck};
 use serde::{Deserialize, Serialize};
 
-use super::storage::{ALL, Decision, row};
+use super::storage::{ALL, Decision, PROJECT, row};
 use super::{Project, TaskAction, TaskDone, TaskError, TaskStore};
 
 const AUTOMATIC: &str = "boki.project_advance";
@@ -91,6 +91,19 @@ impl TaskStore {
             }
         }
         Ok(on)
+    }
+
+    /// Those that this Boki can read.
+    #[cfg(target_os = "macos")]
+    pub(crate) async fn of_projects(
+        &self,
+        projects: &std::collections::BTreeSet<String>,
+    ) -> Result<Vec<super::Task>, TaskError> {
+        let mut all = vec![];
+        for project in projects {
+            all.extend(self.tasks(PROJECT, project).await?.0);
+        }
+        Ok(all)
     }
 
     /// Whether everything is held back. One that only a newer Boki can read does.

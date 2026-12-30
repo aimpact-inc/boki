@@ -22,7 +22,7 @@ const SOURCES: &str = "boki.task_source";
 const REQUESTS: &str = "boki.task_request";
 
 pub(super) const ALL: &str = "all";
-const PROJECT: &str = "project";
+pub(super) const PROJECT: &str = "project";
 
 /// The format of the rows that this build writes, and the newest one that it reads. Any new field
 /// or state needs the next number: an older Boki would drop the one and fail at the other.
@@ -711,7 +711,11 @@ impl TaskStore {
     }
 
     /// In order, and the ids of those that need a newer Boki.
-    async fn tasks(&self, index: &str, group: &str) -> Result<(Vec<Task>, Vec<String>), TaskError> {
+    pub(super) async fn tasks(
+        &self,
+        index: &str,
+        group: &str,
+    ) -> Result<(Vec<Task>, Vec<String>), TaskError> {
         let (rows, newer) = self.list(TASKS, index, group).await?;
         let mut tasks: Vec<_> = rows.into_iter().map(task).collect();
         tasks.sort_by_cached_key(cursor);

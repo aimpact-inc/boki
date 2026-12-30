@@ -18,8 +18,8 @@ use crate::managed::controller::Controller;
 use crate::managed::judge::now;
 use crate::rows::MAX_CAS_RETRIES;
 use crate::tasks::{
-    Basis, CodeAccess, Entry, Fact, Outcome, Switch, TaskError, TaskState, TaskStore, Verdict,
-    Worth, decide,
+    Basis, CodeAccess, Entry, Fact, Outcome, Switch, Task, TaskError, TaskState, TaskStore,
+    Verdict, Worth, decide,
 };
 
 /// While an agent works. Only `hc` on this computer is asked.
@@ -101,8 +101,7 @@ struct Known {
     automatic: Switch,
     pause: Switch,
     stopped: super::rows::Stopped,
-    is_stopped: bool,
-    phase: Option<Phase>,
+    run: Option<(String, Phase)>,
     /// None: something of this task is of another version of Boki.
     intents: Option<Vec<Intent>>,
 }
@@ -129,18 +128,12 @@ impl Controller {
         let intents = ours(self.intents(task).await)?;
         let is_ours = run.is_some() && stopped.is_some();
         let (run, stopped) = (run.flatten(), stopped.flatten());
-        let version = basis.record.candidate().map(|it| &it.id);
-        let is_stopped = stopped.as_ref().is_some_and(|(_, stop)| {
-            stop.candidate.is_some() && stop.candidate.as_ref() == version
-                || stop.run.is_some()
-                    && stop.run.as_ref() == run.as_ref().map(|run| &run.report.thread)
-        });
+
         Ok(Known {
             automatic: self.tasks.automatic(&basis.project).await?,
             pause: self.tasks.paused().await?,
             stopped,
-            is_stopped,
-            phase: run.map(|run| run.report.phase),
+            run: run.map(|run| (run.report.thread, run.report.phase)),
             intents: intents.filter(|_| is_ours),
         })
     }
@@ -149,10 +142,11 @@ impl Controller {
         next(&Snapshot {
             basis,
             verdict,
-            phase: known.phase,
+            phase: known.run.as_ref().map(|(_, phase)| *phase),
+            thread: known.run.as_ref().map(|(thread, _)| thread.as_str()),
             on: known.automatic.on,
             paused: known.pause.on,
-            stopped: known.is_stopped,
+            stop: known.stopped.as_ref().map(|(_, stop)| stop),
             place,
             intents: known.intents.as_deref(),
             ready: !matches!(self.access(), CodeAccess::Unavailable(_)),
@@ -247,8 +241,9 @@ impl Controller {
         }
 
         let mut ready = vec![];
-        for task in self.runs().await? {
-            match self.look_ahead(&task, &projects).await {
+        // Every version counts, whoever made it. Not each one has a run of its own.
+        for task in self.tasks.of_projects(&projects).await? {
+            match self.look_ahead(task).await {
                 Ok(Some((it, Next::Now(_)))) => ready.push(it),
                 Ok(Some((_, Next::Waits(_, Waits::Until(at))))) => {
                     *retry = Some(retry.map_or(at, |known| known.min(at)));
@@ -351,16 +346,9 @@ impl Controller {
     }
 
     /// Without the branch that it goes to, because that takes Git.
-    async fn look_ahead(
-        &self,
-        task: &str,
-        projects: &BTreeSet<String>,
-    ) -> Result<Option<(Ready, Next)>, TaskError> {
+    async fn look_ahead(&self, task: Task) -> Result<Option<(Ready, Next)>, TaskError> {
         let now = now();
-        let Some(task) = ours(self.tasks.task(task).await)? else {
-            return Ok(None);
-        };
-        if task.state != TaskState::Todo || !projects.contains(&task.project) {
+        if task.state != TaskState::Todo {
             return Ok(None);
         }
         let Some(basis) = ours(self.tasks.basis(&task.id).await)? else {

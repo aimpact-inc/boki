@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use boki_app::managed::advance::{AutoStep, Automation, Ground, Intent, Place, Snapshot};
+use boki_app::managed::advance::{AutoStep, Automation, Ground, Intent, Place, Snapshot, Stop};
 use boki_app::managed::{
     Action, Checking, Phase, REVIEWER, Report, Reviewing, UnkeptReview, Work, WorkAction,
 };
@@ -612,13 +612,18 @@ fn work(id: &str) -> Work {
     });
     let intents = intents(id);
     let on = basis.project.id == ON && ON_NOW.with(|on| on.get().on);
+    let stop = Stop {
+        candidate: Some("version-1".into()),
+        run: None,
+    };
     let snapshot = Snapshot {
         basis: &basis,
         verdict: &verdict,
         phase: Some(Phase::Ended),
         on,
         paused: PAUSED.with(|it| it.get().on),
-        stopped: id == "auto-stopped",
+        stop: (id == "auto-stopped").then_some(&stop),
+        thread: None,
         place: match id {
             "auto-runs" => Place::Boki {
                 request: "auto-runs-3".into(),

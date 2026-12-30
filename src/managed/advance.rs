@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::Phase;
-use crate::tasks::{Basis, CheckGap, Missing, Stage, Step, TaskState, Verdict, Worth};
+use crate::tasks::{Basis, By, CheckGap, Entry, Missing, Stage, Step, TaskState, Verdict, Worth};
 
 #[cfg(target_os = "macos")]
 mod drive;
@@ -13,8 +13,6 @@ mod rows;
 
 #[cfg(target_os = "macos")]
 pub(super) use drive::Driver;
-#[cfg(target_os = "macos")]
-pub(super) use rows::Stop;
 
 /// How often Boki runs one check of one version by itself, as long as it does not finish.
 pub const TRIES_MAX: usize = 3;
@@ -56,6 +54,14 @@ pub struct Intent {
     pub request: String,
 }
 
+/// The last thing that the user stopped of a task: the checks of a version, or a run and with it the
+/// version that it makes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stop {
+    pub candidate: Option<String>,
+    pub run: Option<String>,
+}
+
 /// Who has the one place for checks.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Place {
@@ -74,14 +80,16 @@ pub enum Place {
 pub struct Snapshot<'a> {
     pub basis: &'a Basis,
     pub verdict: &'a Verdict,
-    /// Of the last run. None: it never ran.
+    /// Of the last run, whether or not the version is from it. None: it never ran.
     pub phase: Option<Phase>,
     /// See [`TaskAction::Automatic`](crate::tasks::TaskAction).
     pub on: bool,
     /// See [`TaskAction::PauseAll`](crate::tasks::TaskAction).
     pub paused: bool,
-    /// The user stopped the checks of this version, or the run that made it.
-    pub stopped: bool,
+    /// What the user has stopped last.
+    pub stop: Option<&'a Stop>,
+    /// The thread of the last run.
+    pub thread: Option<&'a str>,
     pub place: Place,
     /// Of this task, the oldest first. None: this Boki can't read all of them, or the last run.
     pub intents: Option<&'a [Intent]>,
@@ -195,9 +203,28 @@ fn attempt(all: &[Intent], intent: &Intent) -> usize {
     until.count() + 1
 }
 
+impl Stop {
+    /// A version that only Boki made is the one before it on another base. That is still the work
+    /// that the user stopped, and no run tells so.
+    fn holds(&self, it: &Snapshot) -> bool {
+        for filed in it.basis.record.entries.iter().rev() {
+            match &filed.entry {
+                Entry::Candidate(version) if self.candidate.as_ref() == Some(&version.id) => {
+                    return true;
+                }
+                Entry::Candidate(version) if version.implementers == [By::Boki] => {}
+                Entry::Candidate(_) | Entry::SentBack { .. } => break,
+                _ => {}
+            }
+        }
+        self.run.is_some() && self.run.as_deref() == it.thread
+    }
+}
+
 pub fn next(it: &Snapshot) -> Next {
     use Next::{NeedsYou, Nothing};
     let verdict = it.verdict;
+    let is_stopped = it.stop.is_some_and(|stop| stop.holds(it));
     let is_missing = |wanted: fn(&Missing) -> bool| verdict.missing.iter().any(wanted);
     let costs = |step| NeedsYou(Some(step), Need::CostsModel);
 
@@ -241,7 +268,7 @@ pub fn next(it: &Snapshot) -> Next {
             _ if verdict.stage == Stage::Blocked => NeedsYou(None, Need::Blocked),
             Some(Phase::Held) => NeedsYou(None, Need::Look),
             Some(Phase::Stopped) => NeedsYou(Some(AutoStep::Run), Need::Stopped),
-            _ if it.stopped => NeedsYou(Some(AutoStep::Run), Need::Stopped),
+            _ if is_stopped => NeedsYou(Some(AutoStep::Run), Need::Stopped),
             _ => costs(AutoStep::Run),
         };
     };
@@ -327,7 +354,7 @@ pub fn next(it: &Snapshot) -> Next {
         }
     }
     if let Some((step, ground, attempt)) = due {
-        if it.stopped {
+        if is_stopped {
             return NeedsYou(Some(step), Need::Stopped);
         }
         let due = Due {

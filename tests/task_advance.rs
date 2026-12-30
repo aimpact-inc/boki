@@ -11,8 +11,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use boki_app::bridge::PersonalHostBridge;
 use boki_app::managed::advance::{
-    AutoStep, Due, Ground, Idle, Intent, Need, Next, Place, Ready, Snapshot, TRIES_MAX, Waits,
-    first, next,
+    AutoStep, Due, Ground, Idle, Intent, Need, Next, Place, Ready, Snapshot, Stop, TRIES_MAX,
+    Waits, first, next,
 };
 use boki_app::managed::{Action, Phase, WorkAction};
 use boki_app::tasks::{
@@ -39,7 +39,8 @@ struct Case {
     phase: Option<Phase>,
     on: bool,
     paused: bool,
-    stopped: bool,
+    /// The version, or the run, that the user stopped.
+    stop: Option<Stop>,
     place: Place,
     intents: Option<Vec<Intent>>,
     ready: bool,
@@ -67,6 +68,29 @@ fn result(check: &Check, outcome: Outcome) -> Entry {
         limits: String::new(),
         at: NOW - 10,
         artifact: "/a.log".into(),
+    })
+}
+
+/// Another version. `None`: only Boki made it, by putting the one before on another base.
+fn moved(id: &str, by: Option<&str>) -> Entry {
+    let Entry::Candidate(mut version) = Case::new().record.remove(0) else {
+        unreachable!()
+    };
+    version.id = id.into();
+    version.implementers = vec![by.map_or(By::Boki, |run| {
+        By::Agent(Agent {
+            id: "boki".into(),
+            run: run.into(),
+            model: None,
+        })
+    })];
+    Entry::Candidate(version)
+}
+
+fn stop(candidate: Option<&str>, run: Option<&str>) -> Option<Stop> {
+    Some(Stop {
+        candidate: candidate.map(Into::into),
+        run: run.map(Into::into),
     })
 }
 
@@ -126,7 +150,7 @@ impl Case {
             phase: Some(Phase::Ended),
             on: true,
             paused: false,
-            stopped: false,
+            stop: None,
             place: Place::Free,
             intents: Some(vec![]),
             ready: true,
@@ -242,7 +266,8 @@ impl Case {
             phase: self.phase,
             on: self.on,
             paused: self.paused,
-            stopped: self.stopped,
+            stop: self.stop.as_ref(),
+            thread: self.phase.map(|_| "run"),
             place: self.place.clone(),
             intents: self.intents.as_deref(),
             ready: self.ready,
@@ -338,8 +363,53 @@ fn one_decision_for_every_state_of_a_task() {
         // What was stopped is only for the user, also when the run made a version after all.
         (
             "stopped",
-            new().having(|it| it.stopped = true),
+            new().having(|it| it.stop = stop(Some("v1"), None)),
             NeedsYou(Some(step(&tests())), Need::Stopped),
+        ),
+        (
+            "the run was stopped",
+            new().having(|it| it.stop = stop(None, Some("run"))),
+            NeedsYou(Some(step(&tests())), Need::Stopped),
+        ),
+        (
+            "an earlier run was stopped",
+            new().having(|it| it.stop = stop(None, Some("before"))),
+            Now(first()),
+        ),
+        // Boki alone put the version on another base. No run made it, and it is a new one to check.
+        (
+            "on another base",
+            new().checked().with([moved("v2", None)]),
+            Now(first()),
+        ),
+        (
+            "on another base, and no run is known",
+            new()
+                .checked()
+                .with([moved("v2", None)])
+                .having(|it| it.phase = None),
+            Now(first()),
+        ),
+        (
+            "stopped, and then twice on another base",
+            new()
+                .with([moved("v2", None), moved("v3", None)])
+                .having(|it| it.stop = stop(Some("v1"), None)),
+            NeedsYou(Some(step(&tests())), Need::Stopped),
+        ),
+        (
+            "the run was stopped, and its version is on another base",
+            new()
+                .with([moved("v2", None)])
+                .having(|it| it.stop = stop(None, Some("run"))),
+            NeedsYou(Some(step(&tests())), Need::Stopped),
+        ),
+        (
+            "stopped, and then a run made another one",
+            new()
+                .with([moved("v2", Some("next"))])
+                .having(|it| it.stop = stop(Some("v1"), None)),
+            Now(first()),
         ),
         // Occupancy.
         (
@@ -562,6 +632,13 @@ async fn pause(host: &PersonalHostBridge, revision: u64, on: bool) -> TaskDone {
     command(host, &request, action).await.unwrap()
 }
 
+/// What this test keeps by itself is no event for Boki.
+async fn look_anew(host: &PersonalHostBridge) {
+    let known = board(host).await.pause.revision;
+    let paused = pause(host, known, true).await;
+    pause(host, paused.revision, false).await;
+}
+
 /// Only what is on record, so that nothing happens because somebody looks.
 async fn record(shop: &Shop, task: &TaskDone) -> Record {
     shop.evidence().record(&task.id).await.unwrap()
@@ -761,7 +838,7 @@ async fn the_version_of_a_run_that_the_user_stopped_waits_for_them() {
     })
     .await;
     // It had made one all the same.
-    let version = put_up(&shop, &host, &shop.repo, &task).await;
+    let version = put_up(&shop, &host, &shop.repo, &task, agent()).await;
     pause(&host, 0, true).await;
     pause(&host, 1, false).await;
     rests().await;
@@ -1095,46 +1172,53 @@ async fn another_folder_for_the_project_takes_the_consent_away() {
     host.shutdown().await;
 }
 
-/// A version without an agent.
+fn agent() -> By {
+    By::Agent(Agent {
+        id: "boki".into(),
+        run: "run-1".into(),
+        model: None,
+    })
+}
+
+/// A version that this test made, in place of the present one.
 async fn put_up(
     shop: &Shop,
     host: &PersonalHostBridge,
     folder: &Path,
     task: &TaskDone,
+    by: By,
 ) -> Candidate {
+    let work = look(host, task).await;
+    let count = work.basis.record.entries.len();
     let base = git(folder, &["rev-parse", "HEAD"]);
     let copy = shop.root.join("elsewhere");
     let at = copy.to_str().unwrap();
     git(folder, &["worktree", "add", "-q", "--detach", at, &base]);
-    write(&copy.join("new.txt"), &task.id);
+    write(&copy.join("new.txt"), &format!("{} {count}", task.id));
     let made = commit(&copy, "new");
     git(folder, &["worktree", "remove", "--force", at]);
-    let work = look(host, task).await;
     let submission = Submission {
         attempt: work.basis.record.attempt(),
-        replaces: None,
+        replaces: work.verdict.candidate.map(|it| it.id),
         base: base.clone(),
         commit: made,
         told: 0,
-        implementers: vec![By::Agent(Agent {
-            id: "boki".into(),
-            run: "run-1".into(),
-            model: None,
-        })],
+        implementers: vec![by],
         limits: String::new(),
     };
     let facts = work.basis.facts(None, now()).unwrap();
     let step = HostStep::Submit(submission);
-    shop.evidence().host("made", step, &facts).await.unwrap();
+    shop.evidence()
+        .host(&format!("made-{count}"), step, &facts)
+        .await
+        .unwrap();
     look(host, task).await.verdict.candidate.unwrap()
 }
 
-/// Another project with a started task that has a version. `run` is the row of a run that really was.
+/// Another project with a task that has a version, and no run that Boki knows of.
 async fn another(
     shop: &Shop,
     host: &PersonalHostBridge,
-    store: &SqliteStore,
-    run: &Value,
     n: usize,
 ) -> (String, TaskDone, Candidate) {
     let folder = shop.root.join(format!("project-{n}"));
@@ -1153,14 +1237,7 @@ async fn another(
         .id;
     let title = format!("task-{n}-{}", board(host).await.tasks.len());
     let task = create(host, &project, &title, None, &[]).await;
-    let mut run = run.clone();
-    let thread = format!("code-{title}");
-    run["task"] = json!(task.id);
-    run["report"]["thread"] = json!(thread);
-    let places = [("runs", ""), ("thread", thread.as_str())];
-    put(store, "boki.code_run", &task.id, &run, &places).await;
-
-    let version = put_up(shop, host, &folder, &task).await;
+    let version = put_up(shop, host, &folder, &task, agent()).await;
     (project, task, version)
 }
 
@@ -1181,16 +1258,39 @@ fn rules_of(checks: Vec<Check>, project: &str) -> TaskAction {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_version_that_no_run_made_is_checked_too_unless_the_user_had_stopped_it() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let (project, task, _) = another(&shop, &host, 1).await;
+    let rules = rules_of(vec![check("ok", "true")], &project);
+    command(&host, "rules", rules).await.unwrap();
+    switch_on(&host, &project).await;
+    ends(&shop, &task, 1).await;
+
+    let folder = shop.root.join("project-1");
+    put_up(&shop, &host, &folder, &task, By::Boki).await;
+    look_anew(&host).await;
+    ends(&shop, &task, 2).await;
+
+    host.work(&task.id, WorkAction::StopChecks).await.unwrap();
+    put_up(&shop, &host, &folder, &task, By::Boki).await;
+    look_anew(&host).await;
+    rests().await;
+    assert_eq!(ended(&record(&shop, &task).await).len(), 2);
+    let next = look(&host, &task).await.automatic.next;
+    let is_mine = matches!(next, Next::NeedsYou(Some(_), Need::Stopped));
+    assert!(is_mine, "{next:?}");
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_check_that_never_finishes_lets_other_projects_have_their_turn() {
     let shop = Shop::new().await;
     let host = shop.open().await;
-    let (_, task, _) = made(&shop, &host, "task").await;
-    let store = SqliteStore::open(&shop.root.join("state/host/byok.sqlite")).unwrap();
-    let run = row_of(&store, "boki.code_run", &task.id).await.unwrap();
     pause(&host, 0, true).await;
     let order = shop.root.join("order");
     for (n, end) in [(0, "kill -9 $$"), (1, "true")] {
-        let (project, ..) = another(&shop, &host, &store, &run, n).await;
+        let (project, ..) = another(&shop, &host, n).await;
         let line = format!("echo {n} >>{}; {end}", order.display());
         let rules = rules_of(vec![check("one", &line)], &project);
         let request = format!("rules-{n}");
@@ -1213,11 +1313,9 @@ async fn a_check_that_never_finishes_lets_other_projects_have_their_turn() {
 async fn what_could_not_begin_is_tried_again_while_an_agent_waits_for_the_user() {
     let shop = Shop::new().await;
     let host = shop.open().await;
-    let (busy, task, _) = made(&shop, &host, "task").await;
-    let store = SqliteStore::open(&shop.root.join("state/host/byok.sqlite")).unwrap();
-    let run = row_of(&store, "boki.code_run", &task.id).await.unwrap();
+    let busy = shop.project(&host).await;
     pause(&host, 0, true).await;
-    let (project, task, _) = another(&shop, &host, &store, &run, 1).await;
+    let (project, task, _) = another(&shop, &host, 1).await;
     let rules = rules_of(vec![check("ok", "true")], &project);
     command(&host, "rules", rules).await.unwrap();
     switch_on(&host, &project).await;
@@ -1334,13 +1432,6 @@ async fn what_the_user_says_holds_until_the_very_moment_of_the_start() {
 async fn of_26_projects_one_check_runs_and_every_project_gets_its_turn() {
     let shop = Shop::new().await;
     let host = shop.open().await;
-    let (_, task, _) = made(&shop, &host, "task").await;
-    let store = SqliteStore::open(&shop.root.join("state/host/byok.sqlite")).unwrap();
-    let run = store
-        .load_row(&tenant(), "boki.code_run", &task.id)
-        .await
-        .unwrap();
-    let run = serde_json::from_str(&run.unwrap().value).unwrap();
     pause(&host, 0, true).await;
 
     let order = shop.root.join("order");
@@ -1358,7 +1449,7 @@ async fn of_26_projects_one_check_runs_and_every_project_gets_its_turn() {
     let mut tasks = vec![];
     // The first project has three.
     for n in [0, 0, 0].into_iter().chain(1..26) {
-        let (project, task, version) = another(&shop, &host, &store, &run, n).await;
+        let (project, task, version) = another(&shop, &host, n).await;
         if host.project_rules(&project).await.unwrap().is_none() {
             let rules = Rules {
                 checks: vec![line(n)],
@@ -1385,10 +1476,10 @@ async fn of_26_projects_one_check_runs_and_every_project_gets_its_turn() {
     let pressed = check_it(&host, last, version).await.unwrap();
     assert!(pressed.checks_wait && pressed.checking.is_none());
     write(&go, "");
-    until("all have had their turn", async || {
-        (lines(&order) >= tasks.len()).then_some(())
-    })
-    .await;
+    for n in 2..=tasks.len() {
+        let next = format!("the turn of number {n}");
+        until(&next, async || (lines(&order) >= n).then_some(())).await;
+    }
     rests().await;
     let ran = std::fs::read_to_string(&order).unwrap();
     let ran: Vec<_> = ran.lines().map(|n| n.parse::<usize>().unwrap()).collect();

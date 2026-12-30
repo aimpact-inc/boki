@@ -5,7 +5,7 @@ use byok_store::runs::{Place, RowChange, RowCheck, RunStore as _, write_rows};
 use serde::{Deserialize, Serialize};
 use serde_json::from_str;
 
-use super::Intent;
+use super::{Intent, Stop};
 use crate::board::sha256_hex;
 use crate::managed::controller::{Controller, error};
 use crate::rows::{MAX_CAS_RETRIES, STORE_PAGE, json_change, keys};
@@ -35,14 +35,6 @@ fn read<T: for<'a> Deserialize<'a>>(row: &str) -> Result<T, TaskError> {
         return Err(TaskError::NeedsNewerBoki);
     }
     from_str(row).map_err(error)
-}
-
-/// The last thing that the user stopped of a task. It counts for the version that it names, or for
-/// the one that this run makes.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(in crate::managed) struct Stop {
-    pub candidate: Option<String>,
-    pub run: Option<String>,
 }
 
 /// As it is stored. None: it was never stopped.
