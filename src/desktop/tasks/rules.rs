@@ -246,6 +246,21 @@ pub(super) fn page(d: Desk, project: Project) -> impl IntoElement {
                             .child(caption(move || tr("rules.deliveryHint"))),
                     ))
                     .child(section(
+                        "rules.pulls",
+                        panel("rules-pulls-panel")
+                            .child(form_field(
+                                "rules.pullBranches",
+                                text_area(
+                                    "rules-pull-requests",
+                                    "rules.pullBranches",
+                                    "rules.allowedBranchesHint",
+                                    form.pull_requests,
+                                )
+                                .auto_correct(false),
+                            ))
+                            .child(caption(move || tr("rules.pullsHint"))),
+                    ))
+                    .child(section(
                         "rules.highRiskPaths",
                         panel("rules-risk-panel")
                             .child(

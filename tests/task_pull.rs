@@ -181,7 +181,7 @@ async fn an_accepted_version_goes_into_a_pull_request_and_is_merged_there() {
         &shop.root,
         &["init", "-q", "--bare", other.to_str().unwrap()],
     );
-    let instead = format!("url.file://{}.insteadOf", other.display());
+    let instead = format!("url.file://{}.pushInsteadOf", other.display());
     git(&shop.repo, &["config", &instead, "https://github.com/"]);
     git(
         &shop.repo,
@@ -293,7 +293,7 @@ async fn nothing_is_merged_while_github_names_anything_in_the_way() {
             vec![Gap::ReviewRequired],
         ),
         (
-            &[
+            vec![
                 ("threads", r#"{"isResolved":false},{"isResolved":true}"#),
                 ("thread-count", "2"),
             ],

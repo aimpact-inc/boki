@@ -264,7 +264,7 @@ impl Controller {
     }
 
     /// Fails when anybody else has written it, or one of the rows of `checks`, since. So nobody has to
-    /// keep others out while GitHub is asked.
+    /// keep others out while GitHub is asked, only while an intent is saved.
     async fn keep_pull(
         &self,
         task: &str,
@@ -450,9 +450,11 @@ impl Controller {
             return Err(TaskError::Refused(TAKEN));
         }
         pull.seen = saw.pull.clone();
+        let guard = self.gate.lock().await;
         let kept = self
             .keep_pull(task, pull, revision, basis.checks()?)
             .await?;
+        drop(guard);
         let this = self.clone();
         let done = tokio::spawn(async move {
             let _busy = busy;
@@ -508,9 +510,11 @@ impl Controller {
         let seen = seen.ok_or(TaskError::Stale)?;
         pull.value.pending = Some(Pending::Merge { at: now() });
         pull.value.failed = None;
+        let guard = self.gate.lock().await;
         let kept = self
             .keep_pull(task, pull.value, Some(pull.revision), basis.checks()?)
             .await?;
+        drop(guard);
         let this = self.clone();
         let done = tokio::spawn(async move {
             let _busy = busy;
