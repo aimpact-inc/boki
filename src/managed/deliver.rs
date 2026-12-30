@@ -318,7 +318,7 @@ impl Controller {
             ..Handover::default()
         };
         if done && let Some(checkout) = last.as_ref().and_then(|it| it.checkout.as_ref()) {
-            handover.leftover = Some(self.leftover(&basis.task.id, checkout).await?);
+            handover.leftover = Some(self.leftover(checkout).await?);
         }
         handover.last = last;
         let wanted = matches!(verdict.stage, Stage::ToAccept | Stage::ToDeliver)
@@ -358,8 +358,8 @@ impl Controller {
         Ok(self.tasks.task(&open.task).await.ok().map(Box::new))
     }
 
-    async fn leftover(&self, task: &str, checkout: &Checkout) -> Result<Leftover, TaskError> {
-        if self.is_live(task) {
+    async fn leftover(&self, checkout: &Checkout) -> Result<Leftover, TaskError> {
+        if self.is_live(&checkout.id) {
             return Ok(Leftover::Checking);
         }
         if !Path::new(&checkout.folder).exists() {
@@ -489,7 +489,7 @@ impl Controller {
         };
         let run = match self.load(task).await {
             // It only says which copy can go afterwards.
-            Err(TaskError::NeedsNewerBoki) => None,
+            Err(TaskError::OtherBoki) => None,
             run => run?.filter(|run| {
                 let made = run.made.as_ref();
                 made.is_some_and(|made| made.commit == version.commit)
@@ -585,7 +585,7 @@ impl Controller {
         Ok(())
     }
 
-    pub(super) async fn settle(
+    pub(super) async fn settle_merge(
         self: &Arc<Self>,
         task: &str,
         request: &str,
@@ -604,8 +604,10 @@ impl Controller {
         if !matches!(delivery.outcome, Outcome::Delivered { .. }) {
             return;
         }
-        let (Some(live), Some(checkout)) = (self.enter(&delivery.task), delivery.checkout.clone())
-        else {
+        let Some(checkout) = delivery.checkout.clone() else {
+            return;
+        };
+        let Some(live) = self.enter(&checkout.id) else {
             return;
         };
         let (this, task) = (self.clone(), delivery.task.clone());

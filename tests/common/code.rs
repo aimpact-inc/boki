@@ -151,6 +151,11 @@ impl CodeFixture {
         fs::write(self.root.path().join("state"), status).unwrap();
     }
 
+    /// Whether anybody has asked while the state was `offline`.
+    pub fn was_missed(&self) -> bool {
+        self.root.path().join("refused").exists()
+    }
+
     pub fn set_sha(&self, sha: &str) {
         fs::write(self.root.path().join("sha"), sha).unwrap();
     }

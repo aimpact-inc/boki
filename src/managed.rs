@@ -68,6 +68,11 @@ pub enum WorkAction {
     RunChecks { candidate: String },
     /// Ends the check that runs, and starts no other.
     StopChecks,
+    /// All reviewers who are missing. The goal and the change of this version go to the service of
+    /// the model that is chosen for tasks.
+    AskReviews { candidate: String },
+    /// Ends the reviewer who works, and asks no other.
+    StopReviews,
     /// The next run goes on from the content of this version.
     SendBack {
         request: String,
@@ -108,6 +113,12 @@ pub struct Work {
     pub basis: Basis,
     pub verdict: Verdict,
     pub checking: Option<Checking>,
+    pub reviewing: Option<Reviewing>,
+    /// Seats that this process brings to an end. Nobody works on an open one that is not here.
+    pub seats_held: Vec<String>,
+    /// Why the result of its last check could not be kept, until another check begins.
+    pub unkept: Option<String>,
+    pub unkept_reviews: Vec<UnkeptReview>,
     /// None: there is no version, or it goes nowhere.
     #[cfg(target_os = "macos")]
     pub handover: Option<Handover>,
@@ -140,6 +151,29 @@ pub struct Checking {
     pub since: u64,
 }
 
+/// The reviewer who works now, on any version of the task. The others wait, see
+/// [`Missing::OpenReview`](crate::tasks::Missing).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reviewing {
+    pub candidate: String,
+    /// See [`Seat::id`](crate::tasks::Seat).
+    pub seat: String,
+    pub since: u64,
+}
+
+/// A reviewer who came to an end, and Boki could not put that on record. What there is of an answer
+/// can be read like that of any other. Boki tries again at its next start, and when the user stops
+/// the reviews.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnkeptReview {
+    pub seat: String,
+    pub why: String,
+}
+
+/// What the ids of Boki's own reviewers begin with, before their number. No id of a bot has such a
+/// letter in it.
+pub const REVIEWER: &str = "boki/reviewer-";
+
 #[cfg(target_os = "macos")]
 pub use deliver::{Handover, Leftover, Merge, Shown};
 
@@ -156,7 +190,11 @@ mod deliver;
 #[cfg(target_os = "macos")]
 pub(crate) mod device;
 #[cfg(target_os = "macos")]
+mod fence;
+#[cfg(target_os = "macos")]
 mod judge;
+#[cfg(target_os = "macos")]
+pub(crate) mod review;
 #[cfg(target_os = "macos")]
 pub(crate) use controller::Controller;
 

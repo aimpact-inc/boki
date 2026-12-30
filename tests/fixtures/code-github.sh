@@ -4,7 +4,7 @@ set -eu
 cd "${0%/*}"
 case "$(cat state)" in
 login) printf 'HTTP/2.0 401 Unauthorized\r\n\r\n'; exit 1 ;;
-offline) exit 1 ;;
+offline) echo >>refused; exit 1 ;;
 limited) printf 'HTTP/2.0 429 Too Many Requests\r\n\r\n'; exit 1 ;;
 esac
 printf 'HTTP/2.0 200 OK\r\n\r\n'

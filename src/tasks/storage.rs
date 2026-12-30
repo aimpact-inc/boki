@@ -208,6 +208,7 @@ impl TaskStore {
             totals,
             newer_projects,
             newer_tasks,
+            other_runs: vec![],
         })
     }
 

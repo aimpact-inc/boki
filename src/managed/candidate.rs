@@ -1,8 +1,11 @@
 //! Makes a commit of what a run left in its working copy. Boki commits the files as they are: neither
 //! the index nor the commits of the agent count, so that it can't hide a change in either.
 
-use std::ffi::OsStr;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::os::unix::ffi::OsStrExt as _;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -18,6 +21,7 @@ const NAMED_MAX: usize = 20;
 const NAME_MAX: usize = 120;
 
 pub(super) const NO_CHANGES: &str = "Nothing was changed, so there is no new version.";
+const NOT_EVERY_FILE: &str = "Git can’t take every file of the working copy.";
 
 /// The content of a run, kept in the repository.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,9 +41,101 @@ struct Index(tempfile::TempDir);
 
 impl Index {
     fn run(&self, git: &Git, dir: &Path, arguments: &[&str]) -> Result<Answer, Fault> {
+        self.tell(git, dir, arguments, &[])
+    }
+
+    fn tell(
+        &self,
+        git: &Git,
+        dir: &Path,
+        arguments: &[&str],
+        input: &[u8],
+    ) -> Result<Answer, Fault> {
         let index = self.0.path().join("index");
         let variables = [("GIT_INDEX_FILE", index.as_os_str())];
-        work(git, dir, arguments, &variables, &[])
+        work(git, dir, arguments, &variables, input)
+    }
+
+    /// On a disk that doesn't tell upper from lower case Git keeps the names of the base. They get
+    /// the case that they have on the disk.
+    fn rename(&self, git: &Git, dir: &Path, base: &str) -> Result<(), TaskError> {
+        let base = git.read(dir, &["ls-tree", "-r", "-z", "--name-only", base])?;
+        let mut disk = Disk::of(entries(&base).map(path));
+        let all = self
+            .run(git, dir, &["ls-files", "--stage", "-z"])?
+            .success()?;
+        let (mut removed, mut added) = (vec![], vec![]);
+        for entry in entries(&all) {
+            // Mode, id and stage, a tab, and the name.
+            let tab = entry.iter().position(|b| *b == b'\t').ok_or(Fault)?;
+            let (about, old) = (&entry[..tab], &entry[tab + 1..]);
+            let new = disk.name(dir, &path(old))?;
+            let new = new.as_os_str().as_bytes();
+            if new == old {
+                continue;
+            }
+            let id = about.split(|b| *b == b' ').nth(1).ok_or(Fault)?;
+            removed.extend([b"0 ", &*vec![b'0'; id.len()], b"\t", old, b"\0"].concat());
+            added.extend([about, b"\t", new, b"\0"].concat());
+        }
+        if removed.is_empty() {
+            return Ok(());
+        }
+        removed.extend(added);
+        let change = ["update-index", "-z", "--index-info"];
+        self.tell(git, dir, &change, &removed)?.success()?;
+        Ok(())
+    }
+}
+
+/// How the names of the base are written on the disk.
+struct Disk {
+    /// The files of the base and all their folders.
+    base: HashSet<PathBuf>,
+    /// The names in each folder of the working copy, as far as they were asked for.
+    folders: HashMap<PathBuf, HashSet<OsString>>,
+}
+
+impl Disk {
+    fn of(files: impl Iterator<Item = PathBuf>) -> Self {
+        let mut base = HashSet::new();
+        for file in files {
+            for part in file.ancestors() {
+                if !base.insert(part.to_owned()) {
+                    break;
+                }
+            }
+        }
+        Self {
+            base,
+            folders: HashMap::new(),
+        }
+    }
+
+    /// The name of a file with the case that it has now.
+    fn name(&mut self, dir: &Path, name: &Path) -> Result<PathBuf, TaskError> {
+        let (mut new, mut there) = (PathBuf::new(), PathBuf::new());
+        for part in name {
+            let names = self.folders.entry(there.clone()).or_insert_with(|| {
+                let names = fs::read_dir(dir.join(&there)).into_iter().flatten();
+                names.filter_map(|it| Some(it.ok()?.file_name())).collect()
+            });
+            let lower = |name: &OsStr| name.to_string_lossy().to_lowercase();
+            let other = if names.contains(part) {
+                None
+            } else {
+                names.iter().find(|it| lower(it) == lower(part))
+            };
+            there.push(other.map_or(part, |it| it));
+            // The base can have both names of a folder. Then nobody has renamed it.
+            let renamed = other.filter(|_| !self.base.contains(&there));
+            new.push(renamed.map_or(part, |it| it));
+        }
+        // Two files of the base that are one on this disk.
+        if there != name && self.base.contains(&there) && self.base.contains(name) {
+            return Err(TaskError::Refused(NOT_EVERY_FILE));
+        }
+        Ok(new)
     }
 }
 
@@ -49,12 +145,22 @@ fn tree(git: &Git, dir: &Path, base: &str) -> Result<(Index, String), TaskError>
     index.run(git, dir, &["read-tree", base])?.success()?;
     let all = ["-c", "add.ignoreErrors=false", "add", "--all", "--", "."];
     if index.run(git, dir, &all)?.code != Some(0) {
-        return Err(TaskError::Refused(
-            "Git can’t take every file of the working copy.",
-        ));
+        return Err(TaskError::Refused(NOT_EVERY_FILE));
     }
+    index.rename(git, dir, base)?;
     let tree = line(index.run(git, dir, &["write-tree"])?.success()?)?;
     Ok((index, tree))
+}
+
+fn tree_of(git: &Git, dir: &Path, commit: &str) -> Result<String, TaskError> {
+    let name = format!("{commit}^{{tree}}");
+    line(git.read(dir, &["rev-parse", "--verify", &name])?)
+}
+
+/// Whether the files in `dir` would make this very commit.
+pub(super) fn is_in(git: &Git, dir: &Path, commit: &str) -> bool {
+    let made = tree(git, dir, commit);
+    made.is_ok_and(|(_, made)| tree_of(git, dir, commit).is_ok_and(|tree| tree == made))
 }
 
 /// Doing it again with the same files gives the same commit, also after a crash. `known` are the
@@ -70,11 +176,7 @@ pub(super) fn make<'a>(
     idle(git, dir)?;
     let base = &run.report.base;
     let (index, tree) = tree(git, dir, base)?;
-    let tree_of = |commit: &str| {
-        let name = format!("{commit}^{{tree}}");
-        line(git.read(dir, &["rev-parse", "--verify", &name])?)
-    };
-    if tree == tree_of(base)? {
+    if tree == tree_of(git, dir, base)? {
         return Err(TaskError::Refused(NO_CHANGES));
     }
     let changed = compare(git, dir, base, &tree)?;
@@ -91,7 +193,7 @@ pub(super) fn make<'a>(
 
     let mut commit = None;
     for known in known.filter(|known| known.base == *base) {
-        if tree_of(&known.commit)? == tree {
+        if tree_of(git, dir, &known.commit)? == tree {
             commit = Some(known.commit.clone());
         }
     }

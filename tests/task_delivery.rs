@@ -4,31 +4,27 @@
 
 mod common;
 
-use std::collections::BTreeMap;
-use std::ffi::OsString;
 use std::fs;
 use std::io::{Read as _, Write as _};
+use std::ops::Deref;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use boki_app::bridge::{PersonalHostBridge, PersonalHostConfig, RuntimeSource};
+use boki_app::bridge::PersonalHostBridge;
 use boki_app::delivery::{Blocked, BranchNow, FolderNow, Keep, Outcome, Place, Verdict};
 use boki_app::managed::{Action, Handover, Leftover, Merge, Phase, Work, WorkAction};
 use boki_app::tasks::{
-    Agent, Brief, By, Check, Column, Entry, EvidenceStore, HostStep, Lapse, Missing, Reviews,
-    Rules, Stage, Step, Submission, TaskAction, TaskChange, TaskCommand, TaskDone, TaskError,
-    TaskQuery, Worth,
+    Agent, Brief, By, Column, Entry, HostStep, Lapse, Missing, Reviews, Rules, Stage, Step,
+    Submission, TaskAction, TaskChange, TaskDone, TaskError, TaskQuery, Worth,
 };
-use byok_kernel::TenantId;
 use byok_store::SqliteStore;
-use common::code::CodeFixture;
-use common::host::{find_boki_worker_binary, find_pi_runtime_binary, open_real_host};
-use common::model::Model;
+use common::shop::{
+    attempt, check, command, commit, create, git, inspect, look, open, put, runs, send_back, until,
+    write,
+};
 use serde_json::json;
-use tempfile::TempDir;
 
 /// `before` and `after` are pieces of shell that a test writes. In them `$PPID` is Boki.
 const SHIM: &str = r#"#!/bin/sh
@@ -45,17 +41,15 @@ exit $code
 const HOLD: &str = r#"case "$*" in *read-tree\ -m*) touch "$here/held"; n=0
     until [ -e "$here/go" ] || [ $n = 1000 ]; do sleep 0.02; n=$((n + 1)); done;; esac"#;
 
-struct Shop {
-    code: CodeFixture,
-    url: String,
-    _model: Model,
-    _tmp: TempDir,
-    root: PathBuf,
-    repo: PathBuf,
-}
+/// With the script in front of `git`, and one file more.
+struct Shop(common::shop::Shop);
 
-fn tenant() -> TenantId {
-    TenantId::new("tenant-boki").unwrap()
+impl Deref for Shop {
+    type Target = common::shop::Shop;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
 fn now() -> u64 {
@@ -63,99 +57,20 @@ fn now() -> u64 {
     since.unwrap().as_millis() as u64
 }
 
-/// What Boki and Git see: nothing of whoever runs the test.
-fn environment(root: &Path) -> BTreeMap<OsString, OsString> {
-    let home = root.to_str().unwrap();
-    [
-        ("HOME", home),
-        ("XDG_CONFIG_HOME", home),
-        ("GIT_CONFIG_GLOBAL", "/dev/null"),
-        ("GIT_CONFIG_SYSTEM", "/dev/null"),
-        ("PATH", &format!("{home}/bin:/usr/bin:/bin:/usr/sbin:/sbin")),
-    ]
-    .map(|(name, value)| (name.into(), value.into()))
-    .into()
-}
-
-fn git(folder: &Path, arguments: &[&str]) -> String {
-    let ran = Command::new("/usr/bin/git")
-        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
-        .args(arguments)
-        .current_dir(folder)
-        .env("HOME", folder)
-        .env("XDG_CONFIG_HOME", folder)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .output()
-        .unwrap();
-    assert!(ran.status.success(), "git {arguments:?}: {ran:?}");
-    String::from_utf8(ran.stdout).unwrap().trim_end().to_owned()
-}
-
-fn write(path: &Path, content: &str) {
-    fs::write(path, content).unwrap();
-}
-
 fn read(path: &Path) -> String {
     fs::read_to_string(path).unwrap()
 }
 
-fn commit(folder: &Path, message: &str) -> String {
-    git(folder, &["add", "."]);
-    git(folder, &["commit", "-q", "-m", message]);
-    git(folder, &["rev-parse", "HEAD"])
-}
-
-async fn until<T>(what: &str, mut look: impl AsyncFnMut() -> Option<T>) -> T {
-    let looking = async {
-        loop {
-            if let Some(found) = look().await {
-                return found;
-            }
-            tokio::time::sleep(Duration::from_millis(30)).await;
-        }
-    };
-    let found = tokio::time::timeout(Duration::from_secs(60), looking).await;
-    found.unwrap_or_else(|_| panic!("never: {what}"))
-}
-
 impl Shop {
     async fn new() -> Self {
-        let tmp = TempDir::new().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
-        let repo = root.join("shop");
-        for folder in [&repo, &root.join("bin")] {
-            fs::create_dir(folder).unwrap();
-        }
-        let shim = root.join("bin/git");
+        let shop = common::shop::Shop::new().await;
+        let shim = shop.root.join("bin/git");
+        fs::create_dir(shop.root.join("bin")).unwrap();
         write(&shim, SHIM);
         fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
-        git(&repo, &["init", "-q", "-b", "main"]);
-        write(&repo.join("price.txt"), "1\n");
-        write(&repo.join("notes.txt"), "notes\n");
-        write(&repo.join(".gitignore"), "ignored/\n");
-        let base = commit(&repo, "base");
-        let code = CodeFixture::new();
-        code.connect(&repo, "sample/shop");
-        code.set_sha(&base);
-        let model = Model::default();
-        let url = model.serve().await;
-        Self {
-            code,
-            url,
-            _model: model,
-            _tmp: tmp,
-            root,
-            repo,
-        }
-    }
-
-    async fn open(&self) -> Arc<PersonalHostBridge> {
-        open(&self.root, &self.code.socket(), &self.code.gh(), &self.url).await
-    }
-
-    fn tip(&self) -> String {
-        git(&self.repo, &["rev-parse", "main"])
+        write(&shop.repo.join("notes.txt"), "notes\n");
+        shop.code.set_sha(&commit(&shop.repo, "notes"));
+        Self(shop)
     }
 
     fn status(&self) -> String {
@@ -198,7 +113,7 @@ impl Shop {
     /// A task whose version has passed all that the project asks for.
     async fn ready(&self, host: &PersonalHostBridge, title: &str, file: &str) -> TaskDone {
         let project = project(host, self).await;
-        let task = create(host, &project, title, Some("main"), "").await;
+        let task = create(host, &project, title, Some("main"), &[]).await;
         self.put_up(host, &task, file).await;
         task
     }
@@ -225,8 +140,8 @@ impl Shop {
             limits: String::new(),
         };
         let facts = work.basis.facts(Some(base), now()).unwrap();
-        let store = Arc::new(SqliteStore::open(&self.root.join("state/host/byok.sqlite")).unwrap());
-        let kept = EvidenceStore::new(store, tenant())
+        let kept = self
+            .evidence()
             .host(
                 &format!("made-{file}"),
                 HostStep::Submit(submission),
@@ -259,38 +174,10 @@ impl Shop {
     }
 }
 
-async fn open(root: &Path, socket: &Path, gh: &Path, url: &str) -> Arc<PersonalHostBridge> {
-    let config = PersonalHostConfig::new(root.join("state"), "boki-desktop", tenant())
-        .without_local_agent()
-        .with_code_socket(socket.to_owned())
-        .with_github_cli(gh.to_owned())
-        .with_user_environment(environment(root))
-        .with_runtime_source(RuntimeSource::WorkerBinary(find_boki_worker_binary()))
-        .with_runtime_executable("pi", find_pi_runtime_binary());
-    let host = open_real_host(config);
-    host.save_provider("local", "openai-chat", url, "test", "sk-task-delivery")
-        .unwrap();
-    host.bootstrap_host().await.unwrap();
-    Arc::new(host)
-}
-
-async fn command(
-    host: &PersonalHostBridge,
-    request: &str,
-    action: TaskAction,
-) -> Result<TaskDone, TaskError> {
-    let request = request.into();
-    host.task_command(TaskCommand { request, action }).await
-}
-
 /// One check that always passes, and no review.
 fn rules() -> Rules {
     Rules {
-        checks: vec![Check {
-            name: "ok".into(),
-            command: "true".into(),
-            limit_s: 60,
-        }],
+        checks: vec![check("ok", "true")],
         reviews: Some(Reviews::Waived {
             ground: "Only a test".into(),
         }),
@@ -320,27 +207,6 @@ async fn project(host: &PersonalHostBridge, shop: &Shop) -> String {
     project
 }
 
-async fn create(
-    host: &PersonalHostBridge,
-    project: &str,
-    title: &str,
-    delivery: Option<&str>,
-    goal: &str,
-) -> TaskDone {
-    let action = TaskAction::Create {
-        project: project.into(),
-        brief: Brief {
-            title: title.into(),
-            goal: goal.into(),
-            delivery: delivery.map(Into::into),
-            ..Brief::default()
-        },
-        source: None,
-        parent: None,
-    };
-    command(host, title, action).await.unwrap()
-}
-
 async fn change(host: &PersonalHostBridge, task: &TaskDone, change: TaskChange) -> TaskDone {
     try_change(host, task, change).await.unwrap()
 }
@@ -362,19 +228,9 @@ async fn try_change(
     command(host, &request.collect::<String>(), action).await
 }
 
-async fn look(host: &PersonalHostBridge, task: &TaskDone) -> Work {
-    host.work(&task.id, WorkAction::Look).await.unwrap()
-}
-
 async fn checked(host: &PersonalHostBridge, task: &TaskDone) -> Work {
-    let candidate = look(host, task).await.verdict.candidate.unwrap().id;
-    let run = WorkAction::RunChecks { candidate };
-    host.work(&task.id, run).await.unwrap();
-    until("the checks are over", async || {
-        let work = look(host, task).await;
-        work.checking.is_none().then_some(work)
-    })
-    .await
+    let made = look(host, task).await.verdict.candidate.unwrap();
+    common::shop::checked(host, task, &made).await
 }
 
 fn handover(work: &Work) -> &Handover {
@@ -472,10 +328,10 @@ async fn one_press_accepts_and_merges_and_the_next_task_goes_on_from_there() {
         &project,
         "First",
         Some("main"),
-        &goal("echo new >a.txt"),
+        &[runs("echo new >a.txt")],
     )
     .await;
-    run(&host, &first).await;
+    run(&host, &first, Action::Start).await;
     let work = checked(&host, &first).await;
     let preview = handover(&work).preview.clone().unwrap();
     assert_eq!(
@@ -518,10 +374,10 @@ async fn one_press_accepts_and_merges_and_the_next_task_goes_on_from_there() {
         &project,
         "Second",
         Some("main"),
-        &goal("echo new >b.txt"),
+        &[runs("echo new >b.txt")],
     )
     .await;
-    run(&host, &second).await;
+    run(&host, &second, Action::Start).await;
     let work = checked(&host, &second).await;
     assert_eq!(work.verdict.candidate.as_ref().unwrap().base, shop.tip());
     let done = press(&host, &second, accept_and_merge(&work, 2))
@@ -917,8 +773,8 @@ async fn work_without_a_target_is_done_once_it_is_accepted() {
     let shop = Shop::new().await;
     let host = shop.open().await;
     let project = project(&host, &shop).await;
-    let task = create(&host, &project, "Task", None, &goal("echo a >a.txt")).await;
-    run(&host, &task).await;
+    let task = create(&host, &project, "Task", None, &[runs("echo a >a.txt")]).await;
+    run(&host, &task, Action::Start).await;
     let work = checked(&host, &task).await;
     assert_eq!(
         (work.verdict.stage, &work.handover),
@@ -1044,9 +900,9 @@ async fn what_was_merged_by_hand_stays_so_when_a_part_changes_later() {
     let shop = Shop::new().await;
     let host = shop.open().await;
     let project = project(&host, &shop).await;
-    let line = goal("echo a >a.txt; echo b >b.txt");
-    let task = create(&host, &project, "Task", Some("main"), &line).await;
-    run(&host, &task).await;
+    let line = runs("echo a >a.txt; echo b >b.txt");
+    let task = create(&host, &project, "Task", Some("main"), &[line]).await;
+    run(&host, &task, Action::Start).await;
     let work = checked(&host, &task).await;
     press(&host, &task, accept(&work, "accept-1", None))
         .await
@@ -1118,17 +974,8 @@ async fn a_run_of_another_boki_does_not_stop_a_merge() {
     let host = shop.open().await;
     let task = shop.ready(&host, "Task", "a.txt").await;
     let store = SqliteStore::open(&shop.root.join("state/host/byok.sqlite")).unwrap();
-    let run = byok_store::runs::RowChange {
-        area: "boki.code_run".into(),
-        key: task.id.clone(),
-        expected: None,
-        body: json!({ "format": 99 }).to_string(),
-        places: vec![],
-        wake: None,
-    };
-    byok_store::runs::write_rows(&store, &tenant(), vec![], vec![run])
-        .await
-        .unwrap();
+    let run = json!({ "format": 99 });
+    put(&store, "boki.code_run", &task.id, &run, &[]).await;
     let work = look(&host, &task).await;
     let done = press(&host, &task, accept_and_merge(&work, 1))
         .await
@@ -1302,30 +1149,9 @@ async fn what_stays_unknown_holds_the_branch_until_the_user_gives_up() {
 
 // --- The working copy of the run ---
 
-/// The model of the tests runs it.
-fn goal(line: &str) -> String {
-    format!("[[calls]] {}", json!([["bash", { "command": line }]]))
-}
-
-async fn run(host: &PersonalHostBridge, task: &TaskDone) -> PathBuf {
-    attempt(host, task, Action::Start).await
-}
-
-async fn attempt(host: &PersonalHostBridge, task: &TaskDone, action: Action) -> PathBuf {
-    let begun = host.manage(&task.id, task.revision, action).await;
-    begun.unwrap();
-    let report = until("the run is over", async || {
-        for ask in host.snapshot().await.unwrap().pending_approvals {
-            let (thread, id) = (&ask.thread_id, &ask.approval_id);
-            host.decide_thread_approval(thread, id, true, "Approve")
-                .await
-                .unwrap();
-        }
-        let report = host.manage(&task.id, task.revision, Action::Inspect).await;
-        let report = report.unwrap().unwrap();
-        (!report.phase.is_open()).then_some(report)
-    })
-    .await;
+/// Where it worked.
+async fn run(host: &PersonalHostBridge, task: &TaskDone, action: Action) -> PathBuf {
+    let report = attempt(host, task, action).await;
     assert_eq!(report.phase, Phase::Ended, "{report:?}");
     report.checkout.into()
 }
@@ -1360,10 +1186,10 @@ async fn the_copy_of_a_run_goes_only_when_nothing_in_it_is_lost() {
             &project,
             &format!("Task-{n}"),
             Some("main"),
-            &goal(line),
+            &[runs(line)],
         )
         .await;
-        let copy = run(&host, &task).await;
+        let copy = run(&host, &task, Action::Start).await;
         let work = checked(&host, &task).await;
         assert!(copy.exists());
         press(&host, &task, accept_and_merge(&work, n))
@@ -1430,8 +1256,8 @@ async fn a_merge_moves_no_other_branch_that_the_copy_is_on() {
     ] {
         let begun = shop.tip();
         let task = format!("Task-{n}");
-        let task = create(&host, &project, &task, Some("main"), &goal(line)).await;
-        let copy = run(&host, &task).await;
+        let task = create(&host, &project, &task, Some("main"), &[runs(line)]).await;
+        let copy = run(&host, &task, Action::Start).await;
         let work = checked(&host, &task).await;
         press(&host, &task, accept_and_merge(&work, n))
             .await
@@ -1460,8 +1286,8 @@ async fn a_commit_that_was_taken_back_keeps_the_copy() {
     let line = format!(
         "echo a >c.txt; git add c.txt; {own} commit -q -m mine; git reset -q --hard HEAD~1; echo b >d.txt"
     );
-    let task = create(&host, &project, "Task", Some("main"), &goal(&line)).await;
-    let copy = run(&host, &task).await;
+    let task = create(&host, &project, "Task", Some("main"), &[runs(&line)]).await;
+    let copy = run(&host, &task, Action::Start).await;
     let work = checked(&host, &task).await;
     press(&host, &task, accept_and_merge(&work, 1))
         .await
@@ -1490,9 +1316,9 @@ async fn a_clean_up_that_broke_off_can_be_done_again() {
         r#"case "$*" in *worktree\ remove*) exit 1;; esac"#,
     ];
     for (n, script) in (1..).zip(steps) {
-        let line = goal(&format!("echo a >{n}.txt"));
-        let task = create(&host, &project, &format!("Task-{n}"), Some("main"), &line).await;
-        let copy = run(&host, &task).await;
+        let line = runs(&format!("echo a >{n}.txt"));
+        let task = create(&host, &project, &format!("Task-{n}"), Some("main"), &[line]).await;
+        let copy = run(&host, &task, Action::Start).await;
         let work = checked(&host, &task).await;
         shop.around("before", script);
         press(&host, &task, accept_and_merge(&work, n))
@@ -1515,20 +1341,13 @@ async fn the_copy_of_a_second_attempt_goes_too() {
     let host = shop.open().await;
     let project = project(&host, &shop).await;
     // It goes on from the first version.
-    let line = goal("echo more >>a.txt");
-    let task = create(&host, &project, "Task", Some("main"), &line).await;
-    run(&host, &task).await;
-    let work = checked(&host, &task).await;
-    let back = WorkAction::SendBack {
-        request: "back".into(),
-        candidate: work.verdict.candidate.clone().unwrap().id,
-        reason: "More".into(),
-        seen: work.seen(),
-    };
-    press(&host, &task, back).await.unwrap();
-    let report = host.manage(&task.id, task.revision, Action::Inspect).await;
-    let again = Action::Retry(report.unwrap().unwrap().generation);
-    let copy = attempt(&host, &task, again).await;
+    let line = runs("echo more >>a.txt");
+    let task = create(&host, &project, "Task", Some("main"), &[line]).await;
+    run(&host, &task, Action::Start).await;
+    checked(&host, &task).await;
+    send_back(&host, &task, "back", "More").await;
+    let again = Action::Retry(inspect(&host, &task).await.generation);
+    let copy = run(&host, &task, again).await;
     let work = checked(&host, &task).await;
     press(&host, &task, accept_and_merge(&work, 1))
         .await

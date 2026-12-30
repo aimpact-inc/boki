@@ -88,6 +88,8 @@ pub struct Desk {
     /// The version that the user is about to send back, as it was then.
     back: Signal<Option<Box<Work>>>,
     reason: Signal<SharedString>,
+    /// What Boki wrote into it. The user has not touched it while they are the same.
+    offered: Stored<SharedString>,
     /// The result that is open, and what its check printed once that is read.
     opened: Signal<Option<(String, Option<Printed>)>>,
     rules: rules::Form,
@@ -145,6 +147,7 @@ impl Desk {
             work: signal(None),
             back: signal(None),
             reason: field(),
+            offered: stored(SharedString::default()),
             opened: signal(None),
             rules: rules::Form::new(),
             active: signal(None),
@@ -243,6 +246,7 @@ impl Desk {
         self.work.set(None);
         self.back.set(None);
         self.reason.set(SharedString::default());
+        self.offered.replace(SharedString::default());
         self.opened.set(None);
         self.screen.set(screen);
     }
@@ -392,12 +396,32 @@ impl Desk {
             .with(|r| r.as_ref().is_some_and(|r| r.phase.is_open()))
     }
 
-    /// Something goes on beside the run.
-    fn busy(self) -> bool {
+    /// Something goes on beside the run: a check, a reviewer, a merge or the end of a working copy.
+    fn verifying(self) -> bool {
         self.work.with(|work| {
-            work.as_ref()
-                .is_some_and(|work| work.checking.is_some() || delivery::is_busy(work))
+            work.as_ref().is_some_and(|work| {
+                work.checking.is_some() || review::is_open(work) || delivery::is_busy(work)
+            })
         })
+    }
+
+    /// The findings are there to start from, unless the user has written something.
+    fn open_back(self) {
+        let work = self.work.get_untracked();
+        if self.reason.get_untracked() == self.offered.get() {
+            let reason = work.as_ref().map(review::reason).unwrap_or_default();
+            self.offered.replace(reason.clone());
+            self.reason.set(reason);
+        }
+        self.back.set(work.map(Box::new));
+    }
+
+    /// Without the findings above it. Boki hands them over itself, as the words of the reviewers.
+    fn own_reason(self) -> String {
+        let (reason, offered) = (self.reason.get_untracked(), self.offered.get());
+        let rest = reason.trim().strip_prefix(offered.trim());
+        let rest = rest.filter(|rest| rest.is_empty() || rest.starts_with('\n'));
+        rest.unwrap_or(&reason).trim().to_owned()
     }
 
     fn look_at(self, task: Task) {
@@ -424,20 +448,18 @@ impl Desk {
                 }
                 self.pending.set(false);
                 self.back.set(None);
-                match done {
+                let refused = match done {
                     Ok(work) => {
                         if clears {
                             self.reason.set(SharedString::default());
+                            self.offered.replace(SharedString::default());
                         }
                         self.work.set(Some(work));
-                        self.manage(task, Action::Inspect);
+                        None
                     }
-                    // Part of it can be done, or the page was behind. The reason stays on it.
-                    Err(error) => {
-                        self.manage(task, Action::Inspect);
-                        self.failure.set(Some(error));
-                    }
-                }
+                    Err(error) => Some(error),
+                };
+                self.follow(task.id, task.revision, Action::Inspect, refused);
             })
         });
     }
@@ -466,12 +488,18 @@ impl Desk {
     }
 
     fn run_action(self, id: String, revision: u64, action: Action) {
+        self.follow(id, revision, action, None);
+    }
+
+    /// Does it, and looks for as long as something runs. `refused` is why the last press did nothing.
+    /// It stays on the page until the next one.
+    fn follow(self, id: String, revision: u64, action: Action, mut refused: Option<SharedString>) {
         if self.pending.get_untracked() {
             return;
         }
         let generation = self.generation.get() + 1;
         self.generation.replace(generation);
-        self.failure.set(None);
+        self.failure.set(refused.clone());
         self.pending.set(action != Action::Inspect);
         self.owner.run(|| {
             spawn(async move {
@@ -483,6 +511,7 @@ impl Desk {
                         return;
                     }
                     self.pending.set(false);
+                    let mut trouble = None;
                     match result {
                         Ok(report) => {
                             if let Some(r) = report.as_ref().filter(|r| r.phase.is_open()) {
@@ -513,20 +542,25 @@ impl Desk {
                                     if self.work.with_untracked(|old| old.as_ref() != Some(&work)) {
                                         self.work.set(Some(work));
                                     }
+                                    self.inspected.set(true);
                                 }
-                                Err(error) => {
-                                    self.failure.set(Some(error));
-                                    return;
-                                }
+                                Err(error) => trouble = Some(error),
                             }
-                            self.inspected.set(true);
                         }
-                        Err(error) => {
-                            self.failure.set(Some(error));
-                            return;
+                        // The page may be behind: that can be why.
+                        Err(error) if next != Action::Inspect => {
+                            self.failure.set(Some(error.clone()));
+                            refused = Some(error);
+                            next = Action::Inspect;
+                            continue;
                         }
+                        Err(error) => trouble = Some(error),
                     }
-                    if !untracked(|| self.running() || self.busy()) {
+                    let shown = refused.clone().or(trouble);
+                    if self.failure.with_untracked(|old| *old != shown) {
+                        self.failure.set(shown);
+                    }
+                    if !untracked(|| self.running() || self.verifying()) {
                         return;
                     }
                     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -832,6 +866,8 @@ fn list(d: Desk) -> impl IntoElement {
                             (Some(stage), Some((Phase::Ended, _))) => Some(stage),
                             (stage, phase) => phase.map(|(_, word)| word).or(stage),
                         };
+                        let other = board.other_runs.contains(&t.id);
+                        let state = if other { Some("code.otherBoki") } else { state };
                         let detail = if let Some(state) = state {
                             format!("{} · {}", tr(state), project).into()
                         } else if t.pause_reason.is_empty() {

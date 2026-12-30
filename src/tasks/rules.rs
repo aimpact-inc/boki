@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::evidence::{Record, Repository, digest};
 use super::verdict::{CheckRule, Delivered, Facts, Policy, Reviews};
-use super::{NAME_MAX, Project, Task, TaskError, text};
+use super::{Project, Task, TaskError, names_a_check, text};
 
 pub(super) const RULES: &str = "boki.project_policy";
 pub(super) const PROJECTS: &str = "boki.project";
@@ -35,7 +35,7 @@ pub struct Rules {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Check {
     pub name: String,
-    /// For bash, in the main folder of a fresh copy.
+    /// For `bash -e`, in the main folder of a fresh copy: the first command that fails ends it.
     pub command: String,
     pub limit_s: u64,
 }
@@ -43,7 +43,7 @@ pub struct Check {
 impl Check {
     /// Kept for good with each result, so it is spelled out. The first word tells how it is run.
     pub fn definition(&self) -> String {
-        digest(&("bash-in-fresh-copy-1", &self.command, self.limit_s))
+        digest(&("bash-e-in-fresh-copy-1", &self.command, self.limit_s))
     }
 }
 
@@ -57,7 +57,7 @@ impl Rules {
             if check.name.is_empty() || check.command.is_empty() {
                 return refused("Give each check a name and a command.");
             }
-            if check.name.chars().count() > NAME_MAX || check.name.contains(char::is_control) {
+            if !names_a_check(&check.name) {
                 return refused("Make the name of the check shorter.");
             }
             if check.command.chars().count() > COMMAND_MAX || check.command.contains('\0') {
