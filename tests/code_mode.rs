@@ -1935,7 +1935,9 @@ fn a_version_that_is_there_in_part_says_so() -> Result<(), String> {
 
 #[test]
 fn an_offline_review_can_be_stopped_after_leaving_its_page() -> Result<(), String> {
-    let mut t = open(vec![], |_| CHECKED.store(true, Ordering::SeqCst));
+    let mut t = open(vec![], |_| {
+        *BOARD.lock().unwrap() = Some(BoardFixture::put_up)
+    });
     let access = ACCESS.lock().unwrap().take().unwrap();
     t.app.press("id:mode-code")?;
     t.app.wait_for("id:code-board")?;
