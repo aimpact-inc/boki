@@ -1,6 +1,6 @@
 # Boki
 
-Boki（波奇）是基于 [byok-rust](https://github.com/aimpact-inc/byok-rust) 的公版个人 AI Agent 客户端，采用纯 Rust **NSH `0.11.1`** 与 **`nsh-design` `0.7.0`**，在同一仓库交付 Desktop（macOS / Windows / Linux）与 Mobile Remote（iOS / Android）。
+Boki（波奇）是基于 [byok-rust](https://github.com/aimpact-inc/byok-rust) 的公版个人 AI Agent 客户端，采用纯 Rust **NSH `0.12.0`** 与 **`nsh-design` `0.8.0`**，在同一仓库交付 Desktop（macOS / Windows / Linux）与 Mobile Remote（iOS / Android）。
 
 ![波奇趴卧待机、小跑、歪头提问和递交报告](brand/boki/Preview.gif)
 
@@ -47,7 +47,7 @@ nsh run gallery   # every screen with made-up data
 
 ## 三端完整打包
 
-使用目标平台的 NSH 0.11.1、Rust 和 Cargo。Windows x64 和 Linux x86_64 还需要 Python 3.11 以上，Windows 需要 Inno Setup 6 的 `ISCC.exe` 在 PATH 中。按 [Pi 清单](scripts/pi-runtime-manifest.json) 取得对应平台的原始可执行文件。输出目录必须是新路径。
+使用目标平台的 NSH 0.12.0、Rust 和 Cargo。Windows x64 和 Linux x86_64 还需要 Python 3.11 以上，Windows 需要 Inno Setup 6 的 `ISCC.exe` 在 PATH 中。按 [Pi 清单](scripts/pi-runtime-manifest.json) 取得对应平台的原始可执行文件。输出目录必须是新路径。
 
 ```sh
 # Linux

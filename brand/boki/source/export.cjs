@@ -49,7 +49,7 @@ async function main() {
   await exportIcon(root)
   const clips = {}
   for (const [key, spec] of Object.entries(states)) clips[key] = await render(key, spec)
-  const dir = path.join(root, 'product', 'scenes')
+  const dir = path.join(root, '../../assets/brand/boki/product/scenes')
   await fs.mkdir(dir, { recursive: true })
   for (const [key, spec] of Object.entries(scenes)) {
     const pages = (await rasterize(key, [size]))[size]
