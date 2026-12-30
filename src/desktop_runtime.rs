@@ -1004,6 +1004,10 @@ async fn start_host(place: &Place, ask: bool) -> Result<Running, HostStopped> {
         let _ = std::fs::create_dir_all(&root);
         let mut config = PersonalHostConfig::new(root.clone(), "boki-desktop", tenant)
             .with_runtime_source(place.runtimes.clone());
+        #[cfg(target_os = "macos")]
+        if let Some(socket) = crate::code::socket(place.installed) {
+            config = config.with_code_socket(socket);
+        }
         match crate::bridge::discover_worker_descriptors(&config.runtime_source, &root).await {
             Ok(descriptors) if !descriptors.is_empty() => {
                 config = config.with_account_descriptors(descriptors);
@@ -2085,7 +2089,7 @@ mod tests {
     }
 
     static TASKS: Mutex<Option<(Fixture, String)>> = Mutex::new(None);
-    static HEARD: Mutex<Option<(TaskView, TaskError)>> = Mutex::new(None);
+    static HEARD: Mutex<Option<(Result<TaskView, TaskError>, TaskError)>> = Mutex::new(None);
 
     #[component]
     fn TasksWindow() -> impl IntoElement {
@@ -2103,10 +2107,16 @@ mod tests {
             };
             let (answer, done) = tokio::sync::oneshot::channel();
             store.task_command(register.clone(), answer);
-            done.await.unwrap().unwrap();
+            let rejected = done.await.unwrap();
+            assert!(matches!(
+                rejected,
+                Err(TaskError::Dependency(
+                    crate::tasks::DependencyError::CoreMissing
+                ))
+            ));
             let (answer, view) = tokio::sync::oneshot::channel();
             store.tasks(TaskQuery::default(), answer);
-            let view = view.await.unwrap().unwrap();
+            let view = view.await.unwrap();
             store.set_maintenance_lock(crate::store::MaintenanceLockState::Draining {
                 reason: "update".into(),
             });
@@ -2119,7 +2129,7 @@ mod tests {
     }
 
     #[test]
-    fn the_window_keeps_tasks_through_the_host() -> Result<(), String> {
+    fn the_window_does_not_write_or_list_tasks_without_a_core() -> Result<(), String> {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let shop = root.join("shop");
@@ -2144,7 +2154,12 @@ mod tests {
             assert!(started.elapsed() < Duration::from_secs(30), "no answer");
             app.wait(Duration::from_millis(20))?;
         };
-        assert_eq!(view.projects[0].root, folder);
+        assert!(matches!(
+            view,
+            Err(TaskError::Dependency(
+                crate::tasks::DependencyError::CoreMissing
+            ))
+        ));
         assert!(matches!(refused, TaskError::Updating), "{refused:?}");
         Ok(())
     }

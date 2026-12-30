@@ -16,7 +16,7 @@ use crate::rows::{MAX_CAS_RETRIES, json_change, keys};
 
 const PROJECTS: &str = "boki.project";
 const REGISTRY: &str = "boki.project_registry";
-const PROJECT_FORMAT: u32 = 2;
+const PROJECT_FORMAT: u32 = 3;
 const TASKS: &str = "boki.task";
 const SOURCES: &str = "boki.task_source";
 const REQUESTS: &str = "boki.task_request";
@@ -291,6 +291,7 @@ impl TaskStore {
             created_at: 0,
             root,
             common_dir,
+            core_id: Some(ready.core_id.clone()),
             binding: Some(binding),
             target: Some(target),
         })
@@ -687,7 +688,9 @@ fn format_for(area: &str) -> u32 {
 }
 
 fn same_binding(a: &Project, b: &Project) -> bool {
-    a.root == b.root
+    a.core_id.is_some()
+        && a.core_id == b.core_id
+        && a.root == b.root
         && a.common_dir == b.common_dir
         && a.binding
             .as_ref()

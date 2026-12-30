@@ -758,6 +758,8 @@ pub enum RuntimeSource {
 /// Configuration for the in-process Desktop Personal Host bridge.
 #[derive(Debug, Clone)]
 pub struct PersonalHostConfig {
+    code_socket: Option<PathBuf>,
+    github_cli: PathBuf,
     pub storage_root: PathBuf,
     pub product_id: String,
     pub tenant_id: TenantId,
@@ -780,6 +782,8 @@ impl PersonalHostConfig {
         tenant_id: TenantId,
     ) -> Self {
         Self {
+            code_socket: None,
+            github_cli: PathBuf::from("gh"),
             storage_root: storage_root.into(),
             product_id: product_id.into(),
             tenant_id,
@@ -798,6 +802,16 @@ impl PersonalHostConfig {
     /// For a test that must not depend on what its computer has.
     pub fn without_local_agent(mut self) -> Self {
         self.prefers_local_agent = false;
+        self
+    }
+
+    pub fn with_code_socket(mut self, socket: PathBuf) -> Self {
+        self.code_socket = Some(socket);
+        self
+    }
+
+    pub fn with_github_cli(mut self, executable: PathBuf) -> Self {
+        self.github_cli = executable;
         self
     }
 
@@ -3174,8 +3188,14 @@ impl PersonalHostBridge {
         };
         let (desktop_changes_tx, _) = watch::channel(0_u64);
 
+        let tasks = TaskStore::new_with_socket(
+            store.clone(),
+            config.tenant_id.clone(),
+            config.code_socket.clone(),
+            config.github_cli.clone(),
+        );
         Ok(Self {
-            tasks: TaskStore::new(store.clone(), config.tenant_id.clone()),
+            tasks,
             messaging_keys: shared_secrets,
             route_lock: tokio::sync::Mutex::new(()),
             config,
@@ -5372,6 +5392,15 @@ impl PersonalHostBridge {
         self.wake_tx.notify_one();
         self.remote_handler.bump_and_notify();
         Ok(id)
+    }
+
+    pub async fn preview_project(
+        &self,
+        folder: &str,
+        remote: Option<&str>,
+        target: Option<&str>,
+    ) -> Result<crate::tasks::Project, TaskError> {
+        self.tasks.preview(folder, remote, target).await
     }
 
     /// For the window of this computer alone.

@@ -163,24 +163,6 @@ async fn within<T>(work: impl Future<Output = Result<T, Fault>>) -> Result<T, Fa
         .unwrap_or(Err(Fault::Down))
 }
 
-/// The effect must use the exact core on which the owner saw the target.
-pub(crate) async fn call_on<T: DeserializeOwned>(
-    socket: &Path,
-    core_id: &str,
-    method: &str,
-    params: &Value,
-) -> Result<T, Fault> {
-    within(async {
-        let mut connection = Connection::open(socket, false).await?;
-        if connection.core_id != core_id {
-            return Err(Fault::Refused);
-        }
-        connection.to.write_all(&request(method, params)).await?;
-        answer(&connection.line().await?)
-    })
-    .await
-}
-
 /// What changes from now on.
 pub struct Events(Connection);
 
