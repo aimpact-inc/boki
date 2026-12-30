@@ -17,13 +17,23 @@ pub mod corgi;
 pub mod desktop;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod desktop_runtime;
+#[cfg(target_os = "macos")]
+pub(crate) mod execution;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub mod git;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub mod managed;
 pub mod mobile;
 pub mod quota;
 pub mod remote_client;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+mod rows;
 pub mod shell;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 mod startup_keys;
 pub mod store;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub mod tasks;
 pub mod ui;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod updates;
@@ -64,17 +74,21 @@ fn provide_runtime_store() -> BokiStore {
         } else {
             let store = BokiStore::new_with_state(BokiState::new_desktop_initializing());
             provide_context(store);
-            desktop_runtime::attach_desktop_backend(store);
             #[cfg(target_os = "macos")]
             if let Some(data) = data_dir() {
                 if let Some(setup) = code::install::Setup::here() {
-                    let (code, settle) = code::CodeStore::settling();
+                    let (settle, socket) = tasks::CoreSocket::settling();
+                    let (feed, code) = code::AccessFeed::open(socket);
+                    provide_context(feed);
                     provide_context(code);
                     provide_context(code::install::HcStore::follow(setup, data, code, settle));
                 }
             } else if let Some(socket) = code::socket() {
-                provide_context(code::CodeStore::follow(socket));
+                let (feed, code) = code::AccessFeed::open(socket.into());
+                provide_context(feed);
+                provide_context(code);
             }
+            desktop_runtime::attach_desktop_backend(store);
             store
         }
     }

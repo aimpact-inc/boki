@@ -30,6 +30,7 @@ use crate::store::{
     ProviderRecord, ReceiptReply, RelayUiState, RequestKey, SkillRecord, StartHelp, StoreBackend,
     ThreadKind, ThreadStatus, ThreadSummary, TodoItem, TurnId,
 };
+use crate::tasks::{Answer, TaskCommand, TaskDone, TaskError, TaskQuery, TaskView};
 
 struct TempRootGuard(PathBuf);
 
@@ -48,6 +49,21 @@ enum DesktopCmd {
     Memory(String, String),
     KeepFiles(String, Vec<PathBuf>, crate::store::KeptFiles),
     Board(crate::board::BoardAction),
+    TaskCommand(TaskCommand, Answer<TaskDone>),
+    Tasks(TaskQuery, Answer<TaskView>),
+    CodeRecovery(Answer<Option<crate::managed::Active>>),
+    Manage(
+        String,
+        u64,
+        crate::managed::Action,
+        Answer<Option<crate::managed::Report>>,
+    ),
+    PreviewProject(
+        String,
+        Option<String>,
+        Option<String>,
+        Answer<crate::tasks::Project>,
+    ),
     Shutdown(tokio::sync::oneshot::Sender<()>),
     SetRemoteEnabled(bool),
     SetTunnelUrl(String),
@@ -586,6 +602,37 @@ impl StoreBackend for DesktopHostBackend {
             });
         }
     }
+    fn preview_project(
+        &self,
+        folder: String,
+        remote: Option<String>,
+        target: Option<String>,
+        answer: Answer<crate::tasks::Project>,
+    ) {
+        let _ = self
+            .tx
+            .send(DesktopCmd::PreviewProject(folder, remote, target, answer));
+    }
+    fn active_code_task(&self, answer: Answer<Option<crate::managed::Active>>) {
+        let _ = self.tx.send(DesktopCmd::CodeRecovery(answer));
+    }
+    fn manage(
+        &self,
+        task: String,
+        revision: u64,
+        action: crate::managed::Action,
+        answer: Answer<Option<crate::managed::Report>>,
+    ) {
+        let _ = self
+            .tx
+            .send(DesktopCmd::Manage(task, revision, action, answer));
+    }
+    fn task_command(&self, command: TaskCommand, answer: Answer<TaskDone>) {
+        let _ = self.tx.send(DesktopCmd::TaskCommand(command, answer));
+    }
+    fn tasks(&self, query: TaskQuery, answer: Answer<TaskView>) {
+        let _ = self.tx.send(DesktopCmd::Tasks(query, answer));
+    }
     fn shutdown(&self) -> Option<tokio::sync::oneshot::Receiver<()>> {
         let (done, stopped) = tokio::sync::oneshot::channel();
         self.tx.send(DesktopCmd::Shutdown(done)).ok()?;
@@ -951,7 +998,11 @@ fn keys_refused(asked: bool) -> HostStopped {
     )
 }
 
-async fn start_host(place: &Place, ask: bool) -> Result<Running, HostStopped> {
+async fn start_host(
+    place: &Place,
+    ask: bool,
+    code: Option<crate::tasks::CoreSocket>,
+) -> Result<Running, HostStopped> {
     let root = place.root.clone();
     let couldnt = |err: &dyn std::fmt::Display| {
         log::error!("The Host did not start: {err}");
@@ -995,6 +1046,10 @@ async fn start_host(place: &Place, ask: bool) -> Result<Running, HostStopped> {
         let _ = std::fs::create_dir_all(&root);
         let mut config = PersonalHostConfig::new(root.clone(), "boki-desktop", tenant)
             .with_runtime_source(place.runtimes.clone());
+        // Not settled yet, perhaps: chats do not wait for it.
+        if let Some(socket) = code {
+            config = config.with_code_socket(socket);
+        }
         match crate::bridge::discover_worker_descriptors(&config.runtime_source, &root).await {
             Ok(descriptors) if !descriptors.is_empty() => {
                 config = config.with_account_descriptors(descriptors);
@@ -1062,6 +1117,12 @@ fn attach_backend(store: BokiStore, ask: bool) {
         tx: cmd_tx.clone(),
     }));
     let place = Place::choose();
+    #[cfg(target_os = "macos")]
+    let code_feed = use_context::<crate::code::AccessFeed>();
+    #[cfg(target_os = "macos")]
+    let code_socket = code_feed.as_ref().map(crate::code::AccessFeed::socket);
+    #[cfg(not(target_os = "macos"))]
+    let code_socket = None;
     let browsers = Browsers::new(place.browser_dir());
     provide_context(browsers.clone());
 
@@ -1073,7 +1134,7 @@ fn attach_backend(store: BokiStore, ask: bool) {
                 bridge,
                 secrets: shared_secrets,
                 kept_version,
-            } = match start_host(&place, ask).await {
+            } = match start_host(&place, ask, code_socket).await {
                 Ok(running) => running,
                 Err(why) => {
                     browsers.close().await;
@@ -1081,6 +1142,8 @@ fn attach_backend(store: BokiStore, ask: bool) {
                     return;
                 }
             };
+            #[cfg(target_os = "macos")]
+            let _monitor = code_feed.map(|feed| feed.monitor(bridge.code_dependencies()));
             let data = root.parent().map(Path::to_path_buf).unwrap_or_default();
             let opening = browsers.clone();
             tokio::spawn(async move { opening.open().await });
@@ -1161,6 +1224,26 @@ fn attach_backend(store: BokiStore, ask: bool) {
                                 DesktopCmd::ListMcpTools(_,ticket)=>DesktopUpdate::McpTools(ticket,McpState::Failed(McpProblem::Other)),
                                 DesktopCmd::AddRemoteMcp{done,..}|DesktopCmd::SetMcpToken(_,_,done)=>{
                                     let _=done.send(Err(notice.into()));
+                                    continue;
+                                }
+                                DesktopCmd::PreviewProject(_,_,_,answer)=>{
+                                    let _=answer.send(Err(TaskError::Updating));
+                                    continue;
+                                }
+                                DesktopCmd::CodeRecovery(answer)=>{
+                                    let _=answer.send(Err(TaskError::Updating));
+                                    continue;
+                                }
+                                DesktopCmd::Manage(_,_,_,answer)=>{
+                                    let _=answer.send(Err(TaskError::Updating));
+                                    continue;
+                                }
+                                DesktopCmd::TaskCommand(_,answer)=>{
+                                    let _=answer.send(Err(TaskError::Updating));
+                                    continue;
+                                }
+                                DesktopCmd::Tasks(_,answer)=>{
+                                    let _=answer.send(Err(TaskError::Updating));
                                     continue;
                                 }
                                 _=>DesktopUpdate::Notice(Some(notice.into())),
@@ -1638,6 +1721,43 @@ fn attach_backend(store: BokiStore, ask: bool) {
                                 };
                                 let _=worker_upd.send(DesktopUpdate::Board(result));
                             }
+                            // Beside the loop: a folder on a slow disk holds up nobody else, and
+                            // the snapshot below has nothing about tasks.
+                            DesktopCmd::PreviewProject(folder, remote, target, answer) => {
+                                let bridge = Arc::clone(&bridge);
+                                tokio::spawn(async move {
+                                    let _=answer.send(bridge.preview_project(&folder,remote.as_deref(),target.as_deref()).await);
+                                });
+                                continue;
+                            }
+                            DesktopCmd::CodeRecovery(answer) => {
+                                let bridge=Arc::clone(&bridge);
+                                tokio::spawn(async move{
+                                    let _=answer.send(bridge.active_code_task().await);
+                                });
+                                continue;
+                            }
+                            DesktopCmd::Manage(task, revision, action, answer) => {
+                                let bridge = Arc::clone(&bridge);
+                                tokio::spawn(async move {
+                                    let _=answer.send(bridge.manage(&task,revision,action).await);
+                                });
+                                continue;
+                            }
+                            DesktopCmd::TaskCommand(command, answer) => {
+                                let bridge = Arc::clone(&bridge);
+                                tokio::spawn(async move {
+                                    let _ = answer.send(bridge.task_command(command).await);
+                                });
+                                continue;
+                            }
+                            DesktopCmd::Tasks(query, answer) => {
+                                let bridge = Arc::clone(&bridge);
+                                tokio::spawn(async move {
+                                    let _ = answer.send(bridge.tasks(query).await);
+                                });
+                                continue;
+                            }
                             DesktopCmd::SendMessage {
                                 thread_id,
                                 request_key,
@@ -1995,6 +2115,18 @@ mod tests {
             .content(crate::desktop::desktop_shell)
     }
 
+    fn open(root: Root) -> Result<Headless, String> {
+        Headless::start(EngineConfig {
+            viewport: Size::new(Points(1200.), Points(780.)),
+            environment: Environment {
+                os: Os::MacOs,
+                ..Environment::default()
+            },
+            ..EngineConfig::new(root)
+        })
+        .map_err(|e| e.to_string())
+    }
+
     #[test]
     fn a_refused_key_stops_boki_until_the_person_lets_it_back_to_the_same_identity()
     -> Result<(), String> {
@@ -2014,15 +2146,7 @@ mod tests {
             vault: vault.clone(),
         });
 
-        let mut app = Headless::start(EngineConfig {
-            viewport: Size::new(Points(1200.), Points(780.)),
-            environment: Environment {
-                os: Os::MacOs,
-                ..Environment::default()
-            },
-            ..EngineConfig::new(Root::of::<BokiWindow>())
-        })
-        .map_err(|e| e.to_string())?;
+        let mut app = open(Root::of::<BokiWindow>())?;
         app.wait_for("id:host-startup-error")?;
         assert!(!app.screen().shows("id:desktop-sidebar"), "no idle window");
         assert_eq!(vault.asked.load(Ordering::SeqCst), 0, "nobody was asked");
@@ -2047,6 +2171,97 @@ mod tests {
         Ok(())
     }
 
+    static TASKS: Mutex<Option<(Fixture, String, Option<crate::tasks::CoreSocket>)>> =
+        Mutex::new(None);
+    static HEARD: Mutex<Option<(Result<TaskView, TaskError>, TaskError)>> = Mutex::new(None);
+
+    #[component]
+    fn TasksWindow() -> impl IntoElement {
+        let (fixture, folder, socket) = TASKS.lock().unwrap().take().expect("a fixture");
+        provide_context(fixture);
+        let store = BokiStore::new_with_state(BokiState::new_desktop_initializing());
+        let missing = socket.is_none();
+        #[cfg(target_os = "macos")]
+        if let Some(socket) = socket {
+            provide_context(store);
+            provide_context(crate::code::AccessFeed::open(socket).0);
+        }
+        attach_desktop_backend(store);
+        spawn(async move {
+            let register = TaskCommand {
+                request: "register".into(),
+                action: crate::tasks::TaskAction::Register {
+                    folder,
+                    target: None,
+                },
+            };
+            let (answer, done) = tokio::sync::oneshot::channel();
+            store.task_command(register.clone(), answer);
+            let rejected = done.await.unwrap();
+            assert!(lacks_a_core(rejected, missing));
+            let (answer, view) = tokio::sync::oneshot::channel();
+            store.tasks(TaskQuery::default(), answer);
+            let view = view.await.unwrap();
+            store.set_maintenance_lock(crate::store::MaintenanceLockState::Draining {
+                reason: "update".into(),
+            });
+            let (answer, refused) = tokio::sync::oneshot::channel();
+            store.task_command(register, answer);
+            let refused = refused.await.unwrap().unwrap_err();
+            *HEARD.lock().unwrap() = Some((view, refused));
+        });
+        nsh_core::element::desktop::window().id("main")
+    }
+
+    fn lacks_a_core<T>(answer: Result<T, TaskError>, missing: bool) -> bool {
+        use crate::tasks::DependencyError::{Checking, CoreMissing};
+        let why = if missing { CoreMissing } else { Checking };
+        matches!(answer, Err(TaskError::Dependency(said)) if said == why)
+    }
+
+    #[test]
+    fn the_window_does_not_write_or_list_tasks_without_a_core() -> Result<(), String> {
+        tasks_wait_for_a_core(None)?;
+        // The Host is there before Boki has settled on one.
+        #[cfg(target_os = "macos")]
+        {
+            let (_settle, socket) = crate::tasks::CoreSocket::settling();
+            tasks_wait_for_a_core(Some(socket))?;
+        }
+        Ok(())
+    }
+
+    fn tasks_wait_for_a_core(socket: Option<crate::tasks::CoreSocket>) -> Result<(), String> {
+        let missing = socket.is_none();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let shop = root.join("shop");
+        for part in ["objects", "refs"] {
+            std::fs::create_dir_all(shop.join(".git").join(part)).unwrap();
+        }
+        std::fs::write(shop.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        let place = root.join("personal-host");
+        std::fs::create_dir(&place).unwrap();
+        let fixture = Fixture {
+            root: place,
+            vault: Arc::default(),
+        };
+        let folder = shop.to_str().unwrap().to_owned();
+        *TASKS.lock().unwrap() = Some((fixture, folder, socket));
+        let mut app = open(Root::of::<TasksWindow>())?;
+        let started = std::time::Instant::now();
+        let (view, refused) = loop {
+            if let Some(heard) = HEARD.lock().unwrap().take() {
+                break heard;
+            }
+            assert!(started.elapsed() < Duration::from_secs(30), "no answer");
+            app.wait(Duration::from_millis(20))?;
+        };
+        assert!(lacks_a_core(view, missing));
+        assert!(matches!(refused, TaskError::Updating), "{refused:?}");
+        Ok(())
+    }
+
     #[cfg(not(target_os = "macos"))]
     #[tokio::test(flavor = "multi_thread")]
     async fn the_running_host_hands_over_to_an_update() {
@@ -2059,7 +2274,7 @@ mod tests {
             vault: Arc::default(),
         }
         .place();
-        let Ok(running) = start_host(&place, false).await else {
+        let Ok(running) = start_host(&place, false, None).await else {
             panic!("the Host did not start");
         };
         let connectors = crate::connectors::Service::start(

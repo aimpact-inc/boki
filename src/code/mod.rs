@@ -14,9 +14,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use nsh_core::prelude::*;
-use tokio::sync::{Notify, oneshot, watch};
+use tokio::sync::{Notify, watch};
 
 use crate::store::{BokiStore, DesktopTab, ThreadStatus};
+use crate::tasks::{CoreSocket, DependencyError};
 use hc::{Event, Fault, Foreground, Status, Terminal};
 use place::Place;
 
@@ -407,6 +408,8 @@ pub struct CodeStore {
     /// Code mode was shown last, so settings go back to it.
     last: Signal<bool>,
     wire: Stored<Option<Rc<Wire>>>,
+    access: Signal<Option<DependencyError>>,
+    retry_access: Stored<Option<Arc<Notify>>>,
 }
 
 impl CodeStore {
@@ -425,22 +428,50 @@ impl CodeStore {
             left: signal(DesktopTab::Chat),
             last: signal(false),
             wire: stored(None),
+            access: signal(None),
+            retry_access: stored(None),
         }
     }
 
     /// One that follows the `hc` behind `socket` for as long as the owner lives.
-    pub fn follow(socket: PathBuf) -> Self {
-        let (store, settle) = Self::settling();
-        let _ = settle.send(socket);
+    pub fn follow_with_access(
+        socket: impl Into<CoreSocket>,
+        mut access: watch::Receiver<Option<DependencyError>>,
+    ) -> Self {
+        let store = Self::observe(socket.into());
+        store.access.set(*access.borrow_and_update());
+        spawn(async move {
+            while access.changed().await.is_ok() {
+                store.access.set(*access.borrow_and_update());
+            }
+        });
         store
     }
 
-    /// One that connects once it is told the socket, and stays with it.
-    pub fn settling() -> (Self, oneshot::Sender<PathBuf>) {
-        let store = Self::new(CodeState::default());
-        let (settle, settled) = oneshot::channel::<PathBuf>();
+    /// What the Host lacks for Code; none once hc and GitHub are both ready.
+    pub fn lacks(self) -> Option<DependencyError> {
+        self.access.get()
+    }
+
+    /// Standalone viewer used by the isolated gallery.
+    pub fn follow(socket: PathBuf) -> Self {
+        let (feed, code) = AccessFeed::open(socket.into());
+        let deps = crate::tasks::Dependencies::new(Some(feed.socket()), "gh".into());
         spawn(async move {
-            let Ok(socket) = settled.await else {
+            let _monitor = background(async move {
+                let _watch = feed.monitor(deps);
+                std::future::pending::<()>().await;
+            });
+            std::future::pending::<()>().await;
+        });
+        code
+    }
+
+    /// One that connects once the socket is settled, and stays with it.
+    fn observe(mut socket: CoreSocket) -> Self {
+        let store = Self::new(CodeState::default());
+        spawn(async move {
+            let Some(socket) = socket.settled().await else {
                 return;
             };
             let (tell, mut state) = watch::channel(CodeState::default());
@@ -454,10 +485,16 @@ impl CodeStore {
             let _task = background(follow(socket, tell, again));
             while state.changed().await.is_ok() {
                 let next = state.borrow_and_update().clone();
+                let came = next.link == Link::Ready
+                    && store.state.with_untracked(|s| s.link != Link::Ready);
                 store.state.set(next);
+                // The Host may have looked while nothing answered.
+                if came {
+                    store.check_access();
+                }
             }
         });
-        (store, settle)
+        store
     }
 
     pub fn read<R>(self, f: impl FnOnce(&CodeState) -> R) -> R {
@@ -616,8 +653,19 @@ impl CodeStore {
         self.last.get_untracked()
     }
 
+    fn check_access(self) {
+        self.retry_access.with(|retry| {
+            if let Some(retry) = retry {
+                retry.notify_one();
+            }
+        });
+    }
+
     pub fn try_again(self) {
-        if let Some(wire) = self.wire.get() {
+        self.check_access();
+        if let Some(wire) = self.wire.get()
+            && self.state.with_untracked(|s| s.link != Link::Ready)
+        {
             self.state.update(|s| s.link = Link::Connecting);
             wire.again.notify_one();
         }
@@ -629,5 +677,77 @@ impl CodeStore {
         let mut state = wire.state.clone();
         state.wait_for(|s| s.session(id).is_some()).await.ok()?;
         Some(wire.socket.clone())
+    }
+}
+
+/// A single Host readiness feed for the whole window, including keyboard entry.
+#[derive(Clone)]
+pub(crate) struct AccessFeed {
+    tx: watch::Sender<Option<DependencyError>>,
+    retry: Arc<Notify>,
+    socket: CoreSocket,
+}
+
+pub(crate) struct Monitor(
+    tokio::task::JoinHandle<()>,
+    watch::Sender<Option<DependencyError>>,
+);
+
+impl Drop for Monitor {
+    fn drop(&mut self) {
+        self.0.abort();
+        self.1.send_replace(Some(DependencyError::Checking));
+    }
+}
+
+impl AccessFeed {
+    pub(crate) fn open(socket: CoreSocket) -> (Self, CodeStore) {
+        let (tx, rx) = watch::channel(Some(DependencyError::Checking));
+        let code = CodeStore::follow_with_access(socket.clone(), rx);
+        let retry = Arc::new(Notify::new());
+        code.retry_access.replace(Some(retry.clone()));
+        (Self { tx, retry, socket }, code)
+    }
+
+    /// The Host gets the same one as the list.
+    pub(crate) fn socket(&self) -> CoreSocket {
+        self.socket.clone()
+    }
+
+    pub(crate) fn monitor(self, dependencies: crate::tasks::Dependencies) -> Monitor {
+        use crate::tasks::CodeAccess;
+        let mut state = dependencies.subscribe();
+        let reset = self.tx.clone();
+        let mut socket = self.socket;
+        let handle = tokio::spawn(async move {
+            // Until then nobody can tell, and `Checking` stands.
+            if socket.settled().await.is_none() {
+                return;
+            }
+            let mut refresh = tokio::time::interval(Duration::from_secs(45));
+            refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _=self.tx.closed()=>break,
+                    _=refresh.tick()=>{dependencies.refresh().await;}
+                    _=self.retry.notified()=>{dependencies.refresh().await;}
+                    result=state.changed()=>if result.is_err(){break},
+                }
+                let reason = match &*state.borrow_and_update() {
+                    CodeAccess::Checking => Some(DependencyError::Checking),
+                    CodeAccess::Unavailable(error) => Some(*error),
+                    CodeAccess::Ready(_) => None,
+                };
+                self.tx.send_if_modified(|old| {
+                    if *old == reason {
+                        false
+                    } else {
+                        *old = reason;
+                        true
+                    }
+                });
+            }
+        });
+        Monitor(handle, reset)
     }
 }

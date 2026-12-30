@@ -84,6 +84,7 @@ pub struct Event {
 }
 
 struct Connection {
+    core_id: String,
     from: BufReader<OwnedReadHalf>,
     to: OwnedWriteHalf,
 }
@@ -91,12 +92,24 @@ struct Connection {
 #[derive(Deserialize)]
 struct Reply {
     result: Option<Value>,
+    error: Option<RpcError>,
+}
+
+#[derive(Deserialize)]
+struct RpcError {
+    #[serde(rename = "code")]
+    _code: i64,
 }
 
 impl Connection {
     async fn open(socket: &Path, framed: bool) -> Result<Self, Fault> {
         #[derive(Deserialize)]
+        struct Core {
+            id: String,
+        }
+        #[derive(Deserialize)]
         struct Hello {
+            core: Core,
             generation: u64,
             #[serde(default)]
             framed: bool,
@@ -104,6 +117,7 @@ impl Connection {
         }
         let (from, to) = UnixStream::connect(socket).await?.into_split();
         let mut connection = Self {
+            core_id: String::new(),
             from: BufReader::new(from),
             to,
         };
@@ -117,9 +131,14 @@ impl Connection {
         let enough = NEEDED
             .iter()
             .all(|need| hello.features.iter().any(|has| has == need));
-        if hello.generation != GENERATION || hello.framed != framed || !enough {
+        if hello.generation != GENERATION
+            || hello.framed != framed
+            || !enough
+            || hello.core.id.is_empty()
+        {
             return Err(Fault::Outdated);
         }
+        connection.core_id = hello.core.id;
         Ok(connection)
     }
 
@@ -143,7 +162,11 @@ fn request(method: &str, params: &Value) -> Vec<u8> {
 
 fn answer<T: DeserializeOwned>(line: &[u8]) -> Result<T, Fault> {
     let reply: Reply = serde_json::from_slice(line).map_err(|_| Fault::Outdated)?;
-    let result = reply.result.ok_or(Fault::Refused)?;
+    let result = match (reply.result, reply.error) {
+        (Some(value), None) => value,
+        (None, Some(_)) => return Err(Fault::Refused),
+        _ => return Err(Fault::Outdated),
+    };
     serde_json::from_value(result).map_err(|_| Fault::Outdated)
 }
 
@@ -153,10 +176,51 @@ async fn within<T>(work: impl Future<Output = Result<T, Fault>>) -> Result<T, Fa
         .unwrap_or(Err(Fault::Down))
 }
 
+/// Connect and check identity before marking a launch as possibly sent.
+pub(crate) struct CoreCall(Connection);
+
+impl CoreCall {
+    pub(crate) async fn open(socket: &Path, core_id: &str) -> Result<Self, Fault> {
+        let connection = within(Connection::open(socket, false)).await?;
+        if connection.core_id != core_id {
+            return Err(Fault::Refused);
+        }
+        Ok(Self(connection))
+    }
+
+    pub(crate) async fn send<T: DeserializeOwned>(
+        mut self,
+        method: &str,
+        params: &Value,
+    ) -> Result<T, Fault> {
+        within(async {
+            self.0.to.write_all(&request(method, params)).await?;
+            answer(&self.0.line().await?)
+        })
+        .await
+    }
+}
+
+pub(crate) async fn call_on<T: DeserializeOwned>(
+    socket: &Path,
+    core_id: &str,
+    method: &str,
+    params: &Value,
+) -> Result<T, Fault> {
+    CoreCall::open(socket, core_id)
+        .await?
+        .send(method, params)
+        .await
+}
+
 /// What changes from now on.
 pub struct Events(Connection);
 
 impl Events {
+    pub fn core_id(&self) -> &str {
+        &self.0.core_id
+    }
+
     pub async fn next(&mut self) -> Result<Event, Fault> {
         #[derive(Deserialize)]
         #[serde(tag = "method", content = "params", rename_all = "lowercase")]
@@ -236,7 +300,12 @@ pub async fn attach(socket: &Path, id: &Id, viewer: &Viewer) -> Result<Stream, F
         #[serde(default)]
         automatic_input: bool,
     }
-    let (Connection { mut from, mut to }, channel) = within(async {
+    let (
+        Connection {
+            mut from, mut to, ..
+        },
+        channel,
+    ) = within(async {
         let mut connection = Connection::open(socket, true).await?;
         let asked = request(
             "terminal.attach",

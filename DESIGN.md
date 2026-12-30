@@ -107,7 +107,7 @@
 | 按项目筛选：「全部」加放得下的项目，其余在「+N」里搜索 | `project_filter`，在 Code 侧栏的收件箱下面，同时管侧栏和收件箱 | `desktop/code.rs` |
 | 看不到的项目里有事等你 | `mark`，琥珀叹号，跟在收起的项目、筛选项和「+N」后面 | `desktop/code.rs` |
 | `hc` 的安装和启动：设置 › 通用里的一行，状态、版本和一个按钮 | `terminals_section` | `desktop/terminals.rs` |
-| Code 连不上时：正在装、没在运行、没有安装，各放一个动作 | `not_running` | `desktop/terminals.rs` |
+| Code 还不能用时：标题说缺什么，下面是原因和一个动作 | `blocked`；`hc` 的状态用 `unusable`，GitHub 的在 `code_page`，在查、在装用 `working` | `desktop/terminals.rs` |
 
 ## 5. 对话状态
 
@@ -156,6 +156,8 @@
 | 版本不能用 | 叹号 | 「复制命令」，更新由 `hc` 自己完成。由包管理器安装的没有按钮，写明用它更新 |
 | 没装上、没启动 | 叹号 | 「重试」 |
 | 自带的副本损坏 | 叹号 | 没有按钮，写明要重新安装 Boki |
+
+Code 页在 `hc` 不能用时给出同样的说明和按钮，这里没有按钮的状态在那里放「重试」。「运行中」只说 `hc`：GitHub 没有就绪时 Code 页仍然不打开，写明 GitHub 缺什么。
 
 ### 账号的用量
 

@@ -7,11 +7,10 @@ use nsh_design::{ButtonVariant, spinner};
 
 use crate::code::install::{HcState, HcStore, Step, Trouble};
 use crate::code::{CodeStore, Link};
-use crate::store::{BokiStore, DesktopTab};
 use crate::trf;
 use crate::ui::{
-    StatusLook, btn, caption, copy_btn, empty, icon_tile, quiet_btn, row, row_state, rows, section,
-    tr,
+    StatusLook, btn, caption, copy_btn, heading, icon_tile, quiet_btn, row, row_state, rows,
+    section, tr,
 };
 
 /// How the maker names it, also where macOS asks for a permission.
@@ -64,6 +63,32 @@ fn words(hc: &HcState, key: &'static str) -> SharedString {
     }
 }
 
+/// The button for `act`, in Settings and in Code.
+fn help(hc: HcStore, act: Act) -> AnyElement {
+    let (id, variant, label, press): (_, _, _, fn(HcStore)) = match act {
+        Act::Install => (
+            "hc-install",
+            ButtonVariant::Default,
+            "hc.install",
+            HcStore::install,
+        ),
+        Act::Start => (
+            "hc-start",
+            ButtonVariant::Outline,
+            "hc.start",
+            HcStore::start,
+        ),
+        Act::Update => {
+            return copy_btn("hc-copy-update", "hc.copyUpdate", || Some(UPDATE.into()))
+                .into_element();
+        }
+    };
+    let busy = computed(move || hc.read(HcState::busy));
+    let failed = computed(move || hc.read(|s| matches!(s.step, Step::Failed(_))));
+    let words = move || tr(if failed.get() { "action.retry" } else { label });
+    btn(id, words, variant, busy, move || press(hc)).into_element()
+}
+
 /// The section of Settings; nothing where Code mode is not followed.
 pub fn terminals_section() -> impl IntoElement {
     let (Some(hc), Some(code)) = (use_context::<HcStore>(), use_context::<CodeStore>()) else {
@@ -79,12 +104,6 @@ pub fn terminals_section() -> impl IntoElement {
             act.set(next);
         }
     });
-    let busy = computed(move || hc.read(HcState::busy));
-    let failed = computed(move || hc.read(|s| matches!(s.step, Step::Failed(_))));
-    let button = move |id, variant, label: &'static str, press: fn(HcStore)| {
-        let words = move || tr(if failed.get() { "action.retry" } else { label });
-        btn(id, words, variant, busy, move || press(hc)).into_element()
-    };
     section(
         "hc.title",
         rows().child(
@@ -109,25 +128,7 @@ pub fn terminals_section() -> impl IntoElement {
                 )
                 .child(dynamic(move || {
                     let act = act.get();
-                    untracked(|| match act {
-                        Some(Act::Install) => button(
-                            "hc-install",
-                            ButtonVariant::Default,
-                            "hc.install",
-                            HcStore::install,
-                        ),
-                        Some(Act::Start) => button(
-                            "hc-start",
-                            ButtonVariant::Outline,
-                            "hc.start",
-                            HcStore::start,
-                        ),
-                        Some(Act::Update) => {
-                            copy_btn("hc-copy-update", "hc.copyUpdate", || Some(UPDATE.into()))
-                                .into_element()
-                        }
-                        None => view().into_element(),
-                    })
+                    untracked(|| act.map_or_else(|| view().into_element(), |act| help(hc, act)))
                 })),
         ),
     )
@@ -135,69 +136,94 @@ pub fn terminals_section() -> impl IntoElement {
 }
 
 /// The page of Code while Boki looks, installs or starts.
-pub fn working(hc: HcStore) -> impl IntoElement {
+pub fn working() -> impl IntoElement {
+    let hc = use_context::<HcStore>();
     view()
         .test_id("code-setting-up")
         .app_class("items-center gap-3")
         .accessibility_live_region(|| LiveRegion::Polite)
         .child(spinner())
-        .child(caption(move || tr(hc.read(|s| standing(s, Link::Down).1))))
+        .child(caption(move || {
+            tr(match hc.map(|hc| hc.read(|s| s.step)) {
+                Some(Step::Installing) => "hc.installing",
+                Some(Step::Starting) => "hc.starting",
+                _ => "code.checking",
+            })
+        }))
 }
 
-/// The page of Code while nothing answers.
-pub fn not_running(store: BokiStore, hc: HcStore) -> impl IntoElement {
-    hc.look();
-    #[derive(Clone, Copy, PartialEq)]
-    enum Shown {
-        Busy,
-        Stopped,
-        Elsewhere,
-        /// The settings tell why, and what helps.
-        Unclear,
-        Missing,
+/// The page of Code while something is wrong: what, why, and what helps.
+pub fn blocked(
+    what: SharedString,
+    why: Option<SharedString>,
+    helps: impl IntoElement,
+) -> impl IntoElement {
+    let page = view().app_class("items-center gap-4").child(heading(what));
+    match why {
+        Some(why) => {
+            page.child(text(why).app_class("max-w-md text-center text-xs text-muted-foreground"))
+        }
+        None => page,
     }
-    let shown = computed(move || {
-        hc.read(|s| match s.step {
-            Step::Looking | Step::Installing | Step::Starting => Shown::Busy,
-            Step::Installed | Step::Failed(Trouble::NotStarted) => Shown::Stopped,
-            Step::Elsewhere => Shown::Elsewhere,
-            Step::Unknown | Step::Broken => Shown::Unclear,
-            Step::Missing | Step::Failed(_) => Shown::Missing,
-        })
-    });
+    .child(helps)
+}
+
+pub fn retry(code: CodeStore) -> impl IntoElement {
+    let hc = use_context::<HcStore>();
+    quiet_btn(
+        "code-retry",
+        || tr("action.retry"),
+        false,
+        move || {
+            if let Some(hc) = hc {
+                hc.look();
+            }
+            code.try_again();
+        },
+    )
+}
+
+/// The page of Code while no core can be used, as `link` says.
+pub fn unusable(code: CodeStore, link: Link) -> impl IntoElement {
+    let what = if link == Link::Outdated {
+        "code.outdated"
+    } else {
+        "code.down"
+    };
+    let Some(hc) = use_context::<HcStore>() else {
+        return blocked(tr(what), Some(tr("code.unsure")), retry(code)).into_element();
+    };
+    hc.look();
+    let state = computed(move || hc.read(HcState::clone));
     dynamic(move || {
-        let shown = shown.get();
-        untracked(move || match shown {
-            Shown::Busy => working(hc).into_element(),
-            Shown::Stopped => empty(
-                "square-terminal",
-                "code.down",
-                view()
-                    .app_class("items-center gap-4")
-                    .child(caption(|| tr("code.unsure")))
-                    .child(quiet_btn(
-                        "code-start",
-                        || tr("hc.start"),
-                        false,
-                        move || hc.start(),
-                    )),
-            )
-            .into_element(),
-            Shown::Elsewhere | Shown::Unclear | Shown::Missing => empty(
-                "square-terminal",
-                match shown {
-                    Shown::Elsewhere => "code.another",
-                    Shown::Missing => "code.missing",
-                    _ => "code.down",
-                },
-                quiet_btn(
-                    "code-to-settings",
-                    || tr("code.setUp"),
-                    false,
-                    move || store.set_desktop_tab(DesktopTab::General),
-                ),
-            )
-            .into_element(),
+        let state = state.get();
+        untracked(move || {
+            if state.busy() {
+                return working().into_element();
+            }
+            let (_, key, act) = standing(&state, link);
+            let (what, why) = match (link, state.step) {
+                (Link::Outdated, _) => (what, Some(key)),
+                (_, Step::Missing) if act.is_some() => ("code.missing", None),
+                (_, Step::Missing | Step::Failed(Trouble::Damaged | Trouble::NotInstalled)) => {
+                    ("code.missing", Some(key))
+                }
+                (_, Step::Elsewhere) => ("code.another", None),
+                (_, Step::Installed) => (what, Some("code.unsure")),
+                _ => (what, Some(key)),
+            };
+            let helps = view()
+                .app_class("flex-row items-center gap-2")
+                .child(match act {
+                    Some(act) => help(hc, act),
+                    None => view().into_element(),
+                })
+                .child(match act {
+                    Some(Act::Install | Act::Start) => view().into_element(),
+                    _ => retry(code).into_element(),
+                });
+            blocked(tr(what), why.map(|key| words(&state, key)), helps).into_element()
         })
     })
+    .into_element()
 }

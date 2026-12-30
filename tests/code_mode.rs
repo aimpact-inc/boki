@@ -1,6 +1,8 @@
 //! Code mode against a made-up `hc`. Its messages have the shapes that `hc` 0.1.23 sends.
 #![cfg(target_os = "macos")]
 
+mod common;
+
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -10,11 +12,23 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
+use boki_app::bridge::{PersonalHostConfig, RuntimeSource};
 use boki_app::code::CodeStore;
 use boki_app::code::install::{Env, Found, HcStore, Setup};
 use boki_app::desktop::desktop_shell;
-use boki_app::store::{BokiState, BokiStore, DesktopTab};
+use boki_app::managed::{Action, Phase, Report};
+use boki_app::store::{
+    ApprovalChoice, ApprovalTier, BokiState, BokiStore, DesktopTab, NeedsYouReason,
+    PendingApproval, ThreadKind, ThreadStatus, ThreadSummary, TurnId,
+};
+use boki_app::tasks::{
+    Answer, CoreSocket, DependencyError, GitHubBinding, Project, Task, TaskAction, TaskCommand,
+    TaskDone, TaskQuery, TaskState, TaskTotals, TaskView,
+};
 use boki_app::ui::ensure_boki_theme;
+use byok_kernel::TenantId;
+use common::code::CodeFixture;
+use common::host::open_real_host;
 use nsh_core::geometry::{Points, Size};
 use nsh_core::platform::Os;
 use nsh_core::prelude::*;
@@ -56,6 +70,7 @@ fn terminal_in(folder: &str, address: &str, state: &str, title: &str) -> Value {
 
 #[derive(Default)]
 struct Core {
+    id: &'static str,
     terminals: Vec<Value>,
     features: Vec<&'static str>,
     listeners: Vec<UnixStream>,
@@ -81,6 +96,7 @@ impl Fake {
 
     fn start(socket: &PathBuf, terminals: Vec<Value>) -> Self {
         let fake = Self(Arc::new(Mutex::new(Core {
+            id: "a",
             terminals,
             features: vec!["framed", "attach", "events", "status", "automatic_input"],
             ..Core::default()
@@ -108,7 +124,7 @@ impl Fake {
         let framed = hello["params"]["framed"] == true;
         let result = json!({
             "generation": 1, "version": "0.1.23", "framed": framed, "methods": [],
-            "core": {"id": "a", "name": "a"}, "features": self.lock().features,
+            "core": {"id": self.lock().id, "name": "a"}, "features": self.lock().features,
         });
         writeln!(
             stream,
@@ -212,27 +228,44 @@ fn read_frame(from: &mut impl std::io::Read) -> Option<(u8, Vec<u8>)> {
 }
 
 /// The window finds its socket here, so one test runs at a time.
-static SOCKET: Mutex<Option<PathBuf>> = Mutex::new(None);
+static SOCKET: Mutex<Option<(PathBuf, bool)>> = Mutex::new(None);
 /// Where it looks for `hc`, and its data. Never this computer's own.
 static SETUP: Mutex<Option<(Setup, PathBuf)>> = Mutex::new(None);
 /// What the login shell says, none where it does not.
 static SHELL: Mutex<Option<Env>> = Mutex::new(None);
+/// The core that the window settles on, for a Host beside it.
+static CORE: Mutex<Option<CoreSocket>> = Mutex::new(None);
 static TURN: Mutex<()> = Mutex::new(());
+static ACCESS: Mutex<Option<tokio::sync::watch::Sender<Option<DependencyError>>>> =
+    Mutex::new(None);
 
 #[component]
 fn Window() -> impl IntoElement {
     ensure_boki_theme();
-    provide_context(BokiStore::new_with_state(BokiState {
+    let store = BokiStore::new_with_state(BokiState {
         tray_ready: true,
         desktop_tab: DesktopTab::Team,
         ..BokiState::default()
+    });
+    let socket = SOCKET.lock().unwrap().clone();
+    let cold = socket.as_ref().is_some_and(|(_, cold)| *cold);
+    store.attach_backend(std::rc::Rc::new(BoardFixture {
+        store,
+        cold,
+        active: std::cell::Cell::new(cold),
+        ..Default::default()
     }));
+    provide_context(store);
+    let (access, events) = tokio::sync::watch::channel(cold.then_some(DependencyError::GhOffline));
+    *ACCESS.lock().unwrap() = Some(access);
     if let Some((setup, data)) = SETUP.lock().unwrap().clone() {
-        let (code, settle) = CodeStore::settling();
+        let (settle, socket) = CoreSocket::settling();
+        *CORE.lock().unwrap() = Some(socket.clone());
+        let code = CodeStore::follow_with_access(socket, events);
         provide_context(code);
         provide_context(HcStore::follow(setup, data, code, settle));
-    } else if let Some(socket) = SOCKET.lock().unwrap().clone() {
-        provide_context(CodeStore::follow(socket));
+    } else if let Some((socket, _)) = socket {
+        provide_context(CodeStore::follow_with_access(socket, events));
     }
     nsh_core::element::desktop::window()
         .id("main")
@@ -247,13 +280,17 @@ struct Test {
 }
 
 fn open(terminals: Vec<Value>, prepare: impl FnOnce(&mut Core)) -> Test {
+    open_with_task(terminals, prepare, false)
+}
+
+fn open_with_task(terminals: Vec<Value>, prepare: impl FnOnce(&mut Core), cold: bool) -> Test {
     let turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
     // The path of a socket has to be short.
     let dir = tempfile::tempdir_in("/tmp").expect("a directory");
     let socket = dir.path().join("hc.sock");
     let core = Fake::start(&socket, terminals);
     prepare(&mut core.lock());
-    *SOCKET.lock().unwrap() = Some(socket);
+    *SOCKET.lock().unwrap() = Some((socket, cold));
     *SETUP.lock().unwrap() = None;
     let mut app = start();
     app.wait_for("id:home-page").expect("a window");
@@ -401,7 +438,9 @@ fn the_inbox_shows_what_waits_in_many_projects() -> Result<(), String> {
             &format!("Task {n:02}"),
         )
     });
-    let mut t = open(terminals.collect(), |_| {});
+    let mut t = open(terminals.collect(), |core| {
+        core.shows.push(frame(4, DATA, b"Results on screen"));
+    });
     t.app.wait_for(FIVE)?;
     t.app.press("id:mode-code")?;
     t.app.wait_for("id:code-inbox-page")?;
@@ -446,6 +485,7 @@ fn the_inbox_shows_what_waits_in_many_projects() -> Result<(), String> {
     let core = t.core.clone();
     t.app
         .wait_until("the terminal", SOON, |_| core.opened() == ["t5"])?;
+    t.app.wait_for("Results on screen")?;
     t.app.press("id:code-back")?;
     t.app.wait_for("id:code-inbox-page")?;
     assert_eq!(counts(&t.app), (3, 2, 3));
@@ -469,6 +509,26 @@ fn the_inbox_shows_what_waits_in_many_projects() -> Result<(), String> {
     t.core.tell(&status_at("t5", "done", 11));
     t.app.wait_for("52 in progress")?;
     assert_eq!(counts(&t.app), (2, 2, 4));
+    Ok(())
+}
+
+#[test]
+fn the_inbox_keeps_a_result_if_its_terminal_never_opens() -> Result<(), String> {
+    let mut t = open(
+        vec![terminal("t1", Some("codex"), "done", "Unseen")],
+        |_| {},
+    );
+    t.app.press("id:mode-code")?;
+    t.app.wait_for("id:code-inbox-row >> text:Unseen")?;
+    assert_eq!(inbox(&t.app, "Ready for you"), 1);
+    // The subscription lives, but new connections fail.
+    t.core.lock().away = true;
+    t.app.press("id:code-inbox-row >> text:Unseen")?;
+    t.app.wait_for_within("id:code-lost", SOON)?;
+    assert!(t.core.opened().is_empty());
+    t.app.press("id:code-back")?;
+    t.app.wait_for("id:code-inbox-page")?;
+    assert_eq!(inbox(&t.app, "Ready for you"), 1);
     Ok(())
 }
 
@@ -914,6 +974,7 @@ impl Home {
             program(&copy.join("Contents/MacOS/herdr-core"), "9.9.9");
         }
         says(&[("PATH", "")]);
+        *SOCKET.lock().unwrap() = None;
         *SETUP.lock().unwrap() = Some((
             Setup {
                 home,
@@ -992,13 +1053,12 @@ fn an_hc_that_is_there_is_only_started() -> Result<(), String> {
 }
 
 #[test]
-fn a_build_without_a_copy_says_so_and_code_leads_there() -> Result<(), String> {
+fn a_build_without_a_copy_says_so_in_code() -> Result<(), String> {
     let home = Home::new(false);
     let mut app = start();
     app.wait_for("id:home-page")?;
     app.press("id:mode-code")?;
     app.wait_for_within("Your coding terminals aren’t installed", FIRST_RUN)?;
-    app.press("id:code-to-settings")?;
     app.wait_for("Not installed, and this version of Boki can’t install it.")?;
     assert!(app.screen().id("hc-install").is_err());
     // A later build that has one still gets its first start.
@@ -1069,7 +1129,7 @@ fn code_follows_the_core_that_the_users_terminals_have() -> Result<(), String> {
     app.wait_for("id:home-page")?;
     app.press("id:mode-code")?;
     app.wait_for("id:code-setting-up")?;
-    app.wait_for("Checking…")?;
+    app.wait_for("Checking hc and GitHub…")?;
     drop(shell);
     app.wait_for_within("No coding agent is running", FIRST_RUN)?;
     Ok(())
@@ -1132,6 +1192,116 @@ fn what_is_typed_reaches_the_core_that_listed_the_session() -> Result<(), String
     app.wait_for("id:home-page")?;
     app.press("id:mode-code")?;
     app.wait_for_within("NewTalk", FIRST_RUN)?;
+    Ok(())
+}
+
+/// ADR-0008, point 9: the list, the Host with its tasks and the terminals have one core.
+#[test]
+fn the_list_the_tasks_and_the_terminals_go_to_the_settled_core() -> Result<(), String> {
+    const FIRST: &str = "home/.local/state";
+    const SECOND: &str = "other";
+    let github = CodeFixture::new();
+    // What Boki itself was started with comes before the shell, and a core that answers there
+    // before one that only the shell knows.
+    for (own, shell, settled) in [(Some(SECOND), None, SECOND), (None, Some(SECOND), FIRST)] {
+        let home = Home::new(true);
+        // The Host keeps its keys in no folder behind a link, as `/tmp` is.
+        let root = home.dir.path().canonicalize().unwrap();
+        let at = |place: &str| root.join(place);
+        let core = |state: &str, id, title| {
+            let socket = at(state).join("herdr-core/default/default.sock");
+            std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+            let fake = Fake::start(
+                &socket,
+                vec![terminal("t1", Some("codex"), "blocked", title)],
+            );
+            fake.lock().id = id;
+            fake
+        };
+        let first = core(FIRST, FIRST, "First talk");
+        let second = core(SECOND, SECOND, "Second talk");
+        let (used, other, title) = if settled == FIRST {
+            (&first, &second, "First talk")
+        } else {
+            (&second, &first, "Second talk")
+        };
+        if let Some(state) = own {
+            let mut setup = SETUP.lock().unwrap();
+            let own = &mut setup.as_mut().unwrap().0.own;
+            own.insert("XDG_STATE_HOME".into(), at(state).into());
+        }
+        let shell = shell.map(|state| at(state).to_str().unwrap().to_owned());
+        let shell = shell.iter().map(|state| ("XDG_STATE_HOME", state.as_str()));
+        says(&[("PATH", "")].into_iter().chain(shell).collect::<Vec<_>>());
+
+        let mut app = start();
+        app.wait_for("id:home-page")?;
+        app.press("id:mode-code")?;
+        app.wait_for_within(title, FIRST_RUN)?;
+
+        let shop = at("shop");
+        std::fs::create_dir(&shop).unwrap();
+        git(&shop, &["init", "-q"]);
+        github.connect(&shop, "sample/shop");
+        std::fs::create_dir(at("host")).unwrap();
+        let config = PersonalHostConfig::new(
+            at("host"),
+            "boki-desktop",
+            TenantId::new("tenant-boki").unwrap(),
+        )
+        .with_runtime_source(RuntimeSource::Disabled)
+        .with_code_socket(CORE.lock().unwrap().clone().expect("a window"))
+        .with_github_cli(github.gh());
+        let project = tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let host = open_real_host(config);
+            let register = TaskAction::Register {
+                folder: shop.to_str().unwrap().into(),
+                target: None,
+            };
+            host.task_command(TaskCommand {
+                request: "register".into(),
+                action: register,
+            })
+            .await
+            .expect("a project");
+            let view = host.tasks(TaskQuery::default()).await.expect("tasks");
+            host.shutdown().await;
+            view.projects[0].clone()
+        });
+        assert_eq!(project.core_id.as_deref(), Some(settled));
+
+        app.press("id:code-inbox-row")?;
+        app.wait_until("a terminal", FIRST_RUN, |_| {
+            !first.opened().is_empty() || !second.opened().is_empty()
+        })?;
+        assert_eq!(used.opened(), ["t1"]);
+        assert!(other.opened().is_empty());
+        assert!(other.lock().listeners.is_empty());
+    }
+    Ok(())
+}
+
+/// ADR-0007: hc alone does not open Code, and the page says what helps with either.
+#[test]
+fn code_starts_hc_in_place_and_then_waits_for_github() -> Result<(), String> {
+    let home = Home::new(true);
+    program(&home.dir.path().join("home/.local/bin/herdr-core"), "0.0.9");
+    let state = home.dir.path().join("home/.local/state/herdr-core/default");
+    std::fs::create_dir_all(&state).unwrap();
+    let mut app = start();
+    app.wait_for("id:home-page")?;
+    let access = ACCESS.lock().unwrap().take().unwrap();
+    access.send_replace(Some(DependencyError::GhLogin));
+    app.press("id:mode-code")?;
+    app.wait_for_within("Your coding terminals aren’t running", FIRST_RUN)?;
+    app.press("id:hc-start")?;
+    app.wait_until("a start", FIRST_RUN, |_| home.asked() == "server status\n")?;
+    let _core = Fake::start(&state.join("default.sock"), Vec::new());
+    app.wait_for_within("Sign in to GitHub with gh auth login.", FIRST_RUN)?;
+    assert!(app.screen().id("hc-start").is_err());
+    assert!(app.screen().id("code-inbox").is_err());
+    access.send_replace(None);
+    app.wait_for("No coding agent is running")?;
     Ok(())
 }
 
@@ -1325,5 +1495,281 @@ fn the_bundled_hc_runs_the_terminals() -> Result<(), String> {
             .count(),
         1
     );
+    Ok(())
+}
+
+#[test]
+fn an_offline_restart_can_stop_the_attempt_without_opening_the_board() -> Result<(), String> {
+    let mut t = open_with_task(vec![], |_| {}, true);
+    t.app.press("id:mode-code")?;
+    t.app.wait_for("id:code-unavailable")?;
+    t.app.wait_for("id:task-stop")?;
+    assert!(t.app.screen().id("task-board").is_err());
+    t.app.press("id:task-stop")?;
+    t.app.wait_for_gone("id:task-stop", SOON)?;
+    assert!(t.core.opened().is_empty());
+    Ok(())
+}
+
+#[test]
+fn github_loss_hides_the_inbox_board_and_search_results() -> Result<(), String> {
+    let mut t = open(
+        vec![terminal("t1", Some("codex"), "blocked", "Separate project")],
+        |_| {},
+    );
+    let access = ACCESS.lock().unwrap().take().unwrap();
+    t.app.press("id:mode-code")?;
+    t.app.wait_for("id:code-inbox-page")?;
+    access.send_replace(Some(DependencyError::GhLogin));
+    t.app.wait_for("id:code-unavailable")?;
+    assert!(!t.app.shows("Separate project"));
+    assert!(t.app.screen().id("code-board").is_err());
+    t.app.press_key("mod+k")?;
+    t.app.type_text("text:Go to…", "Separate project")?;
+    assert!(!t.app.shows("Separate project · alpha"));
+    t.app.press_key("escape")?;
+    access.send_replace(None);
+    t.app
+        .wait_for_within("id:code-inbox-row >> text:Separate project", SOON)?;
+    assert!(t.core.opened().is_empty());
+    Ok(())
+}
+
+#[derive(Default)]
+struct BoardFixture {
+    store: BokiStore,
+    project: std::cell::RefCell<Option<Project>>,
+    tasks: std::cell::RefCell<Vec<Task>>,
+    cold: bool,
+    active: std::cell::Cell<bool>,
+}
+
+impl boki_app::store::StoreBackend for BoardFixture {
+    fn active_code_task(&self, answer: Answer<Option<(String, u64, u64)>>) {
+        let _ = answer.send(Ok(self.active.get().then(|| ("task1".into(), 1, 7))));
+    }
+
+    fn tasks(&self, query: TaskQuery, answer: Answer<TaskView>) {
+        assert!(!self.cold, "recovery must not read the board");
+        let projects: Vec<_> = self.project.borrow().iter().cloned().collect();
+        let tasks: Vec<_> = self
+            .tasks
+            .borrow()
+            .iter()
+            .filter(|t| query.project.as_ref().is_none_or(|id| t.project == *id))
+            .cloned()
+            .collect();
+        let totals = TaskTotals {
+            todo: tasks.len(),
+            ..Default::default()
+        };
+        let _ = answer.send(Ok(TaskView {
+            active: None,
+            phases: Default::default(),
+            projects,
+            tasks,
+            next: None,
+            totals,
+            newer_projects: vec![],
+            newer_tasks: vec![],
+        }));
+    }
+
+    fn manage(&self, id: String, revision: u64, action: Action, answer: Answer<Option<Report>>) {
+        assert_eq!((id.as_str(), revision), ("task1", 1));
+        let phase = match action {
+            Action::Inspect if self.active.get() => Phase::Running,
+            Action::Inspect => {
+                let _ = answer.send(Ok(None));
+                return;
+            }
+            Action::Start => {
+                assert!(!self.active.replace(true));
+                self.store.update(|state| {
+                    let id = SharedString::from("code-123");
+                    let turn = TurnId::new("turn-1");
+                    state.threads.push(ThreadSummary {
+                        id: id.clone(),
+                        title: "Test task".into(),
+                        subtitle: SharedString::default(),
+                        kind: ThreadKind::Task,
+                        status: ThreadStatus::NeedsYou,
+                        needs_you_reason: Some(NeedsYouReason::ToolApproval),
+                        review_seq: 0,
+                        unread: false,
+                        active_turn_id: Some(turn.clone()),
+                        runtime_label: "pi".into(),
+                        tool_gate_supported: true,
+                    });
+                    state.pending_approvals.insert(
+                        id,
+                        PendingApproval {
+                            approval_id: "approval-1".into(),
+                            attempt_id: "attempt-1".into(),
+                            turn_id: turn,
+                            tier: ApprovalTier::ToolGate,
+                            reason: NeedsYouReason::ToolApproval,
+                            actor: "Pi".into(),
+                            target: "Write tests".into(),
+                            impact: "Update the working copy".into(),
+                            tool_name: Some("write".into()),
+                            allow_always_on_desktop: false,
+                            choices: vec![
+                                ApprovalChoice {
+                                    id: "approve-once".into(),
+                                    label: "Allow".into(),
+                                    approve: true,
+                                    desktop_only: false,
+                                },
+                                ApprovalChoice {
+                                    id: "reject".into(),
+                                    label: "Reject".into(),
+                                    approve: false,
+                                    desktop_only: false,
+                                },
+                            ],
+                        },
+                    );
+                });
+                Phase::Running
+            }
+            Action::Stop(generation) => {
+                assert_eq!(generation, 7);
+                assert!(self.active.replace(false));
+                self.store.update(|state| state.pending_approvals.clear());
+                Phase::Stopped
+            }
+            Action::Retry(generation) => {
+                assert_eq!(generation, 7);
+                assert!(!self.active.get());
+                Phase::Review
+            }
+        };
+        let _ = answer.send(Ok(Some(Report {
+            generation: if phase == Phase::Review { 8 } else { 7 },
+            phase,
+            summary: format!("Fixture {phase:?}"),
+            checkout: "/work/fixture".into(),
+            base: "ace123".into(),
+            diff: String::new(),
+            check: String::new(),
+            terminal: Some("t23".into()),
+            thread: "code-123".into(),
+        })));
+    }
+
+    fn preview_project(
+        &self,
+        folder: String,
+        remote: Option<String>,
+        target: Option<String>,
+        answer: Answer<Project>,
+    ) {
+        let _ = answer.send(Ok(Project {
+            id: "test-project".into(),
+            common_dir: format!("{folder}/.git"),
+            root: folder,
+            core_id: Some("fixture".into()),
+            binding: Some(GitHubBinding {
+                host: "github.com".into(),
+                account_id: 1,
+                repository_id: 12,
+                full_name: "smith/widgets".into(),
+                remote: remote.unwrap_or_else(|| "origin".into()),
+                base_sha: "ace123".into(),
+            }),
+            target: Some(target.unwrap_or_else(|| "main".into())),
+            created_at: 1,
+            revision: 1,
+        }));
+    }
+
+    fn task_command(&self, command: TaskCommand, answer: Answer<TaskDone>) {
+        let id = match command.action {
+            TaskAction::Confirm { project } => {
+                let id = project.id.clone();
+                self.project.replace(Some(project));
+                id
+            }
+            TaskAction::Create {
+                project,
+                brief,
+                source,
+                parent,
+            } => {
+                assert!(
+                    source.is_none(),
+                    "an external terminal must have no persistent session reference"
+                );
+                assert_eq!(project, "test-project");
+                let id = String::from("task1");
+                self.tasks.borrow_mut().push(Task {
+                    id: id.clone(),
+                    project,
+                    brief,
+                    source,
+                    parent,
+                    dependencies: Default::default(),
+                    order: 1,
+                    state: TaskState::Todo,
+                    pause_reason: String::new(),
+                    created_at: 1,
+                    updated_at: 1,
+                    revision: 1,
+                });
+                id
+            }
+            _ => panic!("the owner did not request this command"),
+        };
+        let _ = answer.send(Ok(TaskDone {
+            id,
+            revision: 1,
+            created: true,
+        }));
+    }
+}
+
+#[test]
+fn a_session_becomes_a_task_only_after_the_owner_confirms_a_project() -> Result<(), String> {
+    let mut t = open(
+        vec![terminal("t1", Some("codex"), "working", "Export dates")],
+        |_| {},
+    );
+    t.app.press("id:mode-code")?;
+    t.app.press("id:code-board")?;
+    t.app.wait_for("id:task-board")?;
+    assert!(t.app.screen().id("task-open").is_err());
+    t.app.press("id:code-session")?;
+    t.app.press("id:task-from-session")?;
+    t.app.wait_for("id:task-draft")?;
+    t.app.press("id:project-add")?;
+    t.app.type_text("id:project-folder", "/tmp/widgets")?;
+    t.app.press("id:project-verify")?;
+    t.app.wait_for("github.com/smith/widgets · #12")?;
+    t.app.press("id:project-confirm")?;
+    t.app.wait_for("id:task-draft")?;
+    t.app.press("id:task-save")?;
+    t.app.wait_for("id:task-open")?;
+    t.app
+        .wait_for("1 to do · 0 working · 0 awaiting review · 0 paused · 0 cancelled")?;
+    t.app.press("id:task-open")?;
+    t.app.wait_for("id:task-start")?;
+    t.app.press("id:task-start")?;
+    t.app.wait_for("Fixture Running")?;
+    t.app.wait_for("id:side-approval-bar")?;
+    assert!(t.app.screen().enabled("id:side-approve-once")?);
+    assert!(t.app.screen().enabled("id:side-approve-reject")?);
+    assert!(t.app.screen().id("task-edit").is_err());
+    let access = ACCESS.lock().unwrap().take().unwrap();
+    access.send_replace(Some(DependencyError::GhOffline));
+    t.app.wait_for("id:code-unavailable")?;
+    assert!(t.app.screen().id("side-approve-once").is_err());
+    t.app.press("id:task-stop")?;
+    t.app.wait_for_gone("id:task-stop", SOON)?;
+    access.send_replace(None);
+    t.app.wait_for("Fixture Stopped")?;
+    t.app.press("id:task-start")?;
+    t.app.wait_for("Fixture Review")?;
+    assert!(t.core.heard(DATA).is_empty());
     Ok(())
 }

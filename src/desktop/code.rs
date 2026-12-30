@@ -6,7 +6,7 @@ use nsh_core::prelude::*;
 use nsh_design::{
     ButtonSize, ButtonVariant, CollapsibleOpen, CollapsibleTriggerLook, CommandItem, TabsValue,
     ToggleGroupValue, ToggleSize, button, collapsible, collapsible_trigger, sidebar_content,
-    sidebar_group, sidebar_group_label, sidebar_header, sidebar_menu, spinner, tabs, tabs_list,
+    sidebar_group, sidebar_group_label, sidebar_header, sidebar_menu, tabs, tabs_list,
     tabs_trigger, toggle, toggle_group,
 };
 use std::time::Duration;
@@ -15,9 +15,10 @@ use tokio::sync::{mpsc, watch};
 use super::nav::{Nav, sidebar_btn};
 use super::terminals;
 use crate::code::hc::{self, Input, Viewer};
-use crate::code::install::{HcState, HcStore, Step};
+use crate::code::install::{HcState, HcStore};
 use crate::code::{Class, CodeState, CodeStore, Id, Link, Row, Session, last};
 use crate::store::{DesktopTab, ThreadStatus};
+use crate::tasks::DependencyError;
 use crate::trf;
 use crate::ui::{
     Line, StatusLook, bar, bar_title, caption, column, empty, heading, icon_btn, icon_tile,
@@ -35,6 +36,10 @@ const CHIP_GAP: f32 = 4.0;
 const CHIP_CLASS: &str = "justify-start px-2";
 /// How many lines of them there are.
 const CHIP_LINES: usize = 3;
+
+pub fn ready(code: CodeStore) -> bool {
+    code.lacks().is_none() && code.read(|s| s.link == Link::Ready)
+}
 
 /// Boki or Code, over either sidebar.
 pub fn mode_switch(nav: Nav, code: CodeStore) -> impl IntoElement {
@@ -73,12 +78,15 @@ pub fn mode_switch(nav: Nav, code: CodeStore) -> impl IntoElement {
     )
 }
 
-/// How many sessions wait for the user, see [`CodeStore::waiting`]. Where none can run, none waits.
+/// How many sessions wait for the user, see [`CodeStore::waiting`]. Where none can run, none waits;
+/// while Code is not [`ready`], nobody can tell.
 fn waiting(code: CodeStore) -> Memo<Option<usize>> {
     let hc = use_context::<HcStore>();
     computed(move || {
-        let none = hc.is_some_and(|hc| hc.read(HcState::missing));
-        code.waiting().or(none.then_some(0))
+        if ready(code) {
+            return code.waiting();
+        }
+        hc.is_some_and(|hc| hc.read(HcState::missing)).then_some(0)
     })
 }
 
@@ -88,6 +96,10 @@ fn status_word(status: Option<ThreadStatus>) -> SharedString {
 
 /// The way to the Inbox, the projects to choose from, and the sessions.
 pub fn sidebar(nav: Nav, code: CodeStore) -> impl IntoElement {
+    when(move || ready(code), move || available_sidebar(nav, code))
+}
+
+fn available_sidebar(nav: Nav, code: CodeStore) -> impl IntoElement {
     view()
         .flex_1()
         .child(
@@ -99,9 +111,20 @@ pub fn sidebar(nav: Nav, code: CodeStore) -> impl IntoElement {
                             "code-inbox",
                             "inbox",
                             move || tr("code.inbox"),
-                            computed(move || code.selected().is_none()),
+                            computed(move || code.selected().is_none() && !nav.tasks.open.get()),
                             waiting(code),
-                            move || code.to_inbox(),
+                            move || {
+                                nav.tasks.open.set(false);
+                                code.to_inbox()
+                            },
+                        ))
+                        .child(nav_item(
+                            "code-board",
+                            "square-kanban",
+                            move || tr("code.board"),
+                            computed(move || nav.tasks.open.get()),
+                            computed(|| Some(0)),
+                            move || nav.tasks.show(code),
                         )),
                 )
                 .child(project_filter(nav, code)),
@@ -578,8 +601,12 @@ fn inbox_rows(code: CodeStore, sessions: Memo<Vec<Session>>, from: CameFrom) -> 
 
 /// The Inbox, the projects and the sessions as search lists them.
 pub fn search_items(code: CodeStore) -> Vec<CommandItem> {
+    if !ready(code) {
+        return vec![];
+    }
     code.read(|s| {
         let mut items = vec![CommandItem::new("inbox/", tr("code.inbox")).group(tr("code.code"))];
+        items.push(CommandItem::new("tasks/", tr("code.board")).group(tr("code.code")));
         items.extend(s.projects().into_iter().map(|path| {
             let label = spoken(s.project_name(&path), s.waits_in(&path));
             CommandItem::new(format!("project/{path}"), label).group(tr("code.projects"))
@@ -599,7 +626,11 @@ pub fn search_items(code: CodeStore) -> Vec<CommandItem> {
 
 /// Opens what search found under `kind`, when it is one of [`search_items`].
 pub fn open_found(nav: Nav, code: CodeStore, kind: &str, id: &str) -> bool {
+    if !ready(code) {
+        return false;
+    }
     match kind {
+        "tasks" => nav.tasks.show(code),
         "inbox" => code.to_inbox(),
         "project" => code.to_project(id.to_owned()),
         "session" => {
@@ -613,17 +644,15 @@ pub fn open_found(nav: Nav, code: CodeStore, kind: &str, id: &str) -> bool {
         }
         _ => return false,
     }
+    if kind != "tasks" {
+        nav.tasks.open.set(false);
+    }
     nav.store.set_desktop_tab(DesktopTab::Code);
     true
 }
 
 #[derive(Clone, PartialEq)]
 enum Shown {
-    /// Boki still looks for the core to connect to.
-    Looking,
-    Connecting,
-    Down,
-    Outdated,
     /// No agent runs.
     Nothing,
     Inbox,
@@ -631,56 +660,91 @@ enum Shown {
     Terminal(Id),
 }
 
+/// What stands between the user and Code.
+#[derive(Clone, Copy, PartialEq)]
+enum Gate {
+    Checking,
+    /// No core can be used, as [`Link`] says.
+    Core(Link),
+    /// GitHub is not ready.
+    Lacks(DependencyError),
+    Open,
+}
+
 pub fn code_page(nav: Nav, code: CodeStore) -> impl IntoElement {
+    use DependencyError::{Checking, CoreMissing, CoreOutdated, CoreUnavailable};
+    let gate = computed(move || {
+        let gate = match (code.read(|s| s.link), code.lacks()) {
+            (Link::Connecting, _) => Gate::Checking,
+            (Link::Ready, None) => Gate::Open,
+            // The list has hc already, and the Host looks again.
+            (Link::Ready, Some(Checking | CoreMissing | CoreUnavailable | CoreOutdated)) => {
+                Gate::Checking
+            }
+            (Link::Ready, Some(error)) => Gate::Lacks(error),
+            (link, _) => Gate::Core(link),
+        };
+        (gate, nav.tasks.open.get())
+    });
+    dynamic(move || {
+        let (gate, board) = gate.get();
+        untracked(move || {
+            let content = match gate {
+                Gate::Open if board => return super::tasks::page(nav).into_element(),
+                Gate::Open => return sessions_page(nav, code).into_element(),
+                Gate::Checking => terminals::working().into_element(),
+                Gate::Core(link) => terminals::unusable(code, link).into_element(),
+                Gate::Lacks(error) => terminals::blocked(
+                    tr(error.key()),
+                    Some(tr("code.unsure")),
+                    terminals::retry(code),
+                )
+                .into_element(),
+            };
+            nav.tasks.recover_active(code);
+            view()
+                .test_id("code-unavailable")
+                .flex_1()
+                .child(
+                    bar()
+                        .child(sidebar_btn(nav))
+                        .child(when(
+                            move || code.selected().is_some(),
+                            move || {
+                                icon_btn("code-back", "arrow-left", "code.back", false, move || {
+                                    code.to_inbox()
+                                })
+                            },
+                        ))
+                        .child(bar_title(move || tr("code.code"))),
+                )
+                .child(
+                    view()
+                        .app_class("flex-1 items-center justify-center px-8 gap-4")
+                        .child(content)
+                        .child(nav.tasks.safe_stop()),
+                )
+                .into_element()
+        })
+    })
+}
+
+fn sessions_page(nav: Nav, code: CodeStore) -> impl IntoElement {
     let session = computed(move || {
         let id = code.selected()?;
         code.read(|s| s.session(&id).cloned())
     });
-    effect(move || {
-        if let Some(session) = session.get() {
-            untracked(|| code.look_at(&session));
-        }
-    });
-    let hc = use_context::<HcStore>();
-    let shown = computed(move || {
-        let (link, any) = code.read(|s| (s.link, !s.sessions.is_empty()));
-        let looking = hc.is_some_and(|hc| hc.read(|s| s.step == Step::Looking));
-        match (link, code.selected()) {
-            (Link::Connecting, _) if looking => Shown::Looking,
-            (Link::Connecting, _) => Shown::Connecting,
-            (Link::Down, _) => Shown::Down,
-            (Link::Outdated, _) => Shown::Outdated,
-            (Link::Ready, Some(id)) if session.with(Option::is_some) => Shown::Terminal(id),
-            (Link::Ready, Some(_)) => Shown::Ended,
-            (Link::Ready, None) if any => Shown::Inbox,
-            (Link::Ready, None) => Shown::Nothing,
-        }
+    let shown = computed(move || match code.selected() {
+        Some(id) if session.with(Option::is_some) => Shown::Terminal(id),
+        Some(_) => Shown::Ended,
+        None if code.read(|s| !s.sessions.is_empty()) => Shown::Inbox,
+        None => Shown::Nothing,
     });
     let middle = |content: AnyElement| {
         view()
             .app_class("flex-1 items-center justify-center p-4")
             .child(content)
             .into_element()
-    };
-    // Without a connection there is nothing to count, which must not read as nothing to do.
-    let unreachable = move |why: &'static str| {
-        let retry = quiet_btn(
-            "code-retry",
-            move || tr("action.retry"),
-            false,
-            move || code.try_again(),
-        );
-        middle(
-            empty(
-                "square-terminal",
-                why,
-                view()
-                    .app_class("items-center gap-4")
-                    .child(caption(move || tr("code.unsure")))
-                    .child(retry),
-            )
-            .into_element(),
-        )
     };
     let back = move || code.to_inbox();
     view()
@@ -707,6 +771,27 @@ pub fn code_page(nav: Nav, code: CodeStore) -> impl IntoElement {
                 .child(when(
                     move || session.with(Option::is_some),
                     move || {
+                        icon_btn(
+                            "task-from-session",
+                            "list-checks",
+                            "code.fromSession",
+                            false,
+                            move || {
+                                if let Some(s) = session.get_untracked() {
+                                    nav.tasks.compose(
+                                        code,
+                                        s.name().to_owned(),
+                                        String::new(),
+                                        None,
+                                    );
+                                }
+                            },
+                        )
+                    },
+                ))
+                .child(when(
+                    move || session.with(Option::is_some),
+                    move || {
                         caption(move || {
                             session.with(|s| {
                                 s.as_ref().map_or_else(SharedString::default, |s| {
@@ -720,13 +805,6 @@ pub fn code_page(nav: Nav, code: CodeStore) -> impl IntoElement {
         .child(dynamic(move || {
             let shown = shown.get();
             untracked(move || match shown {
-                Shown::Looking => middle(terminals::working(hc.expect("looks")).into_element()),
-                Shown::Connecting => middle(spinner().into_element()),
-                Shown::Down => match hc {
-                    Some(hc) => middle(terminals::not_running(nav.store, hc).into_element()),
-                    None => unreachable("code.down"),
-                },
-                Shown::Outdated => unreachable("code.outdated"),
                 Shown::Nothing => {
                     middle(empty("square-terminal", "code.nothing", view()).into_element())
                 }
@@ -752,6 +830,18 @@ fn session_terminal(code: CodeStore, session: Memo<Option<Session>>, id: Id) -> 
             }
         });
     };
+    // Selection can outlive a failed attach. Only a viewer that has painted this terminal
+    // can acknowledge its results, including turns that finish while it stays open.
+    let painted = signal(false);
+    let viewing = id.clone();
+    effect(move || {
+        if painted.get()
+            && let Some(s) = session.get()
+            && s.id == viewing
+        {
+            untracked(|| code.look_at(&s));
+        }
+    });
     let lost = signal(false);
     let (tell_size, mut size) = watch::channel(None::<(u16, u16)>);
 
@@ -793,9 +883,13 @@ fn session_terminal(code: CodeStore, session: Memo<Option<Session>>, id: Id) -> 
                         bytes.extend(more);
                     }
                     api.write_bytes(&bytes);
+                    if !bytes.is_empty() && !painted.get_untracked() {
+                        painted.set(true);
+                    }
                     let count = u32::try_from(bytes.len()).expect("no more than the credit");
                     let _ = stream.input.send(Input::Drawn(count));
                 }
+                painted.set(false);
                 input.replace(None);
                 again = true;
             }

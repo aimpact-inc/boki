@@ -10,9 +10,10 @@ use std::time::Duration;
 
 use nsh_core::prelude::*;
 use tokio::process::Command;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 
-use super::{CodeStore, Link};
+use super::CodeStore;
+use crate::tasks::Settle;
 
 /// Where the package script puts the copy.
 const COPY: &str = "Contents/Helpers/Herdr Core.app";
@@ -466,14 +467,9 @@ impl HcStore {
     }
 
     /// One that looks at this computer, for as long as the owner lives. At the first start with a copy
-    /// to install, which `data` remembers, it installs `hc` where there is none. The first look tells
-    /// `code` its socket.
-    pub fn follow(
-        setup: Setup,
-        data: PathBuf,
-        code: CodeStore,
-        settle: oneshot::Sender<PathBuf>,
-    ) -> Self {
+    /// to install, which `data` remembers, it installs `hc` where there is none. The first look settles
+    /// the socket, for `code` and for the Host.
+    pub fn follow(setup: Setup, data: PathBuf, code: CodeStore, settle: Settle) -> Self {
         let store = Self::new(HcState {
             copy: setup.copy.is_some(),
             ..HcState::default()
@@ -491,7 +487,7 @@ impl HcStore {
             let Some((place, seen)) = blocking(move || work.first()).await else {
                 return;
             };
-            let _ = settle.send(place.socket.clone());
+            settle.at(place.socket.clone());
             store.keep(&seen).await;
             store.step(seen.found.step());
             // Where Boki could not tell, a later start still has its try.
@@ -575,10 +571,7 @@ impl HcStore {
         }
         let step = self.work(setup, place, ask, seen).await;
         self.step(step.unwrap_or_else(Step::Failed));
-        // It may have connected by itself meanwhile, and would not say so a second time.
-        if untracked(|| code.read(|s| s.link != Link::Ready)) {
-            code.try_again();
-        }
+        code.try_again();
     }
 
     async fn work(
