@@ -120,8 +120,13 @@ pub(super) fn action(d: Desk, work: &Work) -> Option<AnyElement> {
         return None;
     }
     // It keeps the words that it has on GitHub.
-    let open = last.filter(|it| is_open(it) && it.base == branch(&work));
-    if let Some(number) = open.and_then(|it| Some(it.seen.as_ref()?.number)) {
+    let seen = last
+        .filter(|it| is_open(it))
+        .and_then(|it| it.seen.as_ref());
+    if let Some(number) = seen
+        .filter(|it| it.base == branch(&work))
+        .map(|it| it.number)
+    {
         let update = move || {
             let title = work.basis.task.brief.title.clone();
             let body = String::new();

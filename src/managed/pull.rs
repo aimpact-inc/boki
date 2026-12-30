@@ -464,10 +464,10 @@ impl Controller {
             before = Some(self.learn(&ready, &basis, known, false).await?);
         }
         let open = before.as_ref().filter(|it| it.value.is(PullStatus::Open));
-        if open.is_some_and(|it| it.value.base != base) {
+        let open = open.and_then(|it| it.value.seen.clone());
+        if open.as_ref().is_some_and(|it| it.base != base) {
             return Err(TaskError::Refused(ELSEWHERE));
         }
-        let open = open.and_then(|it| it.value.seen.clone());
         if open.as_ref().map(|it| it.number) != number {
             return Err(TaskError::Stale);
         }
