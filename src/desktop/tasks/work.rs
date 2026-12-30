@@ -3,7 +3,7 @@
 
 use nsh_core::prelude::*;
 
-use super::{Desk, controls, delivery, review};
+use super::{Desk, controls, delivery, rebase, review};
 use crate::managed::{Work, WorkAction};
 use crate::tasks::{
     By, CheckGap, Evidence, Fact, Missing, Outcome, Stage, Step, Task, TaskState, Worth,
@@ -51,9 +51,11 @@ pub(super) fn worth_words(worth: Worth) -> &'static str {
         Worth::Replaced => "work.worthReplaced",
         Worth::OnlySaid => "work.worthOnlySaid",
         Worth::NotTrusted => "work.worthNotTrusted",
-        Worth::NotIndependent | Worth::NotOtherModel | Worth::SameReviewer | Worth::NoAnswer => {
-            review::worth(worth)
-        }
+        Worth::NotIndependent
+        | Worth::NotOtherModel
+        | Worth::SameReviewer
+        | Worth::NoAnswer
+        | Worth::NotCarried => review::worth(worth),
     }
 }
 
@@ -106,7 +108,11 @@ pub(super) fn panel(d: Desk, task: Task) -> impl IntoElement {
 fn judged(d: Desk, work: &Work) -> impl IntoElement {
     let verdict = &work.verdict;
     let project = work.basis.project.clone();
+    let on_new_base = rebase::facts(work);
     let missing = verdict.missing.iter().filter_map(|it| {
+        if on_new_base.is_some() && matches!(it, Missing::TargetMoved { .. }) {
+            return None;
+        }
         let words = missing(it)?;
         let line = row().child(row_state(
             words,
@@ -132,17 +138,23 @@ fn judged(d: Desk, work: &Work) -> impl IntoElement {
     let missing: Vec<_> = missing.collect();
     let mut body = view().app_class("gap-2");
     if let Some(version) = &verdict.candidate {
-        let short: String = version.commit.chars().take(10).collect();
+        let short = rebase::short(&version.commit);
         let attempt = verdict.attempt;
         body = body.child(caption(move || {
             trf!("work.version", commit = short, attempt = attempt)
         }));
+        if let Some(origin) = rebase::origin(work) {
+            body = body.child(origin);
+        }
         for limit in version.limits.lines() {
             body = body.child(caption(say(limit)));
         }
     }
     if let Some(why) = &work.unkept {
         body = body.child(caption(trf!("work.unkept", why = say(why))));
+    }
+    if let Some(moved) = on_new_base {
+        body = body.child(view().test_id("task-new-base").child(rows().child(moved)));
     }
     if !missing.is_empty() {
         body = body.child(rows().children(missing));
@@ -184,6 +196,9 @@ fn actions(d: Desk, work: &Work) -> impl IntoElement {
                 d.act(&task, WorkAction::RunChecks { candidate })
             },
         ));
+    }
+    if let Some(rebase) = rebase::action(d, work) {
+        all = all.child(rebase);
     }
     if let Some(delivery) = delivery::actions(d, work) {
         all = all.child(delivery);

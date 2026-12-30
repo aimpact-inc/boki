@@ -152,7 +152,7 @@ fn tree(git: &Git, dir: &Path, base: &str) -> Result<(Index, String), TaskError>
     Ok((index, tree))
 }
 
-fn tree_of(git: &Git, dir: &Path, commit: &str) -> Result<String, TaskError> {
+pub(super) fn tree_of(git: &Git, dir: &Path, commit: &str) -> Result<String, TaskError> {
     let name = format!("{commit}^{{tree}}");
     line(git.read(dir, &["rev-parse", "--verify", &name])?)
 }
@@ -179,38 +179,17 @@ pub(super) fn make<'a>(
     if tree == tree_of(git, dir, base)? {
         return Err(TaskError::Refused(NO_CHANGES));
     }
-    let changed = compare(git, dir, base, &tree)?;
-    if changed.submodule {
-        return Err(TaskError::Refused(
-            "The change has a submodule or another repository in it, which Boki can’t take over.",
-        ));
-    }
-    if needs_filter(git, dir, &tree, &changed)? {
-        return Err(TaskError::Refused(
-            "A changed file needs a filter such as Git LFS, which Boki doesn’t run.",
-        ));
-    }
-
-    let mut commit = None;
-    for known in known.filter(|known| known.base == *base) {
-        if tree_of(git, dir, &known.commit)? == tree {
-            commit = Some(known.commit.clone());
-        }
-    }
-    let commit = match commit {
-        Some(commit) => commit,
-        None => write(git, dir, run, &tree, title)?,
-    };
-    // Without a ref Git would delete it one day.
-    let name = format!("refs/boki/candidates/{}/{commit}", run.task);
-    work(
+    can_take(git, dir, base, &tree)?;
+    let words: Vec<_> = title.split(char::is_control).collect();
+    let message = format!("{}\n\nBoki-Task: {}\n", words.join(" ").trim(), run.task);
+    let commit = keep(
         git,
         dir,
-        &["update-ref", "--no-deref", &name, &commit],
-        &[],
-        &[],
-    )?
-    .success()?;
+        &run.task,
+        (base, &tree),
+        message.as_bytes(),
+        known,
+    )?;
 
     let ignored = [
         "ls-files",
@@ -241,6 +220,49 @@ pub(super) fn make<'a>(
     })
 }
 
+/// Refuses a change that would not be what the files say.
+pub(super) fn can_take(git: &Git, dir: &Path, base: &str, tree: &str) -> Result<(), TaskError> {
+    let changed = compare(git, dir, base, tree)?;
+    if changed.submodule {
+        return Err(TaskError::Refused(
+            "The change has a submodule or another repository in it, which Boki can’t take over.",
+        ));
+    }
+    if needs_filter(git, dir, tree, &changed)? {
+        return Err(TaskError::Refused(
+            "A changed file needs a filter such as Git LFS, which Boki doesn’t run.",
+        ));
+    }
+    Ok(())
+}
+
+/// The commit of `tree` on `base`, with a ref. One of the `known` versions with the same content is
+/// taken again.
+pub(super) fn keep<'a>(
+    git: &Git,
+    dir: &Path,
+    task: &str,
+    (base, tree): (&str, &str),
+    message: &[u8],
+    known: impl Iterator<Item = &'a Candidate>,
+) -> Result<String, TaskError> {
+    let mut commit = None;
+    for known in known.filter(|known| known.base == base) {
+        if tree_of(git, dir, &known.commit)? == tree {
+            commit = Some(known.commit.clone());
+        }
+    }
+    let commit = match commit {
+        Some(commit) => commit,
+        None => write(git, dir, base, tree, message)?,
+    };
+    // Without a ref Git would delete it one day.
+    let name = format!("refs/boki/candidates/{task}/{commit}");
+    let update = ["update-ref", "--no-deref", &name, &commit];
+    work(git, dir, &update, &[], &[])?.success()?;
+    Ok(commit)
+}
+
 fn left_out(ignored: &[String]) -> Vec<String> {
     if ignored.is_empty() {
         return vec![];
@@ -255,8 +277,13 @@ fn left_out(ignored: &[String]) -> Vec<String> {
     )]
 }
 
-fn write(git: &Git, dir: &Path, run: &Run, tree: &str, title: &str) -> Result<String, TaskError> {
-    let base = &run.report.base;
+fn write(
+    git: &Git,
+    dir: &Path,
+    base: &str,
+    tree: &str,
+    message: &[u8],
+) -> Result<String, TaskError> {
     // Not the time of now, which would make another commit of the same files.
     let time = line(git.read(dir, &["rev-list", "-1", "--timestamp", base])?)?;
     let time = time.split_whitespace().next().unwrap_or_default();
@@ -275,8 +302,6 @@ fn write(git: &Git, dir: &Path, run: &Run, tree: &str, title: &str) -> Result<St
         .iter()
         .map(|(name, value)| (&**name, *value))
         .collect();
-    let words: Vec<_> = title.split(char::is_control).collect();
-    let message = format!("{}\n\nBoki-Task: {}\n", words.join(" ").trim(), run.task);
     let commit = [
         "-c",
         "i18n.commitEncoding=UTF-8",
@@ -286,7 +311,7 @@ fn write(git: &Git, dir: &Path, run: &Run, tree: &str, title: &str) -> Result<St
         base,
         tree,
     ];
-    line(work(git, dir, &commit, &variables, message.as_bytes())?.success()?)
+    line(work(git, dir, &commit, &variables, message)?.success()?)
 }
 
 /// What a run changed that made no version, as [`diff`] shows it.

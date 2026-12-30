@@ -23,6 +23,9 @@ pub struct Policy {
     pub checks: Vec<CheckRule>,
     /// None: the project does not say.
     pub reviews: Option<Reviews>,
+    /// Whether a review still counts once Boki has put exactly the same change on a new base, which
+    /// its reviewer has not seen.
+    pub carry_reviews: bool,
     /// How long a pass is good for. None: for as long as nothing else changes.
     pub valid_ms: Option<u64>,
     /// Rules of the project that nobody could decide for this change.
@@ -53,7 +56,8 @@ pub enum Reviews {
 
 impl Policy {
     /// It is kept with reviews and acceptances, so it is spelled out: neither the order of the rules
-    /// nor a field of a later Boki changes it. How long a pass is good for is no part of it.
+    /// nor a field of a later Boki changes it. How long a pass is good for is no part of it, and
+    /// neither is whether a review is carried over: both are asked anew each time.
     pub fn fingerprint(&self) -> String {
         fn sorted<T: Ord>(items: impl Iterator<Item = T>) -> Vec<T> {
             items.collect::<BTreeSet<_>>().into_iter().collect()
@@ -178,7 +182,7 @@ pub enum Missing {
     /// The task now goes to another target than this version was made for.
     OtherTarget,
     TargetUnknown,
-    /// The work has to be put on the new commit, as a new version.
+    /// The work has to be put on the new commit, as a new version, see [`Step::Rebase`].
     TargetMoved {
         to: String,
     },
@@ -227,6 +231,8 @@ pub enum CheckGap {
 pub enum Step {
     /// Put up a version to be judged, also in place of the present one.
     Submit,
+    /// Put the present version on the commit that its target has moved to, without an agent.
+    Rebase,
     RunChecks,
     AskReview,
     SendBack,
@@ -271,6 +277,9 @@ pub enum Worth {
     SameReviewer,
     /// The review ended without an answer.
     NoAnswer,
+    /// It is about the version before Boki put it on this base, and the project wants one that has
+    /// seen it.
+    NotCarried,
 }
 
 /// How a reviewer stands to everyone who worked on the change, the closest one first.
@@ -473,7 +482,10 @@ impl<'a> Rounds<'a> {
                 Entry::Candidate(candidate) => {
                     // What came in while there was nothing to send back was told to whoever made
                     // this one. The store has seen to that.
-                    if !working || !rounds.waiting.is_empty() {
+                    if candidate.is_rebased() {
+                        // Nobody has put anything right.
+                        rounds.close();
+                    } else if !working || !rounds.waiting.is_empty() {
                         rounds.hand_over();
                     }
                     working = false;
@@ -491,10 +503,9 @@ impl<'a> Rounds<'a> {
         rounds
     }
 
-    /// What is known by now goes to whoever makes the next version. A round that everybody passed
-    /// ends the count, so that a target which moves later does not use it up. One that was cut short
-    /// keeps it.
-    fn hand_over(&mut self) {
+    /// A round that everybody passed ends the count, so that a target which moves later does not use
+    /// it up. One that was cut short keeps it.
+    fn close(&mut self) {
         let Some(last) = self.versions.last() else {
             return;
         };
@@ -503,6 +514,11 @@ impl<'a> Rounds<'a> {
             self.next = 1;
             self.fixes.clear();
         }
+    }
+
+    /// What is known by now goes to whoever makes the next version.
+    fn hand_over(&mut self) {
+        self.close();
         if let Some(worst) = self.waiting.iter().map(|found| found.number).max() {
             self.next = ROUNDS_MAX.min(worst + 1);
             self.fixes.append(&mut self.waiting);
@@ -645,7 +661,9 @@ impl<'a> Case<'a> {
         if self.rounds.blocking().iter().any(|found| found.id == id) {
             return Worth::Counts;
         }
-        let Some(current) = self.current.filter(|c| c.id == evidence.candidate) else {
+        let carried = |current: &Candidate| current.carried().iter().any(|it| it == id);
+        let its = |current: &&Candidate| current.id == evidence.candidate || carried(current);
+        let Some(current) = self.current.filter(its) else {
             let base = |candidate: &Candidate| candidate.base.clone();
             let its = self.record.known(&evidence.candidate).map(base);
             let now = self.record.candidates().next_back().map(base);
@@ -674,6 +692,9 @@ impl<'a> Case<'a> {
                     return Worth::NotTrusted;
                 };
                 let round = self.record.seat(review).map(|(round, _)| round);
+                if current.id != evidence.candidate && !policy.carry_reviews {
+                    return Worth::NotCarried;
+                }
                 if round.is_none_or(|round| round.policy != policy.fingerprint()) {
                     return Worth::OtherPolicy;
                 }
@@ -853,6 +874,32 @@ fn accepted(record: &Record, case: &Case) -> Option<Accepted> {
     })
 }
 
+/// The reviews of the present version that would still count for exactly the same change on another
+/// base: those that count now, but for the target that has moved.
+pub(crate) fn carries(record: &Record, facts: &Facts, of: &Candidate) -> Vec<String> {
+    if !facts.policy.as_ref().is_some_and(|it| it.carry_reviews) {
+        return vec![];
+    }
+    let there = Facts {
+        tip: Some(of.base.clone()),
+        ..facts.clone()
+    };
+    let judged = decide(record, &there).evidence;
+    let judged = record.evidence().zip(judged);
+    let counts = judged.filter(|((id, evidence), judged)| {
+        let its = evidence.candidate == of.id || of.carried().iter().any(|it| it == id);
+        let passes = matches!(
+            evidence.fact,
+            Fact::Review {
+                opinion: Opinion::Passes { .. },
+                ..
+            }
+        );
+        its && passes && judged.worth == Worth::Counts
+    });
+    counts.map(|((id, _), _)| id.to_owned()).collect()
+}
+
 pub fn decide(record: &Record, facts: &Facts) -> Verdict {
     let current = record.candidate();
     let rounds = Rounds::of(record);
@@ -940,6 +987,10 @@ pub fn decide(record: &Record, facts: &Facts) -> Verdict {
         }
         if !blocked {
             steps.push(Step::SendBack);
+            // Findings that are open stay so.
+            if matches!(case.target, Some(Missing::TargetMoved { .. })) {
+                steps.push(Step::Rebase);
+            }
         }
         if !blocking {
             steps.push(Step::Submit);

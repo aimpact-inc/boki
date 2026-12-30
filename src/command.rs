@@ -46,6 +46,16 @@ pub(crate) struct Answer {
     pub out: Vec<u8>,
 }
 
+/// What putting two changes together comes to.
+pub(crate) enum Merged {
+    /// The id of a tree with both.
+    Tree(String),
+    /// The files that don't go together. Git can leave them out.
+    Conflict(Vec<Vec<u8>>),
+    /// Git is older than 2.40 and can't do it without a folder.
+    TooOld,
+}
+
 /// What is for Boki and its parts alone. It can be a secret.
 pub(crate) fn is_ours(name: &OsStr) -> bool {
     let name = name.to_string_lossy().to_ascii_uppercase();
@@ -169,12 +179,15 @@ fn folders_of(root: &str, common_dir: &str) -> Result<Vec<PathBuf>, Fault> {
 }
 
 impl Git {
-    /// One that runs no filter, whatever a file in `folder` asks for, and none of the hooks in the
-    /// settings, which `core.hooksPath` doesn't stop. And whether any filter is set up. An agent can
-    /// write the settings of the repository and then touch a file, and Git would run the program to
-    /// compare that file.
+    /// One that runs no filter, whatever a file in `folder` asks for, none of the programs that merge
+    /// a file, and none of the hooks in the settings, which `core.hooksPath` doesn't stop. And
+    /// whether any filter is set up. An agent can write the settings of the repository and then touch
+    /// a file, and Git would run the program to compare that file.
     pub fn without_filters(&self, folder: &Path) -> Result<(Self, bool), Fault> {
-        let programs = r"^(filter\..*\.(clean|smudge|process)|hook\..*\.(command|event))$";
+        let programs = concat!(
+            r"^(filter\..*\.(clean|smudge|process)|hook\..*\.(command|event)",
+            r"|merge\..*\.driver)$"
+        );
         let question = ["config", "-z", "--name-only", "--get-regexp", programs];
         let answer = self.ask(folder, &question, &[])?;
         let names = match answer.code {
@@ -191,6 +204,10 @@ impl Git {
             };
             let off = if program.starts_with("hook.") {
                 vec![(format!("{program}.enabled"), "false")]
+            } else if program.starts_with("merge.") {
+                // The shell has it built in. An empty one isn't an error to every Git, and what
+                // the other side changed would be gone without a word.
+                vec![((*name).into(), "false")]
             } else {
                 filters = true;
                 vec![
@@ -252,6 +269,51 @@ impl Git {
         let mut command = self.command(folder);
         command.arg("--no-optional-locks").args(arguments);
         run(command, input, READ_WITHIN, "KILL")
+    }
+
+    /// Puts what changed from `base` to `theirs` on `ours`. It only writes objects. The settings that
+    /// would lead to another result are as Git has them by itself, and the attributes are those of
+    /// `ours`, as far as Git (2.41) can take them from there. It has to be
+    /// [`Self::without_filters`].
+    pub fn merge(
+        &self,
+        folder: &Path,
+        base: &str,
+        ours: &str,
+        theirs: &str,
+    ) -> Result<Merged, Fault> {
+        const SETTINGS: [&str; 6] = [
+            "merge.default=text",
+            "merge.renormalize=false",
+            "merge.renames=true",
+            "merge.renameLimit=7000",
+            "merge.directoryRenames=conflict",
+            "diff.algorithm=histogram",
+        ];
+        let mut command = self.command(folder);
+        for setting in SETTINGS {
+            command.args(["-c", setting]);
+        }
+        // Without it Git would take another base when the change was merged and taken back.
+        let base = format!("--merge-base={base}");
+        command
+            .args(["merge-tree", "--write-tree", "-z", "--name-only"])
+            .args(["--no-messages", &base, ours, theirs])
+            .env("GIT_ATTR_SOURCE", ours);
+        let answer = run(command, &[], READ_WITHIN, "TERM")?;
+        let mut parts = answer.out.split(|b| *b == 0).filter(|it| !it.is_empty());
+        match answer.code {
+            Some(0) => {
+                let tree = parts.next().ok_or(Fault)?;
+                let tree = String::from_utf8(tree.to_vec()).map_err(|_| Fault)?;
+                Ok(Merged::Tree(tree))
+            }
+            // The first one is a tree with the marks of the conflict.
+            Some(1) => Ok(Merged::Conflict(parts.skip(1).map(Vec::from).collect())),
+            // It doesn't know the options.
+            Some(129) => Ok(Merged::TooOld),
+            _ => Err(Fault),
+        }
     }
 
     /// The output of an [`Self::ask`] that has to succeed.

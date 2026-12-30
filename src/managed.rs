@@ -1,4 +1,6 @@
 //! Local managed development. Only desktop commands can reach this module.
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 
 use crate::tasks::{Basis, Seen, Verdict};
@@ -73,6 +75,10 @@ pub enum WorkAction {
     AskReviews { candidate: String },
     /// Ends the reviewer who works, and asks no other.
     StopReviews,
+    /// Puts this version on the commit that its target has moved to, as [`Work::on_new_base`] says.
+    /// No agent runs.
+    #[cfg(target_os = "macos")]
+    Rebase { candidate: String },
     /// The next run goes on from the content of this version.
     SendBack {
         request: String,
@@ -122,6 +128,30 @@ pub struct Work {
     /// None: there is no version, or it goes nowhere.
     #[cfg(target_os = "macos")]
     pub handover: Option<Handover>,
+    /// None: the target of the version has not moved, or nothing may be done about it now.
+    pub on_new_base: Option<OnNewBase>,
+    /// The changes of a version that Boki put on a new base. None: it is as its run left it.
+    pub rebased: Option<String>,
+}
+
+/// What [`WorkAction::Rebase`] would come to now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OnNewBase {
+    Fits {
+        /// The change is exactly the same there.
+        same: bool,
+        /// So many reviews that count would go on counting.
+        reviews: usize,
+    },
+    /// The change and the new base don't go together. Nothing comes of it.
+    Conflict {
+        /// The first of them, as Git names them, and how many there are.
+        files: Vec<PathBuf>,
+        file_count: usize,
+        /// The project merges one of them with a program, and Boki runs none.
+        program: bool,
+    },
+    Cant(String),
 }
 
 impl Work {
@@ -193,6 +223,8 @@ pub(crate) mod device;
 mod fence;
 #[cfg(target_os = "macos")]
 mod judge;
+#[cfg(target_os = "macos")]
+mod rebase;
 #[cfg(target_os = "macos")]
 pub(crate) mod review;
 #[cfg(target_os = "macos")]

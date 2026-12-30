@@ -160,13 +160,15 @@ fn reviewers(record: &Record, verdict: &Verdict) -> Vec<String> {
         }
     }
     let judged = record.evidence().zip(&verdict.evidence);
+    let version = verdict.candidate.as_ref();
+    let its = |id: &str, evidence: &Evidence| {
+        version.is_some_and(|it| {
+            it.id == evidence.candidate || it.carried().iter().any(|carried| carried == id)
+        })
+    };
     busy.extend(judged.filter_map(
-        |((_, evidence), judged)| match (&evidence.by, judged.worth) {
-            (By::Agent(agent), Worth::Counts)
-                if Some(&evidence.candidate) == verdict.candidate.as_ref().map(|it| &it.id) =>
-            {
-                Some(agent.id.as_str())
-            }
+        |((id, evidence), judged)| match (&evidence.by, judged.worth) {
+            (By::Agent(agent), Worth::Counts) if its(id, evidence) => Some(agent.id.as_str()),
             _ => None,
         },
     ));

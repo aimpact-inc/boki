@@ -9,7 +9,7 @@ use byok_store::runs::{Place, RowCheck, RunStore as _, write_rows};
 use byok_store::{SqliteStore, StoreError};
 use serde::{Deserialize, Serialize};
 
-use super::verdict::{Asks, Facts, Relation, Rounds, Step, decide};
+use super::verdict::{Asks, Facts, Relation, Rounds, Step, carries, decide};
 use super::{ID_MAX, TEXT_MAX, Task, TaskError, names_a_check, text};
 use crate::board::sha256_hex;
 use crate::rows::{MAX_CAS_RETRIES, json_change, keys};
@@ -35,6 +35,8 @@ pub(crate) const RECORD_FULL: &str = "Boki keeps no more about this task.";
 /// The answer to a version that was sent back and is put up again.
 pub(crate) const SAME_AGAIN: &str = "Nothing has changed since this was sent back.";
 
+pub(crate) const MOVED_AGAIN: &str = "The delivery branch has moved again. Try again.";
+
 /// A GitHub repository, whatever it is called now.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Repository {
@@ -58,6 +60,31 @@ pub struct Candidate {
     pub implementers: Vec<By>,
     /// What the makers had in their folder and is not in it. Empty: nothing that is known.
     pub limits: String,
+    pub origin: Origin,
+}
+
+/// Where a version comes from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Origin {
+    /// Its implementers worked on it.
+    Run,
+    /// Boki put the change of the version right before it, `of`, on a new base. Nobody worked on it.
+    Rebase {
+        of: String,
+        /// None: whatever was reviewed has to be reviewed again.
+        carried: Option<Carried>,
+    },
+}
+
+/// Reviews of the version before that can count for the rebased one too, though the reviewers have
+/// not seen the new base. The ground is that both make exactly the same change.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Carried {
+    /// The digest of the patch, which is the same for both.
+    pub patch: String,
+    /// The ids of the answers. At least one.
+    pub reviews: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -181,10 +208,28 @@ pub enum Entry {
     /// The next version belongs to a new attempt.
     SentBack {
         candidate: String,
-        reason: String,
-        by: By,
+        by: Sender,
     },
     Accepted(Acceptance),
+}
+
+/// Who sent a version back, and why.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Sender {
+    /// In their own words.
+    User { reason: String },
+    /// Nobody pressed anything: these checks failed. At least one.
+    Boki { failed: Vec<FailedCheck> },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailedCheck {
+    pub check: String,
+    /// The id of its result.
+    pub evidence: String,
+    /// The fingerprint of each error, so that two attempts can be compared.
+    pub errors: Vec<String>,
 }
 
 /// Only that the user takes this version. Whether it was delivered is kept elsewhere.
@@ -229,6 +274,8 @@ pub(super) enum Room {
 #[derive(Clone, Debug, Serialize)]
 pub enum HostStep {
     Submit(Submission),
+    /// Put up the present version on the commit where its target is now.
+    Rebase(Rebase),
     /// Ask these reviewers, at the same time.
     Ask {
         candidate: String,
@@ -256,6 +303,17 @@ pub struct Submission {
     pub limits: String,
 }
 
+/// The change of a version on a new base, made by Boki alone.
+#[derive(Clone, Debug, Serialize)]
+pub struct Rebase {
+    /// The present version.
+    pub of: String,
+    pub base: String,
+    pub commit: String,
+    /// The digest of its patch, when that is exactly the patch of `of`.
+    pub same_patch: Option<String>,
+}
+
 /// What the user at this computer decides. It has no `Deserialize`, so that no message, tool or
 /// phone can be read as one.
 #[derive(Clone, Debug, Serialize)]
@@ -275,7 +333,7 @@ pub struct Seen {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Kept {
-    /// The candidate of [`HostStep::Submit`], otherwise the request.
+    /// The candidate of [`HostStep::Submit`] and [`HostStep::Rebase`], otherwise the request.
     pub id: String,
     pub revision: u64,
     /// False when it was there before.
@@ -312,14 +370,42 @@ impl Candidate {
             limits,
             ..
         } = submission;
-        if ![base, commit].into_iter().all(|id| is_commit(id)) {
-            return Err(TaskError::Refused("Boki can’t tell which version this is."));
-        }
         if implementers.is_empty() || implementers.len() > LIST_MAX {
             return Err(TaskError::Refused("Boki can’t tell who made this version."));
         }
         implementers.iter().try_for_each(By::check)?;
         bounded(limits)?;
+        Ok(Self {
+            implementers: implementers.clone(),
+            limits: limits.clone(),
+            ..Self::at(repository, target, base, commit)?
+        })
+    }
+
+    /// The change of `self` on another base.
+    fn moved(&self, rebase: &Rebase, carried: Option<Carried>) -> Result<Self, TaskError> {
+        let (repository, target) = (self.repository.clone(), self.target.clone());
+        Ok(Self {
+            implementers: vec![By::Boki],
+            limits: self.limits.clone(),
+            origin: Origin::Rebase {
+                of: self.id.clone(),
+                carried,
+            },
+            ..Self::at(repository, target, &rebase.base, &rebase.commit)?
+        })
+    }
+
+    /// Without its makers.
+    fn at(
+        repository: Repository,
+        target: Option<String>,
+        base: &str,
+        commit: &str,
+    ) -> Result<Self, TaskError> {
+        if ![base, commit].into_iter().all(|id| is_commit(id)) {
+            return Err(TaskError::Refused("Boki can’t tell which version this is."));
+        }
         let repository = repository.normal();
         word(&repository.host, ID_MAX)?;
         // Kept for good, so it is spelled out.
@@ -327,12 +413,33 @@ impl Candidate {
         Ok(Self {
             id: format!("candidate-{}", &id[..32]),
             repository,
-            base: base.clone(),
-            commit: commit.clone(),
+            base: base.to_owned(),
+            commit: commit.to_owned(),
             target,
-            implementers: implementers.clone(),
-            limits: limits.clone(),
+            implementers: vec![],
+            limits: String::new(),
+            origin: Origin::Run,
         })
+    }
+
+    /// The reviews of the version before that this one was given.
+    pub fn carried(&self) -> &[String] {
+        match &self.origin {
+            Origin::Rebase {
+                carried: Some(carried),
+                ..
+            } => &carried.reviews,
+            _ => &[],
+        }
+    }
+
+    pub fn is_rebased(&self) -> bool {
+        matches!(self.origin, Origin::Rebase { .. })
+    }
+
+    /// Whether Boki made it of this version.
+    pub(crate) fn is_of(&self, version: &str) -> bool {
+        matches!(&self.origin, Origin::Rebase { of, .. } if of == version)
     }
 }
 
@@ -523,6 +630,17 @@ impl Record {
         })
     }
 
+    /// The version that somebody worked on last, whose change this one has: itself, or the one from
+    /// before Boki put it on a new base, however often that was.
+    pub fn worked_on(&self, candidate: &str) -> Option<&Candidate> {
+        let mut before = self.candidates().rev();
+        before.find(|it| it.id == candidate).and_then(|it| {
+            // Each one is of the version right before it. The same version can be there twice.
+            let mut made = std::iter::once(it).chain(before);
+            made.find(|it| !it.is_rebased())
+        })
+    }
+
     pub(super) fn known(&self, candidate: &str) -> Option<&Candidate> {
         self.candidates().find(|known| known.id == candidate)
     }
@@ -613,6 +731,26 @@ fn next(record: &Record, asked: &Asked, facts: &Facts) -> Result<Next, TaskError
             allowed(Step::Submit)?;
             Entry::Candidate(made)
         }
+        Asked::Host(HostStep::Rebase(rebase)) => {
+            let now = record.candidate().ok_or(TaskError::Stale)?;
+            // Another window was faster.
+            if now.base == rebase.base && now.is_of(&rebase.of) {
+                return Ok(Next::There(now.id.clone()));
+            }
+            current(&rebase.of)?;
+            if facts.tip.as_ref() != Some(&rebase.base) {
+                return Err(TaskError::Refused(MOVED_AGAIN));
+            }
+            allowed(Step::Rebase)?;
+            let carried = rebase.same_patch.as_ref().and_then(|patch| {
+                let reviews = carries(record, facts, now);
+                (!reviews.is_empty()).then(|| Carried {
+                    patch: patch.clone(),
+                    reviews,
+                })
+            });
+            Entry::Candidate(now.moved(rebase, carried)?)
+        }
         Asked::Host(HostStep::Ask { candidate, seats }) => {
             current(candidate)?;
             allowed(Step::AskReview)?;
@@ -644,8 +782,9 @@ fn next(record: &Record, asked: &Asked, facts: &Facts) -> Result<Next, TaskError
                     allowed(Step::SendBack)?;
                     Entry::SentBack {
                         candidate: candidate.clone(),
-                        reason: text(reason)?,
-                        by: By::User,
+                        by: Sender::User {
+                            reason: text(reason)?,
+                        },
                     }
                 }
             }

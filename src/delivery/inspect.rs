@@ -578,17 +578,32 @@ pub(crate) fn filtered(
     options: &[&str],
     names: &[u8],
 ) -> Result<Vec<PathBuf>, Fault> {
+    let plain = |value: &[u8]| value == b"unspecified" || value == b"unset";
+    let mut all = attribute(git, folder, options, "filter", names)?;
+    all.retain(|(_, value)| !plain(value));
+    Ok(all.into_iter().map(|(name, _)| name).collect())
+}
+
+/// What an attribute is for each of the files, whose names are as for [`filtered`].
+pub(crate) fn attribute(
+    git: &Git,
+    folder: &Path,
+    options: &[&str],
+    what: &str,
+    names: &[u8],
+) -> Result<Vec<(PathBuf, Vec<u8>)>, Fault> {
     if names.is_empty() {
         return Ok(vec![]);
     }
-    let question = [&["check-attr"], options, &["-z", "--stdin", "filter"]].concat();
+    let question = [&["check-attr"], options, &["-z", "--stdin", what]].concat();
     let answer = git.ask(folder, &question, names)?.success()?;
     // Path, attribute and value. The value can be empty.
     let words: Vec<_> = answer.split(|b| *b == 0).collect();
     let (answers, _) = words.as_chunks::<3>();
-    let plain = |value: &[u8]| value == b"unspecified" || value == b"unset";
-    let filtered = answers.iter().filter(|[_, _, value]| !plain(value));
-    Ok(filtered.map(|[name, _, _]| path(name)).collect())
+    let answers = answers.iter();
+    Ok(answers
+        .map(|[name, _, value]| (path(name), value.to_vec()))
+        .collect())
 }
 
 /// Tracked files that only a filter could compare: Git can't tell from their size and times that
@@ -627,10 +642,50 @@ pub(super) fn only_touched(git: &Git, folder: &Path) -> Result<Vec<u8>, Fault> {
     Ok(plain.flat_map(|name| [name, b"\0"].concat()).collect())
 }
 
-fn one_name_twice(git: &Git, folder: &Path, paths: &Paths) -> Result<bool, Fault> {
+/// Whether two names that differ only by case are one on the disk of this repository.
+fn ignores_case(git: &Git, folder: &Path) -> Result<bool, Fault> {
     let question = ["config", "--type=bool", "core.ignorecase"];
-    let answer = git.ask(folder, &question, &[])?;
-    if answer.out != b"true\n" {
+    Ok(git.ask(folder, &question, &[])?.out == b"true\n")
+}
+
+/// The files of `after` that would share their place on this disk with another one, and don't in
+/// `before`.
+pub(crate) fn sharing_a_name(
+    git: &Git,
+    folder: &Path,
+    before: &str,
+    after: &str,
+) -> Result<Vec<PathBuf>, Fault> {
+    if !ignores_case(git, folder)? {
+        return Ok(vec![]);
+    }
+    let shared = |tree| -> Result<HashSet<PathBuf>, Fault> {
+        let names = git.read(folder, &["ls-tree", "-r", "-z", "--name-only", tree])?;
+        let mut files: HashMap<String, Vec<PathBuf>> = HashMap::new();
+        for name in entries(&names).map(path) {
+            files.entry(folded(&name)).or_default().push(name);
+        }
+        let mut shared = HashSet::new();
+        for (name, same) in &files {
+            if same.len() > 1 {
+                shared.extend(same.iter().cloned());
+            }
+            // A file `Foo` and a folder `foo`.
+            for above in Path::new(name).ancestors().skip(1) {
+                let files = above.to_str().and_then(|above| files.get(above));
+                shared.extend(files.into_iter().flatten().cloned());
+            }
+        }
+        Ok(shared)
+    };
+    let known = shared(before)?;
+    let mut new: Vec<_> = shared(after)?.difference(&known).cloned().collect();
+    new.sort();
+    Ok(new)
+}
+
+fn one_name_twice(git: &Git, folder: &Path, paths: &Paths) -> Result<bool, Fault> {
+    if !ignores_case(git, folder)? {
         return Ok(false);
     }
     let mut files = HashSet::new();

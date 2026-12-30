@@ -24,6 +24,8 @@ pub struct Rules {
     pub checks: Vec<Check>,
     /// None: the user hasn't said, so nothing can be accepted.
     pub reviews: Option<Reviews>,
+    /// See [`Policy::carry_reviews`].
+    pub carry_reviews: bool,
     /// How long a pass is good for. None: for as long as nothing else changes.
     pub valid_ms: Option<u64>,
     /// What a change of them has to name. 0: there are none yet.
@@ -99,6 +101,7 @@ impl Rules {
         Policy {
             checks: self.checks.iter().map(rule).collect(),
             reviews: self.reviews.clone(),
+            carry_reviews: self.carry_reviews,
             valid_ms: self.valid_ms,
             unclear: vec![],
         }

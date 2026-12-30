@@ -22,6 +22,7 @@ pub(super) struct Form {
     /// How many, [`NONE`], or nothing chosen yet.
     reviews: Signal<SharedString>,
     other_model: Signal<bool>,
+    carry: Signal<bool>,
     ground: Signal<SharedString>,
     /// Days, or [`NONE`].
     valid: Signal<SharedString>,
@@ -66,6 +67,7 @@ impl Form {
             checks: signal(vec![]),
             reviews: field(),
             other_model: signal(false),
+            carry: signal(false),
             ground: field(),
             valid: signal(NONE.into()),
             from: signal(None),
@@ -82,6 +84,7 @@ impl Form {
         };
         self.reviews.set(reviews.into());
         self.other_model.set(other_model);
+        self.carry.set(rules.carry_reviews);
         self.ground.set(ground.to_owned().into());
         let days = rules.valid_ms.map(|ms| ms.div_ceil(DAY_MS).to_string());
         self.valid.set(days.unwrap_or_else(|| NONE.into()).into());
@@ -107,6 +110,7 @@ impl Form {
         };
         Some(Rules {
             checks: checks?,
+            carry_reviews: self.carry.get() && matches!(reviews, Some(Reviews::Needed { .. })),
             reviews,
             valid_ms: self
                 .valid
@@ -266,6 +270,23 @@ fn check(d: Desk, at: usize, line: Line) -> impl IntoElement {
         ))
 }
 
+fn switch(
+    id: &'static str,
+    word: &'static str,
+    hint: &'static str,
+    on: Signal<bool>,
+) -> impl IntoElement {
+    view()
+        .app_class("gap-1.5")
+        .child(
+            view()
+                .app_class("flex-row items-center justify-between gap-3")
+                .child(crate::ui::label(move || tr(word)))
+                .child(toggle(id, word, on, false, move |now| on.set(now))),
+        )
+        .child(caption(move || tr(hint)))
+}
+
 fn reviews(form: Form) -> impl IntoElement {
     let mut choices = vec![
         (SharedString::default(), tr("rules.reviewsUnset")),
@@ -288,20 +309,19 @@ fn reviews(form: Form) -> impl IntoElement {
             move || is_needed.get(),
             move || {
                 view()
-                    .app_class("gap-1.5")
-                    .child(
-                        view()
-                            .app_class("flex-row items-center justify-between gap-3")
-                            .child(crate::ui::label(move || tr("rules.otherModel")))
-                            .child(toggle(
-                                "rules-other-model",
-                                "rules.otherModel",
-                                form.other_model,
-                                false,
-                                move |on| form.other_model.set(on),
-                            )),
-                    )
-                    .child(caption(move || tr("rules.otherModelHint")))
+                    .app_class("gap-4")
+                    .child(switch(
+                        "rules-other-model",
+                        "rules.otherModel",
+                        "rules.otherModelHint",
+                        form.other_model,
+                    ))
+                    .child(switch(
+                        "rules-carry",
+                        "rules.carry",
+                        "rules.carryHint",
+                        form.carry,
+                    ))
             },
         ))
         .child(when(

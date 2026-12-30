@@ -14,12 +14,14 @@ use tokio::sync::oneshot;
 
 pub use deps::{CodeAccess, Dependencies, DependencyError, Ready};
 pub use evidence::{
-    Acceptance, Agent, By, Candidate, Entry, Evidence, EvidenceStore, Fact, Filed, Finding,
-    HostStep, Kept, Opinion, Outcome, Record, Repository, Round, Seat, Seen, Submission, UserStep,
+    Acceptance, Agent, By, Candidate, Carried, Entry, Evidence, EvidenceStore, Fact, FailedCheck,
+    Filed, Finding, HostStep, Kept, Opinion, Origin, Outcome, Rebase, Record, Repository, Round,
+    Seat, Seen, Sender, Submission, UserStep,
 };
 pub(crate) use evidence::{RECORD_FULL, SAME_AGAIN};
 pub use rules::{Basis, Check, Rules};
 pub use storage::TaskStore;
+pub(crate) use verdict::carries;
 pub use verdict::{
     Accepted, CheckGap, CheckRule, Delivered, Facts, Fix, Judged, Lapse, Missing, Policy,
     ROUNDS_MAX, Relation, Reviews, Stage, Step, Verdict, Worth, decide,

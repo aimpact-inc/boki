@@ -908,7 +908,10 @@ async fn after_a_crash_before_the_receipt_the_delivery_is_found_and_not_repeated
     assert_eq!(boki.deliver(order, vec![], NOW).await.unwrap(), done);
     assert_eq!(stage.writes(), [""; 0]);
     assert!(stage.everything() == before);
-    let left = boki.cleanup("checkout-1", NOW).await.unwrap();
+    let left = boki
+        .cleanup("checkout-1", &done.aim.candidate, NOW)
+        .await
+        .unwrap();
     assert_eq!(left.unwrap().request, "one");
 }
 
@@ -933,7 +936,12 @@ async fn after_a_crash_between_the_files_and_the_branch_both_are_told_apart() {
     };
     assert_eq!(done.outcome, ahead);
     assert_eq!(stage.writes(), [""; 0]);
-    assert_eq!(boki.cleanup("checkout-1", NOW).await.unwrap(), None);
+    assert_eq!(
+        boki.cleanup("checkout-1", &done.aim.candidate, NOW)
+            .await
+            .unwrap(),
+        None
+    );
     // What the user can do.
     let merge = ["merge", "-q", "--ff-only", &order.aim.candidate];
     stage.git(&stage.project, &merge);
@@ -1053,7 +1061,12 @@ async fn the_user_can_close_what_stays_unknown_and_that_is_no_delivery() {
     assert_eq!(closed.outcome, Outcome::Closed { why });
     assert_eq!(closed.settled_at, Some(NOW));
     assert_eq!(boki.close(close(), NOW + 1).await.unwrap(), closed);
-    assert_eq!(boki.cleanup("checkout-1", NOW).await.unwrap(), None);
+    assert_eq!(
+        boki.cleanup("checkout-1", &closed.aim.candidate, NOW)
+            .await
+            .unwrap(),
+        None
+    );
     assert_eq!(stage.writes(), [""; 0]);
     assert!(stage.everything() == before);
     // The branch is free for the next one.
@@ -1402,7 +1415,9 @@ async fn a_program_that_the_repository_brings_never_runs() {
     );
     let done = boki.deliver(order, vec![], NOW).await.unwrap();
     assert_eq!(done.outcome, DELIVERED);
-    boki.cleanup("checkout-1", NOW).await.unwrap();
+    boki.cleanup("checkout-1", &done.aim.candidate, NOW)
+        .await
+        .unwrap();
     assert!(!ran.exists(), "{}", read(&ran));
 }
 
@@ -1435,7 +1450,12 @@ async fn the_checkout_of_the_task_stays_and_says_why() {
     let boki = stage.open();
     let done = boki.deliver(stage.order("one"), vec![], NOW).await.unwrap();
     assert_eq!(done.outcome, DELIVERED);
-    let look = || async { boki.cleanup("checkout-1", NOW).await.unwrap().unwrap() };
+    let look = || async {
+        boki.cleanup("checkout-1", &done.aim.candidate, NOW)
+            .await
+            .unwrap()
+            .unwrap()
+    };
     let left = look().await;
     assert_eq!(left.reasons, [Keep::InUse]);
     assert_eq!(left.candidate, done.aim.candidate);

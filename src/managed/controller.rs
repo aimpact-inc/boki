@@ -105,6 +105,7 @@ pub(crate) struct Controller {
     pub(super) checks: super::checks::Runner,
     pub(super) reviews: super::review::Reviews,
     pub(super) handing: super::deliver::Handing,
+    pub(super) plans: super::rebase::Plans,
 }
 
 /// While it is held, nobody else works on the working copy of this run.
@@ -142,6 +143,7 @@ impl Controller {
             bot,
             checks: super::checks::Runner::new(&root, environment),
             reviews: super::review::Reviews::new(),
+            plans: Default::default(),
             root,
             gate: Mutex::new(()),
             live: Arc::default(),
@@ -306,7 +308,7 @@ impl Controller {
         Ok(socket)
     }
 
-    async fn base(
+    pub(super) async fn base(
         &self,
         task: &Task,
         project: &Project,

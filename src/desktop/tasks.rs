@@ -8,6 +8,7 @@ use nsh_design::{ButtonVariant, spinner, toast_error, toast_info};
 use tokio::sync::oneshot;
 
 mod delivery;
+mod rebase;
 mod review;
 mod rules;
 mod work;
@@ -1290,6 +1291,11 @@ fn run_panel(d: Desk, task: Task) -> impl IntoElement {
         d.work
             .with(|it| it.as_ref().is_some_and(delivery::copy_is_gone))
     });
+    // What Boki put on a new base is another change than the run has left.
+    let rebased = computed(move || {
+        let work = d.work.get()?;
+        Some((work.verdict.candidate?.base, work.rebased?))
+    });
     let thread =
         computed(move || report.with(|r| r.as_ref().map(|r| r.thread.clone()).unwrap_or_default()));
     view()
@@ -1347,14 +1353,15 @@ fn run_panel(d: Desk, task: Task) -> impl IntoElement {
             if !r.checkout.is_empty() && !gone.get() {
                 body = body.child(mono(r.checkout));
             }
-            if !r.base.is_empty() {
-                body = body.child(mono(r.base));
+            let (base, diff) = rebased.get().unwrap_or((r.base, r.diff));
+            if !base.is_empty() {
+                body = body.child(mono(base));
             }
             if let Some(terminal) = r.terminal {
                 body = body.child(caption(terminal));
             }
-            if !r.diff.is_empty() {
-                body = body.child(section("code.changes", mono(r.diff)));
+            if !diff.is_empty() {
+                body = body.child(section("code.changes", mono(diff)));
             }
             body.into_element()
         }))

@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use boki_app::code::CodeStore;
 use boki_app::desktop::desktop_shell;
-use boki_app::managed::{Action, Checking, Phase, REVIEWER, Report, Work, WorkAction};
+use boki_app::managed::{Action, Checking, OnNewBase, Phase, REVIEWER, Report, Work, WorkAction};
 use boki_app::store::{
     ApprovalChoice, ApprovalTier, BokiState, BokiStore, DesktopTab, NeedsYouReason,
     PendingApproval, ThreadKind, ThreadStatus, ThreadSummary, TurnId,
@@ -961,9 +961,9 @@ use boki_app::delivery::{
 use boki_app::managed::{Handover, Leftover, Merge};
 use boki_app::tasks::{
     Acceptance, Agent, Answer, Basis, Brief, By, Candidate, Check, Delivered, Entry, Evidence,
-    Fact, Finding, GitHubBinding, Opinion, Outcome, Project, Record, Repository, Reviews, Round,
-    Rules, Seat, Task, TaskAction, TaskCommand, TaskDone, TaskError, TaskQuery, TaskState,
-    TaskTotals, TaskView, decide,
+    Fact, Finding, GitHubBinding, Opinion, Origin, Outcome, Project, Record, Repository, Reviews,
+    Round, Rules, Seat, Sender, Task, TaskAction, TaskCommand, TaskDone, TaskError, TaskQuery,
+    TaskState, TaskTotals, TaskView, decide,
 };
 
 #[derive(Default)]
@@ -979,6 +979,8 @@ struct BoardFixture {
     seat: std::cell::RefCell<Option<String>>,
     rules: std::cell::RefCell<Option<Rules>>,
     handover: std::cell::RefCell<Option<Handover>>,
+    /// The branch has moved, and this is what became of the version there.
+    on_new_base: std::cell::RefCell<Option<OnNewBase>>,
     looked: std::cell::Cell<bool>,
     /// The ids of the presses that accept or merge.
     pressed: std::cell::RefCell<Vec<String>>,
@@ -1148,6 +1150,8 @@ impl BoardFixture {
             unkept: None,
             unkept_reviews: vec![],
             handover,
+            on_new_base: self.on_new_base.borrow().clone(),
+            rebased: None,
         }
     }
 
@@ -1232,6 +1236,7 @@ fn first_version() -> Entry {
         target: None,
         implementers: vec![],
         limits: String::new(),
+        origin: Origin::Run,
     })
 }
 
@@ -1456,8 +1461,7 @@ impl boki_app::store::StoreBackend for BoardFixture {
                 assert_eq!(seen, self.look().seen());
                 self.record.borrow_mut().push(Entry::SentBack {
                     candidate,
-                    reason,
-                    by: By::User,
+                    by: Sender::User { reason },
                 });
             }
             WorkAction::Accept {
