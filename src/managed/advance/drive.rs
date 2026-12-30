@@ -405,10 +405,10 @@ impl Controller {
         if !matches!(self.automation(&basis, &verdict).await?.next, Next::Now(_)) {
             return Ok(false);
         }
-        let tip = match self.verified_tip(&basis).await {
+        let verified = match self.verified_tip(&basis).await {
             // The user has just changed it, and that is looked at anew.
             Err(TaskError::Stale) => return Ok(false),
-            tip => tip?,
+            verified => verified?,
         };
         let _permit = admission.try_read().map_err(|_| TaskError::Updating)?;
         let Some((turn, stop)) = self.checks.enter(task, Who::Boki) else {
@@ -417,7 +417,7 @@ impl Controller {
         self.recover_checks().await?;
         let mut begun = Err(StoreError::Conflict.into());
         for _ in 0..MAX_CAS_RETRIES {
-            begun = self.begin_intent(task, &tip).await;
+            begun = self.begin_intent(task, &verified).await;
             if !matches!(begun, Err(TaskError::Store(StoreError::Conflict))) {
                 break;
             }
@@ -434,13 +434,17 @@ impl Controller {
     }
 
     /// Decides again on what is stored now. The intent, the check that it begins and all that the
-    /// decision came from are one commit. `tip` is the target that has all that GitHub has.
+    /// decision came from are one commit. The target has all that GitHub has, as it was verified.
     async fn begin_intent(
         &self,
         task: &str,
-        tip: &Option<String>,
+        (tip, ready): &(Option<String>, crate::tasks::Ready),
     ) -> Result<Option<(Basis, Started)>, TaskError> {
         let _guard = self.gate.lock().await;
+        // Another account or another core is an event of its own.
+        if self.tasks.dependencies().still_current(ready).is_err() {
+            return Ok(None);
+        }
         let basis = self.tasks.basis(task).await?;
         let known = self.known(&basis).await?;
         // The facts have another one when the user has merged the version and went on.

@@ -5,7 +5,7 @@ use nsh_core::prelude::*;
 use nsh_design::{BadgeVariant, spinner};
 
 use super::models::add_model_page;
-use super::quota::{clock, headline, usage_lines};
+use super::quota::{account_name, clock, headline, usage_lines};
 use super::tools::tools_page;
 use crate::corgi::{CORGI_DISPLAY_PT, Scene, corgi_portrait, pet_boki};
 use crate::quota::SignIn;
@@ -17,8 +17,8 @@ use crate::trf;
 use crate::ui::{
     MenuAction, badge_text, caption, choice_input, confirm, copy_btn, empty, folder_input,
     form_dialog, form_field, heading, icon_tile, label_strong, may_open, notice, open_link, page,
-    panel, primary_btn, quiet_btn, row, row_menu, row_text, rows, say, secret_input, section_with,
-    service_name, text_input, toggle, tr,
+    panel, primary_btn, quiet_btn, row, row_below, row_menu, row_text, rows, say, secret_input,
+    section_with, service_name, text_input, toggle, tr,
 };
 
 /// The settings page of `tab`.
@@ -244,11 +244,7 @@ fn account_row(
     account: AccountRecord,
     rename: impl Fn(&AccountRecord) + 'static,
 ) -> impl IntoElement {
-    let title = if account.is_default {
-        service_name(&account.runtime)
-    } else {
-        account.display_name.clone()
-    };
+    let title = account_name(&account);
     let identity = account
         .host_state
         .strip_prefix(account.runtime.as_ref())
@@ -407,7 +403,8 @@ fn account_row(
             actions,
         ))
         .when(account.supports_quota_probe, |el| {
-            el.child(usage_lines(account.quota, now))
+            let place = row_below("desktop-account-usage");
+            el.child(usage_lines(place, account.quota, now))
         })
 }
 

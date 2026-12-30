@@ -2775,6 +2775,54 @@ impl boki_app::store::StoreBackend for BoardFixture {
 }
 
 #[test]
+fn each_cross_model_seat_requires_an_explicit_distinct_profile() -> Result<(), String> {
+    let mut t = open(vec![], |_| {
+        *BOARD.lock().unwrap() = Some(|board| {
+            board.put_up();
+            board.rules.borrow_mut().as_mut().unwrap().reviews = Some(Reviews::Needed {
+                count: 2,
+                other_model: true,
+            });
+            board.store.update(|state| {
+                for name in ["First", "Second"] {
+                    state.providers.push(boki_app::store::ProviderRecord {
+                        profile_hash: format!("fixture-{name}").into(),
+                        id: name.into(),
+                        name: name.into(),
+                        model: "alias".into(),
+                        protocol: "openai-chat".into(),
+                        base_url: "http://localhost".into(),
+                        enabled: true,
+                        key_state: boki_app::store::ProviderKeyState::Stored,
+                        answer_limit: None,
+                    });
+                }
+            });
+        });
+    });
+    t.enter_code()?;
+    t.app.press("id:code-board")?;
+    t.app.wait_for("id:task-open")?;
+    t.app.press("id:task-open")?;
+    t.app.wait_for("id:task-rules-change")?;
+    t.app.press("id:task-rules-change")?;
+    t.app.wait_for("id:review-profile-2")?;
+    assert!(!t.app.screen().enabled("id:rules-save")?);
+    t.app.press("id:review-profile-2")?;
+    t.app.press("text:Second · alias")?;
+    assert!(!t.app.screen().enabled("id:rules-save")?);
+    t.app.press("id:review-profile-1")?;
+    t.app.press("text:First · alias")?;
+    assert!(t.app.screen().enabled("id:rules-save")?);
+    t.app.press("id:rules-save")?;
+    t.app.wait_for("id:task-rules-change")?;
+    t.app.press("id:task-rules-change")?;
+    t.app.wait_for("First · alias")?;
+    t.app.wait_for("Second · alias")?;
+    Ok(())
+}
+
+#[test]
 fn a_fork_requires_an_explicit_remote_choice() -> Result<(), String> {
     let mut t = open(vec![], |_| {});
     t.enter_code()?;

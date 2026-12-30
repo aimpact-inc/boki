@@ -220,7 +220,7 @@ impl Environment for HostClock {
     }
 }
 
-/// No-op `Results` sink storing metadata only while real artifact storage attaches externally.
+/// Keeps complete task payloads in this process. Artifact storage attaches separately.
 #[derive(Debug, Default)]
 pub struct InMemoryResults {
     kept: Mutex<Vec<(Digest, String)>>,
@@ -1053,6 +1053,7 @@ pub struct HostAccountSnapshot {
 /// Plain model provider snapshot projected from `byok_device::providers::Providers` (no raw keys).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostProviderSnapshot {
+    pub profile_hash: String,
     pub name: String,
     pub protocol: String,
     pub base_url: String,
@@ -3152,6 +3153,9 @@ impl PersonalHostBridge {
         };
         let app = App {
             runs: turns.runs().clone(),
+            #[cfg(target_os = "macos")]
+            results: Arc::new(crate::managed::identity::CodeResults::new(store.clone())),
+            #[cfg(not(target_os = "macos"))]
             results: Arc::new(InMemoryResults::default()),
             address_key: AddressKey::new(address_secret),
             live: Live::with_snapshot_bytes(config.live_snapshot_bytes),
@@ -6003,6 +6007,7 @@ impl PersonalHostBridge {
                         KeyState::NotNeeded => ProviderKeyState::NotNeeded,
                     };
                     out.push(HostProviderSnapshot {
+                        profile_hash: profile.binding.profile_hash.as_str().to_owned(),
                         name: profile.binding.profile_ref.as_str().to_owned(),
                         protocol: protocol.to_owned(),
                         base_url: profile.provider.base_url,
@@ -6627,14 +6632,17 @@ pub fn decide_send_once(
 #[cfg(target_os = "macos")]
 impl PersonalHostBridge {
     pub(crate) async fn require_code_worker(&self) -> Result<(), TaskError> {
-        self.code_seat().await.map(drop)
+        self.code_seat(None).await.map(drop)
     }
 
     /// The model that works on tasks, for a question of its own. The profile and its key are read
     /// now, so a change of the user is for the next question.
-    pub(crate) async fn code_model(&self) -> Result<crate::managed::review::Model, TaskError> {
+    pub(crate) async fn code_model(
+        &self,
+        profile: Option<&crate::tasks::ReviewProfile>,
+    ) -> Result<crate::managed::review::Model, TaskError> {
         let failed = |error: String| TaskError::Execution(error);
-        let seat = self.code_seat().await?;
+        let seat = self.code_seat(profile).await?;
         let target = HarnessTarget {
             harness_id: HarnessId::new(&seat.runtime).map_err(|e| failed(e.to_string()))?,
             selection: seat.selection,
@@ -6665,7 +6673,10 @@ impl PersonalHostBridge {
         })
     }
 
-    async fn code_seat(&self) -> Result<Seat, TaskError> {
+    async fn code_seat(
+        &self,
+        review_profile: Option<&crate::tasks::ReviewProfile>,
+    ) -> Result<Seat, TaskError> {
         if !self.config.host_approves
             || self
                 .workers
@@ -6677,16 +6688,30 @@ impl PersonalHostBridge {
                 "Start the local Boki Worker with tool approvals first.",
             ));
         }
-        let (wanted, _) = self
-            .seat
-            .board
-            .model_and_basis(&self.bot_id, false, None)
-            .await
-            .map_err(|e| TaskError::Execution(e.to_string()))?;
+        let wanted = match review_profile {
+            Some(profile) => Some(profile.name.clone()),
+            None => {
+                self.seat
+                    .board
+                    .model_and_basis(&self.bot_id, false, None)
+                    .await
+                    .map_err(|e| TaskError::Execution(e.to_string()))?
+                    .0
+            }
+        };
         let chosen = self
             .seat
             .seat(wanted.as_deref())?
             .map_err(TaskError::Execution)?;
+        if let Some(profile) = review_profile
+            && !matches!(&chosen.selection, HarnessSelection::ByokProfile { provider_profile, .. }
+                if provider_profile.profile_ref.as_str() == profile.name
+                    && provider_profile.profile_hash.as_str() == profile.hash)
+        {
+            return Err(TaskError::Refused(
+                "Select an available provider profile for each reviewer.",
+            ));
+        }
         if chosen.runtime != "pi" {
             return Err(TaskError::Refused(
                 "Select a Pi model for Boki tasks in Settings.",

@@ -71,8 +71,11 @@ def respond(text):
         threads = main_state(text)["threads"]
         report = next(row["last"] for row in threads if (row.get("last") or "").endswith(" for " + agent))
         return "received " + report
-    if "# Request of the main thread\n[[verify]] " in text:
-        return "checked " + text.rsplit("[[verify]] ", 1)[1]
+    header = "# Request of the main thread\n"
+    if header in text:
+        request = json.loads(text.rsplit(header, 1)[1].splitlines()[0])
+        if request.startswith("[[verify]] "):
+            return "checked " + request.removeprefix("[[verify]] ")
     if "[[totals]]" in text:
         return "fixture-totals " + json.dumps(totals())
     return "ok"

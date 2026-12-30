@@ -308,6 +308,14 @@ impl Controller {
                     .push("Boki could not verify the high-risk paths for this version.".into()),
             }
         }
+        if let Some(policy) = &facts.policy
+            && let Some(Reviews::Needed {
+                count,
+                other_model: true,
+            }) = policy.reviews
+        {
+            facts.attests_reviewer_model = policy.review_profiles.len() >= usize::from(count);
+        }
         if accepted(&basis.record).is_some_and(|(_, it)| it.candidate == version.id) {
             facts.delivered = self.past(basis).await?.state();
             if facts.delivered == Delivered::No {
@@ -620,7 +628,8 @@ impl Controller {
                 if !allows_delivery(&basis) {
                     return Err(DeliveryError::Refused(TARGET_NOT_ALLOWED));
                 }
-                if host.verified_tip(&basis).await.map_err(|_| changed())? != Some(expected) {
+                let (tip, _) = host.verified_tip(&basis).await.map_err(|_| changed())?;
+                if tip != Some(expected) {
                     return Err(changed());
                 }
                 Ok(())

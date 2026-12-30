@@ -451,6 +451,7 @@ fn full() -> BokiState {
             ("backup", "gpt-4.1", "https://api.openai.com/v1", ProviderKeyState::Missing),
         ]
         .map(|(name, model, url, key_state)| ProviderRecord {
+            profile_hash: format!("gallery-{name}").into(),
             id: name.into(),
             name: name.into(),
             protocol: "openai-chat".into(),

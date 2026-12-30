@@ -490,6 +490,7 @@ fn apply_host_snapshot_to_state(store: BokiStore, state: &mut BokiState, snap: H
         .map(|p| {
             let enabled = !matches!(p.key_state, crate::store::ProviderKeyState::Missing);
             ProviderRecord {
+                profile_hash: p.profile_hash.into(),
                 id: SharedString::from(p.name.clone()),
                 name: SharedString::from(p.name),
                 protocol: SharedString::from(p.protocol),

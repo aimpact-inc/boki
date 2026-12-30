@@ -164,8 +164,34 @@ pub(super) fn panel(d: Desk, work: &Work) -> Option<impl IntoElement> {
     if implementer_unknown {
         body = body.child(label(move || tr("work.missingImplementerModel")));
     }
+    if let Some(candidate) = &verdict.candidate {
+        let mut shown = std::collections::BTreeSet::new();
+        for by in work.basis.record.implementers(&candidate.id) {
+            if let By::Agent(agent) = by
+                && let Some(model) = agent.model.clone()
+                && shown.insert(model.clone())
+            {
+                body = body.child(caption(move || {
+                    trf!("work.implementedWith", model = model.clone())
+                }));
+            }
+        }
+    }
     if can_ask {
-        body = body.child(caption(move || tr("work.reviewsSent")));
+        let profiles = work.basis.rules.get().map(|rules| &rules.review_profiles);
+        if let Some(profiles) = profiles.filter(|profiles| !profiles.is_empty()) {
+            let profiles = crate::managed::reviewers(&work.basis.record, verdict)
+                .iter()
+                .filter_map(|(index, _)| profiles.get(*index))
+                .map(|profile| profile.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            body = body.child(caption(move || {
+                trf!("work.reviewsSentToProfiles", profiles = profiles.clone())
+            }));
+        } else {
+            body = body.child(caption(move || tr("work.reviewsSent")));
+        }
     }
     let here = verdict.candidate.as_ref().map(|it| &it.id);
     let elsewhere = work.reviewing.as_ref();
@@ -229,6 +255,15 @@ pub(super) fn line(d: Desk, work: &Work, id: &str, evidence: &Evidence) -> impl 
         By::User => tr("work.you"),
         By::Boki => tr("code.boki"),
     });
+    let reviewer = match &evidence.by {
+        By::Agent(agent) if agent.model.is_some() => format!(
+            "{} · {}",
+            reviewer,
+            agent.model.as_deref().unwrap_or_default()
+        )
+        .into(),
+        _ => reviewer,
+    };
     let counts = worth == Worth::Counts;
     let look = match &opinion {
         Opinion::Passes { .. } if counts => StatusLook::GOOD,

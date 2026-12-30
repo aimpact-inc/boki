@@ -259,7 +259,7 @@ impl Controller {
     pub(super) async fn rebase(&self, task: &str, candidate: &str) -> Result<(), TaskError> {
         let basis = self.tasks.basis(task).await?;
         let version = basis.record.candidate().ok_or(TaskError::Stale)?.clone();
-        let onto = self.verified_tip(&basis).await?;
+        let (onto, ready) = self.verified_tip(&basis).await?;
         let onto = onto.ok_or(TaskError::Refused(NOT_NOW))?;
         let facts = self.facts_at(&basis, Some(onto.clone())).await?;
         // Another window was faster.
@@ -296,6 +296,7 @@ impl Controller {
         };
 
         let _guard = self.gate.lock().await;
+        self.tasks.dependencies().still_current(&ready)?;
         if self.is_merging(task) {
             return Err(TaskError::Refused(NOT_NOW));
         }

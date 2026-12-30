@@ -96,6 +96,7 @@ fn rules(id: &str) -> Rules {
         pull_requests: vec![],
         high_risk_paths: vec![],
         incremental_review: false,
+        review_profiles: vec![],
         revision: 1,
     }
 }

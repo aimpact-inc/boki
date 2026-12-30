@@ -321,9 +321,12 @@ impl Runner {
 
     fn show(&self, checking: Option<(String, Checking)>) {
         self.with(|places| {
-            if let Some(now) = &mut places.now {
-                now.checking = checking;
+            let Some(now) = &mut places.now else { return };
+            if checking.is_some() {
+                let is_old = |it: &Asked| it.task == now.task && it.refused.is_some();
+                places.asked.retain(|it| !is_old(it));
             }
+            now.checking = checking;
         });
     }
 
@@ -514,8 +517,16 @@ impl Controller {
     async fn begin(&self, press: &mut Press) -> Result<Option<(Basis, Started)>, TaskError> {
         let (task, candidate) = (press.task.as_str(), press.candidate.as_str());
         let _guard = self.gate.lock().await;
-        let basis = self.tasks.basis(task).await?;
-        let verdict = decide(&basis.record, &self.verified_facts(&basis).await?);
+        let mut tries = 0;
+        let (basis, facts) = loop {
+            let basis = self.tasks.basis(task).await?;
+            match self.verified_facts(&basis).await {
+                // The task or the project was edited meanwhile. The press is about the version.
+                Err(TaskError::Stale) if tries < MAX_CAS_RETRIES => tries += 1,
+                facts => break (basis, facts?),
+            }
+        };
+        let verdict = decide(&basis.record, &facts);
         let Some(version) = verdict.candidate.as_ref().filter(|it| it.id == candidate) else {
             return Err(TaskError::Stale);
         };

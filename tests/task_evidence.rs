@@ -1772,6 +1772,7 @@ async fn an_acceptance_under_another_policy_does_not_go_out() {
         reviews: Some(other_models(2)),
         valid_ms: Some(10),
         incremental_review: false,
+        review_profiles: vec![],
         unclear: vec!["Is this risky?".into()],
         ..Policy::default()
     };

@@ -14,8 +14,8 @@ use super::fence::Fence;
 use super::{Work, WorkAction};
 use crate::bridge::{HostClock, PersonalHostBridge};
 use crate::tasks::{
-    Basis, By, Entry, Fact, Facts, HostStep, Missing, Outcome, Project, Sender, Stage, Submission,
-    TaskError, UserStep, Verdict, decide,
+    Basis, By, Entry, Fact, Facts, HostStep, Missing, Outcome, Project, Ready, Sender, Stage,
+    Submission, TaskError, UserStep, Verdict, decide,
 };
 
 /// Bytes of what the next run is told. Only the earlier changes give way to it: the findings count
@@ -39,7 +39,7 @@ fn part(words: &str, max: usize) -> String {
 
 impl Run {
     /// What the run after this one goes on from.
-    pub fn content(&self, basis: &Basis, bot: &str) -> Option<Content> {
+    pub fn content(&self, basis: &Basis, bot: &str, model: Option<String>) -> Option<Content> {
         let Some(made) = &self.made else {
             return self.given.clone();
         };
@@ -60,7 +60,11 @@ impl Run {
         Some(Content {
             commit: made.commit.clone(),
             base: self.report.base.clone(),
-            makers: if told { vec![] } else { self.makers(bot) },
+            makers: if told {
+                vec![]
+            } else {
+                self.makers(bot, model)
+            },
         })
     }
 }
@@ -77,21 +81,26 @@ impl Controller {
         self.tip(&basis.project, branch).await
     }
 
-    /// Rechecks the same GitHub target and local ancestry the run starts from.
-    pub(super) async fn verified_tip(&self, basis: &Basis) -> Result<Option<String>, TaskError> {
-        let (task, project, _, github) = self.tasks.verified_task(&basis.task.id).await?;
+    /// Rechecks the same GitHub target and local ancestry the run starts from, and tells for whom.
+    /// Who writes later than that asks first whether [`Ready`] is still current.
+    pub(super) async fn verified_tip(
+        &self,
+        basis: &Basis,
+    ) -> Result<(Option<String>, Ready), TaskError> {
+        let (task, project, ready, github) = self.tasks.verified_task(&basis.task.id).await?;
         if task.revision != basis.task.revision || project.revision != basis.project.revision {
             return Err(TaskError::Stale);
         }
-        match task.brief.delivery {
-            Some(_) => self.base(&task, &project, github).await.map(Some),
+        let tip = match task.brief.delivery {
+            Some(_) => Some(self.base(&task, &project, github).await?),
             // A candidate without a delivery target retains its frozen starting point.
-            None => Ok(None),
-        }
+            None => None,
+        };
+        Ok((tip, ready))
     }
 
     pub(super) async fn verified_facts(&self, basis: &Basis) -> Result<Facts, TaskError> {
-        let tip = self.verified_tip(basis).await?;
+        let (tip, _) = self.verified_tip(basis).await?;
         self.facts_at(basis, tip).await
     }
 
@@ -296,7 +305,7 @@ impl Controller {
             base: run.report.base.clone(),
             commit: made.commit,
             told: run.told,
-            implementers: run.makers(&self.bot),
+            implementers: run.makers(&self.bot, self.response_model(run).await?),
             limits: made.limits,
         };
         let facts = self.facts(&basis).await?;

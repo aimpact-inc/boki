@@ -19,7 +19,7 @@ use crate::rows::{MAX_CAS_RETRIES, json_change, keys};
 const REGISTRY: &str = "boki.project_registry";
 const PROJECT_FORMAT: u32 = 3;
 const TASK_FORMAT: u32 = 2;
-const RULES_FORMAT: u32 = 6;
+const RULES_FORMAT: u32 = 7;
 const TASKS: &str = "boki.task";
 const SOURCES: &str = "boki.task_source";
 const REQUESTS: &str = "boki.task_request";
@@ -411,9 +411,8 @@ impl TaskStore {
             return Ok(StoredRules::None);
         };
         let Format { format } = serde_json::from_str(&row.value).map_err(broken)?;
-        // What the older ones lack has a true default at its type. No released build wrote format 2,
-        // and what another branch writes as 5 has fields that this build would drop.
-        if !matches!(format, 1 | 3 | 4 | RULES_FORMAT) {
+        // What the older ones lack has a true default at its type. No released build wrote format 2.
+        if !matches!(format, 1 | 3 | 5 | 6 | RULES_FORMAT) {
             return Ok(StoredRules::Newer);
         }
         let rules = serde_json::from_str(&row.value).map_err(broken)?;

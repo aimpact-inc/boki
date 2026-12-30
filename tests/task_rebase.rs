@@ -897,65 +897,65 @@ async fn a_record_of_another_version_of_boki_concerns_only_its_own_task() {
     stage.end().await;
 }
 
-/// These fields of an object, and no other.
-fn only(body: &Value, fields: &[&str]) -> Value {
-    let field = |name: &&str| ((*name).to_owned(), body[*name].clone());
-    fields.iter().map(field).collect()
-}
-
-/// The row of an entry as Boki wrote it in this format.
+/// The row of an entry as the Boki of this format wrote it. Only ids, digests and times are taken
+/// from the present one.
 fn as_written(format: u32, body: &Value) -> Value {
-    let entry = &body["entry"];
-    let kind = entry["kind"].as_str().unwrap();
-    let mut old = match kind {
-        "candidate" => {
-            let fields = [
-                "id",
-                "repository",
-                "base",
-                "commit",
-                "target",
-                "implementers",
-                "limits",
-            ];
-            only(entry, &fields)
-        }
+    let it = &body["entry"];
+    let agent = |of: &Value| json!({ "kind": "agent", "id": of["id"], "run": of["run"], "model": of["model"] });
+    let entry = match it["kind"].as_str().unwrap() {
+        "candidate" => json!({
+            "kind": "candidate", "id": it["id"],
+            "repository": { "host": "github.com", "id": 42 },
+            "base": it["base"], "commit": it["commit"], "target": it["target"],
+            "implementers": [agent(&it["implementers"][0])], "limits": it["limits"],
+        }),
         "asked" => {
-            let fields = [
-                "candidate",
-                "since",
-                "policy",
-                "brief",
-                "count",
-                "other_model",
-                "seats",
-            ];
-            only(entry, &fields)
+            let seat = &it["seats"][0];
+            json!({
+                "kind": "asked", "candidate": it["candidate"], "since": null,
+                "policy": it["policy"], "brief": it["brief"], "count": 1, "other_model": false,
+                "seats": [{
+                    "id": seat["id"], "reviewer": seat["reviewer"], "model": seat["model"],
+                    "input": seat["input"],
+                }],
+            })
         }
         "evidence" => {
-            let fields = [
-                "candidate",
-                "fact",
-                "by",
-                "covers",
-                "limits",
-                "at",
-                "artifact",
-            ];
-            only(entry, &fields)
+            let (fact, by) = match it["fact"]["kind"].as_str().unwrap() {
+                "check" => {
+                    let definition = &it["fact"]["definition"];
+                    let fact = json!({
+                        "kind": "check", "check": "ok", "definition": definition,
+                        "outcome": "passed",
+                    });
+                    (fact, json!({ "kind": "boki" }))
+                }
+                _ => {
+                    let mut fact = json!({
+                        "kind": "review", "review": it["fact"]["review"],
+                        "opinion": { "kind": "passes", "remarks": [] },
+                    });
+                    if format == 3 {
+                        fact["full_input"] = json!(true);
+                    }
+                    (fact, agent(&it["by"]))
+                }
+            };
+            json!({
+                "kind": "evidence", "candidate": it["candidate"], "fact": fact, "by": by,
+                "covers": it["covers"], "limits": it["limits"], "at": it["at"],
+                "artifact": it["artifact"],
+            })
         }
         "sent_back" => json!({
-            "candidate": entry["candidate"], "reason": "More", "by": { "kind": "user" },
+            "kind": "sent_back", "candidate": it["candidate"], "reason": "More",
+            "by": { "kind": "user" },
         }),
         other => panic!("{other}"),
     };
-    old["kind"] = json!(kind);
-    if format == 1 && kind == "evidence" {
-        old["fact"].as_object_mut().unwrap().remove("full_input");
-    }
     json!({
         "format": format, "request": body["request"], "input": body["input"], "at": body["at"],
-        "entry": old,
+        "entry": entry,
     })
 }
 
@@ -1014,9 +1014,16 @@ async fn what_an_earlier_boki_has_stored_goes_on() {
         add(ENTRIES, key, None, picture, vec![place]);
         let head = json!({ "format": format });
         add(HEADS, task.id.clone(), Some(last), head, vec![]);
-        let known = stage.row(RULES, &stage.project).await;
-        let mut rules = only(&known, &["checks", "reviews", "valid_ms"]);
-        rules["format"] = json!(format);
+        let limit = &stage.row(RULES, &stage.project).await["checks"][0]["limit_s"];
+        let mut rules = json!({
+            "format": format,
+            "checks": [{
+                "name": "ok", "command": "test -f list.txt || test -f items.txt",
+                "limit_s": limit,
+            }],
+            "reviews": { "kind": "needed", "count": 1, "other_model": false },
+            "valid_ms": null,
+        });
         if format == 3 {
             rules["local_delivery"] = json!(["main"]);
         }
@@ -1075,7 +1082,7 @@ async fn rules_that_only_another_boki_can_read_stay() {
         };
         command(&stage.host, request, action).await
     };
-    for format in [2, 5] {
+    for format in [2, 4, 8] {
         body["format"] = json!(format);
         put(&stage.store(), RULES, &stage.project, &body, &[]).await;
         assert_eq!(stage.board().await.tasks.len(), 1);
@@ -1104,9 +1111,12 @@ async fn rules_that_only_another_boki_can_read_stay() {
         }
         assert_eq!(stage.row(RULES, &stage.project).await, body);
     }
-    body["format"] = json!(4);
-    put(&stage.store(), RULES, &stage.project, &body, &[]).await;
-    assert_eq!(stage.look(&task).await.verdict.stage, Stage::ToAccept);
+    // The older ones that have no say about carrying reviews or pull requests, and the one now.
+    for format in [5, 6, 7] {
+        body["format"] = json!(format);
+        put(&stage.store(), RULES, &stage.project, &body, &[]).await;
+        assert_eq!(stage.look(&task).await.verdict.stage, Stage::ToAccept);
+    }
     stage.end().await;
 }
 
