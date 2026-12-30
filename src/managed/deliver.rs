@@ -605,7 +605,8 @@ impl Controller {
                 if !allows_delivery(&basis) {
                     return Err(DeliveryError::Refused(TARGET_NOT_ALLOWED));
                 }
-                if host.verified_tip(&basis).await.map_err(|_| changed())? != Some(expected) {
+                let (tip, _) = host.verified_tip(&basis).await.map_err(|_| changed())?;
+                if tip != Some(expected) {
                     return Err(changed());
                 }
                 Ok(())
