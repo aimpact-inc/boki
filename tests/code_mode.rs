@@ -281,6 +281,18 @@ fn start() -> Headless {
 
 const SOON: Duration = Duration::from_secs(5);
 
+impl Test {
+    /// Nothing is listed until `hc` and GitHub have answered.
+    fn enter_code(&mut self) -> Result<(), String> {
+        self.app.press("id:mode-code")?;
+        self.app
+            .wait_until("an answer of hc and GitHub", SOON, |screen| {
+                let mut texts = screen.texts().into_iter();
+                !texts.any(|it| it.contains("Checking hc and GitHub"))
+            })
+    }
+}
+
 fn rows(app: &Headless) -> usize {
     app.screen().count("id:code-session").expect("a selector")
 }
@@ -299,7 +311,7 @@ fn only_the_agents_of_this_computer_are_listed() -> Result<(), String> {
         ],
         |_| {},
     );
-    t.app.press("id:mode-code")?;
+    t.enter_code()?;
     t.app.wait_for("Fix the build")?;
     t.app.wait_for("Claude Code · Working")?;
     t.app.wait_for("Pi · Quiet")?;
@@ -315,7 +327,7 @@ fn an_agent_that_asks_is_counted() -> Result<(), String> {
         vec![terminal("t1", Some("claude-code"), "working", "Fix")],
         |_| {},
     );
-    t.app.press("id:mode-code")?;
+    t.enter_code()?;
     t.app.wait_for("Claude Code · Working")?;
     assert!(
         !t.app
@@ -357,7 +369,7 @@ fn what_waits_for_the_user_stands_on_top() -> Result<(), String> {
         vec![terminal("t1", Some("claude-code"), "idle", "Rests"), asks],
         |_| {},
     );
-    t.app.press("id:mode-code")?;
+    t.enter_code()?;
     // It is away from its project, so it names it.
     t.app.wait_for("Codex · Needs you · beta")?;
     assert!(order(&t.app, "Asks") < order(&t.app, "Rests"));
@@ -407,7 +419,7 @@ fn the_inbox_shows_what_waits_in_many_projects() -> Result<(), String> {
         core.shows.push(frame(4, DATA, b"Results on screen"));
     });
     t.app.wait_for(FIVE)?;
-    t.app.press("id:mode-code")?;
+    t.enter_code()?;
     t.app.wait_for("id:code-inbox-page")?;
     let counts = |app: &Headless| {
         (
@@ -483,7 +495,7 @@ fn the_inbox_keeps_a_result_if_its_terminal_never_opens() -> Result<(), String> 
         vec![terminal("t1", Some("codex"), "done", "Unseen")],
         |_| {},
     );
-    t.app.press("id:mode-code")?;
+    t.enter_code()?;
     t.app.wait_for("id:code-inbox-row >> text:Unseen")?;
     assert_eq!(inbox(&t.app, "Ready for you"), 1);
     // The subscription lives, but new connections fail.
@@ -506,7 +518,7 @@ fn what_waits_in_a_folded_project_is_found_answered_and_gone() -> Result<(), Str
         ],
         |_| {},
     );
-    t.app.press("id:mode-code")?;
+    t.enter_code()?;
     t.app.wait_for("Nothing needs you")?;
     t.app.press("id:code-group >> nth=1")?;
     t.app.wait_for_gone("id:code-sessions >> text:Asks", SOON)?;
@@ -545,7 +557,7 @@ fn without_a_connection_nobody_says_that_nothing_waits() -> Result<(), String> {
         vec![terminal("t1", Some("claude-code"), "blocked", "Asks")],
         |_| {},
     );
-    t.app.press("id:mode-code")?;
+    t.enter_code()?;
     t.app.wait_for("label:1 waiting for you")?;
     t.core.lock().away = true;
     t.core.hang_up();
@@ -569,7 +581,7 @@ fn a_state_that_boki_does_not_know_is_not_all_clear() -> Result<(), String> {
         ],
         |_| {},
     );
-    t.app.press("id:mode-code")?;
+    t.enter_code()?;
     t.app.wait_for("1 in progress")?;
     assert_eq!(inbox(&t.app, "Status unknown"), 1);
     t.app.wait_for("1 may need you")?;
@@ -586,7 +598,7 @@ fn a_state_that_boki_does_not_know_is_not_all_clear() -> Result<(), String> {
 #[test]
 fn another_terminal_at_the_same_address_is_not_opened() -> Result<(), String> {
     let mut t = open(vec![terminal("t1", Some("codex"), "idle", "First")], |_| {});
-    t.app.press("id:mode-code")?;
+    t.enter_code()?;
     t.app.press("id:code-session")?;
     let core = t.core.clone();
     t.app
@@ -613,7 +625,7 @@ fn the_way_back_leads_to_the_same_line() -> Result<(), String> {
         )
     });
     let mut t = open(terminals.collect(), |_| {});
-    t.app.press("id:mode-code")?;
+    t.enter_code()?;
     t.app.wait_for("id:code-inbox-page")?;
     t.app.scroll("id:code-inbox-page", Points(10_000.0))?;
     let at = |app: &Headless| {
@@ -675,7 +687,7 @@ fn a_connection_that_returns_leaves_the_keyboard_to_the_search() -> Result<(), S
         ],
         |_| {},
     );
-    t.app.press("id:mode-code")?;
+    t.enter_code()?;
     t.app.press("id:code-inbox-row >> nth=0")?;
     let core = t.core.clone();
     t.app
@@ -707,7 +719,7 @@ fn the_way_back_leads_to_the_same_project() -> Result<(), String> {
         ],
         |_| {},
     );
-    t.app.press("id:mode-code")?;
+    t.enter_code()?;
     t.app.press("id:code-projects >> text:alpha")?;
     t.app.wait_for("Inbox · alpha")?;
     t.app.press("id:code-inbox-row")?;
@@ -775,7 +787,7 @@ fn a_repository_is_one_project_and_a_shared_worktree_one_row() -> Result<(), Str
         ],
         |_| {},
     );
-    t.app.press("id:mode-code")?;
+    t.enter_code()?;
     t.app.wait_for("Codex · Quiet · shop-prices")?;
     let projects = t.app.screen().texts();
     assert_eq!(projects.iter().filter(|text| **text == "shop").count(), 1);
@@ -803,7 +815,7 @@ fn the_list_is_built_anew_when_the_connection_returns() -> Result<(), String> {
         vec![terminal("t1", Some("claude-code"), "idle", "First")],
         |_| {},
     );
-    t.app.press("id:mode-code")?;
+    t.enter_code()?;
     t.app.wait_for("First")?;
     t.core
         .lock()
@@ -821,7 +833,7 @@ fn a_core_that_lacks_something_is_not_used() -> Result<(), String> {
         vec![terminal("t1", Some("codex"), "idle", "Hidden")],
         |core| core.features.retain(|f| *f != "automatic_input"),
     );
-    t.app.press("id:mode-code")?;
+    t.enter_code()?;
     t.app.wait_for("Your coding terminals need an update")?;
     assert_eq!(rows(&t.app), 0);
     Ok(())
@@ -845,7 +857,7 @@ fn a_terminal_shows_every_byte_and_tells_typing_from_answers() -> Result<(), Str
         vec![terminal("t1", Some("claude-code"), "idle", "Talk")],
         |core| core.shows = vec![first, rest, both, line, on],
     );
-    t.app.press("id:mode-code")?;
+    t.enter_code()?;
     t.app.wait_for("Talk")?;
     t.app.press("Talk")?;
     t.app.wait_for("three")?;
@@ -889,7 +901,7 @@ fn each_side_is_found_as_it_was_left() -> Result<(), String> {
         vec![terminal("t1", Some("claude-code"), "idle", "Talk")],
         |_| {},
     );
-    t.app.press("id:mode-code")?;
+    t.enter_code()?;
     t.app.wait_for("Talk")?;
     t.app.press("Talk")?;
     t.app.wait_for("id:terminal")?;
@@ -925,7 +937,7 @@ fn github_loss_hides_the_inbox_board_and_search_results() -> Result<(), String> 
         |_| {},
     );
     let access = ACCESS.lock().unwrap().take().unwrap();
-    t.app.press("id:mode-code")?;
+    t.enter_code()?;
     t.app.wait_for("id:code-inbox-page")?;
     access.send_replace(Some("code.ghLogin".into()));
     t.app.wait_for("id:code-unavailable")?;
@@ -1561,7 +1573,7 @@ fn a_session_becomes_a_task_only_after_the_owner_confirms_a_project() -> Result<
         vec![terminal("t1", Some("codex"), "working", "Export dates")],
         |_| {},
     );
-    t.app.press("id:mode-code")?;
+    t.enter_code()?;
     t.app.press("id:code-board")?;
     t.app.wait_for("id:task-board")?;
     assert!(t.app.screen().id("task-open").is_err());
@@ -1650,7 +1662,7 @@ fn one_press_accepts_and_merges_and_what_failed_can_be_done_again() -> Result<()
     let mut t = open(vec![], |_| {
         *BOARD.lock().unwrap() = Some(|board| to_accept(board, Merges::Ready));
     });
-    t.app.press("id:mode-code")?;
+    t.enter_code()?;
     t.app.press("id:code-board")?;
     t.app.press("id:task-open")?;
     t.app.wait_for("Accept and merge into main")?;
@@ -1695,7 +1707,7 @@ fn a_merge_that_runs_is_followed_until_its_copy_is_gone() -> Result<(), String> 
             }));
         });
     });
-    t.app.press("id:mode-code")?;
+    t.enter_code()?;
     t.app.press("id:code-board")?;
     t.app.press("id:task-open")?;
     t.app.wait_for("Merging into main…")?;
@@ -1713,7 +1725,7 @@ fn a_version_that_cant_be_merged_can_still_be_accepted() -> Result<(), String> {
     let mut t = open(vec![], |_| {
         *BOARD.lock().unwrap() = Some(|board| to_accept(board, Merges::Blocked(Blocked::Dirty)));
     });
-    t.app.press("id:mode-code")?;
+    t.enter_code()?;
     t.app.press("id:code-board")?;
     t.app.press("id:task-open")?;
     t.app.wait_for("Can’t be merged into main yet")?;
@@ -1741,7 +1753,7 @@ fn an_unknown_merge_is_looked_at_again_or_given_up_only_after_a_yes() -> Result<
         });
     });
     t.app.answer_dialogs_myself();
-    t.app.press("id:mode-code")?;
+    t.enter_code()?;
     t.app.press("id:code-board")?;
     t.app.press("id:task-open")?;
     t.app.wait_for("Unclear if main has it")?;
@@ -1785,7 +1797,7 @@ fn an_earlier_merge_names_its_own_branch_and_only_what_boki_knows() -> Result<()
             }));
         });
     });
-    t.app.press("id:mode-code")?;
+    t.enter_code()?;
     t.app.press("id:code-board")?;
     t.app.press("id:task-open")?;
     t.app.wait_for("Found in local release/2")?;
@@ -1806,7 +1818,7 @@ fn a_version_that_is_there_in_part_says_so() -> Result<(), String> {
             board.handover.borrow_mut().as_mut().unwrap().changed_later = true;
         });
     });
-    t.app.press("id:mode-code")?;
+    t.enter_code()?;
     t.app.press("id:code-board")?;
     t.app.press("id:task-open")?;
     t.app.wait_for("Mark as merged")?;
@@ -1820,7 +1832,7 @@ fn a_review_is_asked_for_read_and_sent_back() -> Result<(), String> {
     let mut t = open(vec![], |_| {
         *BOARD.lock().unwrap() = Some(BoardFixture::put_up)
     });
-    t.app.press("id:mode-code")?;
+    t.enter_code()?;
     t.app.press("id:code-board")?;
     t.app.press("id:task-open")?;
     // What leaves this computer, and whose allowance it takes, is said before the press.
