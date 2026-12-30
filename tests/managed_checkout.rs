@@ -1441,3 +1441,107 @@ async fn a_refused_launch_or_early_stop_frees_the_device_and_offline_restart_fin
         assert!(model.requests().is_empty());
     }
 }
+
+/// hc forgets a finished terminal after a day, and an answer to a launch can get lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_that_the_core_does_not_know_any_more_frees_the_device() {
+    use boki_app::managed::{Action, Phase};
+    use boki_app::tasks::{Brief, TaskAction, TaskCommand};
+    let (_temp, dir) = root();
+    let repo = dir.join("repository");
+    let fixture = common::code::CodeFixture::new();
+    fixture.connect(&repo, "one/shop");
+    fixture.set_sha(git(&repo, &["rev-parse", "HEAD"]).trim());
+    let open = || {
+        open_real_host(
+            PersonalHostConfig::new(
+                dir.join("data"),
+                "boki-desktop",
+                TenantId::new("tenant-managed").unwrap(),
+            )
+            .without_local_agent()
+            .with_code_socket(fixture.socket())
+            .with_github_cli(fixture.gh())
+            .with_runtime_source(RuntimeSource::WorkerBinary(find_boki_worker_binary()))
+            .with_runtime_executable("pi", find_pi_runtime_binary()),
+        )
+    };
+    let mut host = open();
+    let model = Model::default();
+    host.save_provider("local", "openai-chat", &model.serve().await, "test", KEY)
+        .unwrap();
+    host.bootstrap_host().await.unwrap();
+    let register = TaskAction::Register {
+        folder: repo.to_str().unwrap().into(),
+        target: None,
+    };
+    let command = |request: &str, action| TaskCommand {
+        request: request.into(),
+        action,
+    };
+    let project = host.task_command(command("register", register)).await;
+    let project = project.unwrap().id;
+    for name in ["forgotten", "forgotten-stop", "lost", "next"] {
+        let brief = Brief {
+            title: name.into(),
+            ..Brief::default()
+        };
+        let create = TaskAction::Create {
+            project: project.clone(),
+            brief,
+            source: None,
+            parent: None,
+        };
+        if name == "lost" {
+            fixture.answer_no_launch();
+        } else {
+            fixture.run_launches();
+        }
+        let task = host.task_command(command(name, create)).await.unwrap();
+        let start = host.manage(&task.id, task.revision, Action::Start).await;
+        let generation = start.expect(name).unwrap().generation;
+        let look = async |host: &PersonalHostBridge, action| {
+            let told = host.manage(&task.id, task.revision, action).await;
+            told.unwrap().unwrap()
+        };
+        let settle = async |host: &PersonalHostBridge, done: &dyn Fn(&_) -> bool| {
+            let mut last = String::new();
+            let end = std::time::Instant::now() + Duration::from_secs(45);
+            while std::time::Instant::now() < end {
+                let report = look(host, Action::Inspect).await;
+                if done(&report) {
+                    return report;
+                }
+                last = format!("{:?} {}", report.phase, report.summary);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            panic!("{name}: {last}");
+        };
+        if name != "lost" {
+            let live = |r: &boki_app::managed::Report| r.terminal.is_some();
+            let report = settle(&host, &live).await;
+            fixture.end_terminal();
+            if name == "forgotten-stop" {
+                // Git cannot add a repository without a commit.
+                git(Path::new(&report.checkout), &["init", "-q", "nested"]);
+            }
+            if name == "next" {
+                break;
+            }
+            host.shutdown().await;
+            drop(host);
+            fixture.run_launches();
+            host = open();
+            host.bootstrap_host().await.unwrap();
+        }
+        if name == "forgotten-stop" {
+            look(&host, Action::Stop(generation)).await;
+        }
+        let ended =
+            |r: &boki_app::managed::Report| matches!(r.phase, Phase::Failed | Phase::Stopped);
+        let end = settle(&host, &ended).await;
+        eprintln!("{name}: {:?} {}", end.phase, end.summary);
+        assert_eq!(host.active_code_task().await.unwrap(), None, "{name}");
+    }
+    host.shutdown().await;
+}
