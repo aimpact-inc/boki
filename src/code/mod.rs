@@ -640,13 +640,20 @@ impl CodeStore {
         })
     }
 
-    /// The user looks at what the session has now.
-    pub fn look_at(self, session: &Session) {
-        if Class::of(session.status) == Class::Result {
-            self.seen.update(|seen| {
-                seen.insert(session.id.clone(), session.since);
-            });
-        }
+    /// Whether this view is still backed by the same live subscription and selection.
+    pub(crate) fn still_viewing(self, id: &Id, core: &str) -> bool {
+        self.selected.get_untracked().as_ref() == Some(id)
+            && self.wire.get().is_some_and(|wire| {
+                let state = wire.state.borrow();
+                state.link == Link::Ready && state.core == core && state.session(id).is_some()
+            })
+    }
+
+    /// The shown version comes from the attach snapshot. The subscription may learn it later.
+    pub(crate) fn saw_result(self, id: &Id, version: u64) {
+        self.seen.update(|seen| {
+            seen.insert(id.clone(), version);
+        });
     }
 
     /// Remembers which side of Boki `tab` is on.

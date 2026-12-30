@@ -295,6 +295,7 @@ pub struct Stream {
 pub async fn attach(socket: &Path, core: &str, id: &Id, viewer: &Viewer) -> Result<Stream, Fault> {
     #[derive(Deserialize)]
     struct Opened {
+        address: String,
         created_ms: u64,
         status: Option<Status>,
         status_ms: Option<u64>,
@@ -339,7 +340,7 @@ pub async fn attach(socket: &Path, core: &str, id: &Id, viewer: &Viewer) -> Resu
             return Err(Fault::Outdated);
         }
         // The same core can have started anew, and its addresses with it.
-        if attached.terminal.created_ms != id.created {
+        if attached.terminal.address != id.address || attached.terminal.created_ms != id.created {
             return Err(Fault::Refused);
         }
         let result_at_attach = attached

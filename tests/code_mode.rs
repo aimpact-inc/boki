@@ -37,6 +37,7 @@ use nsh_testing::{DialogAnswer, Headless};
 use serde_json::{Value, json};
 
 const DATA: u8 = 0;
+const CREDIT: u8 = 1;
 const RESIZE: u8 = 3;
 const AUTOMATIC_INPUT: u8 = 6;
 
@@ -78,6 +79,7 @@ struct Core {
     shows: Vec<Vec<u8>>,
     /// The terminals that were opened, one after the other.
     opened: Vec<String>,
+    resumed: Vec<bool>,
     /// The kind and the payload of every frame that came for a terminal.
     heard: Vec<(u8, Vec<u8>)>,
     /// Nobody answers.
@@ -153,6 +155,7 @@ impl Fake {
         let terminal = {
             let mut core = self.lock();
             core.opened.push(address.as_str()?.to_owned());
+            core.resumed.push(asked["params"]["resumed"] == true);
             core.terminals
                 .iter()
                 .find(|t| t["address"] == *address)?
@@ -567,6 +570,94 @@ fn a_later_result_stays_unread_until_the_terminal_shows_it() -> Result<(), Strin
     t.app.press("id:code-back")?;
     t.app.wait_for("id:code-inbox-page")?;
     assert_eq!(inbox(&t.app, "Ready for you"), 0);
+    Ok(())
+}
+
+#[test]
+fn clearing_an_attached_screen_does_not_acknowledge_a_result() -> Result<(), String> {
+    let mut t = open(
+        vec![terminal(
+            "t1",
+            Some("claude-code"),
+            "done",
+            "Awaiting result",
+        )],
+        |core| {
+            core.shows
+                .push(frame(4, DATA, b"\x1b[2J\x1b[H\x1b]0;Not body text\x07"));
+        },
+    );
+    t.enter_code()?;
+    t.app.press("id:code-inbox-row >> text:Awaiting result")?;
+    let core = t.core.clone();
+    t.app.wait_until("control bytes consumed", SOON, |_| {
+        !core.heard(CREDIT).is_empty()
+    })?;
+    t.app.press("id:code-back")?;
+    t.app.wait_for("id:code-inbox-page")?;
+    assert_eq!(inbox(&t.app, "Ready for you"), 1);
+    Ok(())
+}
+
+#[test]
+fn a_displayed_result_can_be_known_before_its_subscription_event() -> Result<(), String> {
+    let mut t = open(
+        vec![terminal("t1", Some("claude-code"), "working", "Lagging")],
+        |_| {},
+    );
+    t.enter_code()?;
+    t.app.wait_for("id:code-session >> text:Lagging")?;
+    {
+        let mut core = t.core.lock();
+        core.terminals[0]["status"]["state"] = json!("done");
+        core.terminals[0]["status_ms"] = json!(11);
+        core.shows = vec![frame(4, DATA, b"result ahead of the subscription")];
+    }
+    t.app.press("id:code-session >> text:Lagging")?;
+    t.app.wait_for("result ahead of the subscription")?;
+    t.core.tell(&status_at("t1", "done", 11));
+    t.core.tell(
+        &json!({"seq": 3, "terminal": "t1", "type": "title", "data": {"title": "Caught up"}}),
+    );
+    t.app.wait_for("Caught up")?;
+    t.app.press("id:code-back")?;
+    t.app.wait_for("id:code-inbox-page")?;
+    assert_eq!(inbox(&t.app, "Ready for you"), 0);
+    assert_eq!(t.core.opened(), ["t1"]);
+    Ok(())
+}
+
+#[test]
+fn a_result_finishing_in_the_view_is_acknowledged_from_its_current_screen() -> Result<(), String> {
+    let mut t = open(
+        vec![terminal("t1", Some("claude-code"), "working", "Watched")],
+        |core| {
+            core.shows = vec![frame(4, DATA, b"still running")];
+        },
+    );
+    t.enter_code()?;
+    t.app.press("id:code-session >> text:Watched")?;
+    t.app.wait_for("still running")?;
+    t.app.type_text("label:Watched", "continue")?;
+    let core = t.core.clone();
+    t.app
+        .wait_until("input reached the original view", SOON, |_| {
+            core.heard(DATA) == b"continue"
+        })?;
+    {
+        let mut core = t.core.lock();
+        core.terminals[0]["status"]["state"] = json!("done");
+        core.terminals[0]["status_ms"] = json!(11);
+        core.shows = vec![frame(4, DATA, b"completed while watched")];
+    }
+    t.core.tell(&status_at("t1", "done", 11));
+    t.app.wait_for("completed while watched")?;
+    t.app.press("id:code-back")?;
+    t.app.wait_for("id:code-inbox-page")?;
+    assert_eq!(inbox(&t.app, "Ready for you"), 0);
+    assert_eq!(t.core.opened(), ["t1", "t1"]);
+    assert_eq!(t.core.lock().resumed, [false, true]);
+    assert_eq!(t.core.heard(DATA), b"continue");
     Ok(())
 }
 

@@ -2,7 +2,7 @@
 //! project, and the terminal of the one at hand.
 
 use nsh_base::{Terminal, TerminalApi};
-use nsh_core::prelude::*;
+use nsh_core::{element::after_answer, prelude::*};
 use nsh_design::{
     ButtonSize, ButtonVariant, CollapsibleOpen, CollapsibleTriggerLook, CommandItem, TabsValue,
     ToggleGroupValue, ToggleSize, button, collapsible, collapsible_trigger, sidebar_content,
@@ -915,6 +915,23 @@ fn session_terminal(code: CodeStore, session: Memo<Option<Session>>, id: Id) -> 
     };
     let lost = signal(false);
     let (tell_size, mut size) = watch::channel(None::<(u16, u16)>);
+    let (tell_result, mut result) = watch::channel(None);
+    effect({
+        let id = id.clone();
+        move || {
+            let wanted = session
+                .get()
+                .filter(|s| s.id == id && Class::of(s.status) == Class::Result)
+                .map(|s| s.since);
+            tell_result.send_if_modified(|before| {
+                let changed = *before != wanted;
+                *before = wanted;
+                changed
+            });
+        }
+    });
+    let snapshot = stored(None);
+    let acknowledged = stored(None);
 
     spawn(async move {
         let mut again = false;
@@ -936,39 +953,93 @@ fn session_terminal(code: CodeStore, session: Memo<Option<Session>>, id: Id) -> 
                 background,
                 again,
             };
-            let opened = background_attach(socket, core, id.clone(), viewer).await;
+            let mut asked_for = *result.borrow_and_update();
+            let opened =
+                background_attach(socket.clone(), core.clone(), id.clone(), viewer.clone()).await;
             if let (Some(mut stream), Some(api)) = (opened, screen.api::<TerminalApi>()) {
-                if again {
-                    api.reset();
-                } else {
+                api.reset();
+                if !again {
                     api.focus();
                 }
                 let now = *size.borrow_and_update();
                 if let Some((cols, rows)) = now.filter(|now| *now != (cols, rows)) {
                     let _ = stream.input.send(Input::Size(cols, rows));
                 }
+                snapshot.replace(stream.result_at_attach);
                 input.replace(Some(stream.input.clone()));
                 lost.set(false);
-                let mut displayed = false;
-                while let Some(mut bytes) = stream.output.recv().await {
-                    while let Ok(more) = stream.output.try_recv() {
-                        bytes.extend(more);
-                    }
-                    api.write_bytes(&bytes);
-                    if !displayed && !bytes.is_empty() {
-                        // DATA has no turn identifier. Only the attach snapshot can say
-                        // which result this screen already contained when it was opened.
-                        if let Some(shown) = session
-                            .get_untracked()
-                            .filter(|s| s.id == id && stream.result_at_attach == Some(s.since))
-                        {
-                            code.look_at(&shown);
+                loop {
+                    tokio::select! {
+                        changed = result.changed() => {
+                            if changed.is_err() {
+                                return;
+                            }
+                            let Some(version) = *result.borrow_and_update() else {
+                                continue;
+                            };
+                            if asked_for == Some(version)
+                                || stream.result_at_attach == Some(version)
+                                || !code.still_viewing(&id, &core)
+                            {
+                                continue;
+                            }
+                            asked_for = Some(version);
+
+                            // The live stream has no version on its DATA frames. Request a
+                            // fresh screen of the selected terminal, without taking its size.
+                            let (cols, rows) = (*size.borrow_and_update()).unwrap_or((cols, rows));
+                            let resumed = Viewer { cols, rows, again: true, ..viewer.clone() };
+                            let refreshed = background_attach(
+                                socket.clone(), core.clone(), id.clone(), resumed,
+                            ).await;
+                            if let Some(next) = refreshed.filter(|next| {
+                                next.result_at_attach == Some(version)
+                                    && *result.borrow() == Some(version)
+                                    && code.still_viewing(&id, &core)
+                            }) {
+                                api.reset();
+                                snapshot.replace(next.result_at_attach);
+                                input.replace(Some(next.input.clone()));
+                                if let Some((cols, rows)) = (*size.borrow_and_update())
+                                    .filter(|now| *now != (cols, rows))
+                                {
+                                    let _ = next.input.send(Input::Size(cols, rows));
+                                }
+                                stream = next;
+                            }
                         }
-                        displayed = true;
+                        received = stream.output.recv() => {
+                            let Some(mut bytes) = received else {
+                                break;
+                            };
+                            while let Ok(more) = stream.output.try_recv() {
+                                bytes.extend(more);
+                            }
+                            api.write_bytes(&bytes);
+                            let count = u32::try_from(bytes.len()).expect("no more than the credit");
+                            let _ = stream.input.send(Input::Drawn(count));
+
+                            if let Some(version) = stream.result_at_attach
+                                && acknowledged.get() != Some(version)
+                                && !api.text().trim().is_empty()
+                            {
+                                let (id, core) = (id.clone(), core.clone());
+                                after_answer(move || {
+                                    if acknowledged.get() != Some(version)
+                                        && snapshot.get() == Some(version)
+                                        && code.still_viewing(&id, &core)
+                                        && screen.api::<TerminalApi>()
+                                            .is_some_and(|api| !api.text().trim().is_empty())
+                                    {
+                                        code.saw_result(&id, version);
+                                        acknowledged.replace(Some(version));
+                                    }
+                                });
+                            }
+                        }
                     }
-                    let count = u32::try_from(bytes.len()).expect("no more than the credit");
-                    let _ = stream.input.send(Input::Drawn(count));
                 }
+                snapshot.replace(None);
                 input.replace(None);
                 again = true;
             }
