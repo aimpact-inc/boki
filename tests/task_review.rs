@@ -860,17 +860,43 @@ async fn only_distinct_reported_models_can_pass_across_a_restart() {
             count: 2,
             other_model: true,
         });
-        rules.review_profiles = vec!["review-b".into(), "review-c".into()];
-        let action = TaskAction::Rules {
-            project,
-            revision: 1,
+        let profile = |name: &str| {
+            let profile = host
+                .providers()
+                .list()
+                .unwrap()
+                .into_iter()
+                .flatten()
+                .find(|p| p.binding.profile_ref.as_str() == name)
+                .unwrap();
+            boki_app::tasks::ReviewProfile {
+                name: name.to_owned(),
+                hash: profile.binding.profile_hash.as_str().to_owned(),
+            }
+        };
+        let change = |revision, rules| TaskAction::Rules {
+            project: project.clone(),
+            revision,
             rules,
         };
-        command(&host, "switch-review", action).await.unwrap();
-        // Resolve every selected profile before sending the diff to any of them.
-        assert!(ask(&host, &task, &made).await.is_err());
-        assert_eq!(look(&host, &task).await.basis.record.rounds().count(), 0);
-        assert!(first.requests().is_empty() && shop.model.questions().is_empty());
+        rules.review_profiles = vec![profile("review-b")];
+        assert!(matches!(
+            command(&host, "incomplete", change(1, rules.clone())).await,
+            Err(TaskError::Refused(_))
+        ));
+        host.save_provider(
+            "review-c",
+            "openai-chat",
+            &first_url,
+            "requested-alias",
+            KEY,
+        )
+        .unwrap();
+        rules.review_profiles.push(profile("review-c"));
+        command(&host, "switch-review", change(1, rules.clone()))
+            .await
+            .unwrap();
+        // Reusing the name cannot silently move the second seat to a new endpoint.
         let second_url = second.serve_reporting(response).await;
         host.save_provider(
             "review-c",
@@ -880,6 +906,20 @@ async fn only_distinct_reported_models_can_pass_across_a_restart() {
             KEY,
         )
         .unwrap();
+        assert!(matches!(
+            ask(&host, &task, &made).await,
+            Err(TaskError::Refused(_))
+        ));
+        assert_eq!(look(&host, &task).await.basis.record.rounds().count(), 0);
+        assert!(
+            first.requests().is_empty()
+                && second.requests().is_empty()
+                && shop.model.questions().is_empty()
+        );
+        rules.review_profiles[1] = profile("review-c");
+        command(&host, "confirm-change", change(2, rules))
+            .await
+            .unwrap();
         first.say_after(4096, PASS);
         second.say_after(4096, PASS);
         ask(&host, &task, &made).await.unwrap();
@@ -953,7 +993,12 @@ async fn nobody_is_asked_where_another_model_is_wanted() {
         count: 1,
         other_model,
     };
-    set(&host, &project, 1, "true", wanted).await;
+    // An earlier version could ask for other models without choosing any profiles.
+    let store = SqliteStore::open(&shop.root.join("state/host/byok.sqlite")).unwrap();
+    let mut old = json!(host.project_rules(&project).await.unwrap().unwrap());
+    old["format"] = json!(3);
+    old["reviews"] = json!(wanted);
+    put(&store, "boki.project_policy", &project, &old, &[]).await;
     let work = look(&host, &task).await;
     assert_eq!(work.verdict.stage, Stage::InReview);
     let missing = &work.verdict.missing;

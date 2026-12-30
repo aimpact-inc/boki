@@ -23,13 +23,13 @@ use self::call::Reply;
 use self::input::Input;
 use super::controller::{Controller, blocking, error};
 use super::judge::now;
-use super::{REVIEWER, ReviewHandle, ReviewRecovery, Reviewing, UnkeptReview, checkout};
+use super::{ReviewHandle, ReviewRecovery, Reviewing, UnkeptReview, checkout, reviewers};
 use crate::board::sha256_hex;
 use crate::bridge::{PersonalHostBridge, write_private_atomic};
 use crate::rows::{json_change, keys};
 use crate::tasks::{
-    Agent, By, Evidence, Fact, HostStep, Missing, Opinion, RECORD_FULL, Record, Seat, Stage, Step,
-    TaskError, Verdict, Worth, decide,
+    Agent, By, Evidence, Fact, HostStep, Missing, Opinion, RECORD_FULL, Seat, Stage, Step,
+    TaskError, decide,
 };
 
 pub(crate) use self::call::Model;
@@ -170,35 +170,6 @@ impl Reviews {
             now.map(|now| now.stop.send_replace(true)).is_some()
         })
     }
-}
-
-/// So many as are still missing. One who ended without an answer can be asked again.
-fn reviewers(record: &Record, verdict: &Verdict) -> Vec<(usize, String)> {
-    let mut busy: Vec<&str> = vec![];
-    let mut wanted = 0;
-    for missing in &verdict.missing {
-        match missing {
-            Missing::OpenReview(seat) => busy.push(&seat.reviewer),
-            Missing::Reviews { needed, .. } => wanted = usize::from(*needed),
-            _ => {}
-        }
-    }
-    let judged = record.evidence().zip(&verdict.evidence);
-    busy.extend(judged.filter_map(
-        |((_, evidence), judged)| match (&evidence.by, judged.worth) {
-            (By::Agent(agent), Worth::Counts)
-                if Some(&evidence.candidate) == verdict.candidate.as_ref().map(|it| &it.id) =>
-            {
-                Some(agent.id.as_str())
-            }
-            _ => None,
-        },
-    ));
-    let free = (1..)
-        .map(|number| format!("{REVIEWER}{number}"))
-        .enumerate();
-    let free = free.filter(|(_, id)| !busy.contains(&id.as_str()));
-    free.take(wanted.saturating_sub(busy.len())).collect()
 }
 
 impl Controller {

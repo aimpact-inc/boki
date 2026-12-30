@@ -3174,6 +3174,7 @@ fn bot_with_a_plugin() -> BokiState {
     let mut state = chat_state();
     state.pending_approvals.clear();
     state.providers = vec![boki_app::store::ProviderRecord {
+        profile_hash: "fixture-fast".into(),
         id: "Fast".into(),
         name: "Fast".into(),
         protocol: "openai-chat".into(),

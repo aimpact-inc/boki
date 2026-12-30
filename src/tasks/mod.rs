@@ -18,7 +18,7 @@ pub use evidence::{
     HostStep, Kept, Opinion, Outcome, Record, Repository, Round, Seat, Seen, Submission, UserStep,
 };
 pub(crate) use evidence::{RECORD_FULL, SAME_AGAIN};
-pub use rules::{Basis, Check, Rules};
+pub use rules::{Basis, Check, ReviewProfile, Rules};
 pub use storage::TaskStore;
 pub use verdict::{
     Accepted, CheckGap, CheckRule, Delivered, Facts, Fix, Judged, Lapse, Missing, Policy,

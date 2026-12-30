@@ -2623,6 +2623,7 @@ fn each_cross_model_seat_requires_an_explicit_distinct_profile() -> Result<(), S
             board.store.update(|state| {
                 for name in ["First", "Second"] {
                     state.providers.push(boki_app::store::ProviderRecord {
+                        profile_hash: format!("fixture-{name}").into(),
                         id: name.into(),
                         name: name.into(),
                         model: "alias".into(),

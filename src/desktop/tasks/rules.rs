@@ -3,7 +3,7 @@
 use nsh_core::prelude::*;
 
 use super::{Desk, Screen, ask, controls, field};
-use crate::tasks::{Check, Project, Reviews, Rules, Task, TaskAction};
+use crate::tasks::{Check, Project, ReviewProfile, Reviews, Rules, Task, TaskAction};
 use crate::trf;
 use crate::ui::{
     caption, choice_input, form_field, icon_btn, notice, panel, primary_btn, quiet_btn, section,
@@ -23,6 +23,7 @@ pub(super) struct Form {
     reviews: Signal<SharedString>,
     other_model: Signal<bool>,
     profiles: [Signal<SharedString>; 5],
+    saved: Signal<Vec<ReviewProfile>>,
     local_delivery: Signal<SharedString>,
     high_risk_paths: Signal<SharedString>,
     incremental_review: Signal<bool>,
@@ -71,6 +72,7 @@ impl Form {
             reviews: field(),
             other_model: signal(false),
             profiles: std::array::from_fn(|_| field()),
+            saved: signal(vec![]),
             local_delivery: field(),
             high_risk_paths: field(),
             incremental_review: signal(false),
@@ -99,12 +101,13 @@ impl Form {
         };
         self.reviews.set(reviews.into());
         self.other_model.set(other_model);
+        self.saved.set(rules.review_profiles.clone());
         for (index, field) in self.profiles.iter().enumerate() {
             field.set(
                 rules
                     .review_profiles
                     .get(index)
-                    .cloned()
+                    .map(|profile| profile.hash.clone())
                     .unwrap_or_default()
                     .into(),
             );
@@ -121,7 +124,7 @@ impl Form {
     }
 
     /// None: something in it is missing.
-    fn read(self) -> Option<Rules> {
+    fn read(self, d: Desk) -> Option<Rules> {
         let checks: Option<Vec<_>> = self.checks.get().into_iter().map(Line::read).collect();
         let reviews = self.reviews.get();
         let reviews = if reviews.is_empty() {
@@ -155,11 +158,20 @@ impl Form {
             })
         ) {
             for field in &self.profiles[..self.seat_count()] {
-                let profile = field.get();
-                if profile.is_empty() || review_profiles.contains(&profile.to_string()) {
+                let hash = field.get();
+                let profile = d.store.read(|s| {
+                    s.providers
+                        .iter()
+                        .find(|p| p.enabled && p.profile_hash == hash)
+                        .map(|p| ReviewProfile {
+                            name: p.name.to_string(),
+                            hash: p.profile_hash.to_string(),
+                        })
+                })?;
+                if review_profiles.contains(&profile) {
                     return None;
                 }
-                review_profiles.push(profile.to_string());
+                review_profiles.push(profile);
             }
         }
         Some(Rules {
@@ -298,9 +310,9 @@ pub(super) fn page(d: Desk, project: Project) -> impl IntoElement {
                 .child(controls().child(primary_btn(
                     "rules-save",
                     move || tr("action.save"),
-                    move || d.pending.get() || form.read().is_none(),
+                    move || d.pending.get() || form.read(d).is_none(),
                     move || {
-                        if let Some(rules) = untracked(|| form.read()) {
+                        if let Some(rules) = untracked(|| form.read(d)) {
                             d.submit(TaskAction::Rules {
                                 project: id.clone(),
                                 revision: rules.revision,
@@ -371,7 +383,7 @@ fn reviewer_profiles(d: Desk, form: Form) -> impl IntoElement {
                 .filter(|p| p.enabled && p.key_state != crate::store::ProviderKeyState::Missing)
                 .map(|p| {
                     (
-                        p.name.clone(),
+                        p.profile_hash.clone(),
                         SharedString::from(format!("{} · {}", p.name, p.model)),
                     )
                 })
@@ -384,10 +396,17 @@ fn reviewer_profiles(d: Desk, form: Form) -> impl IntoElement {
             options.extend(choices.iter().cloned());
             let current = field.get();
             if !current.is_empty() && !choices.iter().any(|(name, _)| *name == current) {
-                options.push((
-                    current.clone(),
-                    trf!("rules.missingProfile", name = current),
-                ));
+                let name = form.saved.with(|profiles| {
+                    profiles
+                        .iter()
+                        .find(|p| p.hash == current.as_str())
+                        .map(|p| p.name.clone())
+                });
+                let title = match name {
+                    Some(name) => trf!("rules.missingProfile", name = name),
+                    None => tr("rules.chooseReviewer"),
+                };
+                options.push((current, title));
             }
             let number = index + 1;
             panel = panel

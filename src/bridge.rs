@@ -220,7 +220,7 @@ impl Environment for HostClock {
     }
 }
 
-/// No-op `Results` sink storing metadata only while real artifact storage attaches externally.
+/// Keeps complete task payloads in this process. Artifact storage attaches separately.
 #[derive(Debug, Default)]
 pub struct InMemoryResults {
     kept: Mutex<Vec<(Digest, String)>>,
@@ -1053,6 +1053,7 @@ pub struct HostAccountSnapshot {
 /// Plain model provider snapshot projected from `byok_device::providers::Providers` (no raw keys).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostProviderSnapshot {
+    pub profile_hash: String,
     pub name: String,
     pub protocol: String,
     pub base_url: String,
@@ -5999,6 +6000,7 @@ impl PersonalHostBridge {
                         KeyState::NotNeeded => ProviderKeyState::NotNeeded,
                     };
                     out.push(HostProviderSnapshot {
+                        profile_hash: profile.binding.profile_hash.as_str().to_owned(),
                         name: profile.binding.profile_ref.as_str().to_owned(),
                         protocol: protocol.to_owned(),
                         base_url: profile.provider.base_url,
@@ -6630,7 +6632,7 @@ impl PersonalHostBridge {
     /// now, so a change of the user is for the next question.
     pub(crate) async fn code_model(
         &self,
-        profile: Option<&str>,
+        profile: Option<&crate::tasks::ReviewProfile>,
     ) -> Result<crate::managed::review::Model, TaskError> {
         let failed = |error: String| TaskError::Execution(error);
         let seat = self.code_seat(profile).await?;
@@ -6664,7 +6666,10 @@ impl PersonalHostBridge {
         })
     }
 
-    async fn code_seat(&self, review_profile: Option<&str>) -> Result<Seat, TaskError> {
+    async fn code_seat(
+        &self,
+        review_profile: Option<&crate::tasks::ReviewProfile>,
+    ) -> Result<Seat, TaskError> {
         if !self.config.host_approves
             || self
                 .workers
@@ -6677,7 +6682,7 @@ impl PersonalHostBridge {
             ));
         }
         let wanted = match review_profile {
-            Some(name) => Some(name.to_owned()),
+            Some(profile) => Some(profile.name.clone()),
             None => {
                 self.seat
                     .board
@@ -6693,7 +6698,8 @@ impl PersonalHostBridge {
             .map_err(TaskError::Execution)?;
         if let Some(profile) = review_profile
             && !matches!(&chosen.selection, HarnessSelection::ByokProfile { provider_profile, .. }
-                if provider_profile.profile_ref.as_str() == profile)
+                if provider_profile.profile_ref.as_str() == profile.name
+                    && provider_profile.profile_hash.as_str() == profile.hash)
         {
             return Err(TaskError::Refused(
                 "Select an available provider profile for each reviewer.",

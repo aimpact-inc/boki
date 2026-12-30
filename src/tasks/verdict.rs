@@ -24,7 +24,7 @@ pub struct Policy {
     /// None: the project does not say.
     pub reviews: Option<Reviews>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub review_profiles: Vec<String>,
+    pub review_profiles: Vec<super::ReviewProfile>,
     /// How long a pass is good for. None: for as long as nothing else changes.
     pub valid_ms: Option<u64>,
     #[serde(default)]

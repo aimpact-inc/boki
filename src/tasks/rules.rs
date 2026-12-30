@@ -21,6 +21,13 @@ const RISK_PATHS_MAX: usize = 50;
 /// A day.
 const LIMIT_MAX: u64 = 24 * 60 * 60;
 
+/// The SDK hash covers the profile record including its revision. No key or endpoint is copied.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewProfile {
+    pub name: String,
+    pub hash: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rules {
     pub checks: Vec<Check>,
@@ -28,7 +35,7 @@ pub struct Rules {
     pub reviews: Option<Reviews>,
     /// In seat order, chosen by the owner. A profile is permission to ask, not an identity.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub review_profiles: Vec<String>,
+    pub review_profiles: Vec<ReviewProfile>,
     /// Exact local branches this project permits Boki to fast-forward.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub local_delivery: Vec<String>,
@@ -98,25 +105,26 @@ impl Rules {
             }
             _ => {}
         }
-        if !self.review_profiles.is_empty() {
-            let names: BTreeSet<_> = self.review_profiles.iter().collect();
-            if !matches!(
-                self.reviews,
-                Some(Reviews::Needed {
-                    other_model: true,
-                    ..
-                })
-            ) || names.len() != self.review_profiles.len()
-                || names.len() > usize::from(REVIEWS_MAX)
-                || names.iter().any(|s| {
-                    s.is_empty()
-                        || s.len() > super::ID_MAX
-                        || s.trim() != *s
-                        || s.contains(char::is_control)
-                })
-            {
-                return refused("Choose distinct provider profiles for cross-model review.");
-            }
+        let required = match self.reviews {
+            Some(Reviews::Needed {
+                count,
+                other_model: true,
+            }) => usize::from(count).max(if self.high_risk_paths.is_empty() {
+                0
+            } else {
+                2
+            }),
+            _ => 0,
+        };
+        let mut chosen = BTreeSet::new();
+        if self.review_profiles.len() != required
+            || self.review_profiles.iter().any(|profile| {
+                !chosen.insert(&profile.name)
+                    || byok_wire::v9::common::ProviderProfileRef::new(&profile.name).is_err()
+                    || byok_wire::v9::common::ContentHash::new(&profile.hash).is_err()
+            })
+        {
+            return refused("Choose distinct provider profiles for cross-model review.");
         }
         if self.valid_ms == Some(0) {
             return refused("Choose how long a result counts.");
