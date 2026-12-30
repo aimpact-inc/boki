@@ -1887,6 +1887,7 @@ impl BoardFixture {
             checking,
             reviewing: None,
             seats_held: self.seat.borrow().iter().cloned().collect(),
+            checks_refused: None,
             unkept: None,
             unkept_reviews: vec![],
             handover,

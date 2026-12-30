@@ -1143,6 +1143,7 @@
   "said.runOtherGoal": "这次执行之后任务有修改。请按新的目标重新执行。",
   "said.checkOther": "副本里的文件和这个版本不一致。",
   "code.otherBoki": "需要另一个版本的 Boki",
+  "work.checksRefused": "你启动的检查没有运行：%{why}",
   "work.unkept": "无法保存最近一次检查的结果：%{why}",
   "said.rulesReviews": "请选择一到五次复核，或说明为什么不需要。",
   "said.rulesGround": "请写明这个项目为什么不需要复核。",

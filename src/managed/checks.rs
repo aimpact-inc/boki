@@ -50,7 +50,7 @@ const SHOWN_MAX: u64 = 32 * 1024;
 const OUTPUT: &str = "check-output";
 
 const STOPPED: &str = "It was stopped before it was done.";
-const NOT_NOW: &str = "This can’t be done with this task now.";
+pub(super) const NOT_NOW: &str = "This can’t be done with this task now.";
 
 pub(crate) type Environment = BTreeMap<OsString, OsString>;
 
@@ -116,6 +116,8 @@ pub(super) struct Asked {
     /// At the press, see [`Press`].
     stopped: Stopped,
     failed: Failed,
+    /// Why it was given up. It waits no more, and the page says so.
+    refused: Option<String>,
 }
 
 /// Checks that the user has asked for and that have the place.
@@ -178,9 +180,6 @@ impl Runner {
         if places.now.is_some() || self.closed.load(Ordering::SeqCst) {
             return None;
         }
-        if by == Who::User {
-            places.asked.retain(|it| it.task != task);
-        }
         let stop = Arc::new(AtomicBool::new(false));
         places.now = Some(Now {
             task: task.to_owned(),
@@ -193,14 +192,21 @@ impl Runner {
 
     /// None: somebody has it, or the user comes first.
     pub fn enter(&self, task: &str, by: Who) -> Option<Entered> {
-        let is_due = |it: &Asked| it.failed.until <= now();
-        self.with(|places| match by {
-            Who::Boki if places.asked.iter().any(is_due) => None,
-            _ => self.take(places, task, by),
+        let is_due = |it: &Asked| it.refused.is_none() && it.failed.until <= now();
+        self.with(|places| {
+            if by == Who::Boki && places.asked.iter().any(is_due) {
+                return None;
+            }
+            let entered = self.take(places, task, by)?;
+            if by == Who::User {
+                places.asked.retain(|it| it.task != task);
+            }
+            Some(entered)
         })
     }
 
-    /// For a press that has waited. None: somebody has the place, or the user has stopped it since.
+    /// For a press that has waited, and which waits on until its check is on record. None: somebody
+    /// has the place, or the user has stopped it since.
     fn enter_asked(&self, asked: &Asked) -> Option<Entered> {
         self.with(|places| {
             let waits = places.asked.iter().any(|it| it.id == asked.id);
@@ -235,7 +241,7 @@ impl Runner {
     pub fn asked(&self) -> (Option<Asked>, Option<u64>) {
         let now = now();
         self.with(|places| {
-            let all = places.asked.iter();
+            let all = places.asked.iter().filter(|it| it.refused.is_none());
             let next = all.clone().find(|it| it.failed.until <= now).cloned();
             let later = all.map(|it| it.failed.until).filter(|at| *at > now);
             (next, later.min())
@@ -251,7 +257,8 @@ impl Runner {
     /// What the press of the user for this task waits for.
     pub fn waits(&self, task: &str) -> Option<Waits> {
         self.with(|places| {
-            let asked = places.asked.iter().find(|it| it.task == task)?;
+            let mut asked = places.asked.iter().filter(|it| it.refused.is_none());
+            let asked = asked.find(|it| it.task == task)?;
             Some(match asked.failed.until {
                 at if at > now() => Waits::Until(at),
                 _ => Waits::Turn,
@@ -269,6 +276,7 @@ impl Runner {
                 candidate: candidate.to_owned(),
                 stopped,
                 failed: Failed::default(),
+                refused: None,
             });
         });
     }
@@ -278,6 +286,24 @@ impl Runner {
             let same = places.asked.iter_mut().find(|it| it.id == asked.id);
             if let Some(same) = same {
                 same.failed = same.failed.again(why, now());
+            }
+        });
+    }
+
+    /// Why the last press for this version came to nothing.
+    pub fn refusal(&self, task: &str, candidate: &str) -> Option<String> {
+        self.with(|places| {
+            let mut asked = places.asked.iter();
+            let asked = asked.find(|it| it.task == task && it.candidate == candidate)?;
+            asked.refused.clone()
+        })
+    }
+
+    pub fn refuse(&self, asked: &Asked, why: &TaskError) {
+        self.with(|places| {
+            let same = places.asked.iter_mut().find(|it| it.id == asked.id);
+            if let Some(same) = same {
+                same.refused = Some(why.to_string());
             }
         });
     }
@@ -394,7 +420,7 @@ impl Controller {
             return Err(TaskError::Refused("Another check is still running."));
         }
         let basis = self.tasks.basis(task).await?;
-        let verdict = decide(&basis.record, &self.facts(&basis).await?);
+        let verdict = decide(&basis.record, &self.verified_facts(&basis).await?);
         let version = verdict.candidate.as_ref();
         if version.is_none_or(|it| it.id != candidate) {
             return Err(TaskError::Stale);
@@ -409,13 +435,14 @@ impl Controller {
 
     /// For a press that has waited. It does nothing when that is not its turn.
     pub(super) async fn run_asked(self: &Arc<Self>, asked: &Asked) -> Result<(), TaskError> {
-        self.tasks.verified_task(&asked.task).await?;
         let Some(entered) = self.checks.enter_asked(asked) else {
             return Ok(());
         };
         let stopped = asked.stopped.clone();
         self.press(entered, &asked.task, &asked.candidate, stopped)
-            .await
+            .await?;
+        self.checks.forget(asked);
+        Ok(())
     }
 
     async fn press(

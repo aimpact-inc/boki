@@ -13,7 +13,7 @@ use super::{
     AutoStep, Automation, Ground, Intent, Next, Place, Ready, Snapshot, Waits, first, next,
 };
 use crate::managed::Phase;
-use crate::managed::checks::{Asked, Started, Who};
+use crate::managed::checks::{Asked, NOT_NOW, Started, Who};
 use crate::managed::controller::Controller;
 use crate::managed::judge::now;
 use crate::rows::MAX_CAS_RETRIES;
@@ -343,7 +343,8 @@ impl Controller {
                 | TaskError::Updating),
             ) => self.checks.put_off(asked, &why),
             // There is nothing to run any more, and the page shows how it stands.
-            Err(_) => self.checks.forget(asked),
+            Err(TaskError::Stale | TaskError::Refused(NOT_NOW)) => self.checks.forget(asked),
+            Err(why) => self.checks.refuse(asked, &why),
         }
     }
 
@@ -438,11 +439,12 @@ impl Controller {
         let _guard = self.gate.lock().await;
         let basis = self.tasks.basis(task).await?;
         let known = self.known(&basis).await?;
-        let facts = self.facts(&basis).await?;
-        if facts.tip != *tip {
+        // The facts have another one when the user has merged the version and went on.
+        let now_at = self.local_tip(&basis).await;
+        if now_at != *tip {
             return Ok(None);
         }
-        let verdict = decide(&basis.record, &facts);
+        let verdict = decide(&basis.record, &self.facts_at(&basis, now_at).await?);
         let Next::Now(due) = self.decided(&basis, &verdict, &known, Place::Free) else {
             return Ok(None);
         };

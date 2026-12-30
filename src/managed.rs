@@ -147,6 +147,8 @@ pub struct Work {
     pub automatic: Automation,
     /// The user has asked for the checks, and this is what they wait for. None: nothing waits.
     pub checks_wait: Option<advance::Waits>,
+    /// Why the checks that waited were not begun, until the user asks again.
+    pub checks_refused: Option<String>,
     pub checking: Option<Checking>,
     pub reviewing: Option<Reviewing>,
     /// Seats that this process brings to an end. Nobody works on an open one that is not here.

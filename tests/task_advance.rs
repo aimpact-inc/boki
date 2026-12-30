@@ -1758,6 +1758,74 @@ async fn a_press_that_cannot_begin_holds_up_no_other() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_version_that_the_user_merged_is_checked_when_the_branch_went_on() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let (project, task, version) = another(&shop, &host, 1).await;
+    let rules = rules_of(vec![check("ok", "true")], &project);
+    command(&host, "rules", rules).await.unwrap();
+    let folder = shop.root.join("project-1");
+    git(&folder, &["merge", "-q", "--ff-only", &version.commit]);
+    write(&folder.join("more.txt"), "more");
+    commit(&folder, "more");
+    switch_on(&host, &project).await;
+    let passed = ("ok".to_owned(), Outcome::Passed);
+    assert_eq!(ends(&shop, &task, 1).await, [passed]);
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_press_waits_through_a_failure_and_says_why_it_is_refused() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let (busy, ..) = another(&shop, &host, 1).await;
+    let rules = rules_of(vec![waits(&shop, "long")], &busy);
+    command(&host, "rules-1", rules).await.unwrap();
+    let (project, task, version) = another(&shop, &host, 2).await;
+    let rules = rules_of(vec![check("mine", "true")], &project);
+    command(&host, "rules-2", rules).await.unwrap();
+    switch_on(&host, &busy).await;
+    let ran = shop.root.join("long.ran");
+    until("it runs", async || (lines(&ran) == 1).then_some(())).await;
+
+    // It isn't taken when GitHub has something that the local branch lacks.
+    let (tip, ahead) = (shop.tip(), "9".repeat(40));
+    shop.code.set_sha(&ahead);
+    let why = common::shop::refused(check_it(&host, &task, &version).await);
+    assert!(why.contains("behind GitHub"), "{why}");
+    shop.code.set_sha(&tip);
+    let work = check_it(&host, &task, &version).await.unwrap();
+    assert_eq!(work.checks_wait, Some(Waits::Turn));
+
+    // GitHub doesn't answer when its turn comes. It is tried again, and refused then.
+    shop.code.state("revoked");
+    write(&shop.root.join("long.go"), "");
+    until("it waits longer", async || {
+        let wait = look(&host, &task).await.checks_wait;
+        matches!(wait, Some(Waits::Until(_))).then_some(())
+    })
+    .await;
+    shop.code.set_sha(&ahead);
+    shop.code.state("ok");
+    look_anew(&host).await;
+    let work = until("it is refused", async || {
+        let work = look(&host, &task).await;
+        work.checks_refused.is_some().then_some(work)
+    })
+    .await;
+    assert!(work.checks_refused.unwrap().contains("behind GitHub"));
+    assert_eq!(work.checks_wait, None);
+    assert_eq!(ended(&record(&shop, &task).await), []);
+
+    shop.code.set_sha(&tip);
+    let work = check_it(&host, &task, &version).await.unwrap();
+    assert_eq!(work.checks_refused, None);
+    let passed = ("mine".to_owned(), Outcome::Passed);
+    assert_eq!(ends(&shop, &task, 1).await, [passed]);
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stop_that_comes_right_after_the_end_of_a_run_counts() {
     let shop = Shop::new().await;
     let host = shop.open().await;

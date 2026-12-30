@@ -1143,6 +1143,7 @@
   "said.runOtherGoal": "The task was edited after this run. Start it again with the new goal.",
   "said.checkOther": "The files of its copy were not those of this version.",
   "code.otherBoki": "Needs another version of Boki",
+  "work.checksRefused": "The checks that you started were not run: %{why}",
   "work.unkept": "Boki could not keep the result of the last check: %{why}",
   "said.rulesReviews": "Choose from one to five reviews, or give a reason for none.",
   "said.rulesGround": "Write why this project needs no review.",

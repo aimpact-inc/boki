@@ -161,6 +161,9 @@ fn judged(d: Desk, work: &Work) -> impl IntoElement {
         }
     }
     body = body.child(super::pictures::attachments(d, work));
+    if let Some(why) = &work.checks_refused {
+        body = body.child(caption(trf!("work.checksRefused", why = say(why))));
+    }
     if let Some(why) = &work.unkept {
         body = body.child(caption(trf!("work.unkept", why = say(why))));
     }

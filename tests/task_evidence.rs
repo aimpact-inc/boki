@@ -1317,6 +1317,32 @@ async fn a_review_of_what_changed_goes_on_counting_for_the_same_patch() {
     assert_eq!(verdict.stage, Stage::ToAccept);
 }
 
+#[tokio::test]
+async fn a_review_of_the_old_base_is_no_ground_once_the_project_wants_none() {
+    for on in [true, false] {
+        let mut desk = Desk::new(Some("main")).await;
+        let policy = desk.facts.policy.as_mut().unwrap();
+        policy.reviews = Some(needed(2));
+        policy.incremental_review = true;
+        desk.carry(true);
+        // One has read it before the new base, and the other one after it.
+        let one = desk.verified(FIRST).await;
+        desk.review(&one, "r1", passes()).await;
+        let two = desk.rebase(&one, MOVED, SECOND, true).await.unwrap().id;
+        desk.report(check(&two, 100, Outcome::Passed)).await;
+        desk.ask(&two, vec![seat("r2", second_reader())])
+            .await
+            .unwrap();
+        let found = answer(&two, second_reader(), "r2", blocks("Wrong currency"));
+        desk.report(found).await;
+        desk.send_back(&two).await.unwrap();
+        desk.carry(on);
+        let submission = desk.submission(MOVED, THIRD, dev()).await;
+        desk.host(HostStep::Submit(submission)).await.unwrap();
+        assert_eq!(desk.verdict().await.since, on.then_some(two));
+    }
+}
+
 /// It doesn't say under which rules the version before had been read.
 #[tokio::test]
 async fn a_round_of_an_earlier_boki_that_read_only_a_part_does_not_count() {

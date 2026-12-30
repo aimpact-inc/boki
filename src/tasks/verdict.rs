@@ -667,6 +667,10 @@ impl<'a> Rounds<'a> {
         if self.versions[at].number_for(asks, &self.makers) == 1 {
             return None;
         }
+        // One of the version before counts for this one only as long as the project allows that.
+        let is_for = |version: &str, evidence: &Evidence| {
+            evidence.candidate == version || policy.carry_reviews
+        };
         let full = |round: &Round, evidence: &Evidence| {
             round.since.is_none()
                 && round.incremental_policy.as_deref() == Some(stamp.as_str())
@@ -677,7 +681,9 @@ impl<'a> Rounds<'a> {
             (version.base == candidate.base
                 && version.repository == candidate.repository
                 && version.target == candidate.target
-                && before.is_read_for(asks, &self.makers, full))
+                && before.is_read_for(asks, &self.makers, |round, evidence| {
+                    is_for(before.id, evidence) && full(round, evidence)
+                }))
             .then(|| before.id.to_owned())
         })
     }

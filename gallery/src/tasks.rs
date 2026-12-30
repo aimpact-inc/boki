@@ -762,6 +762,7 @@ fn work(id: &str) -> Work {
             None => vec![],
         },
         reviewing,
+        checks_refused: None,
         unkept: None,
         unkept_reviews,
         handover,

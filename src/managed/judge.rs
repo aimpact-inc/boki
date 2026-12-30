@@ -68,11 +68,13 @@ impl Run {
 impl Controller {
     /// `task` is as it is stored. The branch is read where the delivery will write.
     pub(super) async fn facts(&self, basis: &Basis) -> Result<Facts, TaskError> {
-        let tip = match &basis.task.brief.delivery {
-            Some(branch) => self.tip(&basis.project, branch).await,
-            None => None,
-        };
+        let tip = self.local_tip(basis).await;
         self.facts_at(basis, tip).await
+    }
+
+    pub(super) async fn local_tip(&self, basis: &Basis) -> Option<String> {
+        let branch = basis.task.brief.delivery.as_ref()?;
+        self.tip(&basis.project, branch).await
     }
 
     /// Rechecks the same GitHub target and local ancestry the run starts from.
@@ -173,7 +175,9 @@ impl Controller {
         let on_new_base = self.on_new_base(&basis, &facts, &verdict).await;
         let rebased = self.rebased(&basis).await;
         let automatic = self.automation(&basis, &verdict).await?;
+        let version = verdict.candidate.as_ref();
         Ok(Work {
+            checks_refused: version.and_then(|it| self.checks.refusal(task, &it.id)),
             automatic,
             checks_wait: self.checks.waits(task),
             checking,
