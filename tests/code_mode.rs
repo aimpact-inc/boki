@@ -2439,7 +2439,7 @@ fn a_fork_requires_an_explicit_remote_choice() -> Result<(), String> {
     t.app.press("id:project-remote")?;
     t.app.press("text:upstream")?;
     t.app.press("id:project-verify")?;
-    t.app.wait_for("upstream · main")?;
+    t.app.wait_for("upstream · main · ace123")?;
     assert!(t.app.screen().enabled("id:project-confirm")?);
     Ok(())
 }
@@ -2868,8 +2868,14 @@ fn a_waiting_task_beyond_the_first_page_opens_with_its_approval() -> Result<(), 
         .wait_for("id:code-task-inbox-row >> text:Export dates")?;
     t.app.wait_for("id:code-task-inbox-row >> text:/widgets/")?;
     assert_eq!(t.app.screen().count("id:code-task-inbox-row")?, 1);
-    assert!(!t.app.shows("Wrong attempt"));
-    assert!(t.app.shows("Write tests"));
+    t.app
+        .wait_for("id:code-task-inbox-row >> text:/Write tests/")?;
+    assert_eq!(
+        t.app
+            .screen()
+            .count("id:code-task-inbox-row >> text:/Wrong attempt/")?,
+        0
+    );
     t.app.press("id:code-task-inbox-row")?;
     t.app.wait_for("id:task-detail >> text:Export dates")?;
     t.app.wait_for("id:side-approval-bar")?;
