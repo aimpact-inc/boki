@@ -11,6 +11,8 @@ mod board;
 #[cfg(target_os = "macos")]
 mod delivery;
 #[cfg(target_os = "macos")]
+mod pull;
+#[cfg(target_os = "macos")]
 mod tasks;
 mod usage;
 

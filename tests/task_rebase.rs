@@ -13,8 +13,8 @@ use boki_app::bridge::PersonalHostBridge;
 use boki_app::delivery::Keep;
 use boki_app::managed::{Action, Leftover, OnNewBase, Phase, Screenshot, Work, WorkAction};
 use boki_app::tasks::{
-    By, Candidate, Consent, Entry, Lapse, Missing, Origin, Reviews, Rules, Sender, Stage, Step,
-    StoredRules, TaskAction, TaskDone, TaskError, TaskQuery, TaskView, Worth,
+    By, Candidate, Consent, Entry, Lapse, Missing, Origin, ReviewProfile, Reviews, Rules, Sender,
+    Stage, Step, StoredRules, TaskAction, TaskDone, TaskError, TaskQuery, TaskView, Worth,
 };
 use byok_store::SqliteStore;
 use byok_store::runs::{Place, RowChange, RunStore as _, write_rows};
@@ -39,7 +39,10 @@ struct Bench {
 impl Bench {
     /// One check, and as many reviews as the test wants.
     async fn new(reviews: u8, carry: bool) -> Self {
-        let shop = Shop::new().await;
+        Self::of(Shop::new().await, reviews, carry).await
+    }
+
+    async fn of(shop: Shop, reviews: u8, carry: bool) -> Self {
         shop.stand_before_git();
         write(&shop.repo.join("list.txt"), &list());
         shop.code.set_sha(&commit(&shop.repo, "list"));
@@ -425,6 +428,63 @@ async fn whoever_read_it_on_the_old_base_is_not_the_second_reviewer() {
     stage.check(&task).await;
     let work = stage.passes(&task).await;
     assert_eq!(work.verdict.stage, Stage::ToAccept);
+    stage.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn beside_a_carried_review_only_the_service_of_the_other_seat_is_asked() {
+    let stage = Bench::of(Shop::reporting(Some("served-a")).await, 2, true).await;
+    let services = [
+        common::model::Model::default(),
+        common::model::Model::default(),
+    ];
+    let mut review_profiles = vec![];
+    let names = [("review-b", "served-b"), ("review-c", "served-c")];
+    for (service, (name, served)) in services.iter().zip(names) {
+        let url = service.serve_reporting(Some(served)).await;
+        let host = &stage.host;
+        host.save_provider(name, "openai-chat", &url, "alias", KEY)
+            .unwrap();
+        let known = host.providers().list().unwrap().into_iter().flatten();
+        let profile = { known }.find(|it| it.binding.profile_ref.as_str() == name);
+        review_profiles.push(ReviewProfile {
+            name: name.into(),
+            hash: profile.unwrap().binding.profile_hash.as_str().into(),
+        });
+    }
+    let rules = stage.host.project_rules(&stage.project).await.unwrap();
+    let rules = Rules {
+        reviews: Some(Reviews::Needed {
+            count: 2,
+            other_model: true,
+        }),
+        review_profiles,
+        ..rules.get().unwrap().clone()
+    };
+    let action = TaskAction::Rules {
+        project: stage.project.clone(),
+        revision: 1,
+        rules,
+    };
+    command(&stage.host, "services", action).await.unwrap();
+
+    let task = stage.ready("Task", EDIT).await;
+    let one = now(&stage.look(&task).await);
+    let [first, second] = &services;
+    first.say_after(4096, PASS);
+    second.say("It looks good to me.");
+    ask(&stage.host, &task, &one).await.unwrap();
+    over(&stage.host, &task).await;
+    stage.move_on(first_line);
+    let two = now(&stage.rebase(&task, &one).await.unwrap());
+    assert_eq!(two.carried().len(), 1);
+    stage.check(&task).await;
+    second.say_after(4096, PASS);
+    ask(&stage.host, &task, &two).await.unwrap();
+    let work = over(&stage.host, &task).await;
+    assert_eq!(work.verdict.stage, Stage::ToAccept);
+    let asked = services.each_ref().map(|it| it.questions().len());
+    assert_eq!(asked, [1, 2]);
     stage.end().await;
 }
 
@@ -1082,7 +1142,7 @@ async fn rules_that_only_another_boki_can_read_stay() {
         };
         command(&stage.host, request, action).await
     };
-    for format in [2, 4, 7] {
+    for format in [2, 4, 8] {
         body["format"] = json!(format);
         put(&stage.store(), RULES, &stage.project, &body, &[]).await;
         assert_eq!(stage.board().await.tasks.len(), 1);
@@ -1111,10 +1171,14 @@ async fn rules_that_only_another_boki_can_read_stay() {
         }
         assert_eq!(stage.row(RULES, &stage.project).await, body);
     }
-    // The older one that has no say about carrying reviews, and the one of this build.
-    for format in [5, 6] {
+    // The older ones that have no say about carrying reviews or pull requests, and the one now.
+    for format in [5, 6, 7] {
         body["format"] = json!(format);
-        put(&stage.store(), RULES, &stage.project, &body, &[]).await;
+        let mut old = body.clone();
+        if format == 5 {
+            old.as_object_mut().unwrap().remove("carry_reviews");
+        }
+        put(&stage.store(), RULES, &stage.project, &old, &[]).await;
         assert_eq!(stage.look(&task).await.verdict.stage, Stage::ToAccept);
     }
     stage.end().await;

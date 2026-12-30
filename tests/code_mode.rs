@@ -1864,12 +1864,13 @@ use boki_app::delivery::{
     Verdict as Merges,
 };
 use boki_app::managed::advance::{AutoStep, Automation, Ground, Idle, Intent, Need, Next, Waits};
-use boki_app::managed::{Handover, Leftover, Merge};
+use boki_app::managed::{Handover, Leftover, Merge, Pull, PullWork};
 use boki_app::tasks::{
     Acceptance, Agent, Answer, Basis, Brief, By, Candidate, Carried, Check, Consent, Delivered,
-    Entry, Evidence, Fact, Finding, GitHubBinding, Opinion, Origin, Outcome, Project, Record,
-    Repository, Reviews, Round, Rules, Seat, Sender, StoredRules, Switch, Task, TaskAction,
-    TaskCommand, TaskDone, TaskError, TaskQuery, TaskState, TaskTotals, TaskView, decide,
+    Entry, Evidence, Fact, Finding, Gap, GitHubBinding, Method, Opinion, Origin, Outcome, Project,
+    PullSeen, PullStatus, Record, Repository, Reviews, Round, Rules, Seat, Sender, StoredRules,
+    Switch, Task, TaskAction, TaskCommand, TaskDone, TaskError, TaskQuery, TaskState, TaskTotals,
+    TaskView, decide,
 };
 
 #[derive(Default)]
@@ -1888,6 +1889,7 @@ struct BoardFixture {
     rules: std::cell::RefCell<Option<Rules>>,
     /// Another version of Boki saved them.
     handover: std::cell::RefCell<Option<Handover>>,
+    pull: std::cell::RefCell<Option<PullWork>>,
     /// The branch has moved, and this is what became of the version there.
     on_new_base: std::cell::RefCell<Option<OnNewBase>>,
     moved: std::cell::Cell<bool>,
@@ -2000,6 +2002,41 @@ impl BoardFixture {
         }));
     }
 
+    /// What GitHub says about the pull request of the version.
+    fn pulled(&self, status: PullStatus, gaps: Vec<Gap>) {
+        let is_open = status == PullStatus::Open;
+        self.pull.replace(Some(PullWork {
+            may_merge: is_open && gaps.is_empty(),
+            last: Some(Pull {
+                repository: Repository {
+                    host: "github.com".into(),
+                    id: 12,
+                },
+                full_name: "acme/widgets".into(),
+                branch: "boki/task1".into(),
+                base: "main".into(),
+                acceptance: "accept-1".into(),
+                candidate: "v1".into(),
+                commit: "beef42".into(),
+                placed: Some("beef42".into()),
+                pending: None,
+                failed: None,
+                seen: Some(PullSeen {
+                    number: 7,
+                    status,
+                    head: "beef42".into(),
+                    base: "main".into(),
+                    method: Method::Squash,
+                    gaps,
+                    checks: 1,
+                    merge_commit: None,
+                    at: 5,
+                }),
+            }),
+            ..PullWork::default()
+        }));
+    }
+
     fn merged(&self, leftover: Leftover) {
         self.handover.replace(Some(Handover {
             last: Some(delivery(CameOfIt::Delivered {
@@ -2072,7 +2109,11 @@ impl BoardFixture {
         let mut facts = basis.facts(tip.map(Into::into), 10);
         let facts = facts.as_mut().unwrap();
         let last = handover.as_ref().and_then(|it| it.last.as_ref());
-        if last.is_some_and(|it| matches!(it.outcome, CameOfIt::Delivered { .. })) {
+        let pull = self.pull.borrow().clone();
+        let seen = pull.as_ref().and_then(|it| it.last.as_ref()?.seen.as_ref());
+        if last.is_some_and(|it| matches!(it.outcome, CameOfIt::Delivered { .. }))
+            || seen.is_some_and(|it| it.status == PullStatus::Merged)
+        {
             facts.delivered = Delivered::Yes;
         } else if handover.as_ref().is_some_and(|it| it.merging) {
             facts.delivered = Delivered::Unsettled;
@@ -2100,6 +2141,7 @@ impl BoardFixture {
             unkept: None,
             unkept_reviews: vec![],
             handover,
+            pull,
             on_new_base: self.on_new_base.borrow().clone(),
             rebased: self.rebased.borrow().clone(),
         }
@@ -2571,6 +2613,17 @@ impl boki_app::store::StoreBackend for BoardFixture {
                 assert_eq!(ids.len(), 3, "every press has an id of its own");
                 self.merged(Leftover::Removed);
             }
+            WorkAction::OpenPull { words, .. } => {
+                let said = (&*words.title, &*words.body);
+                assert_eq!(said, ("Export dates", "Dates keep their zone"));
+                let names = vec!["Tests on GitHub".into()];
+                self.pulled(PullStatus::Open, vec![Gap::ChecksPending { names }]);
+            }
+            WorkAction::CheckPull => self.pulled(PullStatus::Open, vec![]),
+            WorkAction::MergePull { number, method, .. } => {
+                assert_eq!((number, method), (7, Method::Squash));
+                self.pulled(PullStatus::Merged, vec![]);
+            }
             WorkAction::Settle { request } => self.pressed.borrow_mut().push(request),
             WorkAction::GiveUp { request } => {
                 assert_eq!(*self.pressed.borrow(), ["merge-1"], "only looked at so far");
@@ -2936,6 +2989,43 @@ fn one_press_accepts_and_merges_and_what_failed_can_be_done_again() -> Result<()
     ] {
         assert!(!screen.matches(gone)?, "{gone}");
     }
+    Ok(())
+}
+
+#[test]
+fn a_pull_request_takes_one_press_to_open_and_another_to_merge() -> Result<(), String> {
+    let mut t = open(vec![], |_| {
+        *BOARD.lock().unwrap() = Some(|board| {
+            to_accept(board, Merges::Ready);
+            board.tasks.borrow_mut()[0].brief.goal = "Dates keep their zone".into();
+            board.accept();
+            board.handover.replace(Some(Handover::default()));
+            board.pull.replace(Some(PullWork {
+                may_open: true,
+                ..PullWork::default()
+            }));
+        });
+    });
+    t.enter_code()?;
+    t.app.press("id:code-board")?;
+    t.app.press("id:task-open")?;
+    t.app.press("id:task-pull-open")?;
+    // Who will see it is said before anything is sent.
+    t.app.wait_for("Boki pushes this version to a branch of its own in smith/widgets and opens a pull request into main. Everyone who can read the repository sees the change and these words.")?;
+    t.app.press("id:pull-request-confirm")?;
+    t.app.wait_for("Pull request #7 into main")?;
+    t.app
+        .wait_for("Checks are still running: Tests on GitHub")?;
+    for early in ["id:task-pull-merge", "id:task-pull-open"] {
+        assert!(!t.app.screen().matches(early)?, "{early}");
+    }
+
+    t.app.press("id:task-pull-check")?;
+    t.app.wait_for("Nothing is in the way on GitHub")?;
+    t.app.wait_for("Squash into main on GitHub")?;
+    t.app.press("id:task-pull-merge")?;
+    t.app.wait_for("GitHub merged #7 into main")?;
+    assert!(!t.app.screen().matches("id:task-pull-merge")?);
     Ok(())
 }
 

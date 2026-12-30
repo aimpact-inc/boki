@@ -11,6 +11,7 @@ use tokio::sync::oneshot;
 mod automatic;
 mod delivery;
 mod pictures;
+mod pull;
 mod rebase;
 mod review;
 mod rules;
@@ -98,6 +99,7 @@ pub struct Desk {
     work: Signal<Option<Work>>,
     /// The version that the user is about to send back, as it was then.
     back: Signal<Option<Box<Work>>>,
+    pull: pull::Form,
     reason: Signal<SharedString>,
     /// What Boki wrote into it. The user has not touched it while they are the same.
     offered: Stored<SharedString>,
@@ -181,6 +183,7 @@ impl Desk {
             run: signal(None),
             work: signal(None),
             back: signal(None),
+            pull: pull::Form::new(),
             reason: field(),
             offered: stored(SharedString::default()),
             opened: signal(None),
@@ -311,6 +314,7 @@ impl Desk {
         self.run.set(None);
         self.work.set(None);
         self.back.set(None);
+        self.pull.clear();
         self.reason.set(SharedString::default());
         self.offered.replace(SharedString::default());
         self.opened.set(None);
@@ -509,6 +513,7 @@ impl Desk {
                     || work.checks_wait.is_some()
                     || review::is_open(work)
                     || delivery::is_busy(work)
+                    || pull::is_busy(work)
             });
             match work.map(|work| &work.automatic.next) {
                 _ if self.running() || is_busy => Some(LOOK_EVERY),
@@ -608,6 +613,7 @@ impl Desk {
                 }
                 self.pending.set(false);
                 self.back.set(None);
+                self.pull.close();
                 let refused = match done {
                     Ok(work) => {
                         if clears {

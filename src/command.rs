@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 const READ_WITHIN: Duration = Duration::from_secs(30);
 /// Time to end after a signal.
 const END_WITHIN: Duration = Duration::from_secs(10);
+/// A first push can bring a lot.
+const PUSH_WITHIN: Duration = Duration::from_secs(300);
 const OUTPUT_MAX: u64 = 64 << 20;
 const LSOF: &str = "/usr/sbin/lsof";
 const PROCESSES_WITHIN: Duration = Duration::from_secs(20);
@@ -56,6 +58,18 @@ pub(crate) enum Merged {
     Joins,
     /// Git is older than 2.41, and what is in a folder would have a say.
     TooOld,
+}
+
+/// One commit for one branch of a repository on GitHub.
+pub(crate) struct Push {
+    /// The absolute path of the program that has the account.
+    pub gh: PathBuf,
+    /// An address, not the name of a remote.
+    pub to: String,
+    pub branch: String,
+    pub commit: String,
+    /// Where the branch has to be. None: it must not be there.
+    pub before: Option<String>,
 }
 
 /// What is for Boki and its parts alone. It can be a secret.
@@ -358,6 +372,54 @@ impl Git {
         let mut command = self.with_hooks(folder);
         command.args(arguments);
         run(command, &[], READ_WITHIN, "KILL")
+    }
+
+    /// It runs in an empty repository that only borrows the objects. So no hook, address, proxy or
+    /// credential that somebody set up in the project gets to see it, nor one of the user's own
+    /// settings: the account is that of `gh`. Whether it arrived is for GitHub to say.
+    pub fn push(&self, common_dir: &Path, push: &Push) -> Result<(), Fault> {
+        let place = tempfile::tempdir().map_err(|_| Fault)?;
+        let home = self.environment.iter().find(|(name, _)| name == "HOME");
+        let home = home.map(|(_, value)| value).ok_or(Fault)?;
+        let own = |arguments: &[&str]| {
+            let mut command = self.command(place.path());
+            // A `.netrc` in the home of the user would come before the account of `gh`.
+            command
+                .env("HOME", place.path())
+                .env("BOKI_GH", &push.gh)
+                .env("BOKI_GH_HOME", home)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_ALLOW_PROTOCOL", "https")
+                .env("GIT_ASKPASS", "/usr/bin/false")
+                .args(arguments);
+            command
+        };
+        let init = own(&["init", "-q", "--bare", "--template=", "."]);
+        run(init, &[], READ_WITHIN, "KILL")?.success()?;
+        let mut objects = common_dir.join("objects").into_os_string();
+        objects.push("\n");
+        let borrowed = place.path().join("objects/info/alternates");
+        fs::write(borrowed, objects.as_bytes()).map_err(|_| Fault)?;
+        let helper = r#"credential.helper=!HOME="$BOKI_GH_HOME" "$BOKI_GH" auth git-credential"#;
+        let before = push.before.as_deref().unwrap_or_default();
+        let lease = format!("--force-with-lease={}:{before}", push.branch);
+        let what = format!("{}:{}", push.commit, push.branch);
+        let sent = own(&[
+            "-c",
+            "credential.helper=",
+            "-c",
+            helper,
+            "push",
+            "--quiet",
+            "--no-verify",
+            "--no-follow-tags",
+            &lease,
+            &push.to,
+            &what,
+        ]);
+        run(sent, &[], PUSH_WITHIN, "TERM")?.success()?;
+        Ok(())
     }
 
     /// For a command that writes. Past its time it is asked to end, which lets it remove its lock,

@@ -12,7 +12,7 @@ const BASE: &str = "3f1c9a7e52d04b8896aa1c5f0e7d2b4c6a8f9013";
 pub const LONG: &str = "feature/2417-returns-of-every-shop-in-the-monthly-report-for-accounting";
 const CANDIDATE: &str = "1b7e2d91c4f05a63d8e1f2a7b9c0d4e5f6a78123";
 
-pub const HANDED: [&str; 12] = [
+pub const HANDED: [&str; 18] = [
     "accept",
     "dirty",
     "waits",
@@ -25,6 +25,12 @@ pub const HANDED: [&str; 12] = [
     "merged",
     "behind",
     "own-filter",
+    "pull-open",
+    "pull-failed",
+    "pull-gaps",
+    "pull-ready",
+    "pull-unknown",
+    "pull-merged",
 ];
 
 /// Those that went the whole way, with a reviewer.
@@ -58,8 +64,8 @@ pub fn accepted(id: &str, facts: &Facts) -> Option<Entry> {
 
 pub fn delivered(id: &str) -> Delivered {
     match id {
-        "merged" | "behind" => Delivered::Yes,
-        "merging" | "unknown" => Delivered::Unsettled,
+        "merged" | "behind" | "pull-merged" => Delivered::Yes,
+        "merging" | "unknown" | "pull-unknown" => Delivered::Unsettled,
         _ => Delivered::No,
     }
 }
@@ -186,6 +192,7 @@ pub fn handover(id: &str, other: &Task, now: u64) -> Handover {
                 reasons: vec![Keep::InUse, Keep::Ignored],
             });
         }
+        id if id.starts_with("pull-") => {}
         id => panic!("no merge of {id}"),
     }
     it

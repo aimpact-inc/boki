@@ -106,6 +106,7 @@ pub(crate) struct Controller {
     pub(super) checks: super::checks::Runner,
     pub(super) reviews: super::review::Reviews,
     pub(super) handing: super::deliver::Handing,
+    pub(super) pulls: super::pull::Pulls,
     pub(super) plans: super::rebase::Plans,
     pub(super) driver: super::advance::Driver,
 }
@@ -140,6 +141,7 @@ impl Controller {
             db: tasks.store.clone(),
             tenant: tasks.tenant.clone(),
             handing: super::deliver::Handing::new(&tasks, environment.clone()),
+            pulls: super::pull::Pulls::default(),
             tasks,
             views,
             owner,

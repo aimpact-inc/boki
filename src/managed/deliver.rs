@@ -318,6 +318,13 @@ impl Controller {
         }
         if accepted(&basis.record).is_some_and(|(_, it)| it.candidate == version.id) {
             facts.delivered = self.past(basis).await?.state();
+            if facts.delivered == Delivered::No {
+                let (delivered, holds_target) = self.at_github(basis, version).await?;
+                facts.delivered = delivered;
+                if holds_target {
+                    facts.tip = Some(version.base.clone());
+                }
+            }
         }
         // Someone merged it by hand and went on from there. Its commits alone don't show that: a
         // later one can have taken them back.
@@ -363,7 +370,11 @@ impl Controller {
         let past = self.past(basis).await?;
         // A merge has begun or ended since the verdict, and the next look has both.
         let is_accepted = accepted(&basis.record).is_some_and(|(_, it)| it.candidate == version.id);
-        let changed = is_accepted && past.state() != facts.delivered;
+        let mut now = past.state();
+        if now == Delivered::No {
+            now = self.at_github(basis, version).await?.0;
+        }
+        let changed = is_accepted && now != facts.delivered;
         let done = past.is_done();
         let last = past.all.into_iter().next_back();
         let mut handover = Handover {
@@ -384,7 +395,9 @@ impl Controller {
             return Ok(Some(handover));
         }
         if !allows_delivery(basis) {
-            handover.target_not_allowed = true;
+            let branch = basis.task.brief.delivery.as_deref().unwrap_or_default();
+            let rules = basis.rules.get();
+            handover.target_not_allowed = !rules.is_some_and(|it| it.permits_pull(branch));
             return Ok(Some(handover));
         }
         let Some(aim) = aim(basis, &version.base, &version.commit) else {
@@ -450,7 +463,9 @@ impl Controller {
             } => false,
             TaskAction::Change { task, .. } => {
                 let open = self.handing.records().unsettled().await?.deliveries;
-                self.is_merging(task) || open.iter().any(|it| it.task == *task)
+                self.is_merging(task)
+                    || open.iter().any(|it| it.task == *task)
+                    || self.is_unsettled_at_github(task).await?
             }
             TaskAction::Rebind { .. } => self.handing.count() > 0,
             _ => false,
@@ -827,7 +842,7 @@ impl Controller {
 
 impl Shown {
     /// The record is for whoever knows which entries matter.
-    fn is_of(&self, basis: &Basis) -> bool {
+    pub(super) fn is_of(&self, basis: &Basis) -> bool {
         self.seen.task == basis.task.revision
             && self.project == basis.project.revision
             && self.rules == basis.rules.revision()

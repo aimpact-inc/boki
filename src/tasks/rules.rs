@@ -42,6 +42,9 @@ pub struct Rules {
     /// Exact local branches this project permits Boki to fast-forward.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub local_delivery: Vec<String>,
+    /// Branches on GitHub that this project permits Boki to open pull requests for.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pull_requests: Vec<String>,
     /// Project-relative files or directories that each require at least two reviewers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub high_risk_paths: Vec<String>,
@@ -159,10 +162,15 @@ impl Rules {
         if self.valid_ms == Some(0) {
             return refused("Choose how long a result counts.");
         }
-        if self.local_delivery.len() > BRANCHES_MAX || self.high_risk_paths.len() > RISK_PATHS_MAX {
+        if self.local_delivery.len().max(self.pull_requests.len()) > BRANCHES_MAX
+            || self.high_risk_paths.len() > RISK_PATHS_MAX
+        {
             return refused("Set fewer delivery branches or high-risk paths.");
         }
-        for branch in &self.local_delivery {
+        if self.local_delivery.iter().any(|it| self.permits_pull(it)) {
+            return refused("Choose for each branch between a local merge and a pull request.");
+        }
+        for branch in self.local_delivery.iter().chain(&self.pull_requests) {
             git_ref(branch.clone())?;
             if branch.ends_with('.')
                 || branch.contains("..")
@@ -189,6 +197,8 @@ impl Rules {
         }
         self.local_delivery.sort();
         self.local_delivery.dedup();
+        self.pull_requests.sort();
+        self.pull_requests.dedup();
         self.high_risk_paths.sort();
         self.high_risk_paths.dedup();
         Ok(self)
@@ -196,6 +206,10 @@ impl Rules {
 
     pub(crate) fn permits_delivery(&self, branch: &str) -> bool {
         self.local_delivery.iter().any(|name| name == branch)
+    }
+
+    pub(crate) fn permits_pull(&self, branch: &str) -> bool {
+        self.pull_requests.iter().any(|name| name == branch)
     }
 
     pub fn policy(&self) -> Policy {

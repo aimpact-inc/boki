@@ -3,7 +3,7 @@
 
 use nsh_core::prelude::*;
 
-use super::{Desk, automatic, controls, delivery, rebase, review};
+use super::{Desk, automatic, controls, delivery, pull, rebase, review};
 use crate::managed::{Work, WorkAction};
 use crate::tasks::{
     By, CheckGap, Evidence, Fact, Missing, Outcome, Stage, Step, StoredRules, Task, TaskState,
@@ -109,7 +109,8 @@ pub(super) fn panel(d: Desk, task: Task) -> impl IntoElement {
             }
             all.into_element()
         }))
-        .child(send_back(d, id))
+        .child(send_back(d, id.clone()))
+        .child(pull::dialog(d, id))
 }
 
 fn judged(d: Desk, work: &Work) -> impl IntoElement {
@@ -176,6 +177,9 @@ fn judged(d: Desk, work: &Work) -> impl IntoElement {
     if let Some(facts) = delivery::facts(d, work) {
         body = body.child(facts);
     }
+    if let Some(facts) = pull::facts(d, work) {
+        body = body.child(facts);
+    }
     let stage = if work.basis.record.unread.is_empty() {
         delivery::stage(work).unwrap_or(stage(verdict.stage))
     } else {
@@ -225,6 +229,9 @@ fn actions(d: Desk, work: &Work) -> impl IntoElement {
     }
     if let Some(delivery) = delivery::actions(d, work) {
         all = all.child(delivery);
+    }
+    if let Some(pull) = pull::action(d, work) {
+        all = all.child(pull);
     }
     if work.verdict.steps.contains(&Step::SendBack) {
         all = all.child(quiet_btn(

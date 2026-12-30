@@ -28,6 +28,7 @@ pub(super) struct Form {
     profiles: [Signal<SharedString>; 5],
     saved: Signal<Vec<ReviewProfile>>,
     local_delivery: Signal<SharedString>,
+    pull_requests: Signal<SharedString>,
     high_risk_paths: Signal<SharedString>,
     incremental_review: Signal<bool>,
     ground: Signal<SharedString>,
@@ -78,6 +79,7 @@ impl Form {
             profiles: std::array::from_fn(|_| field()),
             saved: signal(vec![]),
             local_delivery: field(),
+            pull_requests: field(),
             high_risk_paths: field(),
             incremental_review: signal(false),
             ground: field(),
@@ -121,6 +123,8 @@ impl Form {
         }
         self.local_delivery
             .set(rules.local_delivery.join("\n").into());
+        self.pull_requests
+            .set(rules.pull_requests.join("\n").into());
         self.high_risk_paths
             .set(rules.high_risk_paths.join("\n").into());
         self.incremental_review.set(rules.incremental_review);
@@ -187,6 +191,7 @@ impl Form {
             reviews,
             review_profiles,
             local_delivery: lines(self.local_delivery),
+            pull_requests: lines(self.pull_requests),
             high_risk_paths: lines(self.high_risk_paths),
             valid_ms: self
                 .valid
@@ -291,6 +296,21 @@ pub(super) fn page(d: Desk, project: Project) -> impl IntoElement {
                                 .auto_correct(false),
                             ))
                             .child(caption(move || tr("rules.deliveryHint"))),
+                    ))
+                    .child(section(
+                        "rules.pulls",
+                        panel("rules-pulls-panel")
+                            .child(form_field(
+                                "rules.pullBranches",
+                                text_area(
+                                    "rules-pull-requests",
+                                    "rules.pullBranches",
+                                    "rules.allowedBranchesHint",
+                                    form.pull_requests,
+                                )
+                                .auto_correct(false),
+                            ))
+                            .child(caption(move || tr("rules.pullsHint"))),
                     ))
                     .child(section(
                         "rules.highRiskPaths",
