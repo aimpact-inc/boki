@@ -876,7 +876,7 @@
   "said.taskSendFirst": "Send this version back first.",
   "said.taskNotNow": "This can’t be done with this task now.",
   "said.taskStale": "This task has changed since you opened it. Check it, then try again.",
-  "said.taskBinding": "Check the project folder, GitHub account and repository before continuing.",
+  "said.taskBinding": "Check the computer, GitHub account and repository. Choose a folder not bound to another project.",
   "said.checkBusy": "Another check is still running.",
   "said.checkTime": "It took longer than its time limit.",
   "said.checkStopped": "It was stopped before it was done.",

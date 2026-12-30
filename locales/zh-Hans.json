@@ -876,7 +876,7 @@
   "said.taskSendFirst": "请先退回这个版本。",
   "said.taskNotNow": "这个任务现在不能这样做。",
   "said.taskStale": "打开之后任务有变化。请看一下再重试。",
-  "said.taskBinding": "继续之前，请检查项目文件夹、GitHub 账号和仓库。",
+  "said.taskBinding": "请核对电脑、GitHub 账号和仓库，并选择未绑定其他项目的文件夹。",
   "said.checkBusy": "另一个检查还在运行。",
   "said.checkTime": "超过了时间限制。",
   "said.checkStopped": "没跑完就被停止了。",
