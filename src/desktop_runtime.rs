@@ -30,6 +30,7 @@ use crate::store::{
     ProviderRecord, ReceiptReply, RelayUiState, RequestKey, SkillRecord, StartHelp, StoreBackend,
     ThreadKind, ThreadStatus, ThreadSummary, TodoItem, TurnId,
 };
+use crate::tasks::{Answer, TaskCommand, TaskDone, TaskError, TaskQuery, TaskView};
 
 struct TempRootGuard(PathBuf);
 
@@ -48,6 +49,8 @@ enum DesktopCmd {
     Memory(String, String),
     KeepFiles(String, Vec<PathBuf>, crate::store::KeptFiles),
     Board(crate::board::BoardAction),
+    TaskCommand(TaskCommand, Answer<TaskDone>),
+    Tasks(TaskQuery, Answer<TaskView>),
     Shutdown(tokio::sync::oneshot::Sender<()>),
     SetRemoteEnabled(bool),
     SetTunnelUrl(String),
@@ -585,6 +588,12 @@ impl StoreBackend for DesktopHostBackend {
                 s.board_reply = Some(Err("Boki has stopped. Quit and open it again.".to_owned()))
             });
         }
+    }
+    fn task_command(&self, command: TaskCommand, answer: Answer<TaskDone>) {
+        let _ = self.tx.send(DesktopCmd::TaskCommand(command, answer));
+    }
+    fn tasks(&self, query: TaskQuery, answer: Answer<TaskView>) {
+        let _ = self.tx.send(DesktopCmd::Tasks(query, answer));
     }
     fn shutdown(&self) -> Option<tokio::sync::oneshot::Receiver<()>> {
         let (done, stopped) = tokio::sync::oneshot::channel();
@@ -1163,6 +1172,14 @@ fn attach_backend(store: BokiStore, ask: bool) {
                                     let _=done.send(Err(notice.into()));
                                     continue;
                                 }
+                                DesktopCmd::TaskCommand(_,answer)=>{
+                                    let _=answer.send(Err(TaskError::Updating));
+                                    continue;
+                                }
+                                DesktopCmd::Tasks(_,answer)=>{
+                                    let _=answer.send(Err(TaskError::Updating));
+                                    continue;
+                                }
                                 _=>DesktopUpdate::Notice(Some(notice.into())),
                             };
                             let _=worker_upd.send(response);
@@ -1638,6 +1655,22 @@ fn attach_backend(store: BokiStore, ask: bool) {
                                 };
                                 let _=worker_upd.send(DesktopUpdate::Board(result));
                             }
+                            // Beside the loop: a folder on a slow disk holds up nobody else, and
+                            // the snapshot below has nothing about tasks.
+                            DesktopCmd::TaskCommand(command, answer) => {
+                                let bridge = Arc::clone(&bridge);
+                                tokio::spawn(async move {
+                                    let _ = answer.send(bridge.task_command(command).await);
+                                });
+                                continue;
+                            }
+                            DesktopCmd::Tasks(query, answer) => {
+                                let bridge = Arc::clone(&bridge);
+                                tokio::spawn(async move {
+                                    let _ = answer.send(bridge.tasks(query).await);
+                                });
+                                continue;
+                            }
                             DesktopCmd::SendMessage {
                                 thread_id,
                                 request_key,
@@ -1995,6 +2028,18 @@ mod tests {
             .content(crate::desktop::desktop_shell)
     }
 
+    fn open(root: Root) -> Result<Headless, String> {
+        Headless::start(EngineConfig {
+            viewport: Size::new(Points(1200.), Points(780.)),
+            environment: Environment {
+                os: Os::MacOs,
+                ..Environment::default()
+            },
+            ..EngineConfig::new(root)
+        })
+        .map_err(|e| e.to_string())
+    }
+
     #[test]
     fn a_refused_key_stops_boki_until_the_person_lets_it_back_to_the_same_identity()
     -> Result<(), String> {
@@ -2014,15 +2059,7 @@ mod tests {
             vault: vault.clone(),
         });
 
-        let mut app = Headless::start(EngineConfig {
-            viewport: Size::new(Points(1200.), Points(780.)),
-            environment: Environment {
-                os: Os::MacOs,
-                ..Environment::default()
-            },
-            ..EngineConfig::new(Root::of::<BokiWindow>())
-        })
-        .map_err(|e| e.to_string())?;
+        let mut app = open(Root::of::<BokiWindow>())?;
         app.wait_for("id:host-startup-error")?;
         assert!(!app.screen().shows("id:desktop-sidebar"), "no idle window");
         assert_eq!(vault.asked.load(Ordering::SeqCst), 0, "nobody was asked");
@@ -2044,6 +2081,71 @@ mod tests {
         app.wait_for("id:desktop-composer-input")?;
         drop(app);
         assert_eq!(id(&vault), original);
+        Ok(())
+    }
+
+    static TASKS: Mutex<Option<(Fixture, String)>> = Mutex::new(None);
+    static HEARD: Mutex<Option<(TaskView, TaskError)>> = Mutex::new(None);
+
+    #[component]
+    fn TasksWindow() -> impl IntoElement {
+        let (fixture, folder) = TASKS.lock().unwrap().take().expect("a fixture");
+        provide_context(fixture);
+        let store = BokiStore::new_with_state(BokiState::new_desktop_initializing());
+        attach_desktop_backend(store);
+        spawn(async move {
+            let register = TaskCommand {
+                request: "register".into(),
+                action: crate::tasks::TaskAction::Register {
+                    folder,
+                    target: None,
+                },
+            };
+            let (answer, done) = tokio::sync::oneshot::channel();
+            store.task_command(register.clone(), answer);
+            done.await.unwrap().unwrap();
+            let (answer, view) = tokio::sync::oneshot::channel();
+            store.tasks(TaskQuery::default(), answer);
+            let view = view.await.unwrap().unwrap();
+            store.set_maintenance_lock(crate::store::MaintenanceLockState::Draining {
+                reason: "update".into(),
+            });
+            let (answer, refused) = tokio::sync::oneshot::channel();
+            store.task_command(register, answer);
+            let refused = refused.await.unwrap().unwrap_err();
+            *HEARD.lock().unwrap() = Some((view, refused));
+        });
+        nsh_core::element::desktop::window().id("main")
+    }
+
+    #[test]
+    fn the_window_keeps_tasks_through_the_host() -> Result<(), String> {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let shop = root.join("shop");
+        for part in ["objects", "refs"] {
+            std::fs::create_dir_all(shop.join(".git").join(part)).unwrap();
+        }
+        std::fs::write(shop.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        let place = root.join("personal-host");
+        std::fs::create_dir(&place).unwrap();
+        let fixture = Fixture {
+            root: place,
+            vault: Arc::default(),
+        };
+        let folder = shop.to_str().unwrap().to_owned();
+        *TASKS.lock().unwrap() = Some((fixture, folder.clone()));
+        let mut app = open(Root::of::<TasksWindow>())?;
+        let started = std::time::Instant::now();
+        let (view, refused) = loop {
+            if let Some(heard) = HEARD.lock().unwrap().take() {
+                break heard;
+            }
+            assert!(started.elapsed() < Duration::from_secs(30), "no answer");
+            app.wait(Duration::from_millis(20))?;
+        };
+        assert_eq!(view.projects[0].root, folder);
+        assert!(matches!(refused, TaskError::Updating), "{refused:?}");
         Ok(())
     }
 

@@ -1,0 +1,314 @@
+//! Local Code tasks bound to a GitHub repository and a checkout. See ADR-0006 and ADR-0007.
+
+mod deps;
+mod storage;
+
+use std::collections::BTreeSet;
+
+use byok_store::StoreError;
+use serde::{Deserialize, Serialize};
+use tokio::sync::oneshot;
+
+pub use deps::{CodeAccess, Dependencies, DependencyError, Ready};
+pub use storage::TaskStore;
+
+/// The most tasks of one [`TaskView`].
+pub const PAGE_MAX: usize = 200;
+
+const NAME_MAX: usize = 200;
+const TEXT_MAX: usize = 8_000;
+const CRITERIA_MAX: usize = 50;
+const ID_MAX: usize = 256;
+
+/// A binding verified by GitHub. The target SHA is a receipt, never proof of a current ref.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitHubBinding {
+    pub host: String,
+    pub account_id: u64,
+    pub repository_id: u64,
+    pub full_name: String,
+    pub remote: String,
+    pub base_sha: String,
+}
+
+/// A local Git repository that the user registered.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Project {
+    pub id: String,
+    /// The main folder, also when a linked worktree or a folder inside was registered.
+    pub root: String,
+    /// The Git directory that all worktrees share. It identifies the local copy, not its owner.
+    pub common_dir: String,
+    /// Version 1 projects require explicit confirmation before use.
+    #[serde(default)]
+    pub binding: Option<GitHubBinding>,
+    /// The ref that results usually go into.
+    pub target: Option<String>,
+    pub created_at: u64,
+    #[serde(skip)]
+    pub revision: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Task {
+    pub id: String,
+    pub project: String,
+    pub brief: Brief,
+    /// Where it came from, when it did not begin here.
+    pub source: Option<Source>,
+    /// The task that this one is a part of. It never changes.
+    pub parent: Option<String>,
+    /// What comes first. All in the same project, and never in a circle.
+    pub dependencies: BTreeSet<String>,
+    /// The place among the tasks, smallest first; equal ones are in the order of their ids.
+    pub order: u64,
+    pub state: TaskState,
+    /// Why it is paused; empty in another state, and when the user gave no reason.
+    pub pause_reason: String,
+    pub created_at: u64,
+    pub updated_at: u64,
+    /// What a change of this task has to name.
+    #[serde(skip)]
+    pub revision: u64,
+}
+
+/// What the user writes about a task.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Brief {
+    pub title: String,
+    pub goal: String,
+    /// What must hold before the user accepts it.
+    pub criteria: Vec<String>,
+    /// The ref that the result goes into. None: it goes nowhere.
+    pub delivery: Option<String>,
+}
+
+/// One source has at most one task in a project that is not cancelled.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Source {
+    /// A message of a chat in Boki.
+    Message { thread: String, message: String },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskState {
+    Todo,
+    Paused,
+    /// For good.
+    Cancelled,
+}
+
+/// What the user at this computer wants. It has no `Deserialize`, so that no message, tool or
+/// phone can be read as one.
+#[derive(Clone, Debug)]
+pub struct TaskCommand {
+    /// Made by the caller for one intent. Sending it again does nothing more and returns the same.
+    pub request: String,
+    pub action: TaskAction,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub enum TaskAction {
+    /// Any folder of the repository. One that is registered already stays as it is, and another
+    /// target for it is refused.
+    Register {
+        folder: String,
+        target: Option<String>,
+    },
+    /// Confirm exactly the repository and branch that the owner previewed.
+    Confirm { project: Project },
+    /// Explicitly bind an old project or confirm a new location for the same repository.
+    Rebind {
+        project: String,
+        revision: u64,
+        confirmed: Project,
+    },
+    /// At the end of its project. A source whose task is not cancelled makes no other.
+    Create {
+        project: String,
+        brief: Brief,
+        source: Option<Source>,
+        parent: Option<String>,
+    },
+    Change {
+        task: String,
+        /// The [`Task::revision`] that the user saw.
+        revision: u64,
+        change: TaskChange,
+    },
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub enum TaskChange {
+    Edit(Brief),
+    /// Right behind another task of the project. None: before all of them.
+    Move {
+        after: Option<String>,
+    },
+    Pause {
+        reason: String,
+    },
+    Resume,
+    Cancel,
+    /// All that comes first from now on.
+    Depend {
+        on: BTreeSet<String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskDone {
+    /// The project of [`TaskAction::Register`], otherwise the task.
+    pub id: String,
+    pub revision: u64,
+    /// False when the project, or a task of this source, was there before, and for a change.
+    pub created: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TaskQuery {
+    /// None: all projects.
+    pub project: Option<String>,
+    pub state: Option<TaskState>,
+    /// [`TaskView::next`] of the page before.
+    pub after: Option<TaskCursor>,
+    /// From 1 to [`PAGE_MAX`].
+    pub limit: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TaskCursor {
+    order: u64,
+    id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskView {
+    /// All of them, the oldest first.
+    pub projects: Vec<Project>,
+    /// One page, in order.
+    pub tasks: Vec<Task>,
+    pub next: Option<TaskCursor>,
+    /// Of all tasks of the query's project, whatever its state and its page.
+    pub totals: TaskTotals,
+    /// Ids of what only a newer Boki can read. They are in no other field.
+    pub newer_projects: Vec<String>,
+    pub newer_tasks: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TaskTotals {
+    pub todo: usize,
+    pub paused: usize,
+    pub cancelled: usize,
+}
+
+/// Hears what became of a command or a query. It is dropped when the Host has stopped.
+pub type Answer<T> = oneshot::Sender<Result<T, TaskError>>;
+
+#[derive(Debug, thiserror::Error)]
+pub enum TaskError {
+    #[error(transparent)]
+    Dependency(#[from] DependencyError),
+    #[error("{0}")]
+    Execution(String),
+    #[error("Check the project folder, GitHub account and repository before continuing.")]
+    BindingChanged,
+    #[error(
+        "GitHub could not verify the repository and target branch. Check access and the branch name."
+    )]
+    RepositoryUnavailable,
+    #[error("Boki is updating. Try again in a moment.")]
+    Updating,
+    #[error("This was saved by a newer Boki. Update Boki to change it.")]
+    NeedsNewerBoki,
+    #[error("This task has changed since you opened it. Check it, then try again.")]
+    Stale,
+    #[error("This request was already used for something else.")]
+    RequestReused,
+    #[error("This folder isn’t in a Git repository.")]
+    NoRepository,
+    #[error("Boki can’t find the main folder of this repository. Choose that folder instead.")]
+    NoMainFolder,
+    #[error("This project isn’t in Boki.")]
+    NoProject,
+    #[error("This task isn’t in Boki.")]
+    NoTask,
+    #[error("Both tasks have to be in the same project.")]
+    OtherProject,
+    #[error("These tasks would wait for each other.")]
+    Circle,
+    /// The user has to choose something else.
+    #[error("{0}")]
+    Refused(&'static str),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
+impl Source {
+    fn checked(self) -> Result<Self, TaskError> {
+        let Self::Message { thread, message } = &self;
+        if [thread, message]
+            .iter()
+            .any(|id| id.is_empty() || id.len() > ID_MAX)
+        {
+            return Err(TaskError::Refused(
+                "Boki can’t tell which message this is from.",
+            ));
+        }
+        Ok(self)
+    }
+}
+
+impl Brief {
+    fn checked(self) -> Result<Self, TaskError> {
+        let title = self.title.trim().to_owned();
+        if title.is_empty() {
+            return Err(TaskError::Refused("Give the task a title."));
+        }
+        if title.chars().count() > NAME_MAX {
+            return Err(TaskError::Refused("Make the title shorter."));
+        }
+        let criteria: Vec<_> = self
+            .criteria
+            .iter()
+            .map(|one| one.trim().to_owned())
+            .filter(|one| !one.is_empty())
+            .collect();
+        if criteria.len() > CRITERIA_MAX {
+            return Err(TaskError::Refused("Give the task fewer conditions."));
+        }
+        Ok(Self {
+            title,
+            goal: text(&self.goal)?,
+            criteria: criteria
+                .iter()
+                .map(|one| text(one))
+                .collect::<Result<_, _>>()?,
+            delivery: self.delivery.map(git_ref).transpose()?,
+        })
+    }
+}
+
+fn text(text: &str) -> Result<String, TaskError> {
+    let text = text.trim();
+    if text.chars().count() > TEXT_MAX {
+        return Err(TaskError::Refused("Make the text shorter."));
+    }
+    Ok(text.to_owned())
+}
+
+/// Only its shape. Whether it exists is for whoever uses it.
+fn git_ref(name: String) -> Result<String, TaskError> {
+    let fits = !name.is_empty()
+        && name.chars().count() <= NAME_MAX
+        && !name.starts_with('-')
+        && !name.contains(|c: char| c.is_whitespace() || c.is_control());
+    if fits {
+        Ok(name)
+    } else {
+        Err(TaskError::Refused("Choose another branch."))
+    }
+}

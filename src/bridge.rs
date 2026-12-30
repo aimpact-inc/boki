@@ -112,6 +112,7 @@ use crate::store::{
     AgentChoice, AgentState, LocalAgent, McpOwner, McpProblem, McpTool, ProviderAccess,
     ProviderDraft, ProviderKeyState, ProviderModel, ProviderPreset, ProviderRoute,
 };
+use crate::tasks::{TaskCommand, TaskDone, TaskError, TaskQuery, TaskStore, TaskView};
 use byok_bot_collaboration::rules::{Audience, Standing};
 use byok_device::{
     assertions::Assertions,
@@ -2883,6 +2884,8 @@ pub struct PersonalHostBridge {
     device_dir: PathBuf,
     app: App,
     store: Arc<SqliteStore>,
+    /// Nobody else gets it: neither the tools and the seat of the bots nor the phones.
+    tasks: TaskStore,
     turns: Turns,
     views: Views,
     seat: Arc<BokiSeat>,
@@ -3172,6 +3175,7 @@ impl PersonalHostBridge {
         let (desktop_changes_tx, _) = watch::channel(0_u64);
 
         Ok(Self {
+            tasks: TaskStore::new(store.clone(), config.tenant_id.clone()),
             messaging_keys: shared_secrets,
             route_lock: tokio::sync::Mutex::new(()),
             config,
@@ -5368,6 +5372,22 @@ impl PersonalHostBridge {
         self.wake_tx.notify_one();
         self.remote_handler.bump_and_notify();
         Ok(id)
+    }
+
+    /// For the window of this computer alone.
+    pub async fn task_command(&self, command: TaskCommand) -> Result<TaskDone, TaskError> {
+        let _permit = self
+            .remote_handler
+            .admission
+            .try_read()
+            .map_err(|_| TaskError::Updating)?;
+        let now = self.app.environment.now();
+        self.tasks.command(command, now).await
+    }
+
+    /// For the window of this computer alone.
+    pub async fn tasks(&self, query: TaskQuery) -> Result<TaskView, TaskError> {
+        self.tasks.view(query).await
     }
 
     /// Where the owner's inbox stands now, for [`Self::inbox_since`] to go on from.
