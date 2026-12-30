@@ -123,7 +123,7 @@ pub enum Scope {
 }
 
 /// The part that is gone, in hundredths of a percent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Used(u16);
 
 impl Used {
@@ -176,6 +176,18 @@ impl Usage {
     /// Also when the clock was set back, as nobody knows the age then.
     pub fn is_old(&self, now: u64) -> bool {
         self.read_at > now + AHEAD_MS || now.saturating_sub(self.read_at) >= OLD_AFTER_MS
+    }
+
+    /// What is gone of the week of the whole account. A window for one model, or one whose scope or
+    /// length the service leaves out, says nothing about that.
+    pub fn week(&self, now: u64) -> Option<Used> {
+        let is_week = |window: &&Window| {
+            window.scope == Scope::Account
+                && window.length() == Some(Length::Days(7))
+                && !window.has_reset(now)
+        };
+        let weeks = self.windows.iter().filter(is_week);
+        weeks.filter_map(|window| window.used).max()
     }
 
     /// The service refused work, and not every window that could be the reason has started anew.

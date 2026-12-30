@@ -2993,6 +2993,183 @@ fn desktop_accounts_show_an_answer_that_arrives_later() -> Result<(), String> {
     Ok(())
 }
 
+/// The foot of the Code sidebar names the account that is nearest to the end of its week. Only the
+/// button in it asks a service.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_foot_of_code_tells_the_week_of_whole_accounts() -> Result<(), String> {
+    use boki_app::code::{CodeState, CodeStore, Link};
+    use boki_app::quota::{Answer, Quota, QuotaState, Scope, SignIn, Usage, Used, Window};
+    use boki_app::store::{AccountRecord, StoreBackend};
+    use std::sync::Mutex;
+    const MINUTE: u64 = 60_000;
+    static ASKED: Mutex<Vec<(String, Option<String>)>> = Mutex::new(Vec::new());
+
+    fn week(scope: Scope, percent: f64) -> Window {
+        Window {
+            scope,
+            label: "w".into(),
+            length_ms: Some(7 * 24 * 60 * MINUTE),
+            used: Used::of_ratio(percent / 100.0),
+            resets_at: Some(32 * MINUTE),
+        }
+    }
+    fn told(read_at: u64, limited: bool, windows: Vec<Window>) -> QuotaState {
+        QuotaState {
+            last: Some(Quota {
+                runtime: "claude".into(),
+                account: "default".into(),
+                sign_in: SignIn::Unknown,
+                checked_at: read_at,
+                answer: Answer::Told(Usage {
+                    read_at,
+                    plan: None,
+                    limited,
+                    credits: None,
+                    windows,
+                }),
+            }),
+            ..QuotaState::default()
+        }
+    }
+    fn account(runtime: &str, name: Option<&str>, quota: QuotaState) -> AccountRecord {
+        AccountRecord {
+            id: name.unwrap_or("default").to_owned().into(),
+            runtime: runtime.to_owned().into(),
+            display_name: name.unwrap_or(runtime).to_owned().into(),
+            active: true,
+            paused: false,
+            verification_required: false,
+            look_again: false,
+            is_default: name.is_none(),
+            host_state: runtime.to_owned().into(),
+            supports_login: true,
+            supports_quota_probe: true,
+            quota,
+        }
+    }
+    struct Backend(BokiStore);
+    impl StoreBackend for Backend {
+        fn refresh_account_quota(&self, runtime: &str, account: Option<&str>) {
+            let asked = (runtime.to_owned(), account.map(str::to_owned));
+            ASKED.lock().unwrap().push(asked);
+            let now = nsh_core::time::unix_ms() as u64;
+            self.0.update(|s| match account {
+                // Somebody else has signed in there.
+                None => {
+                    s.accounts[0].quota = QuotaState {
+                        dropped: true,
+                        ..QuotaState::default()
+                    }
+                }
+                Some(_) => {
+                    let mut full = week(Scope::Account, 100.0);
+                    full.resets_at = Some(now + 60 * MINUTE);
+                    s.accounts[1].quota = told(now, true, vec![full]);
+                }
+            });
+        }
+    }
+    #[component]
+    fn FootHarness() -> impl IntoElement {
+        ensure_boki_theme();
+        let mut paused = account(
+            "codex",
+            Some("Resting"),
+            told(0, false, vec![week(Scope::Account, 95.0)]),
+        );
+        paused.paused = true;
+        let mut not_here = account("gemini", None, QuotaState::default());
+        not_here.active = false;
+        let claude = vec![
+            week(Scope::Model("Opus".into()), 88.0),
+            week(Scope::Account, 61.0),
+        ];
+        let store = BokiStore::new_with_state(BokiState {
+            desktop_tab: DesktopTab::Code,
+            accounts: vec![
+                account("claude", None, told(0, false, claude)),
+                account(
+                    "codex",
+                    Some("Work"),
+                    told(
+                        0,
+                        false,
+                        vec![
+                            week(Scope::Model("Mini".into()), 99.0),
+                            week(Scope::NotStated, 97.0),
+                        ],
+                    ),
+                ),
+                paused,
+                not_here,
+            ],
+            ..BokiState::default()
+        });
+        store.attach_backend(std::rc::Rc::new(Backend(store)));
+        provide_context(store);
+        provide_context(CodeStore::new(CodeState {
+            link: Link::Ready,
+            ..CodeState::default()
+        }));
+        nsh_core::element::desktop::window()
+            .id("main")
+            .content(|| view().flex_1().child(boki_app::desktop::desktop_shell()))
+    }
+
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(Points(840.0), Points(560.0)),
+        environment: Environment {
+            os: Os::MacOs,
+            color_scheme: ColorScheme::Light,
+            ..Environment::default()
+        },
+        // The figures are from the start of the clock.
+        clock: Clock::manual(SystemTime::UNIX_EPOCH + Duration::from_secs(29 * 60)),
+        ..EngineConfig::new(Root::of::<FootHarness>())
+    })
+    .expect("start foot harness");
+    let has = |app: &Headless, words: &str| {
+        let texts = app.screen().texts();
+        texts.iter().any(|text| text.contains(words))
+    };
+    app.wait_for("61% of week used")?;
+    assert!(has(&app, "Claude"));
+
+    app.press("id:code-usage")?;
+    app.wait_for("1 week · Opus only")?;
+    assert!(has(&app, "Work"));
+    assert!(!has(&app, "Resting") && !has(&app, "Gemini"));
+    app.press("id:code-usage")?;
+    app.wait_until("closed", Duration::from_secs(5), |screen| {
+        screen.id("code-usage-all").is_err()
+    })?;
+
+    app.run_for(Duration::from_secs(90))?;
+    assert!(has(&app, "61% of week, may be old"));
+    // The week began anew, and what was used of the last one says nothing.
+    app.run_for(Duration::from_secs(2 * 60))?;
+    assert!(has(&app, "No weekly figure") && !has(&app, "61%"));
+    assert!(ASKED.lock().unwrap().is_empty());
+
+    app.press("id:code-usage")?;
+    app.press("id:code-usage-check")?;
+    app.wait_for("Sign-in may have changed. Check usage again.")?;
+    app.wait_for("Limit used up")?;
+    assert_eq!(
+        *ASKED.lock().unwrap(),
+        [
+            ("claude".to_owned(), None),
+            ("codex".to_owned(), Some("Work".to_owned())),
+        ]
+    );
+
+    app.press("id:code-usage-accounts")?;
+    app.wait_for("id:desktop-account-card")?;
+    assert!(app.screen().id("code-usage").is_err());
+    Ok(())
+}
+
 #[test]
 fn desktop_voice_edits_only_current_draft() -> Result<(), String> {
     use nsh_extra::speech::{self, SpeechBackend, SpeechControl, SpeechRequest, SpeechSink};
