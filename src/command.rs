@@ -479,7 +479,9 @@ pub(crate) fn working_in(folder: &Path) -> Result<Vec<u32>, Fault> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .process_group(0);
-    command.args(["-w", "-n", "-P", "-a", "-d", "cwd", "-Fpn"]);
+    // `-b`: otherwise it asks a child process about the file of every process, which takes seconds
+    // with a thousand of them, and a minute when some of these look at once. The names are the same.
+    command.args(["-b", "-w", "-n", "-P", "-a", "-d", "cwd", "-Fpn"]);
     // Its exit code is 1 also when it only couldn't read some process.
     let answer = run(command, &[], PROCESSES_WITHIN, "KILL")?.out;
     let (mut found, mut process, mut seen) = (vec![], 0, false);
