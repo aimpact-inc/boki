@@ -5589,7 +5589,7 @@ impl PersonalHostBridge {
     pub async fn project_rules(
         &self,
         project: &str,
-    ) -> Result<Option<crate::tasks::Rules>, TaskError> {
+    ) -> Result<crate::tasks::StoredRules, TaskError> {
         self.tasks.dependencies().readable().await?;
         self.tasks.rules(project).await
     }

@@ -4,13 +4,13 @@ use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use boki_app::managed::{
-    Action, Checking, Phase, REVIEWER, Report, Reviewing, UnkeptReview, Work, WorkAction,
+    Action, Checking, OnNewBase, Phase, REVIEWER, Report, Reviewing, UnkeptReview, Work, WorkAction,
 };
 use boki_app::store::StoreBackend;
 use boki_app::tasks::{
-    Agent, Answer, Basis, Brief, By, Candidate, Check, Entry, Evidence, Fact, Finding,
-    GitHubBinding, Opinion, Outcome, Project, Record, Repository, Reviews, Round, Rules, Seat,
-    Stage, Task, TaskQuery, TaskState, TaskTotals, TaskView, decide,
+    Agent, Answer, Basis, Brief, By, Candidate, Carried, Check, Entry, Evidence, Fact, Finding,
+    GitHubBinding, Opinion, Origin, Outcome, Project, Record, Repository, Reviews, Round, Rules,
+    Seat, Sender, Stage, StoredRules, Task, TaskQuery, TaskState, TaskTotals, TaskView, decide,
 };
 use serde_json::{from_value, json};
 
@@ -18,6 +18,8 @@ use crate::delivery;
 
 const MINUTE: u64 = 60_000;
 const BASE: &str = "3f1c9a7e52d04b8896aa1c5f0e7d2b4c6a8f9013";
+/// Twenty times: where the branch is now.
+const MOVED: &str = "9d";
 
 /// The time at the start. The page looks again every other second and draws only what is new.
 fn now() -> u64 {
@@ -69,12 +71,13 @@ fn rules(id: &str) -> Rules {
             },
             other_model: id == "other",
         }),
+        carry_reviews: true,
         valid_ms: None,
         revision: 1,
     }
 }
 
-const TASKS: [(&str, &str, Option<Phase>); 26] = [
+const TASKS: [(&str, &str, Option<Phase>); 31] = [
     ("new", "Show prices with tax", None),
     (
         "running",
@@ -97,6 +100,19 @@ const TASKS: [(&str, &str, Option<Phase>); 26] = [
         "Sort the search results by stock",
         Some(Phase::Ended),
     ),
+    (
+        "moved-read",
+        "Show the opening hours of each shop",
+        Some(Phase::Ended),
+    ),
+    (
+        "conflict",
+        "搜索结果按库存排序，缺货的排在最后并标明到货时间",
+        Some(Phase::Ended),
+    ),
+    ("cant", "Split the long address line", Some(Phase::Ended)),
+    ("there", "Spell the names of the towns", Some(Phase::Ended)),
+    ("rebased", "Warn before a price is zero", Some(Phase::Ended)),
     ("back", "Remember the last address", Some(Phase::Ended)),
     ("reviews", "Name the shop in every mail", Some(Phase::Ended)),
     (
@@ -201,6 +217,7 @@ fn version(n: usize, target: &str, limits: &str) -> Candidate {
             model: None,
         })],
         limits: limits.into(),
+        origin: Origin::Run,
     }
 }
 
@@ -336,8 +353,9 @@ fn entries(id: &str) -> Vec<Entry> {
     let passed = |n, check| result(n, check, Outcome::Passed, "");
     let back = |reason: &str| Entry::SentBack {
         candidate: "version-1".into(),
-        reason: reason.into(),
-        by: By::User,
+        by: Sender::User {
+            reason: reason.into(),
+        },
     };
     match id {
         "checking" => vec![
@@ -364,7 +382,32 @@ fn entries(id: &str) -> Vec<Entry> {
             ),
         ],
         "back" => vec![made(1), passed(1, 0), back("Ask before it is stored.")],
-        "moved" | "reviews" | "other" => vec![made(1), passed(1, 0), passed(1, 1), passed(1, 2)],
+        "moved-read" | "rebased" => {
+            let passes = Opinion::Passes { remarks: vec![] };
+            let mut all = vec![made(1), passed(1, 0), passed(1, 1), passed(1, 2)];
+            all.extend(round(id, 1, None, vec![Some(passes)]));
+            if id == "rebased" {
+                let limits = "Ignored by Git and not in it: target/, .env";
+                all.push(Entry::Candidate(Candidate {
+                    base: MOVED.repeat(20),
+                    implementers: vec![By::Boki],
+                    origin: Origin::Rebase {
+                        of: "version-1".into(),
+                        carried: Some(Carried {
+                            patch: "f".repeat(64),
+                            // The answer of the round is the last entry.
+                            reviews: vec![format!("{id}-{}", all.len() - 1)],
+                        }),
+                    },
+                    ..version(2, target, limits)
+                }));
+                all.push(passed(2, 0));
+            }
+            all
+        }
+        "moved" | "conflict" | "cant" | "there" | "reviews" | "other" => {
+            vec![made(1), passed(1, 0), passed(1, 1), passed(1, 2)]
+        }
         "reading" => {
             let remark = finding(
                 "The subject repeats the name of the shop.",
@@ -467,11 +510,11 @@ fn task_of(id: &str) -> Task {
     task(TASKS.iter().position(|it| it.0 == id).expect("a task"))
 }
 
-fn rules_of(id: &str) -> Option<Rules> {
+fn rules_of(id: &str) -> StoredRules {
     match id {
-        "rules" => None,
-        id if delivery::HANDED.contains(&id) => Some(delivery::rules(id, rules(id))),
-        _ => Some(rules(id)),
+        "rules" => StoredRules::None,
+        id if delivery::HANDED.contains(&id) => StoredRules::Rules(delivery::rules(id, rules(id))),
+        _ => StoredRules::Rules(rules(id)),
     }
 }
 
@@ -495,10 +538,36 @@ fn work(id: &str) -> Work {
         rules: rules_of(id),
         record,
     };
-    let tip = if id == "moved" {
-        "9d".repeat(20)
-    } else {
-        BASE.into()
+    let tip = match id {
+        "moved" | "moved-read" | "conflict" | "cant" | "there" | "rebased" => MOVED.repeat(20),
+        _ => BASE.into(),
+    };
+    let on_new_base = match id {
+        "moved" => Some(OnNewBase::Fits {
+            same: false,
+            reviews: 0,
+        }),
+        "moved-read" => Some(OnNewBase::Fits {
+            same: true,
+            reviews: 1,
+        }),
+        "conflict" => Some(OnNewBase::Conflict {
+            files: [
+                "src/search/results.rs",
+                "src/search/stock_order.rs",
+                "locales/zh-Hans/search.json",
+                "assets/icons/out-of-stock.svg",
+            ]
+            .map(Into::into)
+            .into(),
+            file_count: 7,
+            program: true,
+        }),
+        "there" => Some(OnNewBase::There),
+        "cant" => Some(OnNewBase::Cant(
+            "Boki needs Git 2.41 or newer to put this change on the new base.".into(),
+        )),
+        _ => None,
     };
     let mut facts = basis.facts(Some(tip), now()).expect("facts");
     facts.delivered = delivery::delivered(id);
@@ -532,6 +601,10 @@ fn work(id: &str) -> Work {
         unkept: None,
         unkept_reviews,
         handover,
+        on_new_base,
+        rebased: (id == "rebased").then(|| {
+            " src/price.rs | 3 +++\n\n@@ -40,2 +40,5 @@\n+    if price.is_zero() {\n+        warn(price);\n+    }".into()
+        }),
     }
 }
 
@@ -612,7 +685,7 @@ impl StoreBackend for Tasks {
         let _ = answer.send(Ok(lines.into()));
     }
 
-    fn project_rules(&self, _: String, answer: Answer<Option<Rules>>) {
-        let _ = answer.send(Ok(Some(rules(""))));
+    fn project_rules(&self, _: String, answer: Answer<StoredRules>) {
+        let _ = answer.send(Ok(StoredRules::Rules(rules(""))));
     }
 }

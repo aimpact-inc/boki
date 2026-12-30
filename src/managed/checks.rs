@@ -288,7 +288,7 @@ impl Controller {
             Missing::Check { check, .. } if !done.contains(check) => Some(check),
             _ => None,
         });
-        let rules = basis.rules.as_ref();
+        let rules = basis.rules.get();
         let check = missing.next().and_then(|name| {
             let mut checks = rules?.checks.iter();
             checks.find(|check| check.name == *name)
@@ -391,8 +391,8 @@ impl Controller {
             match store.host(&started.request, evidence, &facts).await {
                 // Without room the check stays missing, and the verdict says why.
                 Ok(_) | Err(TaskError::Refused(RECORD_FULL)) => {}
-                Err(error @ TaskError::Refused(_)) => {
-                    // It would be refused again each time.
+                Err(error @ (TaskError::Refused(_) | TaskError::OtherBoki)) => {
+                    // It would be refused again each time, and an open one holds up all projects.
                     self.save_check(started, false).await?;
                     return Err(error);
                 }

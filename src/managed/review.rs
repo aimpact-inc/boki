@@ -184,13 +184,15 @@ fn reviewers(record: &Record, verdict: &Verdict) -> Vec<String> {
         }
     }
     let judged = record.evidence().zip(&verdict.evidence);
+    let version = verdict.candidate.as_ref();
+    let its = |id: &str, evidence: &Evidence| {
+        version.is_some_and(|it| {
+            it.id == evidence.candidate || it.carried().iter().any(|carried| carried == id)
+        })
+    };
     busy.extend(judged.filter_map(
-        |((_, evidence), judged)| match (&evidence.by, judged.worth) {
-            (By::Agent(agent), Worth::Counts)
-                if Some(&evidence.candidate) == verdict.candidate.as_ref().map(|it| &it.id) =>
-            {
-                Some(agent.id.as_str())
-            }
+        |((id, evidence), judged)| match (&evidence.by, judged.worth) {
+            (By::Agent(agent), Worth::Counts) if its(id, evidence) => Some(agent.id.as_str()),
             _ => None,
         },
     ));
@@ -446,6 +448,10 @@ impl Controller {
 
     async fn record(&self, asked: &Asked, reply: Reply) -> Result<(), TaskError> {
         let basis = self.tasks.basis(&asked.task).await?;
+        // What isn't there may be in what this Boki can't read.
+        if !basis.record.unread.is_empty() {
+            return Err(TaskError::OtherBoki);
+        }
         let mut rounds = basis.record.rounds();
         if !rounds.any(|round| round.seats.iter().any(|seat| seat.id == asked.seat)) {
             // Nobody was asked, and nothing else leads to what they would have read.

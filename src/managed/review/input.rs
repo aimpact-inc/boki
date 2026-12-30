@@ -111,9 +111,6 @@ impl Input {
                 "What changed since version {}, what that touches, and the earlier findings. All changes were there to read.",
                 short(&before.commit)
             );
-            if before.base != candidate.base {
-                limits.push("The version before began at another commit, so what changed since then has changes of others in it.".to_owned());
-            }
         }
         parts.add(
             "The whole change, as a diff of Git from the commit where the work began.",
@@ -197,7 +194,11 @@ fn task(basis: &Basis) -> String {
 }
 
 fn rules(basis: &Basis) -> String {
-    let checks = basis.rules.iter().flat_map(|rules| &rules.checks);
+    let checks = basis
+        .rules
+        .get()
+        .into_iter()
+        .flat_map(|rules| &rules.checks);
     let checks: Vec<_> = checks
         .map(|check| format!("- {}: {}", check.name, check.command))
         .collect();

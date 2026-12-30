@@ -495,7 +495,7 @@ async fn an_answer_that_the_record_does_not_take_is_shown_and_not_lost() {
             };
             (0..900).map(one).collect()
         } else {
-            vec![json!({"format": 2})]
+            vec![json!({"format": 3})]
         };
         let write = async |places: &[(&str, &str)]| {
             for (at, row) in rows.iter().enumerate() {
@@ -510,7 +510,11 @@ async fn an_answer_that_the_record_does_not_take_is_shown_and_not_lost() {
             (!work.unkept_reviews.is_empty()).then_some(work)
         })
         .await;
-        let because = if full { "keeps no more" } else { "newer Boki" };
+        let because = if full {
+            "keeps no more"
+        } else {
+            "Another version of Boki"
+        };
         let [unkept] = &work.unkept_reviews[..] else {
             panic!("{work:?}")
         };

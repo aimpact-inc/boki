@@ -105,6 +105,7 @@ pub(crate) struct Controller {
     pub(super) checks: super::checks::Runner,
     pub(super) reviews: super::review::Reviews,
     pub(super) handing: super::deliver::Handing,
+    pub(super) plans: super::rebase::Plans,
 }
 
 /// While it is held, nobody else works on the working copy of this run.
@@ -142,6 +143,7 @@ impl Controller {
             bot,
             checks: super::checks::Runner::new(&root, environment),
             reviews: super::review::Reviews::new(),
+            plans: Default::default(),
             root,
             gate: Mutex::new(()),
             live: Arc::default(),
@@ -324,7 +326,7 @@ impl Controller {
         Ok(socket)
     }
 
-    async fn base(
+    pub(super) async fn base(
         &self,
         task: &Task,
         project: &Project,
@@ -414,6 +416,9 @@ impl Controller {
             return Err(TaskError::Stale);
         }
         let basis = self.tasks.basis(&task.id).await?;
+        if !basis.record.unread.is_empty() {
+            return Err(TaskError::OtherBoki);
+        }
         let facts = basis.facts(None, super::judge::now())?;
         let verdict = decide(&basis.record, &facts);
         if verdict.candidate.is_some() {
@@ -785,13 +790,13 @@ impl Controller {
         let guard = self.gate.lock().await;
         self.tasks.dependencies().readable().await?;
         let mut active = None;
-        let (mut phases, mut other_runs) = (BTreeMap::new(), vec![]);
+        let (mut phases, mut others) = (BTreeMap::new(), vec![]);
         for id in keys(&*self.db, &self.tenant, AREA, "runs", "").await? {
             let mut run = match self.load(&id).await {
                 Ok(Some(run)) => run,
                 Ok(None) => continue,
                 Err(TaskError::OtherBoki) => {
-                    other_runs.push(id);
+                    others.push(id);
                     continue;
                 }
                 Err(error) => return Err(error),
@@ -803,10 +808,11 @@ impl Controller {
             phases.insert(id, run.report.phase);
         }
         drop(guard);
-        let stages = self.stages(phases.keys()).await?;
+        let (stages, unread) = self.stages(phases.keys()).await?;
         let mut view = self.tasks.with_runs(query, phases, stages).await?;
         view.active = active;
-        view.other_runs = other_runs;
+        others.extend(unread);
+        view.other_runs = others;
         Ok(view)
     }
 

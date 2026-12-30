@@ -3,10 +3,11 @@
 
 use nsh_core::prelude::*;
 
-use super::{Desk, controls, delivery, review};
+use super::{Desk, controls, delivery, rebase, review};
 use crate::managed::{Work, WorkAction};
 use crate::tasks::{
-    By, CheckGap, Evidence, Fact, Missing, Outcome, Stage, Step, Task, TaskState, Worth,
+    By, CheckGap, Evidence, Fact, Missing, Outcome, Stage, Step, StoredRules, Task, TaskState,
+    Worth,
 };
 use crate::trf;
 use crate::ui::{
@@ -51,9 +52,12 @@ pub(super) fn worth_words(worth: Worth) -> &'static str {
         Worth::Replaced => "work.worthReplaced",
         Worth::OnlySaid => "work.worthOnlySaid",
         Worth::NotTrusted => "work.worthNotTrusted",
-        Worth::NotIndependent | Worth::NotOtherModel | Worth::SameReviewer | Worth::NoAnswer => {
-            review::worth(worth)
-        }
+        Worth::NotIndependent
+        | Worth::NotOtherModel
+        | Worth::SameReviewer
+        | Worth::NoAnswer
+        | Worth::NotCarried
+        | Worth::HandedOver => review::worth(worth),
     }
 }
 
@@ -61,7 +65,7 @@ pub(super) fn worth_words(worth: Worth) -> &'static str {
 fn missing(missing: &Missing) -> Option<SharedString> {
     Some(match missing {
         Missing::Check { .. } | Missing::NoCandidate => return None,
-        Missing::NewerBoki => tr("work.missingNewerBoki"),
+        Missing::OtherBoki => tr("work.missingOtherBoki"),
         Missing::RecordFull => tr("work.missingRecordFull"),
         Missing::NoPolicy => tr("work.missingNoPolicy"),
         Missing::NoChecks => tr("work.missingNoChecks"),
@@ -106,8 +110,16 @@ pub(super) fn panel(d: Desk, task: Task) -> impl IntoElement {
 fn judged(d: Desk, work: &Work) -> impl IntoElement {
     let verdict = &work.verdict;
     let project = work.basis.project.clone();
+    let on_new_base = rebase::facts(work);
     let missing = verdict.missing.iter().filter_map(|it| {
-        let words = missing(it)?;
+        if on_new_base.is_some() && matches!(it, Missing::TargetMoved { .. }) {
+            return None;
+        }
+        let words = match (it, &work.basis.rules) {
+            (Missing::NoPolicy, StoredRules::Older { .. }) => tr("work.missingOlderRules"),
+            (Missing::NoPolicy, StoredRules::Newer) => tr("work.missingNewerRules"),
+            _ => missing(it)?,
+        };
         let line = row().child(row_state(
             words,
             || StatusLook::QUIET,
@@ -116,7 +128,7 @@ fn judged(d: Desk, work: &Work) -> impl IntoElement {
         let rules = matches!(
             it,
             Missing::NoPolicy | Missing::NoChecks | Missing::NoReviewRule
-        );
+        ) && work.basis.rules != StoredRules::Newer;
         let project = project.clone();
         Some(if rules {
             line.child(quiet_btn(
@@ -132,11 +144,14 @@ fn judged(d: Desk, work: &Work) -> impl IntoElement {
     let missing: Vec<_> = missing.collect();
     let mut body = view().app_class("gap-2");
     if let Some(version) = &verdict.candidate {
-        let short: String = version.commit.chars().take(10).collect();
+        let short = rebase::short(&version.commit);
         let attempt = verdict.attempt;
         body = body.child(caption(move || {
             trf!("work.version", commit = short, attempt = attempt)
         }));
+        if let Some(origin) = rebase::origin(work) {
+            body = body.child(origin);
+        }
         for limit in version.limits.lines() {
             body = body.child(caption(say(limit)));
         }
@@ -145,13 +160,21 @@ fn judged(d: Desk, work: &Work) -> impl IntoElement {
     if let Some(why) = &work.unkept {
         body = body.child(caption(trf!("work.unkept", why = say(why))));
     }
+    if let Some(moved) = on_new_base {
+        body = body.child(view().test_id("task-new-base").child(rows().child(moved)));
+    }
     if !missing.is_empty() {
         body = body.child(rows().children(missing));
     }
     if let Some(facts) = delivery::facts(d, work) {
         body = body.child(facts);
     }
-    let stage = delivery::stage(work).unwrap_or(stage(verdict.stage));
+    let stage = if work.basis.record.unread.is_empty() {
+        delivery::stage(work).unwrap_or(stage(verdict.stage))
+    } else {
+        // What the rest of the record comes to is not known.
+        "code.otherBoki"
+    };
     section_with(stage, actions(d, work), body)
 }
 
@@ -188,6 +211,9 @@ fn actions(d: Desk, work: &Work) -> impl IntoElement {
     }
     if work.basis.task.state != TaskState::Todo {
         return all;
+    }
+    if let Some(rebase) = rebase::action(d, work) {
+        all = all.child(rebase);
     }
     if let Some(delivery) = delivery::actions(d, work) {
         all = all.child(delivery);
@@ -305,7 +331,8 @@ fn checks(d: Desk, work: &Work) -> Option<impl IntoElement> {
     let rules = work
         .basis
         .rules
-        .clone()
+        .get()
+        .cloned()
         .filter(|it| !it.checks.is_empty())?;
     let project = work.basis.project.clone();
     let lines = rules.checks.iter().map(|check| {
@@ -381,7 +408,12 @@ pub(super) fn printed(d: Desk, nothing: &'static str) -> impl IntoElement {
 /// What there was and doesn't count now, with the reason.
 fn old(d: Desk, work: &Work) -> Option<impl IntoElement> {
     let all: std::collections::BTreeMap<_, _> = work.basis.record.evidence().collect();
-    let rules = work.basis.rules.iter().flat_map(|rules| &rules.checks);
+    let rules = work
+        .basis
+        .rules
+        .get()
+        .into_iter()
+        .flat_map(|rules| &rules.checks);
     // The lists of checks and reviewers have these.
     let shown: Vec<_> = rules
         .filter_map(|it| Some(last(work, &it.name)?.0))

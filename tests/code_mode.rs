@@ -12,7 +12,8 @@ use std::time::Duration;
 use boki_app::code::CodeStore;
 use boki_app::desktop::desktop_shell;
 use boki_app::managed::{
-    Action, Checking, Phase, REVIEWER, Report, ReviewHandle, ReviewRecovery, Work, WorkAction,
+    Action, Checking, OnNewBase, Phase, REVIEWER, Report, ReviewHandle, ReviewRecovery, Work,
+    WorkAction,
 };
 use boki_app::store::{
     ApprovalChoice, ApprovalTier, BokiState, BokiStore, DesktopTab, NeedsYouReason,
@@ -983,10 +984,10 @@ use boki_app::delivery::{
 };
 use boki_app::managed::{Handover, Leftover, Merge};
 use boki_app::tasks::{
-    Acceptance, Agent, Answer, Basis, Brief, By, Candidate, Check, Delivered, Entry, Evidence,
-    Fact, Finding, GitHubBinding, Opinion, Outcome, Project, Record, Repository, Reviews, Round,
-    Rules, Seat, Task, TaskAction, TaskCommand, TaskDone, TaskError, TaskQuery, TaskState,
-    TaskTotals, TaskView, decide,
+    Acceptance, Agent, Answer, Basis, Brief, By, Candidate, Carried, Check, Delivered, Entry,
+    Evidence, Fact, Finding, GitHubBinding, Opinion, Origin, Outcome, Project, Record, Repository,
+    Reviews, Round, Rules, Seat, Sender, StoredRules, Task, TaskAction, TaskCommand, TaskDone,
+    TaskError, TaskQuery, TaskState, TaskTotals, TaskView, decide,
 };
 
 #[derive(Default)]
@@ -1003,7 +1004,13 @@ struct BoardFixture {
     /// The seat of who is asked, before they read.
     seat: std::cell::RefCell<Option<String>>,
     rules: std::cell::RefCell<Option<Rules>>,
+    /// Another version of Boki saved them.
+    older_rules: std::cell::Cell<bool>,
     handover: std::cell::RefCell<Option<Handover>>,
+    /// The branch has moved, and this is what became of the version there.
+    on_new_base: std::cell::RefCell<Option<OnNewBase>>,
+    moved: std::cell::Cell<bool>,
+    rebased: std::cell::RefCell<Option<String>>,
     looked: std::cell::Cell<bool>,
     /// The ids of the presses that accept or merge.
     pressed: std::cell::RefCell<Vec<String>>,
@@ -1013,6 +1020,7 @@ struct BoardFixture {
 static BOARD: Mutex<Option<fn(&BoardFixture)>> = Mutex::new(None);
 
 const BASE: &str = "ace123";
+const MOVED: &str = "dddddddddddddddddddddddddddddddddddddddd";
 
 fn place() -> Place {
     Place {
@@ -1079,6 +1087,20 @@ fn to_accept(board: &BoardFixture, verdict: Merges) {
     }));
 }
 
+/// A version that a reviewer let pass, whose branch has moved since.
+fn moved(board: &BoardFixture, on_new_base: OnNewBase) {
+    board.put_up();
+    board.rules.borrow_mut().as_mut().unwrap().carry_reviews = true;
+    if let Entry::Candidate(version) = &mut board.record.borrow_mut()[0] {
+        version.target = Some("main".into());
+    }
+    board.tasks.borrow_mut()[0].brief.delivery = Some("main".into());
+    board.ask();
+    board.answer(Opinion::Passes { remarks: vec![] });
+    board.moved.set(true);
+    board.on_new_base.replace(Some(on_new_base));
+}
+
 impl BoardFixture {
     fn accept(&self) {
         let facts = self.look().basis.facts(None, 10).unwrap();
@@ -1135,6 +1157,14 @@ impl BoardFixture {
         self.record.borrow_mut().push(stopped);
     }
 
+    fn stored(&self) -> StoredRules {
+        if self.older_rules.get() {
+            return StoredRules::Older { revision: 3 };
+        }
+        let rules = self.rules.borrow().clone();
+        rules.map_or(StoredRules::None, StoredRules::Rules)
+    }
+
     fn look(&self) -> Work {
         let mut record = Record::default();
         let kept = self.record.borrow();
@@ -1146,11 +1176,13 @@ impl BoardFixture {
         let basis = Basis {
             task: self.tasks.borrow()[0].clone(),
             project: self.project.borrow().clone().unwrap(),
-            rules: self.rules.borrow().clone(),
+            rules: self.stored(),
             record,
         };
         let handover = self.handover.borrow().clone();
-        let mut facts = basis.facts(handover.as_ref().map(|_| BASE.into()), 10);
+        let there = handover.as_ref().map(|_| BASE);
+        let tip = self.moved.get().then_some(MOVED).or(there);
+        let mut facts = basis.facts(tip.map(Into::into), 10);
         let facts = facts.as_mut().unwrap();
         let last = handover.as_ref().and_then(|it| it.last.as_ref());
         if last.is_some_and(|it| matches!(it.outcome, CameOfIt::Delivered { .. })) {
@@ -1173,6 +1205,8 @@ impl BoardFixture {
             unkept: None,
             unkept_reviews: vec![],
             handover,
+            on_new_base: self.on_new_base.borrow().clone(),
+            rebased: self.rebased.borrow().clone(),
         }
     }
 
@@ -1257,6 +1291,7 @@ fn first_version() -> Entry {
         target: None,
         implementers: vec![],
         limits: String::new(),
+        origin: Origin::Run,
     })
 }
 
@@ -1396,6 +1431,7 @@ impl boki_app::store::StoreBackend for BoardFixture {
             }
             Action::Inspect if self.active.get() => Phase::Running,
             Action::Collect(_) => panic!("nothing is held"),
+            Action::Inspect if self.moved.get() => Phase::Ended,
             Action::Inspect => {
                 let _ = answer.send(Ok(None));
                 return;
@@ -1478,7 +1514,12 @@ impl boki_app::store::StoreBackend for BoardFixture {
             summary: format!("Fixture {phase:?}"),
             checkout: "/work/fixture".into(),
             base: "ace123".into(),
-            diff: String::new(),
+            diff: if self.moved.get() {
+                "+as the run left it"
+            } else {
+                ""
+            }
+            .into(),
             terminal: Some("t23".into()),
             thread: "code-123".into(),
         })));
@@ -1509,6 +1550,28 @@ impl boki_app::store::StoreBackend for BoardFixture {
                 }
             }
             WorkAction::StopReviews => self.answer(Opinion::Ended),
+            WorkAction::Rebase { candidate } => {
+                assert_eq!(candidate, "v1");
+                self.on_new_base.take();
+                self.rebased.replace(Some("+as it is on main".into()));
+                let Entry::Candidate(first) = self.record.borrow()[0].clone() else {
+                    panic!("the version is the first entry");
+                };
+                self.record.borrow_mut().push(Entry::Candidate(Candidate {
+                    id: "v2".into(),
+                    base: MOVED.into(),
+                    commit: "cafe42".into(),
+                    implementers: vec![By::Boki],
+                    origin: Origin::Rebase {
+                        of: candidate,
+                        carried: Some(Carried {
+                            patch: "same".into(),
+                            reviews: vec!["e3".into()],
+                        }),
+                    },
+                    ..first
+                }));
+            }
             WorkAction::RunChecks { candidate } => {
                 assert_eq!(candidate, "v1");
                 self.checking.set(true);
@@ -1542,8 +1605,7 @@ impl boki_app::store::StoreBackend for BoardFixture {
                 assert_eq!(seen, self.look().seen());
                 self.record.borrow_mut().push(Entry::SentBack {
                     candidate,
-                    reason,
-                    by: By::User,
+                    by: Sender::User { reason },
                 });
             }
             WorkAction::Accept {
@@ -1615,9 +1677,9 @@ impl boki_app::store::StoreBackend for BoardFixture {
         }));
     }
 
-    fn project_rules(&self, project: String, answer: Answer<Option<Rules>>) {
+    fn project_rules(&self, project: String, answer: Answer<StoredRules>) {
         assert_eq!(project, "test-project");
-        let _ = answer.send(Ok(self.rules.borrow().clone()));
+        let _ = answer.send(Ok(self.stored()));
     }
 
     fn preview_project(
@@ -1656,7 +1718,8 @@ impl boki_app::store::StoreBackend for BoardFixture {
                 revision,
                 rules,
             } => {
-                assert_eq!(revision, 0);
+                assert_eq!(revision, self.stored().revision());
+                self.older_rules.set(false);
                 self.rules.replace(Some(Rules {
                     revision: 1,
                     ..rules
@@ -1958,6 +2021,101 @@ fn an_offline_review_can_be_stopped_after_leaving_its_page() -> Result<(), Strin
     t.app.press("id:task-open")?;
     t.app.wait_for("id:task-reviews-ask")?;
     assert_eq!(t.app.screen().count("id:review-open")?, 1);
+    Ok(())
+}
+
+#[test]
+fn a_version_goes_to_the_new_base_and_keeps_its_review() -> Result<(), String> {
+    let mut t = open(vec![], |_| {
+        *BOARD.lock().unwrap() = Some(|board| {
+            let (same, reviews) = (true, 1);
+            moved(board, OnNewBase::Fits { same, reviews });
+        });
+    });
+    t.enter_code()?;
+    t.app.press("id:code-board")?;
+    t.app.press("id:task-open")?;
+    t.app.wait_for("main has moved to dddddddddd")?;
+    t.app.wait_for("text:/All checks have to run again./")?;
+    t.app.wait_for("text:/reviews go on counting: 1./")?;
+    assert!(!t.app.screen().matches("text:/has to be reviewed again/")?);
+    t.app.wait_for("+as the run left it")?;
+    t.app.press("id:task-rebase")?;
+
+    t.app
+        .wait_for("text:/Boki put version beef42 on the new base/")?;
+    t.app.wait_for("Not run yet")?;
+    t.app.wait_for("+as it is on main")?;
+    let screen = t.app.screen();
+    for gone in [
+        "id:task-rebase",
+        "id:task-new-base",
+        "text:+as the run left it",
+    ] {
+        assert!(!screen.matches(gone)?, "{gone}");
+    }
+    assert!(screen.enabled("id:task-checks-run")?);
+    // Whoever reads the answer is told what its reviewer has not seen.
+    t.app.wait_for("text:/Kept on the new base/")?;
+    assert_eq!(t.app.screen().count("id:review-open")?, 1);
+    t.app.press("id:review-open")?;
+    t.app
+        .wait_for("text:/This answer is about version beef42.*has not seen the new base/")?;
+
+    // The project changes its mind, and the same answer doesn't count any more.
+    t.app.press("id:task-rules-change")?;
+    t.app.press("id:rules-carry")?;
+    t.app.press("id:rules-save")?;
+    t.app.wait_for("text:/From before the new base/")?;
+    t.app.wait_for("0 of 1 reviews")?;
+    Ok(())
+}
+
+#[test]
+fn a_conflict_names_its_files_and_leaves_the_way_back() -> Result<(), String> {
+    let mut t = open(vec![], |_| {
+        *BOARD.lock().unwrap() = Some(|board| {
+            let conflict = OnNewBase::Conflict {
+                files: vec!["src/export.rs".into(), "src/dates.rs".into()],
+                file_count: 5,
+                program: false,
+            };
+            moved(board, conflict);
+        });
+    });
+    t.enter_code()?;
+    t.app.press("id:code-board")?;
+    t.app.press("id:task-open")?;
+    t.app
+        .wait_for("This change is in conflict with main, now at dddddddddd")?;
+    t.app
+        .wait_for("text:/Files in conflict: src/export.rs, src/dates.rs/")?;
+    t.app.wait_for("text:/Nothing was changed./")?;
+    let screen = t.app.screen();
+    assert!(!screen.matches("id:task-rebase")?);
+    assert!(screen.enabled("id:task-send-back")?);
+    Ok(())
+}
+
+#[test]
+fn rules_of_another_version_of_boki_are_set_again() -> Result<(), String> {
+    let mut t = open(vec![], |_| {
+        *BOARD.lock().unwrap() = Some(|board| {
+            board.put_up();
+            board.older_rules.set(true);
+        });
+    });
+    t.enter_code()?;
+    t.app.press("id:code-board")?;
+    t.app.press("id:task-open")?;
+    t.app
+        .wait_for("Another version of Boki saved the rules of this project. Set them again.")?;
+    t.app.press("id:task-rules")?;
+    t.app.wait_for("id:rules-older")?;
+    // Nothing of them is made up.
+    assert!(!t.app.screen().matches("id:rules-name")?);
+    t.app.press("id:rules-save")?;
+    t.app.wait_for("The project has no checks.")?;
     Ok(())
 }
 
