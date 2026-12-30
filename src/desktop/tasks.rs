@@ -402,6 +402,16 @@ impl Desk {
         };
         let original = values();
         let (folder, remote, target) = original.clone();
+        r.preview.set(None);
+        let same_folder = r
+            .remotes
+            .with_untracked(|seen| seen.as_ref().is_some_and(|(at, _)| at == &folder));
+        let from_this_checkout = r.change.with_untracked(|project| {
+            project
+                .as_ref()
+                .is_some_and(|project| project.root == folder)
+        });
+        let remote = remote.filter(|_| same_folder || from_this_checkout);
         self.pending.set(true);
         self.failure.set(None);
         self.owner.run(|| {
@@ -419,10 +429,11 @@ impl Desk {
                         return;
                     }
                 };
-                r.remotes.set(Some((folder.clone(), listed.clone())));
                 let selected = remote.filter(|remote| listed.contains(remote));
                 let selected = selected.or_else(|| (listed.len() == 1).then(|| listed[0].clone()));
                 if selected.is_none() {
+                    r.remote.set(SharedString::default());
+                    r.remotes.set(Some((folder, listed.clone())));
                     self.pending.set(false);
                     self.failure.set(Some(tr(if listed.is_empty() {
                         "code.noRemotes"
@@ -431,6 +442,7 @@ impl Desk {
                     })));
                     return;
                 }
+                r.remotes.set(Some((folder.clone(), listed)));
                 let result =
                     ask(|answer| self.store.preview_project(folder, selected, target, answer))
                         .await;
@@ -483,10 +495,15 @@ impl Desk {
         if self.pending.get_untracked() || !untracked(|| super::code::tasks_ready(code)) {
             return;
         }
+        let generation = self.generation.get();
         self.owner.run(|| {
             spawn(async move {
                 let found = ask(|answer| self.store.work(id, WorkAction::Look, answer)).await;
-                if !untracked(|| super::code::tasks_ready(code)) || self.pending.get_untracked() {
+                if self.generation.get() != generation
+                    || self.store.read_untracked(|s| s.desktop_tab) != DesktopTab::Code
+                    || !untracked(|| super::code::tasks_ready(code))
+                    || self.pending.get_untracked()
+                {
                     return;
                 }
                 match found {

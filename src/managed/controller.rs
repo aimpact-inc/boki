@@ -812,13 +812,19 @@ impl Controller {
             if run.report.phase == Phase::Running
                 && let Some(launch) = &run.launch
             {
-                approval_owners.insert(
-                    run.report.thread.clone(),
-                    crate::tasks::ApprovalOwner {
-                        task: self.tasks.task(&id).await?,
-                        attempt: launch.attempt.clone(),
-                    },
-                );
+                match self.tasks.task(&id).await {
+                    Ok(task) => {
+                        approval_owners.insert(
+                            run.report.thread.clone(),
+                            crate::tasks::ApprovalOwner {
+                                task,
+                                attempt: launch.attempt.clone(),
+                            },
+                        );
+                    }
+                    Err(TaskError::NoTask | TaskError::NeedsNewerBoki) => {}
+                    Err(error) => return Err(error),
+                }
             }
             phases.insert(id, run.report.phase);
         }
