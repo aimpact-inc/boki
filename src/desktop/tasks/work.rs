@@ -216,7 +216,7 @@ fn send_back(d: Desk, task: String) -> impl IntoElement {
             let action = WorkAction::SendBack {
                 request,
                 candidate,
-                reason: d.reason.get_untracked().trim().to_owned(),
+                reason: d.own_reason(),
                 seen: work.seen(),
             };
             d.act(&work.basis.task, action);

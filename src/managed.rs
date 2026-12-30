@@ -148,6 +148,8 @@ mod controller;
 #[cfg(target_os = "macos")]
 pub(crate) mod device;
 #[cfg(target_os = "macos")]
+mod fence;
+#[cfg(target_os = "macos")]
 mod judge;
 #[cfg(target_os = "macos")]
 pub(crate) mod review;

@@ -5,7 +5,7 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use super::super::controller::error;
+use super::super::fence::Fence;
 use super::answer::FORM;
 use crate::command::Git;
 use crate::delivery::inspect::{entries, path};
@@ -29,18 +29,14 @@ pub(super) struct Input {
 
 /// What the next message to the reviewer is made of.
 struct Parts {
-    /// Nobody who wrote the change can know it.
-    mark: String,
+    fence: Fence,
     text: String,
 }
 
 impl Parts {
     fn add(&mut self, name: &str, data: &str) {
-        let Self { mark, text } = self;
-        text.push_str(&format!(
-            "{name}\n<<<{mark}\n{}\n{mark}>>>\n\n",
-            data.trim_end()
-        ));
+        let data = self.fence.around(data);
+        self.text.push_str(&format!("{name}\n{data}\n\n"));
     }
 }
 
@@ -67,12 +63,10 @@ impl Input {
             all.find(|known| known.id == *since)
         });
 
-        let mut token = [0u8; 16];
-        getrandom::fill(&mut token).map_err(error)?;
-        let mark = format!("DATA-{:032x}", u128::from_le_bytes(token));
-        let instructions = instructions(&mark, before.is_some());
+        let fence = Fence::new()?;
+        let instructions = instructions(&fence.mark, before.is_some());
         let mut parts = Parts {
-            mark,
+            fence,
             text: String::new(),
         };
         parts.add(

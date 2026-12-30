@@ -960,6 +960,7 @@ struct BoardFixture {
     active: std::cell::Cell<bool>,
     record: std::cell::RefCell<Vec<Entry>>,
     checking: std::cell::Cell<bool>,
+    refused: std::cell::Cell<bool>,
     /// The seat of who is asked, before they read.
     seat: std::cell::RefCell<Option<String>>,
     rules: std::cell::RefCell<Option<Rules>>,
@@ -1293,12 +1294,18 @@ impl boki_app::store::StoreBackend for BoardFixture {
                 ..
             } => {
                 let mut entries = self.record.borrow().clone().into_iter();
-                // What the user wrote, or the findings as they were offered.
+                // Only what the user wrote. The findings that were offered are not their words.
+                let again = self.refused.replace(true);
                 let expected = match entries.any(|it| matches!(it, Entry::Asked(_))) {
-                    true => "- It loses the time zone.",
+                    true if again => "Test it too",
+                    true => "",
                     false => "Finish them",
                 };
                 assert_eq!(reason, expected);
+                if expected.is_empty() {
+                    let _ = answer.send(Err(TaskError::Stale));
+                    return;
+                }
                 if self.checking.get() {
                     // It ended just now, and nobody but the page can find that out.
                     self.end_check();
@@ -1502,6 +1509,11 @@ fn a_review_is_asked_for_read_and_sent_back() -> Result<(), String> {
     t.app.wait_for("all that was said")?;
     t.app.press("id:task-send-back")?;
     t.app.wait_for("- It loses the time zone.")?;
+    t.app.press("id:send-back-confirm")?;
+    t.app
+        .wait_for("This task has changed since you opened it. Check it, then try again.")?;
+    t.app.press("id:task-send-back")?;
+    t.app.type_text("id:send-back-reason", "Test it too")?;
     t.app.press("id:send-back-confirm")?;
     t.app.wait_for("No version to check yet")?;
     Ok(())

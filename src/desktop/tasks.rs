@@ -405,6 +405,14 @@ impl Desk {
         self.back.set(work.map(Box::new));
     }
 
+    /// Without the findings above it. Boki hands them over itself, as the words of the reviewers.
+    fn own_reason(self) -> String {
+        let (reason, offered) = (self.reason.get_untracked(), self.offered.get());
+        let rest = reason.trim().strip_prefix(offered.trim());
+        let rest = rest.filter(|rest| rest.is_empty() || rest.starts_with('\n'));
+        rest.unwrap_or(&reason).trim().to_owned()
+    }
+
     fn look_at(self, task: Task) {
         self.go(Screen::Detail(Box::new(task.clone())));
         self.manage(task, Action::Inspect);
