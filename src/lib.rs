@@ -1,4 +1,4 @@
-//! Pure Rust NSH `0.11.1` Boki client (`nsh.json` `"root"` names [`App`]).
+//! Pure Rust NSH `0.12.0` Boki client (`nsh.json` `"root"` names [`App`]).
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod agents;
@@ -79,7 +79,7 @@ fn provide_runtime_store() -> BokiStore {
             let store = BokiStore::new_with_state(BokiState::new_desktop_initializing());
             provide_context(store);
             #[cfg(target_os = "macos")]
-            if let Some(data) = data_dir() {
+            if let Some(data) = desktop_runtime::installed_data_dir() {
                 if let Some(setup) = code::install::Setup::here() {
                     let (settle, socket) = tasks::CoreSocket::settling();
                     let (feed, code) = code::AccessFeed::open(socket);

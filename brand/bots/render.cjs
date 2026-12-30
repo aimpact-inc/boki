@@ -201,11 +201,11 @@ async function render() {
       const name = bot + '/' + state
       const still = draw(bot, state, 0, true)
       write('svg/' + name + '.svg', still)
-      write('product/' + name + '.png', await sharp(Buffer.from(still)).resize(128).png().toBuffer())
+      write('../../assets/brand/bots/product/' + name + '.png', await sharp(Buffer.from(still)).resize(128).png().toBuffer())
       if (state === 'quiet') continue
       const seq = await Promise.all(delay.map((_, i) => raster(draw(bot, state, i / 20), 128)))
       write(
-        'product/' + name + '.webp',
+        '../../assets/brand/bots/product/' + name + '.webp',
         await animate(seq, 128, 128).webp({ lossless: true, delay, loop: 0 }).toBuffer(),
       )
       write(

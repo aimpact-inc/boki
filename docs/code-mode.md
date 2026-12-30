@@ -48,7 +48,7 @@ Boki 增加一个顶层的 Code 模式，用来直接操作 `hc` 里的编码 ag
 | Claude Code 对应哪个会话 | 3 个样本都有 `~/.claude/sessions/<pid>.json`，并能找到对应的会话文件 |
 | Codex 对应哪个会话 | 4 个样本的前台进程各自恰好打开一个 rollout。其中 3 个在同一文件夹，对应 3 个不同文件 |
 | 变化怎么通知 | `events.subscribe` 先发完整快照，再推送变化 |
-| 终端怎么画 | `nsh-base` 0.11.1 的 `term` feature 自带 `Terminal`，能接收原始字节 |
+| 终端怎么画 | `nsh-base` 0.12.0 的 `term` feature 自带 `Terminal`，能接收原始字节 |
 | Codex 记录是否完整 | 近期 120 个非子 agent 的 rollout 里，119 个能从 `item_completed` 读到用户消息，全部能读到有回复的助手消息 |
 | Claude Code 排队的消息 | 274 条里有 232 条写成 `user`，41 条写成 `queued_command` 附件，1 条没有找到 |
 | 会话文件多大 | 近期文件里最大 62 MB |
