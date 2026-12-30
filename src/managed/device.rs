@@ -64,7 +64,7 @@ impl Admission for ProjectAdmission {
         scope.home = launch.checkout.clone();
         let mut work = self.inner.admit(offer, content, &scope).await?;
         execution::bind(&mut work, &launch, worker, c.clone(), thread).map_err(refused)?;
-        run.set(Phase::Running, "Starting the Worker in hc");
+        run.set(Phase::Running, "Starting the Worker");
         c.save(&mut run, None).await.map_err(refused)?;
         Ok(work)
     }

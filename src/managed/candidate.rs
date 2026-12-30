@@ -173,7 +173,7 @@ pub(super) fn make<'a>(
 ) -> Result<Made, TaskError> {
     verify(git, run)?;
     let dir = Path::new(&run.report.checkout);
-    idle(git, dir)?;
+    idle(dir)?;
     let base = &run.report.base;
     let (index, tree) = tree(git, dir, base)?;
     if tree == tree_of(git, dir, base)? {
