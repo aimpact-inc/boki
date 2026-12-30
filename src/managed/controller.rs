@@ -550,7 +550,8 @@ impl Controller {
                 }
                 return Ok(Some(run.report));
             }
-            if old.check != run.report.check || old.diff != run.report.diff {
+            let read_before = !old.check.is_empty();
+            if read_before && (old.check != run.report.check || old.diff != run.report.diff) {
                 run.set(
                     Phase::Failed,
                     "The working copy changed after verification. Previous evidence is stale.",

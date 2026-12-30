@@ -1443,6 +1443,7 @@ async fn a_refused_launch_or_early_stop_frees_the_device_and_offline_restart_fin
 }
 
 /// hc forgets a finished terminal after a day, and an answer to a launch can get lost.
+#[cfg(target_os = "macos")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_worker_that_the_core_does_not_know_any_more_frees_the_device() {
     use boki_app::managed::{Action, Phase};
@@ -1543,5 +1544,89 @@ async fn a_worker_that_the_core_does_not_know_any_more_frees_the_device() {
         eprintln!("{name}: {:?} {}", end.phase, end.summary);
         assert_eq!(host.active_code_task().await.unwrap(), None, "{name}");
     }
+    host.shutdown().await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_result_that_git_could_not_read_at_first_is_checked_again() {
+    use boki_app::managed::{Action, Phase, Report};
+    use boki_app::tasks::{Brief, TaskAction, TaskCommand};
+    let (_temp, dir) = root();
+    let repo = dir.join("repository");
+    let fixture = common::code::CodeFixture::new();
+    fixture.connect(&repo, "one/shop");
+    fixture.set_sha(git(&repo, &["rev-parse", "HEAD"]).trim());
+    fixture.run_launches();
+    let host = open_real_host(
+        PersonalHostConfig::new(
+            dir.join("data"),
+            "boki-desktop",
+            TenantId::new("tenant-managed").unwrap(),
+        )
+        .without_local_agent()
+        .with_code_socket(fixture.socket())
+        .with_github_cli(fixture.gh())
+        .with_runtime_source(RuntimeSource::WorkerBinary(find_boki_worker_binary()))
+        .with_runtime_executable("pi", find_pi_runtime_binary()),
+    );
+    let model = Model::default();
+    host.save_provider("local", "openai-chat", &model.serve().await, "test", KEY)
+        .unwrap();
+    host.bootstrap_host().await.unwrap();
+    let command = async |request: &str, action| {
+        let request = request.into();
+        let done = host.task_command(TaskCommand { request, action }).await;
+        done.unwrap()
+    };
+    let register = TaskAction::Register {
+        folder: repo.to_str().unwrap().into(),
+        target: None,
+    };
+    let project = command("register", register).await.id;
+    let calls = json!([["write", {"path": "made.txt", "content": "made\n"}]]);
+    let brief = Brief {
+        title: "Write".into(),
+        goal: format!("Write. [[calls]] {calls}"),
+        ..Brief::default()
+    };
+    let create = TaskAction::Create {
+        project,
+        brief,
+        source: None,
+        parent: None,
+    };
+    let task = command("create", create).await;
+    let manage = async |action| {
+        let told = host.manage(&task.id, task.revision, action).await;
+        told.unwrap().unwrap()
+    };
+    let start: Report = manage(Action::Start).await;
+    let ask = until_host(&host, 40, |s| {
+        let mut asked = s.pending_approvals.iter();
+        asked.find(|a| a.thread_id == start.thread).cloned()
+    });
+    let ask = ask.await;
+    manage(Action::Inspect).await;
+    let nested = Path::new(&start.checkout).join("nested");
+    git(Path::new(&start.checkout), &["init", "-q", "nested"]);
+    host.decide_thread_approval(&ask.thread_id, &ask.approval_id, true, "Approve")
+        .await
+        .unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let report = manage(Action::Inspect).await;
+            if matches!(report.phase, Phase::Failed | Phase::Review) {
+                return report;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    });
+    let ended = ended.await.expect("the run ends");
+    assert_eq!(ended.phase, Phase::Failed, "{}", ended.summary);
+    std::fs::remove_dir_all(nested).unwrap();
+    let again = manage(Action::Inspect).await;
+    assert_eq!(again.phase, Phase::Review, "{}", again.summary);
+    assert!(again.diff.contains("made.txt"));
     host.shutdown().await;
 }

@@ -5,7 +5,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -71,10 +71,28 @@ impl CodeFixture {
                     let message: Value = serde_json::from_str(&line).unwrap();
                     if method == "events.subscribe" {
                         let mut state = state.lock().unwrap();
+                        if let Core::Runs(Some((child, facts))) = &mut *state
+                            && facts["state"] == "live"
+                            && let Some(status) = child.try_wait().unwrap()
+                        {
+                            facts["state"] = json!("finished");
+                            facts["exit_code"] = json!(status.code());
+                        }
                         let known = match (&mut *state, message["method"].as_str()) {
                             (Core::Runs(known), Some("terminal.run")) => {
                                 let asked = &message["params"];
-                                let child = Command::new("/bin/sleep").arg("300").spawn().unwrap();
+                                let argv: Vec<_> =
+                                    asked["argv"].as_array().unwrap().iter().collect();
+                                let argv: Vec<_> =
+                                    argv.iter().map(|a| a.as_str().unwrap()).collect();
+                                let child = Command::new(argv[0])
+                                    .args(&argv[1..])
+                                    .current_dir(asked["cwd"].as_str().unwrap())
+                                    .stdin(Stdio::null())
+                                    .stdout(Stdio::null())
+                                    .stderr(Stdio::null())
+                                    .spawn()
+                                    .unwrap();
                                 let facts = json!({
                                     "address":"t0", "created_ms":1, "pid":child.id(),
                                     "name":asked["name"], "labels":asked["labels"],
