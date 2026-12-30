@@ -8,8 +8,10 @@ offline) echo >>refused; exit 1 ;;
 limited) printf 'HTTP/2.0 429 Too Many Requests\r\n\r\n'; exit 1 ;;
 esac
 printf 'HTTP/2.0 200 OK\r\n\r\n'
+viewer=17
+[ "$(cat state)" != account-b ] || viewer=18
 case "$5" in
-user) printf '{"id":17,"login":"fixture"}' ;;
+user) printf '{"id":%d,"login":"fixture"}' "$viewer" ;;
 graphql)
   [ "$(cat state)" != revoked ] || exit 1
   if [ "$(cat state)" = changed-viewer ]; then
@@ -40,11 +42,11 @@ graphql)
     if [ -z "$object" ]; then
       object=$(printf '{"__typename":"%s","id":"node-%d-%d","number":%d,"repository":{"databaseId":%d}}' "$kind" "$actual" "$number" "$number" "$actual")
     fi
-    printf '{"data":{"viewer":{"databaseId":17},"repository":{"databaseId":%d,"issueOrPullRequest":%s}}}' "$id" "$object"
+    printf '{"data":{"viewer":{"databaseId":%d},"repository":{"databaseId":%d,"issueOrPullRequest":%s}}}' "$viewer" "$id" "$object"
     exit 0
   fi
   sha=$(cat sha)
-  printf '{"data":{"viewer":{"databaseId":17},"repository":{"databaseId":%d,"nameWithOwner":"%s/%s","defaultBranchRef":{"name":"main","target":{"oid":"%s"}},"requested":{"name":"%s","target":{"oid":"%s"}}}}}' "$id" "$owner" "$name" "$sha" "$branch" "$sha"
+  printf '{"data":{"viewer":{"databaseId":%d},"repository":{"databaseId":%d,"nameWithOwner":"%s/%s","defaultBranchRef":{"name":"main","target":{"oid":"%s"}},"requested":{"name":"%s","target":{"oid":"%s"}}}}}' "$viewer" "$id" "$owner" "$name" "$sha" "$branch" "$sha"
   ;;
 *) exit 1 ;;
 esac
