@@ -9,14 +9,17 @@ use std::time::Duration;
 use byok_store::StoreError;
 use tokio::sync::{Notify, RwLock};
 
-use super::{AutoStep, Automation, Intent, Next, Place, Ready, Snapshot, Waits, first, next};
+use super::{
+    AutoStep, Automation, Ground, Intent, Next, Place, Ready, Snapshot, Waits, first, next,
+};
 use crate::managed::Phase;
 use crate::managed::checks::{Started, Who};
 use crate::managed::controller::Controller;
 use crate::managed::judge::now;
 use crate::rows::MAX_CAS_RETRIES;
 use crate::tasks::{
-    Basis, CodeAccess, Entry, Fact, Switch, TaskError, TaskState, TaskStore, Verdict, decide,
+    Basis, CodeAccess, Entry, Fact, Outcome, Switch, TaskError, TaskState, TaskStore, Verdict,
+    Worth, decide,
 };
 
 /// While an agent works. Only `hc` on this computer is asked.
@@ -91,14 +94,6 @@ impl Driver {
         };
         self.with(until)
     }
-}
-
-/// When to look again if nothing happens.
-#[derive(Default)]
-struct Again {
-    watch: Option<Duration>,
-    /// To begin what could not begin.
-    at: Option<u64>,
 }
 
 /// The stored rows that a [`Snapshot`] needs beside the basis.
@@ -198,21 +193,20 @@ impl Controller {
     pub(crate) async fn advance(self: Arc<Self>, admission: Arc<RwLock<()>>) {
         let mut access = self.tasks.dependencies().subscribe();
         let mut is_new = true;
+        // To begin what could not begin.
+        let mut retry = None;
         while !self.driver.closed.load(Ordering::SeqCst) {
             access.borrow_and_update();
-            let again = self.round(is_new, &admission).await;
-            let again = again.unwrap_or_else(|_| {
+            is_new |= retry.is_some_and(|at| at <= now());
+            let watch = self.round(is_new, &mut retry, &admission).await;
+            let watch = watch.unwrap_or_else(|_| {
                 log::warn!("Boki could not look what comes next for the Code tasks");
-                Again {
-                    watch: None,
-                    at: Some(now() + RETRY_FIRST),
-                }
+                retry = Some(now() + RETRY_FIRST);
+                None
             });
-            let at = again
-                .at
-                .map(|at| Duration::from_millis(at.saturating_sub(now())));
+            let retry = retry.map(|at| Duration::from_millis(at.saturating_sub(now())));
             let timer = async {
-                match again.watch.into_iter().chain(at).min() {
+                match watch.into_iter().chain(retry).min() {
                     Some(wait) => tokio::time::sleep(wait).await,
                     None => std::future::pending().await,
                 }
@@ -220,27 +214,32 @@ impl Controller {
             is_new = tokio::select! {
                 () = self.driver.wake.notified() => true,
                 _ = access.changed() => true,
-                () = timer => again.at.is_some_and(|at| at <= now()),
+                () = timer => false,
             };
         }
     }
 
+    /// Returns when to look at the agents again. `retry` stays as it is unless this decides anew.
     async fn round(
         self: &Arc<Self>,
         is_new: bool,
+        retry: &mut Option<u64>,
         admission: &RwLock<()>,
-    ) -> Result<Again, TaskError> {
+    ) -> Result<Option<Duration>, TaskError> {
         let projects = self.tasks.automatic_projects().await?;
         let asked = self.checks.asked();
-        let mut again = Again::default();
         if projects.is_empty() && asked.is_none() {
-            return Ok(again);
+            *retry = None;
+            return Ok(None);
         }
         let (watch, has_ended) = self.watch(&projects).await?;
-        again.watch = watch;
+        if !(is_new || has_ended) {
+            return Ok(watch);
+        }
+        *retry = None;
         // Its end is an event of its own.
-        if !(is_new || has_ended) || !self.checks.is_free() {
-            return Ok(again);
+        if !self.checks.is_free() {
+            return Ok(watch);
         }
         if !self.open_checks().await?.is_empty()
             && let Some(_turn) = self.checks.enter(ALL, Who::Boki)
@@ -248,8 +247,8 @@ impl Controller {
             self.recover_checks().await?;
         }
         if let Some((task, candidate)) = asked {
-            again.at = self.begin_asked(&task, &candidate, admission).await;
-            return Ok(again);
+            *retry = self.begin_asked(&task, &candidate, admission).await;
+            return Ok(watch);
         }
 
         let mut ready = vec![];
@@ -257,7 +256,7 @@ impl Controller {
             match self.look_ahead(&task, &projects).await {
                 Ok(Some((it, Next::Now(_)))) => ready.push(it),
                 Ok(Some((_, Next::Waits(_, Waits::Until(at))))) => {
-                    again.at = Some(again.at.map_or(at, |known| known.min(at)));
+                    *retry = Some(retry.map_or(at, |known| known.min(at)));
                 }
                 Ok(_) => {}
                 // One that can't be read must not hold up the others.
@@ -265,7 +264,7 @@ impl Controller {
             }
         }
         if ready.is_empty() || !self.reachable().await {
-            return Ok(again);
+            return Ok(watch);
         }
         while let Some(at) = first(&ready) {
             let it = ready.swap_remove(at);
@@ -278,13 +277,13 @@ impl Controller {
                 Err(why) => why,
             };
             let at = self.driver.failed(&it.project, &why, now());
-            again.at = Some(again.at.map_or(at, |known| known.min(at)));
+            *retry = Some(retry.map_or(at, |known| known.min(at)));
             if matches!(why, TaskError::Dependency(_)) {
                 break;
             }
             ready.retain(|other| other.project != it.project);
         }
-        Ok(again)
+        Ok(watch)
     }
 
     /// Follows the agents of these projects also while nobody has their page open. Returns when to
@@ -377,9 +376,18 @@ impl Controller {
         };
         let verdict = decide(&basis.record, &self.facts_at(&basis, None).await?);
         let found = self.automation(&basis, &verdict).await?;
-        let mut checks = basis.record.evidence();
-        let is_begun = checks
-            .any(|(_, it)| it.candidate == version.id && matches!(it.fact, Fact::Check { .. }));
+        // An attempt that didn't finish is not half of anything. Otherwise a check that never does
+        // would keep the place for all its attempts.
+        let counts = |id: &str| {
+            let judged = verdict.evidence.iter().find(|it| it.evidence == id);
+            judged.is_some_and(|it| it.worth == Worth::Counts)
+        };
+        let is_result = |fact: &Fact| matches!(fact, Fact::Check { outcome, .. } if *outcome != Outcome::Unfinished);
+        let mut results = basis.record.evidence();
+        let has_result =
+            results.any(|(id, it)| it.candidate == version.id && is_result(&it.fact) && counts(id));
+        let is_retry = matches!(&found.next, Next::Now(due) if due.ground == Ground::Unfinished);
+        let is_begun = has_result && !is_retry;
         let put_up = basis.record.entries.iter().rev();
         let mut put_up = put_up.filter(|it| matches!(it.entry, Entry::Candidate(_)));
         let since = put_up.next().map_or(0, |it| it.at);
@@ -435,8 +443,8 @@ impl Controller {
     async fn begin_intent(&self, task: &str) -> Result<Option<(Basis, Started)>, TaskError> {
         let _guard = self.gate.lock().await;
         let basis = self.tasks.basis(task).await?;
-        let verdict = decide(&basis.record, &self.facts(&basis).await?);
         let known = self.known(&basis).await?;
+        let verdict = decide(&basis.record, &self.facts(&basis).await?);
         let Next::Now(due) = self.decided(&basis, &verdict, &known, Place::Free) else {
             return Ok(None);
         };

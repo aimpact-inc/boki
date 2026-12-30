@@ -116,8 +116,8 @@ impl Drop for Turn {
         let mut places = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let now = places.now.take();
         drop(places);
-        // Nothing is different after one that began no check.
-        if now.is_some_and(|now| now.checking.is_some()) {
+        // Nothing is different after one of Boki that began no check, and it would look for ever.
+        if now.is_some_and(|now| now.by == Who::User || now.checking.is_some()) {
             self.1.notify_one();
         }
     }

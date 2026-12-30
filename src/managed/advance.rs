@@ -378,7 +378,7 @@ pub fn next(it: &Snapshot) -> Next {
 pub struct Ready {
     pub task: String,
     pub project: String,
-    /// Something of this version was checked already.
+    /// A check of this version has a result that counts, and the next one is not a retry.
     pub is_begun: bool,
     /// Since when there is this version.
     pub since: u64,

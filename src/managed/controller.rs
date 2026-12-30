@@ -717,13 +717,14 @@ impl Controller {
         let Some(mut run) = previous else {
             return Ok(None);
         };
+        let mut remembered = Ok(());
         if matches!(action, Action::Stop(_)) && run.report.phase.is_open() {
             // It can still end well, and then its version is not for Boki to go on with.
             let stop = super::advance::Stop {
                 candidate: None,
                 run: Some(run.report.thread.clone()),
             };
-            self.remember_stop(id, stop).await?;
+            remembered = self.remember_stop(id, stop).await;
         }
         if matches!(action, Action::Stop(_)) && run.report.phase == Phase::Collecting {
             run.set(Phase::Stopped, "Stopped. The working copy is retained.");
@@ -748,7 +749,7 @@ impl Controller {
             self.save(&mut run, None).await?;
         }
         self.reconcile(&mut run).await?;
-        Ok(Some(run.report))
+        remembered.map(|()| Some(run.report))
     }
 
     pub(crate) async fn project(

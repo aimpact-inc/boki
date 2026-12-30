@@ -908,6 +908,24 @@ async fn a_crash_costs_an_attempt_and_no_attempt_is_done_twice() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quitting_boki_is_not_a_stop_of_the_user() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let (project, task, _) = made(&shop, &host, "task").await;
+    set(&host, &project, 0, vec![waits(&shop, "long")]).await;
+    switch_on(&host, &project).await;
+    let ran = shop.root.join("long.ran");
+    until("it runs", async || (lines(&ran) == 1).then_some(())).await;
+    host.shutdown().await;
+    drop(host);
+    write(&shop.root.join("long.go"), "");
+    let host = shop.open().await;
+    let ended = [Outcome::Unfinished, Outcome::Passed].map(|it| ("long".to_owned(), it));
+    assert_eq!(ends(&shop, &task, 2).await, ended);
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_check_that_never_finishes_uses_up_its_attempts_for_good() {
     let shop = Shop::new().await;
     let host = shop.open().await;
@@ -1112,6 +1130,172 @@ async fn another(
 
     let version = put_up(shop, host, &folder, &task).await;
     (project, task, version)
+}
+
+async fn row_of(store: &SqliteStore, area: &str, key: &str) -> Option<Value> {
+    let row = store.load_row(&tenant(), area, key).await.unwrap()?;
+    Some(serde_json::from_str(&row.value).unwrap())
+}
+
+fn rules_of(checks: Vec<Check>, project: &str) -> TaskAction {
+    TaskAction::Rules {
+        project: project.into(),
+        revision: 0,
+        rules: Rules {
+            checks,
+            ..Rules::default()
+        },
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_check_that_never_finishes_lets_other_projects_have_their_turn() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let (_, task, _) = made(&shop, &host, "task").await;
+    let store = SqliteStore::open(&shop.root.join("state/host/byok.sqlite")).unwrap();
+    let run = row_of(&store, "boki.code_run", &task.id).await.unwrap();
+    pause(&host, 0, true).await;
+    let order = shop.root.join("order");
+    for (n, end) in [(0, "kill -9 $$"), (1, "true")] {
+        let (project, ..) = another(&shop, &host, &store, &run, n).await;
+        let line = format!("echo {n} >>{}; {end}", order.display());
+        let rules = rules_of(vec![check("one", &line)], &project);
+        let request = format!("rules-{n}");
+        command(&host, &request, rules).await.unwrap();
+        switch_on(&host, &project).await;
+    }
+    pause(&host, 1, false).await;
+    until("all is done", async || (lines(&order) >= 4).then_some(())).await;
+    rests().await;
+    let ran = std::fs::read_to_string(&order).unwrap();
+    assert_eq!(
+        ran.split_whitespace().collect::<Vec<_>>(),
+        ["0", "1", "0", "0"]
+    );
+    host.shutdown().await;
+}
+
+/// It takes as long as Boki waits, because nothing here tells it to look again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_could_not_begin_is_tried_again_while_an_agent_waits_for_the_user() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let (busy, task, _) = made(&shop, &host, "task").await;
+    let store = SqliteStore::open(&shop.root.join("state/host/byok.sqlite")).unwrap();
+    let run = row_of(&store, "boki.code_run", &task.id).await.unwrap();
+    pause(&host, 0, true).await;
+    let (project, task, _) = another(&shop, &host, &store, &run, 1).await;
+    let rules = rules_of(vec![check("ok", "true")], &project);
+    command(&host, "rules", rules).await.unwrap();
+    switch_on(&host, &project).await;
+    switch_on(&host, &busy).await;
+    let asks = create(&host, &busy, "asks", Some("main"), &[makes("a.txt", "a")]).await;
+    let start = host.manage(&asks.id, asks.revision, Action::Start);
+    start.await.unwrap();
+    until("the agent asks", async || {
+        let asks = host.snapshot().await.unwrap().pending_approvals;
+        (!asks.is_empty()).then_some(())
+    })
+    .await;
+
+    shop.code.state("revoked");
+    pause(&host, 1, false).await;
+    until("the repository is missed", async || {
+        shop.code.was_missed().then_some(())
+    })
+    .await;
+    shop.code.state("ok");
+    let passed = ("ok".to_owned(), Outcome::Passed);
+    assert_eq!(ends(&shop, &task, 1).await, [passed]);
+    host.shutdown().await;
+}
+
+/// What the user says while Boki is about to begin, at every call of Git on the way there.
+async fn holds_at_every_moment(what: &str) {
+    let shop = Shop::new().await;
+    let here = shop.root.display();
+    let holds = format!(
+        "if [ -e {here}/at ]; then echo >>{here}/calls; \
+         if [ $(wc -l <{here}/calls) -eq $(cat {here}/at) ]; then touch {here}/held; \
+         until [ -e {here}/go ]; do sleep 0.02; done; fi; fi\nexec /usr/bin/git \"$@\""
+    );
+    program(&shop.root.join("bin/git"), &holds);
+    let host = shop.open().await;
+    let (project, task, version) = made(&shop, &host, "task").await;
+    let store = SqliteStore::open(&shop.root.join("state/host/byok.sqlite")).unwrap();
+    let held = shop.root.join("held");
+    let (mut switched, mut paused) = (0, 0);
+    let mut moments = 0;
+    for at in 1.. {
+        pause(&host, paused, true).await;
+        let on = automatic(&project, switched, true);
+        command(&host, &format!("on-{at}"), on).await.unwrap();
+        switched += 1;
+        // Something new is due.
+        let new = check(&format!("c{at}"), "true");
+        set(&host, &project, at - 1, vec![new]).await;
+        let before = look(&host, &task).await.automatic.begun.len();
+        for file in ["calls", "held", "go"] {
+            let _ = std::fs::remove_file(shop.root.join(file));
+        }
+        write(&shop.root.join("at"), &at.to_string());
+        pause(&host, paused + 1, false).await;
+        paused += 2;
+        let begun = async || {
+            let tenant = tenant();
+            let all = store.places(&tenant, "boki.advance_step", "task", &task.id, None, 99);
+            all.await.unwrap().len()
+        };
+        let is_held = until("it stands still or is past it", async || {
+            let is_over = begun().await > before;
+            (held.exists() || is_over).then_some(!is_over)
+        })
+        .await;
+        if !is_held {
+            write(&shop.root.join("go"), "");
+            break;
+        }
+        match what {
+            "pause" => {
+                pause(&host, paused, true).await;
+                paused += 1;
+            }
+            "switch" => {
+                let off = automatic(&project, switched, false);
+                command(&host, &format!("off-{at}"), off).await.unwrap();
+                switched += 1;
+            }
+            _ => {
+                let (host, id) = (host.clone(), task.id.clone());
+                tokio::spawn(async move { host.work(&id, WorkAction::StopChecks).await });
+                until("the stop is stored", async || {
+                    let stop = row_of(&store, "boki.advance_stop", &task.id).await?;
+                    stop["candidate"].is_string().then_some(())
+                })
+                .await;
+            }
+        }
+        write(&shop.root.join("go"), "");
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert_eq!(begun().await, before, "{what} at call {at} of Git");
+        std::fs::remove_file(shop.root.join("at")).unwrap();
+        if what == "stop" {
+            checked(&host, &task, &version).await;
+        }
+        moments += 1;
+    }
+    assert!(moments > 1, "{what}: {moments}");
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn what_the_user_says_holds_until_the_very_moment_of_the_start() {
+    tokio::join!(
+        holds_at_every_moment("pause"),
+        holds_at_every_moment("switch"),
+        holds_at_every_moment("stop"),
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
