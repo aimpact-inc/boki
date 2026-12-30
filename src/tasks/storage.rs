@@ -151,6 +151,30 @@ impl TaskStore {
         Err(StoreError::Conflict.into())
     }
 
+    pub async fn search(&self) -> Result<Vec<TaskSearchItem>, TaskError> {
+        self.deps.readable().await?;
+        let (tasks, _) = self.tasks(ALL, "").await?;
+        let (projects, _) = self.list::<Project>(PROJECTS, ALL, "").await?;
+        let projects: std::collections::BTreeMap<_, _> = projects
+            .into_iter()
+            .map(project)
+            .map(|p| {
+                let label = p.binding.map_or_else(|| p.root.clone(), |b| b.full_name);
+                (p.id, label)
+            })
+            .collect();
+        Ok(tasks
+            .into_iter()
+            .filter_map(|task| {
+                Some(TaskSearchItem {
+                    id: task.id,
+                    title: task.brief.title,
+                    project: projects.get(&task.project)?.clone(),
+                })
+            })
+            .collect())
+    }
+
     pub async fn view(&self, query: TaskQuery) -> Result<TaskView, TaskError> {
         self.with_runs(query, Default::default(), Default::default())
             .await
@@ -177,19 +201,25 @@ impl TaskStore {
         {
             return Err(TaskError::NoProject);
         }
-        let ready = &ready;
-        let projects_needing_verification =
-            stream::iter(projects.iter().filter(|project| project.binding.is_some()))
-                .map(|project| async move {
-                    self.verify(ready, project, None)
+        let bound: Vec<_> = projects
+            .iter()
+            .filter(|project| project.binding.is_some())
+            .cloned()
+            .collect();
+        let projects_needing_verification = stream::iter(bound)
+            .map(|project| {
+                let ready = ready.clone();
+                async move {
+                    self.verify(&ready, &project, None)
                         .await
                         .err()
-                        .map(|_| project.id.clone())
-                })
-                .buffer_unordered(4)
-                .filter_map(std::future::ready)
-                .collect()
-                .await;
+                        .map(|_| project.id)
+                }
+            })
+            .buffer_unordered(4)
+            .filter_map(std::future::ready)
+            .collect()
+            .await;
         let mut totals = TaskTotals::default();
         for task in &tasks {
             let (phase, stage) = (phases.get(&task.id), stages.get(&task.id));
@@ -363,6 +393,19 @@ impl TaskStore {
             .ok_or(TaskError::NoProject)
     }
 
+    pub async fn remotes(&self, folder: &str) -> Result<Vec<String>, TaskError> {
+        self.deps.readable().await?;
+        let (root, common_dir) = Self::local_repository(folder).await?;
+        self.deps.remotes((&root, &common_dir)).await
+    }
+
+    async fn local_repository(folder: &str) -> Result<(String, String), TaskError> {
+        let folder = folder.to_owned();
+        tokio::task::spawn_blocking(move || repository(&folder))
+            .await
+            .map_err(|e| StoreError::Backend(e.into()))?
+    }
+
     pub async fn preview(
         &self,
         folder: &str,
@@ -380,10 +423,7 @@ impl TaskStore {
         remote: Option<&str>,
         target: Option<&str>,
     ) -> Result<Project, TaskError> {
-        let folder = folder.to_owned();
-        let (root, common_dir) = tokio::task::spawn_blocking(move || repository(&folder))
-            .await
-            .map_err(|e| StoreError::Backend(e.into()))??;
+        let (root, common_dir) = Self::local_repository(folder).await?;
         let (binding, target) = self
             .deps
             .repository(ready, (&root, &common_dir), remote, target)

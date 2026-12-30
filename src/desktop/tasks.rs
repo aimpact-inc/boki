@@ -66,6 +66,7 @@ struct Registration {
     change: Signal<Option<Project>>,
     folder: Signal<SharedString>,
     remote: Signal<SharedString>,
+    remotes: Signal<Option<(String, Vec<String>)>>,
     target: Signal<SharedString>,
     preview: Signal<Option<Project>>,
     resume: Signal<bool>,
@@ -148,6 +149,7 @@ impl Desk {
                 change: signal(None),
                 folder: field(),
                 remote: field(),
+                remotes: signal(None),
                 target: field(),
                 preview: signal(None),
                 resume: signal(false),
@@ -252,6 +254,7 @@ impl Desk {
                 .unwrap_or_default()
                 .into(),
         );
+        r.remotes.set(None);
         r.target.set(
             project
                 .as_ref()
@@ -403,8 +406,34 @@ impl Desk {
         self.failure.set(None);
         self.owner.run(|| {
             spawn(async move {
+                let listed = ask(|answer| self.store.project_remotes(folder.clone(), answer)).await;
+                if original != values() {
+                    self.pending.set(false);
+                    return;
+                }
+                let listed = match listed {
+                    Ok(listed) => listed,
+                    Err(error) => {
+                        self.pending.set(false);
+                        self.failure.set(Some(error));
+                        return;
+                    }
+                };
+                r.remotes.set(Some((folder.clone(), listed.clone())));
+                let selected = remote.filter(|remote| listed.contains(remote));
+                let selected = selected.or_else(|| (listed.len() == 1).then(|| listed[0].clone()));
+                if selected.is_none() {
+                    self.pending.set(false);
+                    self.failure.set(Some(tr(if listed.is_empty() {
+                        "code.noRemotes"
+                    } else {
+                        "code.remoteHint"
+                    })));
+                    return;
+                }
                 let result =
-                    ask(|answer| self.store.preview_project(folder, remote, target, answer)).await;
+                    ask(|answer| self.store.preview_project(folder, selected, target, answer))
+                        .await;
                 self.pending.set(false);
                 if original != values() {
                     return;
@@ -448,6 +477,29 @@ impl Desk {
         let rest = reason.trim().strip_prefix(offered.trim());
         let rest = rest.filter(|rest| rest.is_empty() || rest.starts_with('\n'));
         rest.unwrap_or(&reason).trim().to_owned()
+    }
+
+    pub(super) fn open_found_task(self, code: CodeStore, id: String) {
+        if self.pending.get_untracked() || !untracked(|| super::code::tasks_ready(code)) {
+            return;
+        }
+        self.owner.run(|| {
+            spawn(async move {
+                let found = ask(|answer| self.store.work(id, WorkAction::Look, answer)).await;
+                if !untracked(|| super::code::tasks_ready(code)) || self.pending.get_untracked() {
+                    return;
+                }
+                match found {
+                    Ok(work) => {
+                        code.to_inbox();
+                        self.open.set(true);
+                        self.store.set_desktop_tab(DesktopTab::Code);
+                        self.look_at(work.basis.task);
+                    }
+                    Err(error) => toast_error(error),
+                }
+            })
+        });
     }
 
     fn look_at(self, task: Task) {
@@ -852,7 +904,7 @@ impl Desk {
     }
 }
 
-pub fn page(nav: Nav) -> impl IntoElement {
+pub fn page(nav: Nav, code: CodeStore) -> impl IntoElement {
     let d = nav.tasks;
     let page = element_ref();
     let shown = stored(d.screen.get_untracked());
@@ -910,6 +962,11 @@ pub fn page(nav: Nav) -> impl IntoElement {
                         )
                     },
                 )),
+        )
+        .child(
+            view()
+                .app_class("px-5")
+                .child(super::code::last_confirmed(code)),
         )
         .child(when(move || d.pending.get(), spinner))
         .child(when(
@@ -1184,16 +1241,36 @@ fn registration(d: Desk) -> impl IntoElement {
             "code.folder",
             folder_input("project-folder", "project-choose", "code.folder", r.folder),
         ))
-        .child(form_field(
-            "code.remote",
-            text_input(
-                "project-remote",
+        .child(dynamic(move || {
+            let folder = r.folder.get();
+            let Some((_, remotes)) = r.remotes.get().filter(|(at, _)| at == folder.trim()) else {
+                return view().into_element();
+            };
+            if remotes.len() < 2 {
+                return view().into_element();
+            }
+            let selected = r.remote.get();
+            let label = if selected.is_empty() {
+                tr("code.remoteHint")
+            } else {
+                selected.clone()
+            };
+            let picks = remotes
+                .into_iter()
+                .map(|remote| {
+                    Pick::choice(
+                        remote.clone().into(),
+                        remote == selected.as_ref(),
+                        move || r.remote.set(remote.clone().into()),
+                    )
+                })
+                .collect();
+            form_field(
                 "code.remote",
-                "code.remoteHint",
-                true,
-                r.remote,
-            ),
-        ))
+                pick_btn("project-remote", false, label, picks),
+            )
+            .into_element()
+        }))
         .child(form_field(
             "code.target",
             text_input(

@@ -190,6 +190,14 @@ pub struct TaskDone {
     pub created: bool,
 }
 
+/// A task entry for the desktop command palette.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskSearchItem {
+    pub id: String,
+    pub title: String,
+    pub project: String,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct TaskQuery {
     /// None: all projects.

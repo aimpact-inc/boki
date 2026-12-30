@@ -61,6 +61,7 @@ pub struct Ready {
     pub core_id: String,
     pub account_id: u64,
     pub login: String,
+    pub checked_at: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -200,6 +201,10 @@ impl Dependencies {
             socket,
             account_id: user.id,
             login: user.login,
+            checked_at: chrono::Utc::now()
+                .timestamp_millis()
+                .try_into()
+                .unwrap_or_default(),
         })
     }
 
@@ -441,6 +446,11 @@ impl Dependencies {
         Err(DependencyError::CoreMissing.into())
     }
 
+    pub(super) async fn remotes(&self, repository: (&str, &str)) -> Result<Vec<String>, TaskError> {
+        let list = self.git(repository, &["remote"], "").await?;
+        Ok(list.lines().map(str::to_owned).collect())
+    }
+
     /// Resolve the fetch URL as Git sees it. A fork with multiple remotes needs an explicit choice.
     async fn remote_name(
         &self,
@@ -448,10 +458,10 @@ impl Dependencies {
         selected: Option<&str>,
     ) -> Result<(String, String, String), TaskError> {
         let missing = || TaskError::Refused("Choose a GitHub remote for this project.");
-        let remotes = self.git(repository, &["remote"], "").await?;
+        let remotes = self.remotes(repository).await?;
         let name = match selected {
-            Some(name) if remotes.lines().any(|remote| remote == name) => name,
-            None if remotes.lines().count() == 1 => remotes.trim(),
+            Some(name) if remotes.iter().any(|remote| remote == name) => name,
+            None if remotes.len() == 1 => remotes[0].as_str(),
             _ => return Err(missing()),
         };
         let urls = self

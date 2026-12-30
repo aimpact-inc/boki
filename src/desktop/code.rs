@@ -680,6 +680,10 @@ pub fn open_found(nav: Nav, code: CodeStore, kind: &str, id: &str) -> bool {
         return false;
     }
     match kind {
+        "task" => {
+            nav.tasks.open_found_task(code, id.to_owned());
+            return true;
+        }
         "tasks" => nav.tasks.show(code),
         "inbox" => code.to_inbox(),
         "project" => code.to_project(id.to_owned()),
@@ -748,7 +752,7 @@ pub fn code_page(nav: Nav, code: CodeStore) -> impl IntoElement {
             let content = match gate {
                 Gate::Open if board => {
                     nav.tasks.arrive();
-                    return super::tasks::page(nav).into_element();
+                    return super::tasks::page(nav, code).into_element();
                 }
                 Gate::Open => return sessions_page(nav, code).into_element(),
                 Gate::Checking => terminals::working().into_element(),
@@ -776,12 +780,27 @@ pub fn code_page(nav: Nav, code: CodeStore) -> impl IntoElement {
                     view()
                         .app_class("flex-1 items-center justify-center px-8 gap-4")
                         .child(content)
+                        .child(last_confirmed(code))
                         .child(nav.tasks.safe_stop())
                         .child(nav.tasks.safe_review_stop()),
                 )
                 .into_element()
         })
     })
+}
+
+pub(super) fn last_confirmed(code: CodeStore) -> impl IntoElement {
+    when(
+        move || code.last_confirmed().is_some(),
+        move || {
+            caption(move || {
+                code.last_confirmed()
+                    .map_or_else(SharedString::default, |ms| {
+                        trf!("code.lastConfirmed", time = when_at(ms))
+                    })
+            })
+        },
+    )
 }
 
 fn sessions_page(nav: Nav, code: CodeStore) -> impl IntoElement {

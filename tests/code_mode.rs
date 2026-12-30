@@ -2350,6 +2350,28 @@ impl boki_app::store::StoreBackend for BoardFixture {
         let _ = answer.send(Ok(self.rules.borrow().clone()));
     }
 
+    fn search_code_tasks(&self, answer: Answer<Vec<boki_app::tasks::TaskSearchItem>>) {
+        let _ = answer.send(Ok(self
+            .tasks
+            .borrow()
+            .iter()
+            .map(|task| boki_app::tasks::TaskSearchItem {
+                id: task.id.clone(),
+                title: task.brief.title.clone(),
+                project: "smith/widgets".into(),
+            })
+            .collect()));
+    }
+
+    fn project_remotes(&self, folder: String, answer: Answer<Vec<String>>) {
+        let list = if folder == "/tmp/fork" {
+            vec!["origin".into(), "upstream".into()]
+        } else {
+            vec!["origin".into()]
+        };
+        let _ = answer.send(Ok(list));
+    }
+
     fn preview_project(
         &self,
         folder: String,
@@ -2401,6 +2423,47 @@ impl boki_app::store::StoreBackend for BoardFixture {
             created: true,
         }));
     }
+}
+
+#[test]
+fn a_fork_requires_an_explicit_remote_choice() -> Result<(), String> {
+    let mut t = open(vec![], |_| {});
+    t.enter_code()?;
+    t.app.press("id:code-board")?;
+    t.app.wait_for("id:task-board")?;
+    t.app.press("id:project-add")?;
+    t.app.type_text("id:project-folder", "/tmp/fork")?;
+    t.app.press("id:project-verify")?;
+    t.app.wait_for("id:project-remote")?;
+    assert!(t.app.screen().id("project-confirm").is_err());
+    t.app.press("id:project-remote")?;
+    t.app.press("text:upstream")?;
+    t.app.press("id:project-verify")?;
+    t.app.wait_for("upstream · main")?;
+    assert!(t.app.screen().enabled("id:project-confirm")?);
+    Ok(())
+}
+
+#[test]
+fn code_search_opens_a_task_beyond_the_first_board_page() -> Result<(), String> {
+    let mut t = open(vec![], |_| {
+        *BOARD.lock().unwrap() = Some(|board| {
+            board.put_up();
+            let newer = (0..30).map(|n| Task {
+                id: format!("newer{n}"),
+                ..new_task("test-project".into(), Brief::default())
+            });
+            board.tasks.borrow_mut().splice(0..0, newer);
+        });
+    });
+    t.enter_code()?;
+    t.app.press_key("mod+k")?;
+    t.app.wait_for("id:desktop-quick-dialog")?;
+    t.app.type_text("text:Go to…", "Export dates")?;
+    t.app.wait_for("Export dates · smith/widgets")?;
+    t.app.press_key("enter")?;
+    t.app.wait_for("id:task-detail >> text:Export dates")?;
+    Ok(())
 }
 
 #[test]
