@@ -7,7 +7,7 @@ use byok_store::runs::RowChange;
 use byok_store::runs::RowCheck;
 use serde::{Deserialize, Serialize};
 
-use super::rules::RULES;
+use super::rules::{PROJECTS, RULES};
 use super::storage::{ALL, Decision, PROJECT, row};
 use super::{Project, StoredRules, TaskAction, TaskDone, TaskError, TaskStore};
 
@@ -124,11 +124,11 @@ impl TaskStore {
     }
 
     /// The tasks that the Chief may hear about, the ids of those that only a newer Boki can read, and
-    /// for which projects the user has said so, each with its revision and that of the switch.
+    /// what is different once the user has taken that back or moved one of the projects.
     #[cfg(target_os = "macos")]
     pub(crate) async fn for_chief(
         &self,
-    ) -> Result<(Vec<super::Task>, Vec<String>, Vec<(String, u64, u64)>), TaskError> {
+    ) -> Result<(Vec<super::Task>, Vec<String>, Vec<RowCheck>), TaskError> {
         let (mut tasks, mut newer, mut said) = (vec![], vec![], vec![]);
         for project in self.projects().await?.0 {
             let switch = self.tells_chief(&project).await?;
@@ -138,7 +138,12 @@ impl TaskStore {
             let (readable, others) = self.tasks(PROJECT, &project.id).await?;
             tasks.extend(readable);
             newer.extend(others);
-            said.push((project.id, project.revision, switch.revision));
+            said.push(check(CHIEF, &project.id, switch));
+            said.push(RowCheck {
+                area: PROJECTS.into(),
+                revision: project.revision,
+                key: project.id,
+            });
         }
         Ok((tasks, newer, said))
     }

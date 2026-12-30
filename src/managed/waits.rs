@@ -1,6 +1,6 @@
 //! What waits for the user in Code, from the rows of this computer alone.
 
-use crate::board::{CodeWait, CodeWaits};
+use crate::board::{CodeForChief, CodeWait, CodeWaits};
 use crate::tasks::{
     Basis, CheckGap, CodeAccess, Missing, Stage, Task, TaskError, TaskState, decide,
 };
@@ -12,19 +12,38 @@ use byok_bot_collaboration::ThreadId;
 use byok_host::runs::Runs;
 
 impl Controller {
-    /// For the Chief. None: the user lets it hear about no project. An error: nobody can tell now,
-    /// also while `hc` or GitHub is away, when the user can't get at the switch either.
+    /// For the Chief. None: the user lets it hear about no project. While `hc` or GitHub is away nobody
+    /// can tell: the user can't get at the switch then either.
     pub(crate) async fn waits_for_chief(
         &self,
         runs: &Runs,
-    ) -> Result<Option<CodeWaits>, TaskError> {
+        until: tokio::time::Instant,
+    ) -> Result<Option<CodeForChief>, TaskError> {
         let (tasks, newer, consents) = self.tasks.for_chief().await?;
         if consents.is_empty() {
             return Ok(None);
         }
-        if let CodeAccess::Unavailable(why) = self.access() {
-            return Err(why.into());
-        }
+        let waits = async {
+            if !self.reachable().await {
+                return None;
+            }
+            let all = self.waits_of(tasks, newer, runs).await.ok()?;
+            let is_away = matches!(self.access(), CodeAccess::Unavailable(_));
+            (!is_away).then_some(all)
+        };
+        let waits = tokio::time::timeout_at(until, waits).await;
+        Ok(Some(CodeForChief {
+            waits: waits.ok().flatten(),
+            consents,
+        }))
+    }
+
+    async fn waits_of(
+        &self,
+        tasks: Vec<Task>,
+        newer: Vec<String>,
+        runs: &Runs,
+    ) -> Result<CodeWaits, TaskError> {
         let mut all = CodeWaits::new();
         for id in newer {
             all.insert(format!("{id}/newer"), CodeWait::StateUnknown);
@@ -34,9 +53,7 @@ impl Controller {
                 all.insert(format!("{}/{what}", task.id), kind);
             }
         }
-        // The user can have taken it back, or moved a project, while this looked around.
-        let (.., still) = self.tasks.for_chief().await?;
-        Ok((still == consents).then_some(all))
+        Ok(all)
     }
 
     /// The first thing that this task waits for the user with, and what tells it from the next one.
@@ -118,7 +135,7 @@ impl Controller {
                         | Next::Nothing(Idle::Off | Idle::AllPaused | Idle::TaskPaused)
                 );
                 // What runs or waits can also be another check, and then nobody puts this right.
-                if automatic.starts.fixes && !is_held {
+                if automatic.starts.fixes && automatic.starts.left > 0 && !is_held {
                     return Ok(None);
                 }
                 CodeWait::Failed

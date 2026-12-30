@@ -208,6 +208,11 @@ async fn what_did_not_reach_the_chief_is_said_again() {
         &[],
     )
     .await;
+    // The same message again is not a new one, and brings nothing.
+    let at = byok_remote::now_unix_ms();
+    host.submit_owner_message("thread-main", "again", None, "again", at)
+        .await
+        .unwrap();
     let told = asks(&shop, &host, "more").await;
     assert_eq!(counts(&told), ["state_unknown 2/1"]);
 
@@ -240,6 +245,8 @@ async fn a_message_goes_without_waiting_for_a_repository_that_does_not_answer() 
     assert_eq!(counts(&told), [r#""unknown""#]);
     assert_eq!(counts(&asks(&shop, &host, "three").await), [""; 0]);
     shop.calm();
+    let told = asks(&shop, &host, "four").await;
+    assert!(told.contains("needs_approval"), "{told}");
     host.shutdown().await;
 }
 

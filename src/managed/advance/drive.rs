@@ -280,7 +280,7 @@ impl Controller {
     }
 
     /// Asks only when nobody has yet.
-    async fn reachable(&self) -> bool {
+    pub(in crate::managed) async fn reachable(&self) -> bool {
         match self.access() {
             CodeAccess::Ready(_) => true,
             CodeAccess::Unavailable(_) => false,

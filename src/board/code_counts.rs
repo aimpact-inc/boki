@@ -25,19 +25,35 @@ pub enum CodeWait {
 /// same for as long as it is the same thing. The ids never leave Boki.
 pub type CodeWaits = BTreeMap<String, CodeWait>;
 
+/// What the owner lets the Chief hear, at one moment.
+pub struct CodeForChief {
+    /// None: nobody can tell now.
+    pub waits: Option<CodeWaits>,
+    /// That the owner still says so, and for the same folders.
+    pub consents: Vec<RowCheck>,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct Told {
     /// The [`ChiefAssignment::revision`]. Another Chief has heard nothing.
     assignment: u64,
     last: Numbers,
     /// On their way, the oldest first. Those of a turn that ends well become `last`.
-    sent: Vec<(TurnId, Numbers)>,
+    sent: Vec<Sent>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Sent {
+    turn: TurnId,
+    /// Of the message. The same one again brings nothing to the Chief.
+    request: String,
+    numbers: Numbers,
 }
 
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Numbers {
     open: BTreeSet<String>,
-    /// The Chief was told that nobody knows. `open` is what it heard before that.
+    /// The Chief was told that nobody knows, and `open` says nothing.
     unknown: bool,
 }
 
@@ -45,6 +61,8 @@ struct Numbers {
 pub(crate) struct CodeNews {
     pub block: String,
     bot: BotId,
+    /// It may only go while these are as they were.
+    checks: Vec<RowCheck>,
     /// None: what was told before can't be read.
     after: Option<(Option<u64>, Told, Numbers)>,
 }
@@ -58,6 +76,7 @@ impl CodeNews {
         Self {
             block: block(&json!("unknown")),
             bot: bot.clone(),
+            checks: vec![],
             after: None,
         }
     }
@@ -66,10 +85,12 @@ impl CodeNews {
 impl ChannelsStore {
     /// The assignment of the Chief of everything, when that is this bot. The Chief of a channel has
     /// no claim on the projects.
-    async fn chief_of_all(&self, bot: &BotId) -> Result<Option<u64>, ChannelError> {
+    async fn chief_of_all(
+        &self,
+        bot: &BotId,
+    ) -> Result<Option<Versioned<ChiefAssignment>>, ChannelError> {
         let row = self.load_chief_assignment(&BoardScope::Global).await?;
-        let of_bot = row.filter(|it| it.value.bot_id.as_ref() == Some(bot));
-        Ok(of_bot.map(|it| it.value.revision))
+        Ok(row.filter(|it| it.value.bot_id.as_ref() == Some(bot)))
     }
 
     pub(crate) async fn is_chief_of_all(&self, bot: &BotId) -> Result<bool, ChannelError> {
@@ -77,16 +98,22 @@ impl ChannelsStore {
     }
 
     /// For a message of the owner to the Chief. None: there is nothing that it has not heard.
-    /// Without `waits` nobody could find out, and it may not hear that there is nothing.
     pub(crate) async fn code_news(
         &self,
         bots: &Reader,
         bot: &BotId,
-        waits: Option<&CodeWaits>,
+        code: CodeForChief,
     ) -> Result<Option<CodeNews>, ChannelError> {
-        let Some(assignment) = self.chief_of_all(bot).await? else {
+        let Some(chief) = self.chief_of_all(bot).await? else {
             return Ok(None);
         };
+        let (assignment, waits) = (chief.value.revision, code.waits);
+        let mut checks = code.consents;
+        checks.push(RowCheck {
+            area: CHIEF_AREA.into(),
+            key: BoardScope::Global.key(),
+            revision: chief.revision,
+        });
         let row: Option<Versioned<Told>> =
             load_json(&*self.store, &self.tenant, TOLD_AREA, bot.as_str()).await?;
         let expected = row.as_ref().map(|it| it.revision);
@@ -95,31 +122,34 @@ impl ChannelsStore {
             .filter(|it| it.assignment == assignment)
             .unwrap_or_default();
         told.assignment = assignment;
-        for (turn, numbers) in std::mem::take(&mut told.sent) {
-            match bots.turn_end(&self.tenant, &turn).await? {
-                None => told.sent.push((turn, numbers)),
-                Some(end) if matches!(end.ending, Ending::Succeeded { .. }) => told.last = numbers,
-                Some(_) => {}
+        for sent in std::mem::take(&mut told.sent) {
+            match bots.turn_end(&self.tenant, &sent.turn).await? {
+                None => told.sent.push(sent),
+                Some(end) if !matches!(end.ending, Ending::Succeeded { .. }) => {}
+                Some(_) if sent.numbers.unknown => told.last.unknown = true,
+                Some(_) => told.last = sent.numbers,
             }
         }
-        let latest = told.sent.last().map_or(&told.last, |(_, it)| it);
-        let now = Numbers {
-            open: waits.map_or_else(|| latest.open.clone(), |all| all.keys().cloned().collect()),
-            unknown: waits.is_none(),
+        let is_unknown = match told.sent.last() {
+            Some(sent) => sent.numbers.unknown,
+            None => told.last.unknown,
         };
-        if now == *latest {
+        let mut sent = told.sent.iter().rev().map(|it| &it.numbers);
+        let known = &sent.find(|it| !it.unknown).unwrap_or(&told.last).open;
+        let open: Option<BTreeSet<String>> = waits.as_ref().map(|it| it.keys().cloned().collect());
+        let is_same = match &open {
+            None => is_unknown,
+            Some(open) => !is_unknown && open == known,
+        };
+        if is_same {
             return Ok(None);
         }
         let counts = match waits {
             None => json!("unknown"),
             Some(waits) => {
-                let is_known = |id: &String| {
-                    let mut sent = told.sent.iter().map(|(_, it)| it);
-                    told.last.open.contains(id) || sent.any(|it| it.open.contains(id))
-                };
                 let count = |kind| {
                     let of_kind = || waits.iter().filter(move |(_, it)| **it == kind);
-                    let new = of_kind().filter(|(id, _)| !is_known(id)).count();
+                    let new = of_kind().filter(|(id, _)| !known.contains(*id)).count();
                     json!({"open": of_kind().count(), "new": new})
                 };
                 json!({
@@ -133,23 +163,55 @@ impl ChannelsStore {
         Ok(Some(CodeNews {
             block: block(&counts),
             bot: bot.clone(),
-            after: Some((expected, told, now)),
+            checks,
+            after: Some((
+                expected,
+                told,
+                Numbers {
+                    unknown: open.is_none(),
+                    open: open.unwrap_or_default(),
+                },
+            )),
         }))
+    }
+
+    /// Whether the owner still wants this Chief to hear it. The message may have waited since.
+    pub(crate) async fn may_hear(&self, news: &CodeNews) -> bool {
+        for check in &news.checks {
+            let row = self.store.load_row(&self.tenant, &check.area, &check.key);
+            if !matches!(row.await, Ok(Some(row)) if row.revision == check.revision) {
+                return false;
+            }
+        }
+        true
     }
 
     /// The message is with the Host, as this turn. When this is not kept, the Chief only hears the
     /// same again.
     pub(crate) async fn code_news_sent(
         &self,
+        bots: &Reader,
         news: CodeNews,
         turn: TurnId,
+        request: &str,
     ) -> Result<(), ChannelError> {
+        // Then it did not go with the message either.
+        if !self.may_hear(&news).await {
+            return Ok(());
+        }
         let Some((expected, mut told, now)) = news.after else {
             return Ok(());
         };
-        // Several messages can be one turn.
-        told.sent.retain(|(sent, _)| *sent != turn);
-        told.sent.push((turn, now));
+        // Sent again, it was only answered with the turn that it has had all along.
+        let is_again = told.sent.iter().any(|it| it.request == request);
+        if is_again || bots.turn_end(&self.tenant, &turn).await?.is_some() {
+            return Ok(());
+        }
+        told.sent.push(Sent {
+            turn,
+            request: request.to_owned(),
+            numbers: now,
+        });
         let row = json_change(TOLD_AREA, news.bot.to_string(), expected, &told, vec![])?;
         write_rows(&*self.store, &self.tenant, vec![], vec![row]).await?;
         Ok(())

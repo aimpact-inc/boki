@@ -2265,7 +2265,7 @@ impl HostRemoteHandler {
         message_key: Option<&str>,
         text: &str,
         now_ms: u64,
-        code: Option<&str>,
+        code: Option<&board::CodeNews>,
     ) -> Result<String, BridgeError> {
         let trimmed = text.trim();
         if trimmed.is_empty() {
@@ -2303,7 +2303,11 @@ impl HostRemoteHandler {
             .prepare_chief_delta(tv.thread.bot(), tv.thread.is_main(), &new, now_ms)
             .await
             .map_err(|e| BridgeError::Bootstrap(e.to_string()))?;
-        delta.quoted.extend(code.map(str::to_owned));
+        if let Some(news) = code
+            && self.board.may_hear(news).await
+        {
+            delta.quoted.push(news.block.clone());
+        }
         let message = BotMessage {
             id: msg_id,
             text: text.to_owned(),
@@ -5160,16 +5164,19 @@ impl PersonalHostBridge {
         }
         self.look_when_nothing_answers(thread_id).await?;
         let news = self.code_news(thread_id).await;
-        let code = news.as_ref().map(|it| it.block.as_str());
-        let turn = self
-            .remote_handler
+        let host = &self.remote_handler;
+        let code = news.as_ref();
+        let turn = host
             .submit_owner_message_inner(thread_id, request_key, message_key, text, now_ms, code)
             .await?;
         if let Some(news) = news
-            && let Ok(turn) = BotTurnId::new(turn.as_str())
-            && let Err(why) = self.remote_handler.board.code_news_sent(news, turn).await
+            && let Ok(of) = BotTurnId::new(turn.as_str())
         {
-            log::warn!("The Chief will hear the numbers of Code again: {why}");
+            let bots = host.turns.bots();
+            let kept = host.board.code_news_sent(bots, news, of, request_key).await;
+            if let Err(why) = kept {
+                log::warn!("The Chief will hear the numbers of Code again: {why}");
+            }
         }
         Ok(turn)
     }
@@ -5177,10 +5184,11 @@ impl PersonalHostBridge {
     /// Nothing here may hold up the message or keep it from going.
     #[cfg(target_os = "macos")]
     async fn code_news(&self, thread_id: &str) -> Option<board::CodeNews> {
-        const WITHIN: std::time::Duration = std::time::Duration::from_secs(3);
+        use std::time::Duration;
         let host = &self.remote_handler;
         let id = ThreadId::new(thread_id).ok()?;
-        let until = tokio::time::Instant::now() + WITHIN;
+        let start = tokio::time::Instant::now();
+        let until = start + Duration::from_secs(3);
         let chief = tokio::time::timeout_at(until, async {
             let seen = host.views.thread(&host.tenant, &host.owner_id, &id);
             let thread = seen.await.ok()?.thread;
@@ -5188,20 +5196,19 @@ impl PersonalHostBridge {
             host.board.is_chief_of_all(&bot).await.ok()?.then_some(bot)
         });
         let bot = chief.await.ok()??;
-        let waits = self.managed.waits_for_chief(&self.app.runs);
-        let waits = match tokio::time::timeout_at(until, waits).await {
-            Ok(Ok(None)) => return None,
-            Ok(Ok(waits)) => waits,
-            Ok(Err(_)) | Err(_) => None,
+        let news = async {
+            // The rest of the time is for what the Chief has heard before.
+            let looked = start + Duration::from_millis(2500);
+            let code = self.managed.waits_for_chief(&self.app.runs, looked).await;
+            let Some(code) = code.map_err(|_| ())? else {
+                return Ok(None);
+            };
+            let news = host.board.code_news(host.turns.bots(), &bot, code).await;
+            news.map_err(|_| ())
         };
-        // Only rows of this computer, so a little longer does no harm.
-        let news = host
-            .board
-            .code_news(host.turns.bots(), &bot, waits.as_ref());
-        match tokio::time::timeout(WITHIN, news).await {
-            Ok(Ok(news)) => news,
-            Ok(Err(_)) | Err(_) => Some(board::CodeNews::unknown(&bot)),
-        }
+        let news = tokio::time::timeout_at(until, news).await;
+        let news: Result<_, ()> = news.map_err(|_| ()).flatten();
+        news.unwrap_or_else(|()| Some(board::CodeNews::unknown(&bot)))
     }
 
     #[cfg(not(target_os = "macos"))]
