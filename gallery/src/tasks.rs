@@ -8,7 +8,8 @@ use boki_app::managed::advance::{
     AutoStep, Automation, Ground, Intent, Place, Snapshot, Stop, Waits,
 };
 use boki_app::managed::{
-    Action, Checking, OnNewBase, Phase, REVIEWER, Report, Reviewing, UnkeptReview, Work, WorkAction,
+    Action, Checking, OnNewBase, Phase, Picture, REVIEWER, Report, Reviewing, UnkeptReview, Work,
+    WorkAction,
 };
 use boki_app::store::StoreBackend;
 use boki_app::tasks::{
@@ -838,6 +839,10 @@ impl StoreBackend for Tasks {
 
     fn work(&self, id: String, _: WorkAction, answer: Answer<Work>) {
         let _ = answer.send(Ok(work(&id)));
+    }
+
+    fn screenshot(&self, _: String, _: Option<String>, _: bool, answer: Answer<Option<Picture>>) {
+        let _ = answer.send(Ok(None));
     }
 
     fn task_command(&self, command: TaskCommand, answer: Answer<TaskDone>) {
