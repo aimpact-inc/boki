@@ -156,7 +156,7 @@ impl CodeFixture {
         self.root.path().join("refused").exists()
     }
 
-    /// How often somebody has asked while the state was `offline`.
+    /// How often somebody was turned away while the state was `offline` or `revoked`.
     pub fn misses(&self) -> usize {
         let refused = fs::read_to_string(self.root.path().join("refused"));
         refused.unwrap_or_default().lines().count()

@@ -328,8 +328,8 @@ impl Controller {
         let Some((basis, started)) = self.begin(task, candidate, &mut done).await? else {
             return Err(not_now);
         };
-        // The user has said again that they may run.
-        self.remember_stop(task, Stop::default()).await?;
+        // The user has said again that they may run. This one is on record, so it runs in any case.
+        let lifted = self.remember_stop(task, Stop::default()).await;
         let this = self.clone();
         tokio::spawn(async move {
             let _turn = turn;
@@ -346,7 +346,7 @@ impl Controller {
                 next = begun.await.ok().flatten();
             }
         });
-        Ok(())
+        lifted
     }
 
     /// Remembered first, so that Boki doesn't begin it again by itself.

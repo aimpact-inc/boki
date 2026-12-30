@@ -740,6 +740,40 @@ async fn what_the_user_stops_stays_so_until_they_press_again() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_version_of_a_run_that_the_user_stopped_waits_for_them() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let project = shop.project(&host).await;
+    set(&host, &project, 0, vec![check("ok", "true")]).await;
+    switch_on(&host, &project).await;
+    let task = create(&host, &project, "task", Some("main"), &[runs("sleep 60")]).await;
+    let run = host.manage(&task.id, task.revision, Action::Start);
+    let run = run.await.unwrap().unwrap();
+    until("the agent works", async || {
+        (approve(&host).await > 0).then_some(())
+    })
+    .await;
+    let stop = Action::Stop(run.generation);
+    host.manage(&task.id, task.revision, stop).await.unwrap();
+    until("it has stopped", async || {
+        let report = inspect(&host, &task).await;
+        (!report.phase.is_open()).then_some(())
+    })
+    .await;
+    // It had made one all the same.
+    let version = put_up(&shop, &host, &shop.repo, &task).await;
+    pause(&host, 0, true).await;
+    pause(&host, 1, false).await;
+    rests().await;
+    assert_eq!(ended(&record(&shop, &task).await), []);
+    let next = look(&host, &task).await.automatic.next;
+    let is_mine = matches!(next, Next::NeedsYou(Some(_), Need::Stopped));
+    assert!(is_mine, "{next:?}");
+    checked(&host, &task, &version).await;
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pause_holds_back_what_is_new_and_nothing_that_runs() {
     let shop = Shop::new().await;
     let host = shop.open().await;
@@ -950,6 +984,29 @@ async fn without_github_nothing_begins_and_afterwards_it_does_once() {
     board(&host).await;
     ends(&shop, &task, 1).await;
     assert_eq!(look(&host, &task).await.automatic.begun.len(), 1);
+
+    // GitHub is there, and only this repository is not. That is tried again later, not on and on.
+    pause(&host, 2, true).await;
+    set(&host, &project, 1, vec![check("ok", "exit 0")]).await;
+    shop.code.state("revoked");
+    pause(&host, 3, false).await;
+    until("the repository is missed", async || {
+        (shop.code.misses() == 2).then_some(())
+    })
+    .await;
+    rests().await;
+    assert_eq!(shop.code.misses(), 2);
+    let next = look(&host, &task).await.automatic.next;
+    let Next::Waits(due, Waits::Until(at)) = next else {
+        panic!("{next:?}");
+    };
+    // What could not begin is no attempt.
+    assert_eq!(due.attempt, 1);
+    assert!(at > now() + 30_000);
+    shop.code.state("ok");
+    pause(&host, 4, true).await;
+    pause(&host, 5, false).await;
+    ends(&shop, &task, 2).await;
     host.shutdown().await;
 }
 
@@ -988,6 +1045,40 @@ async fn another_folder_for_the_project_takes_the_consent_away() {
     host.shutdown().await;
 }
 
+/// A version without an agent.
+async fn put_up(
+    shop: &Shop,
+    host: &PersonalHostBridge,
+    folder: &Path,
+    task: &TaskDone,
+) -> Candidate {
+    let base = git(folder, &["rev-parse", "HEAD"]);
+    let copy = shop.root.join("elsewhere");
+    let at = copy.to_str().unwrap();
+    git(folder, &["worktree", "add", "-q", "--detach", at, &base]);
+    write(&copy.join("new.txt"), &task.id);
+    let made = commit(&copy, "new");
+    git(folder, &["worktree", "remove", "--force", at]);
+    let work = look(host, task).await;
+    let submission = Submission {
+        attempt: work.basis.record.attempt(),
+        replaces: None,
+        base: base.clone(),
+        commit: made,
+        told: 0,
+        implementers: vec![By::Agent(Agent {
+            id: "boki".into(),
+            run: "run-1".into(),
+            model: None,
+        })],
+        limits: String::new(),
+    };
+    let facts = work.basis.facts(None, now()).unwrap();
+    let step = HostStep::Submit(submission);
+    shop.evidence().host("made", step, &facts).await.unwrap();
+    look(host, task).await.verdict.candidate.unwrap()
+}
+
 /// Another project with a started task that has a version. `run` is the row of a run that really was.
 async fn another(
     shop: &Shop,
@@ -1019,31 +1110,7 @@ async fn another(
     let places = [("runs", ""), ("thread", thread.as_str())];
     put(store, "boki.code_run", &task.id, &run, &places).await;
 
-    let base = git(&folder, &["rev-parse", "HEAD"]);
-    let copy = shop.root.join("elsewhere");
-    let at = copy.to_str().unwrap();
-    git(&folder, &["worktree", "add", "-q", "--detach", at, &base]);
-    write(&copy.join("new.txt"), &title);
-    let made = commit(&copy, "new");
-    git(&folder, &["worktree", "remove", "--force", at]);
-    let work = look(host, &task).await;
-    let submission = Submission {
-        attempt: 1,
-        replaces: None,
-        base: base.clone(),
-        commit: made,
-        told: 0,
-        implementers: vec![By::Agent(Agent {
-            id: "boki".into(),
-            run: "run-1".into(),
-            model: None,
-        })],
-        limits: String::new(),
-    };
-    let facts = work.basis.facts(None, now()).unwrap();
-    let step = HostStep::Submit(submission);
-    shop.evidence().host("made", step, &facts).await.unwrap();
-    let version = look(host, &task).await.verdict.candidate.unwrap();
+    let version = put_up(shop, host, &folder, &task).await;
     (project, task, version)
 }
 

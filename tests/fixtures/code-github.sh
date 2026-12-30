@@ -11,7 +11,7 @@ printf 'HTTP/2.0 200 OK\r\n\r\n'
 case "$5" in
 user) printf '{"id":17,"login":"fixture"}' ;;
 graphql)
-  [ "$(cat state)" != revoked ] || exit 1
+  [ "$(cat state)" != revoked ] || { echo >>refused; exit 1; }
   for arg in "$@"; do
     case "$arg" in
     owner=*) owner=${arg#owner=} ;;
