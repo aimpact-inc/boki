@@ -13,7 +13,7 @@ use super::{
     AutoStep, Automation, Ground, Intent, Next, Place, Ready, Snapshot, Waits, first, next,
 };
 use crate::managed::Phase;
-use crate::managed::checks::{Started, Who};
+use crate::managed::checks::{Asked, Started, Who};
 use crate::managed::controller::Controller;
 use crate::managed::judge::now;
 use crate::rows::MAX_CAS_RETRIES;
@@ -29,21 +29,45 @@ const RETRY_FIRST: u64 = 45_000;
 const RETRY_LAST: u64 = 30 * 60_000;
 /// How far back it counts who had a turn.
 const LATELY: u64 = 24 * 60 * 60_000;
-/// In place of a project, for what keeps all of them waiting.
+/// In place of a task, for what keeps all of them waiting.
 const ALL: &str = "";
 
 #[derive(Default)]
 pub(in crate::managed) struct Driver {
     pub wake: Arc<Notify>,
-    /// By project, what could not begin.
+    /// By task, what Boki could not begin by itself.
     failed: Mutex<BTreeMap<String, Failed>>,
     closed: AtomicBool,
 }
 
-#[derive(Clone, Copy)]
-struct Failed {
+#[derive(Clone, Copy, Default)]
+pub(in crate::managed) struct Failed {
     times: u32,
-    until: u64,
+    /// When to try again.
+    pub until: u64,
+}
+
+impl Failed {
+    /// It takes longer each time.
+    pub fn again(self, why: &TaskError, now: u64) -> Self {
+        let times = self.times.saturating_add(1);
+        // Nothing begins while the Host knows that hc or GitHub is gone, so the first try after that
+        // can be at once.
+        let free = u32::from(matches!(why, TaskError::Dependency(_)));
+        let wait = match times - free {
+            0 => 0,
+            more => (RETRY_FIRST << (more - 1).min(16)).min(RETRY_LAST),
+        };
+        Self {
+            times,
+            until: now + wait,
+        }
+    }
+}
+
+/// Whether another task would fail for the same reason.
+fn is_for_all(why: &TaskError) -> bool {
+    matches!(why, TaskError::Dependency(_) | TaskError::Updating)
 }
 
 impl Driver {
@@ -61,36 +85,24 @@ impl Driver {
         change(&mut self.failed.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
-    /// Returns when to try again. It takes longer each time.
-    fn failed(&self, project: &str, why: &TaskError, now: u64) -> u64 {
-        // Nothing begins while the Host knows that one of them is gone, so the first try after that
-        // can be at once.
-        let (key, free) = match why {
-            TaskError::Dependency(_) => (ALL, 1),
-            _ => (project, 0),
-        };
+    /// Returns when to try again.
+    fn failed(&self, task: &str, why: &TaskError, now: u64) -> u64 {
+        let key = if is_for_all(why) { ALL } else { task };
         self.with(|all| {
-            let times = all
-                .get(key)
-                .map_or(1, |known| known.times.saturating_add(1));
-            let wait = match times - free.min(times) {
-                0 => 0,
-                more => (RETRY_FIRST << (more - 1).min(16)).min(RETRY_LAST),
-            };
-            let until = now + wait;
-            all.insert(key.to_owned(), Failed { times, until });
-            until
+            let known = all.entry(key.to_owned()).or_default();
+            *known = known.again(why, now);
+            known.until
         })
     }
 
-    fn began(&self, project: &str) {
-        self.with(|all| all.retain(|key, _| key != ALL && key != project));
+    fn began(&self, task: &str) {
+        self.with(|all| all.retain(|key, _| key != ALL && key != task));
     }
 
-    fn not_before(&self, project: &str) -> u64 {
+    fn not_before(&self, task: &str) -> u64 {
         let until = |all: &mut BTreeMap<String, Failed>| {
             let of = |key| all.get(key).map_or(0, |it| it.until);
-            of(ALL).max(of(project))
+            of(ALL).max(of(task))
         };
         self.with(until)
     }
@@ -118,6 +130,7 @@ impl Controller {
     /// at once.
     pub(crate) fn look_anew(&self) {
         self.driver.with(BTreeMap::clear);
+        self.checks.look_anew();
         self.driver.nudge();
     }
 
@@ -150,7 +163,7 @@ impl Controller {
             place,
             intents: known.intents.as_deref(),
             ready: !matches!(self.access(), CodeAccess::Unavailable(_)),
-            not_before: self.driver.not_before(&basis.project.id),
+            not_before: self.driver.not_before(&basis.task.id),
             now: now(),
         })
     }
@@ -221,8 +234,7 @@ impl Controller {
         admission: &RwLock<()>,
     ) -> Result<Option<Duration>, TaskError> {
         let projects = self.tasks.automatic_projects().await?;
-        let asked = self.checks.asked();
-        if projects.is_empty() && asked.is_none() {
+        if projects.is_empty() && matches!(self.checks.asked(), (None, None)) {
             *retry = None;
             return Ok(None);
         }
@@ -230,14 +242,23 @@ impl Controller {
         if !(is_new || has_ended) {
             return Ok(watch);
         }
-        *retry = None;
-        // Its end is an event of its own.
-        if !self.checks.is_free() {
-            return Ok(watch);
-        }
-        if let Some((task, candidate)) = asked {
-            *retry = self.begin_asked(&task, &candidate, admission).await;
-            return Ok(watch);
+        loop {
+            let (asked, later) = self.checks.asked();
+            *retry = later;
+            // Its end is an event of its own.
+            if !self.checks.is_free() || self.driver.closed.load(Ordering::SeqCst) {
+                return Ok(watch);
+            }
+            let Some(asked) = asked else { break };
+            if !self.reachable().await {
+                return Ok(watch);
+            }
+            let at = self.driver.not_before(ALL);
+            if at > now() {
+                *retry = Some(at);
+                return Ok(watch);
+            }
+            self.begin_asked(&asked, admission).await;
         }
 
         let mut ready = vec![];
@@ -260,18 +281,17 @@ impl Controller {
             let it = ready.swap_remove(at);
             let why = match self.begin_due(&it.task, admission).await {
                 Ok(true) => {
-                    self.driver.began(&it.project);
+                    self.driver.began(&it.task);
                     break;
                 }
                 Ok(false) => continue,
                 Err(why) => why,
             };
-            let at = self.driver.failed(&it.project, &why, now());
+            let at = self.driver.failed(&it.task, &why, now());
             *retry = Some(retry.map_or(at, |known| known.min(at)));
-            if matches!(why, TaskError::Dependency(_)) {
+            if is_for_all(&why) {
                 break;
             }
-            ready.retain(|other| other.project != it.project);
         }
         Ok(watch)
     }
@@ -309,40 +329,22 @@ impl Controller {
         Ok((again, has_ended))
     }
 
-    /// What the user asked for while Boki had the place. Returns when to try again.
-    async fn begin_asked(
-        self: &Arc<Self>,
-        task: &str,
-        candidate: &str,
-        admission: &RwLock<()>,
-    ) -> Option<u64> {
-        if !self.reachable().await {
-            return None;
-        }
-        let at = self.driver.not_before(ALL);
-        if at > now() {
-            return Some(at);
-        }
+    /// What the user asked for while Boki had the place. It begins, waits longer, or is given up.
+    async fn begin_asked(self: &Arc<Self>, asked: &Asked, admission: &RwLock<()>) {
         let begun = match admission.try_read() {
-            Ok(_permit) => self.run_checks(task, candidate).await,
+            Ok(_permit) => self.run_asked(asked).await,
             Err(_) => Err(TaskError::Updating),
         };
         match begun {
-            Ok(()) => self.driver.began(ALL),
-            // The user was faster with another one, and its end is an event of its own.
-            Err(_) if !self.checks.is_free() => {}
+            Ok(()) => {}
             Err(
                 why @ (TaskError::Dependency(_)
                 | TaskError::RepositoryUnavailable
                 | TaskError::Updating),
-            ) => return Some(self.driver.failed(ALL, &why, now())),
+            ) => self.checks.put_off(asked, &why),
             // There is nothing to run any more, and the page shows how it stands.
-            Err(_) => {
-                self.checks.forget(task);
-                self.driver.nudge();
-            }
+            Err(_) => self.checks.forget(asked),
         }
-        None
     }
 
     /// Without the branch that it goes to, because that takes Git.

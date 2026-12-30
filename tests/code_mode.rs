@@ -958,13 +958,13 @@ use boki_app::delivery::{
     Aim, Blocked, Change, Delivery, FolderNow, Kind, Outcome as CameOfIt, Place, Preview, Unclear,
     Verdict as Merges,
 };
-use boki_app::managed::advance::{AutoStep, Automation, Ground, Idle, Intent, Need, Next};
+use boki_app::managed::advance::{AutoStep, Automation, Ground, Idle, Intent, Need, Next, Waits};
 use boki_app::managed::{Handover, Leftover, Merge};
 use boki_app::tasks::{
-    Acceptance, Agent, Answer, Basis, Brief, By, Candidate, Check, Delivered, Entry, Evidence,
-    Fact, Finding, GitHubBinding, Opinion, Outcome, Project, Record, Repository, Reviews, Round,
-    Rules, Seat, Switch, Task, TaskAction, TaskCommand, TaskDone, TaskError, TaskQuery, TaskState,
-    TaskTotals, TaskView, decide,
+    Acceptance, Agent, Answer, Basis, Brief, By, Candidate, Check, Consent, Delivered, Entry,
+    Evidence, Fact, Finding, GitHubBinding, Opinion, Outcome, Project, Record, Repository, Reviews,
+    Round, Rules, Seat, Switch, Task, TaskAction, TaskCommand, TaskDone, TaskError, TaskQuery,
+    TaskState, TaskTotals, TaskView, decide,
 };
 
 #[derive(Default)]
@@ -984,6 +984,9 @@ struct BoardFixture {
     /// The switch of the project, the pause, and what Boki does by itself.
     automatic: std::cell::Cell<Switch>,
     paused: std::cell::Cell<Switch>,
+    /// Those who read the rules get no answer.
+    is_reading: std::cell::Cell<bool>,
+    readers: std::cell::RefCell<Vec<Answer<Option<Rules>>>>,
     does: std::cell::RefCell<Option<Automation>>,
     waits: std::cell::Cell<bool>,
     /// The ids of the presses that accept or merge.
@@ -1154,7 +1157,7 @@ impl BoardFixture {
             basis,
             verdict,
             automatic: self.does.borrow().clone().unwrap_or(nothing),
-            checks_wait: self.waits.get(),
+            checks_wait: self.waits.get().then_some(Waits::Turn),
             checking,
             reviewing: None,
             seats_held: self.seat.borrow().iter().cloned().collect(),
@@ -1529,6 +1532,10 @@ impl boki_app::store::StoreBackend for BoardFixture {
 
     fn project_rules(&self, project: String, answer: Answer<Option<Rules>>) {
         assert_eq!(project, "test-project");
+        if self.is_reading.get() {
+            self.readers.borrow_mut().push(answer);
+            return;
+        }
         let _ = answer.send(Ok(self.rules.borrow().clone()));
     }
 
@@ -1586,7 +1593,11 @@ impl boki_app::store::StoreBackend for BoardFixture {
                 revision,
                 on,
             } => {
-                switch(&self.automatic, revision, on);
+                // What the page showed: the project as it was confirmed, and the rules of it.
+                let rules = self.rules.borrow().as_ref().map_or(0, |it| it.revision);
+                let shown = Consent { project: 1, rules };
+                assert!(on.is_none_or(|on| on == shown), "{on:?}");
+                switch(&self.automatic, revision, on.is_some());
                 project
             }
             TaskAction::PauseAll { revision, on } => {
@@ -1949,6 +1960,30 @@ fn the_user_lets_a_project_go_on_by_itself_and_holds_it_back() -> Result<(), Str
     assert_eq!(t.app.screen().id("automatic-pause")?, button);
     t.app.press("id:automatic-pause")?;
     t.app.wait_for("Pause all")?;
+    Ok(())
+}
+
+#[test]
+fn nobody_agrees_to_rules_that_are_not_on_the_page_yet() -> Result<(), String> {
+    let mut t = open(vec![], |_| {
+        *BOARD.lock().unwrap() = Some(|board| {
+            board.put_up();
+            board.is_reading.set(true);
+        });
+    });
+    t.enter_code()?;
+    t.app.press("id:code-board")?;
+    t.app.wait_for("id:task-open")?;
+    t.app.press("id:board-project")?;
+    t.app.press("text:/smith.widgets/")?;
+    t.app.press("id:project-rules")?;
+    t.app.wait_for("id:project-automatic-switch")?;
+    assert!(!t.app.screen().matches("id:project-rules")?);
+    let state = t
+        .app
+        .screen()
+        .accessibility_state("id:project-automatic-switch")?;
+    assert!(state.disabled);
     Ok(())
 }
 

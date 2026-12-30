@@ -162,6 +162,21 @@ impl CodeFixture {
         refused.unwrap_or_default().lines().count()
     }
 
+    /// Runs in every call of `gh`, before the answer.
+    pub fn hook(&self, script: &str) {
+        fs::write(self.root.path().join("hook"), script).unwrap();
+    }
+
+    /// Whether GitHub still has a branch. It has every one that nobody took away.
+    pub fn has_branch(&self, name: &str, has: bool) {
+        let gone = self.root.path().join(format!("gone-{name}"));
+        if has {
+            fs::remove_file(gone).unwrap();
+        } else {
+            fs::write(gone, "").unwrap();
+        }
+    }
+
     pub fn set_sha(&self, sha: &str) {
         fs::write(self.root.path().join("sha"), sha).unwrap();
     }

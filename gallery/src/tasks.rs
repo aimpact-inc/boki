@@ -4,7 +4,9 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use boki_app::managed::advance::{AutoStep, Automation, Ground, Intent, Place, Snapshot, Stop};
+use boki_app::managed::advance::{
+    AutoStep, Automation, Ground, Intent, Place, Snapshot, Stop, Waits,
+};
 use boki_app::managed::{
     Action, Checking, Phase, REVIEWER, Report, Reviewing, UnkeptReview, Work, WorkAction,
 };
@@ -659,7 +661,7 @@ fn work(id: &str) -> Work {
     });
     Work {
         automatic,
-        checks_wait: id == "auto-press",
+        checks_wait: (id == "auto-press").then_some(Waits::Turn),
         basis,
         verdict,
         checking,
@@ -749,8 +751,8 @@ impl StoreBackend for Tasks {
 
     fn task_command(&self, command: TaskCommand, answer: Answer<TaskDone>) {
         let (switch, now) = match command.action {
-            TaskAction::Automatic { project, on, .. } if project == ON => (&ON_NOW, on),
-            TaskAction::Automatic { on, .. } => (&SHOP_ON, on),
+            TaskAction::Automatic { project, on, .. } if project == ON => (&ON_NOW, on.is_some()),
+            TaskAction::Automatic { on, .. } => (&SHOP_ON, on.is_some()),
             TaskAction::PauseAll { on, .. } => (&PAUSED, on),
             _ => return,
         };

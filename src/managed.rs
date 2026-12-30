@@ -115,8 +115,8 @@ pub struct Work {
     pub verdict: Verdict,
     /// What Boki does by itself, and why, or why not.
     pub automatic: Automation,
-    /// The user has asked for the checks, and they are next.
-    pub checks_wait: bool,
+    /// The user has asked for the checks, and this is what they wait for. None: nothing waits.
+    pub checks_wait: Option<advance::Waits>,
     pub checking: Option<Checking>,
     pub reviewing: Option<Reviewing>,
     /// Seats that this process brings to an end. Nobody works on an open one that is not here.

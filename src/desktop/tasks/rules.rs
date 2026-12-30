@@ -17,7 +17,7 @@ const NONE: &str = "none";
 #[derive(Clone, Copy)]
 pub(super) struct Form {
     /// None: they are still being read.
-    revision: Signal<Option<u64>>,
+    pub revision: Signal<Option<u64>>,
     checks: Signal<Vec<Line>>,
     /// How many, [`NONE`], or nothing chosen yet.
     reviews: Signal<SharedString>,
@@ -151,8 +151,8 @@ impl Desk {
 pub(super) fn page(d: Desk, project: Project) -> impl IntoElement {
     let form = d.rules;
     let name = super::project_name(&project);
+    let automatic = automatic::switch(d, project.clone());
     let id = project.id;
-    let of = id.clone();
     let add = move || {
         let check = Check {
             name: String::new(),
@@ -226,7 +226,7 @@ pub(super) fn page(d: Desk, project: Project) -> impl IntoElement {
                     )))
             },
         ))
-        .child(automatic::switch(d, of))
+        .child(automatic)
 }
 
 fn check(d: Desk, at: usize, line: Line) -> impl IntoElement {

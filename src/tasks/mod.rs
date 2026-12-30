@@ -166,11 +166,22 @@ pub enum TaskAction {
         project: String,
         /// The [`Switch::revision`] that the user saw. Switching it off needs no certain one.
         revision: u64,
-        on: bool,
+        /// None: switch it off.
+        on: Option<Consent>,
     },
     /// Boki begins nothing by itself, in no project. What runs goes on. The revision is as in
     /// [`Self::Automatic`], and only going on again needs a certain one.
     PauseAll { revision: u64, on: bool },
+}
+
+/// What the page showed when the user let Boki run the checks: they agree to these commands in this
+/// folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Consent {
+    /// The [`Project::revision`].
+    pub project: u64,
+    /// The [`Rules::revision`]. 0: there are no rules yet.
+    pub rules: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]

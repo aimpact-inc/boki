@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use byok_host::http::Environment as _;
 
+use super::advance::{Need, Next, Place};
 use super::candidate::{self, Made};
 use super::checkout;
 use super::controller::{Content, Controller, Run, blocking};
@@ -108,6 +109,22 @@ impl Controller {
     }
 
     pub(super) async fn look(&self, task: &str) -> Result<Work, TaskError> {
+        loop {
+            let work = self.look_once(task).await?;
+            if !matches!(work.automatic.next, Next::NeedsYou(_, Need::Unkept)) {
+                return Ok(work);
+            }
+            // The check can have begun or ended between two reads. The place first: a check that is
+            // over is on record before that is free.
+            let is_free = matches!(self.checks.place(task), Place::Free | Place::Other);
+            let record = self.tasks.evidence().record(task).await?;
+            if is_free && record.revision() == work.basis.record.revision() {
+                return Ok(work);
+            }
+        }
+    }
+
+    async fn look_once(&self, task: &str) -> Result<Work, TaskError> {
         // First, so that what ends meanwhile is never gone from both this and the record.
         let checking = self.checks.checking(task);
         let reviewing = self.reviews.reviewing(task);

@@ -37,8 +37,8 @@ fn read<T: for<'a> Deserialize<'a>>(row: &str) -> Result<T, TaskError> {
     from_str(row).map_err(error)
 }
 
-/// As it is stored. None: it was never stopped.
-pub(super) type Stopped = Option<(u64, Stop)>;
+/// As it is stored, with its revision. None: it was never stopped.
+pub(in crate::managed) type Stopped = Option<(u64, Stop)>;
 
 impl Intent {
     /// The same step of the same task is the same intent until something new is on record. Kept for
@@ -112,7 +112,7 @@ impl Controller {
         }
     }
 
-    pub(super) async fn stopped(&self, task: &str) -> Result<Stopped, TaskError> {
+    pub(in crate::managed) async fn stopped(&self, task: &str) -> Result<Stopped, TaskError> {
         let row = self.db.load_row(&self.tenant, STOPS, task).await?;
         row.map(|row| Ok((row.revision, read(&row.value)?)))
             .transpose()
@@ -144,7 +144,29 @@ impl Controller {
         Ok(())
     }
 
-    /// Before the process is told, so that nothing begins it again in between.
+    /// For the commit of a check that the user has asked for: Boki may go on by itself after it. It
+    /// is refused when they have stopped the task since `seen`, which was read at their press.
+    pub(in crate::managed) async fn lift_stop(
+        &self,
+        task: &str,
+        seen: &Stopped,
+    ) -> Result<(Vec<RowCheck>, Vec<RowChange>), TaskError> {
+        let now = self.stopped(task).await?;
+        let (mut checks, mut rows) = (vec![], vec![]);
+        match &now {
+            Some((revision, stop)) if *stop != Stop::default() => {
+                if seen.as_ref().map(|it| it.0) != Some(*revision) {
+                    return Err(TaskError::Stale);
+                }
+                rows.push(Self::stop_row(task, Some(*revision), &Stop::default())?);
+            }
+            _ => Self::unless_stopped(task, &now, (&mut checks, &mut rows))?,
+        }
+        Ok((checks, rows))
+    }
+
+    /// Before the process is told, so that nothing begins it again in between. Each one has a
+    /// revision of its own, also when it says the same: a press can have come before it.
     pub(in crate::managed) async fn remember_stop(
         &self,
         task: &str,
@@ -152,13 +174,6 @@ impl Controller {
     ) -> Result<(), TaskError> {
         for _ in 0..MAX_CAS_RETRIES {
             let known = self.stopped(task).await?;
-            // Nothing to lift.
-            if known
-                .as_ref()
-                .map_or(stop == Stop::default(), |it| it.1 == stop)
-            {
-                return Ok(());
-            }
             let row = Self::stop_row(task, known.map(|it| it.0), &stop)?;
             match write_rows(&*self.db, &self.tenant, vec![], vec![row]).await {
                 Err(StoreError::Conflict) => {}

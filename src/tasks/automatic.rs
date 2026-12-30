@@ -3,14 +3,18 @@
 
 use byok_store::Versioned;
 #[cfg(target_os = "macos")]
-use byok_store::runs::{RowChange, RowCheck};
+use byok_store::runs::RowChange;
+use byok_store::runs::RowCheck;
 use serde::{Deserialize, Serialize};
 
+use super::rules::RULES;
 use super::storage::{ALL, Decision, PROJECT, row};
 use super::{Project, TaskAction, TaskDone, TaskError, TaskStore};
 
 const AUTOMATIC: &str = "boki.project_advance";
 const PAUSE: &str = "boki.advance_pause";
+
+const OTHER_RULES: &str = "The rules or the folder of this project have changed since you opened them. Open them again first.";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Switch {
@@ -48,14 +52,14 @@ impl TaskAction {
     pub(super) fn needs_access(&self) -> bool {
         !matches!(
             self,
-            Self::Automatic { on: false, .. } | Self::PauseAll { .. }
+            Self::Automatic { on: None, .. } | Self::PauseAll { .. }
         )
     }
 
     fn needs_consent(&self) -> bool {
         matches!(
             self,
-            Self::Automatic { on: true, .. } | Self::PauseAll { on: false, .. }
+            Self::Automatic { on: Some(_), .. } | Self::PauseAll { on: false, .. }
         )
     }
 }
@@ -147,6 +151,7 @@ impl TaskStore {
     }
 
     pub(super) async fn switch(&self, action: &TaskAction) -> Result<Decision, TaskError> {
+        let mut checks = vec![];
         let (id, revision, now, change) = match action {
             TaskAction::Automatic {
                 project,
@@ -155,7 +160,21 @@ impl TaskStore {
             } => {
                 let owner = self.project(project).await?;
                 let now = known(self.load::<Automatic>(AUTOMATIC, project).await?.as_ref());
-                let level = if *on { Level::Checks } else { Level::Off };
+                let level = match on {
+                    None => Level::Off,
+                    Some(shown) => {
+                        let rules = self.rules(project).await?.map_or(0, |it| it.revision);
+                        if (shown.project, shown.rules) != (owner.revision, rules) {
+                            return Err(TaskError::Refused(OTHER_RULES));
+                        }
+                        checks.extend((rules > 0).then(|| RowCheck {
+                            area: RULES.into(),
+                            key: project.clone(),
+                            revision: rules,
+                        }));
+                        Level::Checks
+                    }
+                };
                 let after = Automatic {
                     level,
                     project: owner.revision,
@@ -182,7 +201,7 @@ impl TaskStore {
                 revision: now + 1,
                 created: now == 0,
             },
-            checks: vec![],
+            checks,
             rows: vec![change],
         })
     }

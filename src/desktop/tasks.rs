@@ -421,7 +421,7 @@ impl Desk {
             let work = work.as_ref();
             let is_busy = work.is_some_and(|work| {
                 work.checking.is_some()
-                    || work.checks_wait
+                    || work.checks_wait.is_some()
                     || review::is_open(work)
                     || delivery::is_busy(work)
             });

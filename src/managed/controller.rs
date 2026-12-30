@@ -718,8 +718,8 @@ impl Controller {
             return Ok(None);
         };
         let mut remembered = Ok(());
-        if matches!(action, Action::Stop(_)) && run.report.phase.is_open() {
-            // It can still end well, and then its version is not for Boki to go on with.
+        if matches!(action, Action::Stop(_)) {
+            // It can still end well, or has just done so. Its version is not for Boki to go on with.
             let stop = super::advance::Stop {
                 candidate: None,
                 run: Some(run.report.thread.clone()),

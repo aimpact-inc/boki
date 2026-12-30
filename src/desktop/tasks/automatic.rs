@@ -6,7 +6,7 @@ use nsh_core::prelude::*;
 use super::{Desk, ask, project_name};
 use crate::managed::Work;
 use crate::managed::advance::{AutoStep, Due, Ground, Idle, Intent, Need, Next, TRIES_MAX, Waits};
-use crate::tasks::{Fact, Switch, TaskAction, TaskQuery, TaskView};
+use crate::tasks::{Consent, Fact, Project, Switch, TaskAction, TaskQuery, TaskView};
 use crate::trf;
 use crate::ui::{
     StatusLook, caption, inner_row, label, open_btn, panel, quiet_btn, row, row_open, row_state,
@@ -24,6 +24,7 @@ impl Desk {
                 let Some(board) = board else { return };
                 match action {
                     TaskAction::Automatic { project, on, .. } => {
+                        let on = on.is_some();
                         board.automatic.insert(project, Switch { on, revision });
                     }
                     TaskAction::PauseAll { on, .. } => board.pause = Switch { on, revision },
@@ -73,9 +74,12 @@ impl Desk {
     }
 }
 
-/// In the rules of a project, apart from what is saved there.
-pub(super) fn switch(d: Desk, project: String) -> impl IntoElement {
+/// In the rules of a project, apart from what is saved there. Nobody can agree to rules that are not
+/// on the page yet.
+pub(super) fn switch(d: Desk, project: Project) -> impl IntoElement {
+    let (project, revision) = (project.id, project.revision);
     let of = project.clone();
+    let shown = d.rules.revision;
     let now = computed(move || {
         d.board.with(|board| {
             let automatic = board.as_ref().map(|board| &board.automatic);
@@ -93,13 +97,18 @@ pub(super) fn switch(d: Desk, project: String) -> impl IntoElement {
                         "project-automatic-switch",
                         "auto.switch",
                         move || now.get().is_some_and(|it| it.on),
-                        move || d.pending.get() || now.get().is_none(),
+                        move || d.pending.get() || now.get().is_none() || shown.get().is_none(),
                         move |on| {
-                            if let Some(seen) = now.get_untracked() {
+                            let seen = (now.get_untracked(), shown.get_untracked());
+                            if let (Some(seen), Some(rules)) = seen {
+                                let consent = Consent {
+                                    project: revision,
+                                    rules,
+                                };
                                 d.switch(TaskAction::Automatic {
                                     project: project.clone(),
                                     revision: seen.revision,
-                                    on,
+                                    on: on.then_some(consent),
                                 });
                             }
                         },
@@ -261,8 +270,13 @@ fn idle(why: Idle) -> SharedString {
 
 /// How it stands, and on what grounds.
 fn state(work: &Work) -> (StatusLook, SharedString, SharedString) {
-    if work.checks_wait {
-        return (StatusLook::QUIET, tr("auto.yours"), tr("auto.yoursHint"));
+    match work.checks_wait {
+        Some(Waits::Until(at)) => {
+            let hint = trf!("auto.waitsUntilHint", time = when_at(at));
+            return (StatusLook::QUIET, tr("auto.yoursLater"), hint);
+        }
+        Some(_) => return (StatusLook::QUIET, tr("auto.yours"), tr("auto.yoursHint")),
+        None => {}
     }
     let facts = |due: &Due| [ground(due.ground), attempt(due.attempt)];
     match &work.automatic.next {
@@ -309,7 +323,7 @@ fn state(work: &Work) -> (StatusLook, SharedString, SharedString) {
 /// None: Boki does nothing by itself here, and never has.
 pub(super) fn section_of(d: Desk, work: &Work) -> Option<impl IntoElement> {
     let automatic = &work.automatic;
-    if !automatic.on && automatic.begun.is_empty() && !work.checks_wait {
+    if !automatic.on && automatic.begun.is_empty() && work.checks_wait.is_none() {
         return None;
     }
     let (look, title, detail) = state(work);

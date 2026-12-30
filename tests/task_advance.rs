@@ -16,9 +16,9 @@ use boki_app::managed::advance::{
 };
 use boki_app::managed::{Action, Phase, WorkAction};
 use boki_app::tasks::{
-    Acceptance, Agent, Basis, Brief, By, Candidate, Check, Delivered, Entry, Evidence, Fact,
-    GitHubBinding, HostStep, Opinion, Outcome, Project, Record, Repository, Reviews, Round, Rules,
-    Seat, Submission, Task, TaskAction, TaskDone, TaskError, TaskQuery, TaskState, decide,
+    Acceptance, Agent, Basis, Brief, By, Candidate, Check, Consent, Delivered, Entry, Evidence,
+    Fact, GitHubBinding, HostStep, Opinion, Outcome, Project, Record, Repository, Reviews, Round,
+    Rules, Seat, Submission, Task, TaskAction, TaskDone, TaskError, TaskQuery, TaskState, decide,
 };
 use byok_store::SqliteStore;
 use byok_store::runs::RunStore as _;
@@ -612,7 +612,20 @@ async fn board(host: &PersonalHostBridge) -> boki_app::tasks::TaskView {
     host.tasks(query).await.unwrap()
 }
 
-fn automatic(project: &str, revision: u64, on: bool) -> TaskAction {
+/// As the page with the rules of the project sends it.
+async fn automatic(
+    host: &PersonalHostBridge,
+    project: &str,
+    revision: u64,
+    on: bool,
+) -> TaskAction {
+    let on = match on {
+        true => Some(Consent {
+            project: project_of(host, project).await.revision,
+            rules: rules_revision(host, project).await,
+        }),
+        false => None,
+    };
     TaskAction::Automatic {
         project: project.into(),
         revision,
@@ -620,8 +633,18 @@ fn automatic(project: &str, revision: u64, on: bool) -> TaskAction {
     }
 }
 
+async fn project_of(host: &PersonalHostBridge, id: &str) -> Project {
+    let mut all = board(host).await.projects.into_iter();
+    all.find(|it| it.id == id).unwrap()
+}
+
+async fn rules_revision(host: &PersonalHostBridge, project: &str) -> u64 {
+    let rules = host.project_rules(project).await.unwrap();
+    rules.map_or(0, |it| it.revision)
+}
+
 async fn switch_on(host: &PersonalHostBridge, project: &str) {
-    let on = automatic(project, 0, true);
+    let on = automatic(host, project, 0, true).await;
     let request = format!("on-{project}");
     assert_eq!(command(host, &request, on).await.unwrap().revision, 1);
 }
@@ -715,7 +738,7 @@ async fn a_finished_run_is_checked_without_a_press_once_the_user_allows_it() {
     let of_a_run = shop.model.requests().len();
     switch_on(&host, &project).await;
     switch_on(&host, &project).await;
-    let late = command(&host, "late", automatic(&project, 0, true)).await;
+    let late = command(&host, "late", automatic(&host, &project, 0, true).await).await;
     assert!(matches!(late, Err(TaskError::Stale)), "{late:?}");
     assert!(board(&host).await.automatic[&project].on);
     let both = [
@@ -756,10 +779,10 @@ async fn a_finished_run_is_checked_without_a_press_once_the_user_allows_it() {
     assert_eq!(shop.model.questions(), Vec::<Value>::new());
 
     // By hand all is as before, and switching it on again repeats nothing.
-    command(&host, "off", automatic(&project, 1, false))
+    command(&host, "off", automatic(&host, &project, 1, false).await)
         .await
         .unwrap();
-    command(&host, "again", automatic(&project, 2, true))
+    command(&host, "again", automatic(&host, &project, 2, true).await)
         .await
         .unwrap();
     rests().await;
@@ -867,6 +890,7 @@ async fn pause_holds_back_what_is_new_and_nothing_that_runs() {
     until("it runs", async || (lines(&ran) == 1).then_some(())).await;
 
     // Holding it back needs neither hc nor GitHub.
+    let on = automatic(&host, &project, 2, true).await;
     shop.code.state("offline");
     pause(&host, 0, true).await;
     let old = TaskAction::PauseAll {
@@ -875,13 +899,13 @@ async fn pause_holds_back_what_is_new_and_nothing_that_runs() {
     };
     let old = command(&host, "old", old).await;
     assert!(matches!(old, Err(TaskError::Stale)), "{old:?}");
-    command(&host, "off", automatic(&project, 1, false))
+    command(&host, "off", automatic(&host, &project, 1, false).await)
         .await
         .unwrap();
-    let on = command(&host, "on", automatic(&project, 2, true)).await;
+    let on = command(&host, "on", on).await;
     assert!(matches!(on, Err(TaskError::Dependency(_))), "{on:?}");
     shop.code.state("ok");
-    command(&host, "on-again", automatic(&project, 2, true))
+    command(&host, "on-again", automatic(&host, &project, 2, true).await)
         .await
         .unwrap();
     assert!(board(&host).await.pause.on);
@@ -1148,28 +1172,29 @@ async fn another_folder_for_the_project_takes_the_consent_away() {
 
     let moved = shop.root.join("moved");
     std::fs::rename(&shop.repo, &moved).unwrap();
-    let revision = board(&host).await.projects[0].revision;
-    let confirmed = host
-        .preview_project(moved.to_str().unwrap(), None, None)
-        .await
-        .unwrap();
-    let rebind = TaskAction::Rebind {
-        project: project.clone(),
-        revision,
-        confirmed,
-    };
-    command(&host, "rebind", rebind).await.unwrap();
+    move_to(&host, &project, &moved).await;
     let switch = board(&host).await.automatic[&project];
     assert_eq!((switch.on, switch.revision), (false, 1));
     set(&host, &project, 1, vec![check("other", "true")]).await;
     ends(&shop, &task, 1).await;
 
     // The user can say it again for this folder.
-    command(&host, "again", automatic(&project, 1, true))
+    command(&host, "again", automatic(&host, &project, 1, true).await)
         .await
         .unwrap();
     ends(&shop, &task, 2).await;
     host.shutdown().await;
+}
+
+async fn move_to(host: &PersonalHostBridge, project: &str, folder: &Path) {
+    let folder = folder.to_str().unwrap();
+    let confirmed = host.preview_project(folder, None, None).await.unwrap();
+    let rebind = TaskAction::Rebind {
+        project: project.into(),
+        revision: project_of(host, project).await.revision,
+        confirmed,
+    };
+    command(host, "rebind", rebind).await.unwrap();
 }
 
 fn agent() -> By {
@@ -1221,6 +1246,15 @@ async fn another(
     host: &PersonalHostBridge,
     n: usize,
 ) -> (String, TaskDone, Candidate) {
+    another_to(shop, host, n, None).await
+}
+
+async fn another_to(
+    shop: &Shop,
+    host: &PersonalHostBridge,
+    n: usize,
+    branch: Option<&str>,
+) -> (String, TaskDone, Candidate) {
     let folder = shop.root.join(format!("project-{n}"));
     if !folder.exists() {
         let from = shop.repo.to_str().unwrap();
@@ -1236,7 +1270,10 @@ async fn another(
         .unwrap()
         .id;
     let title = format!("task-{n}-{}", board(host).await.tasks.len());
-    let task = create(host, &project, &title, None, &[]).await;
+    if let Some(branch) = branch {
+        git(&folder, &["branch", branch]);
+    }
+    let task = create(host, &project, &title, branch, &[]).await;
     let version = put_up(shop, host, &folder, &task, agent()).await;
     (project, task, version)
 }
@@ -1341,16 +1378,30 @@ async fn what_could_not_begin_is_tried_again_while_an_agent_waits_for_the_user()
     host.shutdown().await;
 }
 
-/// What the user says while Boki is about to begin, at every call of Git on the way there.
-async fn holds_at_every_moment(what: &str) {
-    let shop = Shop::new().await;
+/// Git and GitHub stand still at the call whose number is in `at`, until there is `go`.
+fn stands_still(shop: &Shop) {
     let here = shop.root.display();
     let holds = format!(
         "if [ -e {here}/at ]; then echo >>{here}/calls; \
          if [ $(wc -l <{here}/calls) -eq $(cat {here}/at) ]; then touch {here}/held; \
-         until [ -e {here}/go ]; do sleep 0.02; done; fi; fi\nexec /usr/bin/git \"$@\""
+         until [ -e {here}/go ]; do sleep 0.02; done; fi; fi"
     );
-    program(&shop.root.join("bin/git"), &holds);
+    let git = format!("{holds}\nexec /usr/bin/git \"$@\"");
+    program(&shop.root.join("bin/git"), &git);
+    shop.code.hook(&holds);
+}
+
+fn stand_still_at(shop: &Shop, at: usize) {
+    for file in ["calls", "held", "go"] {
+        let _ = std::fs::remove_file(shop.root.join(file));
+    }
+    write(&shop.root.join("at"), &at.to_string());
+}
+
+/// What the user says while Boki is about to begin, at every call of Git and GitHub on the way.
+async fn holds_at_every_moment(what: &str) {
+    let shop = Shop::new().await;
+    stands_still(&shop);
     let host = shop.open().await;
     let (project, task, version) = made(&shop, &host, "task").await;
     let store = SqliteStore::open(&shop.root.join("state/host/byok.sqlite")).unwrap();
@@ -1359,17 +1410,14 @@ async fn holds_at_every_moment(what: &str) {
     let mut moments = 0;
     for at in 1.. {
         pause(&host, paused, true).await;
-        let on = automatic(&project, switched, true);
+        let on = automatic(&host, &project, switched, true).await;
         command(&host, &format!("on-{at}"), on).await.unwrap();
         switched += 1;
         // Something new is due.
         let new = check(&format!("c{at}"), "true");
-        set(&host, &project, at - 1, vec![new]).await;
+        set(&host, &project, at as u64 - 1, vec![new]).await;
         let before = look(&host, &task).await.automatic.begun.len();
-        for file in ["calls", "held", "go"] {
-            let _ = std::fs::remove_file(shop.root.join(file));
-        }
-        write(&shop.root.join("at"), &at.to_string());
+        stand_still_at(&shop, at);
         pause(&host, paused + 1, false).await;
         paused += 2;
         let begun = async || {
@@ -1392,7 +1440,7 @@ async fn holds_at_every_moment(what: &str) {
                 paused += 1;
             }
             "switch" => {
-                let off = automatic(&project, switched, false);
+                let off = automatic(&host, &project, switched, false).await;
                 command(&host, &format!("off-{at}"), off).await.unwrap();
                 switched += 1;
             }
@@ -1416,6 +1464,242 @@ async fn holds_at_every_moment(what: &str) {
         moments += 1;
     }
     assert!(moments > 1, "{what}: {moments}");
+    host.shutdown().await;
+}
+
+/// The user presses, and then stops it at every call of Git and GitHub on the way to the start and
+/// to its command. `waits`: Boki runs a check of another project at the press.
+async fn a_stop_holds_at_every_moment_of_a_press(waits: bool, on: bool) {
+    let shop = Shop::new().await;
+    stands_still(&shop);
+    let host = shop.open().await;
+    let store = SqliteStore::open(&shop.root.join("state/host/byok.sqlite")).unwrap();
+    let other = if waits {
+        let (other, ..) = another(&shop, &host, 1).await;
+        switch_on(&host, &other).await;
+        Some(other)
+    } else {
+        None
+    };
+    let (project, task, version) = another(&shop, &host, 2).await;
+    let ran = shop.root.join("ran");
+    let slow = check("slow", &format!("sleep 0.5; echo >>{}", ran.display()));
+    command(&host, "rules", rules_of(vec![slow], &project))
+        .await
+        .unwrap();
+    if on {
+        // So that only the press lets it begin.
+        host.work(&task.id, WorkAction::StopChecks).await.unwrap();
+        switch_on(&host, &project).await;
+    }
+    let stop_row = async || {
+        let tenant = tenant();
+        let row = store.load_row(&tenant, "boki.advance_stop", &task.id);
+        let row = row.await.unwrap()?;
+        let stop: Value = serde_json::from_str(&row.value).unwrap();
+        Some((row.revision, stop["candidate"].is_string()))
+    };
+    let what = format!("waits: {waits}, on: {on}");
+    let mut moments = 0;
+    for at in 1.. {
+        let pressing = if let Some(other) = &other {
+            let name = format!("long{at}");
+            let rules = Rules {
+                checks: vec![self::waits(&shop, &name)],
+                ..Rules::default()
+            };
+            let rules = TaskAction::Rules {
+                project: other.clone(),
+                revision: at as u64 - 1,
+                rules,
+            };
+            command(&host, &name, rules).await.unwrap();
+            let runs = shop.root.join(format!("{name}.ran"));
+            until("Boki runs the other", async || {
+                (lines(&runs) == 1).then_some(())
+            })
+            .await;
+            let pressed = check_it(&host, &task, &version).await.unwrap();
+            assert_eq!(pressed.checks_wait, Some(Waits::Turn));
+            stand_still_at(&shop, at);
+            write(&shop.root.join(format!("{name}.go")), "");
+            None
+        } else {
+            stand_still_at(&shop, at);
+            let (host, id, candidate) = (host.clone(), task.id.clone(), version.id.clone());
+            let press = async move { host.work(&id, WorkAction::RunChecks { candidate }).await };
+            Some(tokio::spawn(press))
+        };
+        let is_held = until("it stands still or is past it", async || {
+            let has_run = lines(&ran) > 0;
+            (shop.root.join("held").exists() || has_run).then_some(!has_run)
+        })
+        .await;
+        if !is_held {
+            write(&shop.root.join("go"), "");
+            break;
+        }
+        let before = stop_row().await.map_or(0, |it| it.0);
+        let (stopper, id) = (host.clone(), task.id.clone());
+        let stopping = tokio::spawn(async move { stopper.work(&id, WorkAction::StopChecks).await });
+        until("the stop is stored", async || {
+            let (revision, is_stop) = stop_row().await?;
+            (revision > before && is_stop).then_some(())
+        })
+        .await;
+        write(&shop.root.join("go"), "");
+        stopping.await.unwrap().unwrap();
+        if let Some(pressing) = pressing {
+            // It may say that it was stopped.
+            let _ = pressing.await.unwrap();
+        }
+        std::fs::remove_file(shop.root.join("at")).unwrap();
+        until("nothing runs", async || {
+            let work = look(&host, &task).await;
+            (work.checking.is_none() && work.checks_wait.is_none()).then_some(())
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert_eq!(lines(&ran), 0, "{what}, at call {at}");
+        let work = look(&host, &task).await;
+        assert_eq!(work.automatic.begun, [], "{what}, at call {at}");
+        assert!(stop_row().await.unwrap().1, "{what}, at call {at}");
+        moments += 1;
+    }
+    assert!(moments > 3, "{what}: {moments}");
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_stop_after_a_press_holds_until_the_command_runs() {
+    tokio::join!(
+        a_stop_holds_at_every_moment_of_a_press(true, true),
+        a_stop_holds_at_every_moment_of_a_press(true, false),
+        a_stop_holds_at_every_moment_of_a_press(false, true),
+    );
+}
+
+/// GitHub has the branch of one task no more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_task_that_cannot_begin_holds_up_no_other() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    pause(&host, 0, true).await;
+    let (project, lost, _) = another_to(&shop, &host, 1, Some("old")).await;
+    let (_, task, _) = another(&shop, &host, 1).await;
+    let rules = rules_of(vec![check("ok", "true")], &project);
+    command(&host, "rules", rules).await.unwrap();
+    switch_on(&host, &project).await;
+    shop.code.has_branch("old", false);
+    pause(&host, 1, false).await;
+    let passed = [("ok".to_owned(), Outcome::Passed)];
+    assert_eq!(ends(&shop, &task, 1).await, passed);
+    let next = look(&host, &lost).await.automatic.next;
+    assert!(matches!(next, Next::Waits(_, Waits::Until(_))), "{next:?}");
+    host.shutdown().await;
+}
+
+/// GitHub loses the branch of a task while the press of the user for it waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_press_that_cannot_begin_holds_up_no_other() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let (busy, ..) = another(&shop, &host, 1).await;
+    let rules = rules_of(vec![waits(&shop, "long")], &busy);
+    command(&host, "rules-1", rules).await.unwrap();
+    let (project, lost, version) = another_to(&shop, &host, 2, Some("old")).await;
+    let rules = rules_of(vec![check("mine", "true")], &project);
+    command(&host, "rules-2", rules).await.unwrap();
+    let (third, task, _) = another(&shop, &host, 3).await;
+    let rules = rules_of(vec![check("ok", "true")], &third);
+    command(&host, "rules-3", rules).await.unwrap();
+    switch_on(&host, &busy).await;
+    let ran = shop.root.join("long.ran");
+    until("it runs", async || (lines(&ran) == 1).then_some(())).await;
+    switch_on(&host, &third).await;
+    check_it(&host, &lost, &version).await.unwrap();
+    shop.code.has_branch("old", false);
+    write(&shop.root.join("long.go"), "");
+    ends(&shop, &task, 1).await;
+    let wait = look(&host, &lost).await.checks_wait;
+    assert!(matches!(wait, Some(Waits::Until(_))), "{wait:?}");
+
+    let stopped = host.work(&lost.id, WorkAction::StopChecks).await.unwrap();
+    assert_eq!(stopped.checks_wait, None);
+    shop.code.has_branch("old", true);
+    look_anew(&host).await;
+    rests().await;
+    assert_eq!(ended(&record(&shop, &lost).await), []);
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_that_comes_right_after_the_end_of_a_run_counts() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    pause(&host, 0, true).await;
+    let (project, task, _) = made(&shop, &host, "task").await;
+    set(&host, &project, 0, vec![check("ok", "true")]).await;
+    switch_on(&host, &project).await;
+    let run = inspect(&host, &task).await;
+    assert_eq!(run.phase, Phase::Ended);
+    let stop = Action::Stop(run.generation);
+    host.manage(&task.id, task.revision, stop).await.unwrap();
+    pause(&host, 1, false).await;
+    rests().await;
+    assert_eq!(ended(&record(&shop, &task).await), []);
+    let next = look(&host, &task).await.automatic.next;
+    let is_mine = matches!(next, Next::NeedsYou(Some(_), Need::Stopped));
+    assert!(is_mine, "{next:?}");
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_check_that_ends_while_somebody_looks_has_its_result() {
+    let shop = Shop::new().await;
+    stands_still(&shop);
+    let host = shop.open().await;
+    let (project, task, _) = another_to(&shop, &host, 1, Some("next")).await;
+    let rules = rules_of(vec![waits(&shop, "long")], &project);
+    command(&host, "rules", rules).await.unwrap();
+    switch_on(&host, &project).await;
+    let ran = shop.root.join("long.ran");
+    until("it runs", async || (lines(&ran) == 1).then_some(())).await;
+    stand_still_at(&shop, 1);
+    let (looker, id) = (host.clone(), task.id.clone());
+    let looking = tokio::spawn(async move { looker.work(&id, WorkAction::Look).await });
+    until("the look stands still", async || {
+        shop.root.join("held").exists().then_some(())
+    })
+    .await;
+    write(&shop.root.join("long.go"), "");
+    ends(&shop, &task, 1).await;
+    write(&shop.root.join("go"), "");
+    let work = looking.await.unwrap().unwrap();
+    // The project says nothing about reviews yet, and nothing else is missing.
+    assert_eq!(work.automatic.next, Next::NeedsYou(None, Need::Rules));
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_user_agrees_only_to_what_the_page_shows() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let project = shop.project(&host).await;
+    set(&host, &project, 0, vec![check("ok", "true")]).await;
+    let shown = automatic(&host, &project, 0, true).await;
+    set(&host, &project, 1, vec![check("other", "true")]).await;
+    let refused = command(&host, "old-rules", shown).await;
+    assert!(matches!(refused, Err(TaskError::Refused(_))), "{refused:?}");
+
+    let shown = automatic(&host, &project, 0, true).await;
+    let moved = shop.root.join("moved");
+    std::fs::rename(&shop.repo, &moved).unwrap();
+    move_to(&host, &project, &moved).await;
+    let refused = command(&host, "old-folder", shown).await;
+    assert!(matches!(refused, Err(TaskError::Refused(_))), "{refused:?}");
+    assert!(!board(&host).await.automatic[&project].on);
+    switch_on(&host, &project).await;
     host.shutdown().await;
 }
 
@@ -1474,7 +1758,7 @@ async fn of_26_projects_one_check_runs_and_every_project_gets_its_turn() {
     // project away from nobody else.
     let (last, version) = tasks.last().unwrap();
     let pressed = check_it(&host, last, version).await.unwrap();
-    assert!(pressed.checks_wait && pressed.checking.is_none());
+    assert!(pressed.checks_wait == Some(Waits::Turn) && pressed.checking.is_none());
     write(&go, "");
     for n in 2..=tasks.len() {
         let next = format!("the turn of number {n}");

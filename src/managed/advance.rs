@@ -12,7 +12,9 @@ mod drive;
 mod rows;
 
 #[cfg(target_os = "macos")]
-pub(super) use drive::Driver;
+pub(super) use drive::{Driver, Failed};
+#[cfg(target_os = "macos")]
+pub(super) use rows::Stopped;
 
 /// How often Boki runs one check of one version by itself, as long as it does not finish.
 pub const TRIES_MAX: usize = 3;

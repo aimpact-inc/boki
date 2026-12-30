@@ -170,7 +170,7 @@ fn actions(d: Desk, work: &Work) -> impl IntoElement {
         return all;
     }
     let task = work.basis.task.clone();
-    if work.checking.is_some() || work.checks_wait {
+    if work.checking.is_some() || work.checks_wait.is_some() {
         all = all.child(quiet_btn(
             "task-checks-stop",
             move || tr("work.stopChecks"),
