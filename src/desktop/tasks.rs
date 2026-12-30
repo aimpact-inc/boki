@@ -19,8 +19,8 @@ use crate::code::CodeStore;
 use crate::managed::{Action, Phase, Report, Work, WorkAction};
 use crate::store::{BokiStore, DesktopTab};
 use crate::tasks::{
-    Answer, ApprovalOwner, Brief, Column, Project, Source, Step, Task, TaskAction, TaskChange,
-    TaskCommand, TaskQuery, TaskState, TaskView,
+    Answer, ApprovalOwner, Brief, Column, GitHubNumber, GitHubType, Project, Source, Step, Task,
+    TaskAction, TaskChange, TaskCommand, TaskQuery, TaskState, TaskView,
 };
 use crate::trf;
 use crate::ui::{
@@ -53,7 +53,8 @@ impl Screen {
 #[derive(Clone, Copy)]
 struct Draft {
     edit: Signal<Option<Task>>,
-    source: Signal<Option<Source>>,
+    source: Signal<Option<Source<GitHubNumber>>>,
+    github: Signal<SharedString>,
     title: Signal<SharedString>,
     goal: Signal<SharedString>,
     criteria: Signal<SharedString>,
@@ -139,6 +140,7 @@ impl Desk {
             draft: Draft {
                 edit: signal(None),
                 source: signal(None),
+                github: field(),
                 title: field(),
                 goal: field(),
                 criteria: field(),
@@ -193,7 +195,13 @@ impl Desk {
         });
     }
 
-    pub fn compose(self, code: CodeStore, title: String, goal: String, source: Option<Source>) {
+    pub fn compose(
+        self,
+        code: CodeStore,
+        title: String,
+        goal: String,
+        source: Option<Source<GitHubNumber>>,
+    ) {
         if !untracked(|| super::code::tasks_ready(code)) || self.pending.get_untracked() {
             return;
         }
@@ -207,7 +215,13 @@ impl Desk {
         self.load(false);
     }
 
-    fn write(self, edit: Option<Task>, title: String, goal: String, source: Option<Source>) {
+    fn write(
+        self,
+        edit: Option<Task>,
+        title: String,
+        goal: String,
+        source: Option<Source<GitHubNumber>>,
+    ) {
         let d = self.draft;
         d.title.set(title.into());
         d.goal.set(goal.into());
@@ -233,6 +247,7 @@ impl Desk {
             }));
         d.edit.set(edit);
         d.source.set(source);
+        d.github.set(SharedString::default());
         self.go(Screen::Write);
     }
 
@@ -1366,8 +1381,23 @@ fn draft(d: Desk) -> impl IntoElement {
             )),
         ))
     };
+    let from_message = fields.source.get_untracked().is_some();
+    let body = if edit.is_none() && !from_message {
+        body.child(form_field(
+            "code.githubNumber",
+            text_input(
+                "task-github",
+                "code.githubNumber",
+                "code.githubNumberHint",
+                true,
+                fields.github,
+            ),
+        ))
+    } else {
+        body
+    };
     body.child(when(
-        move || fields.source.with(Option::is_some),
+        move || from_message,
         || caption(move || tr("code.confirmMessage")),
     ))
     .child(form_field(
@@ -1399,7 +1429,13 @@ fn draft(d: Desk) -> impl IntoElement {
     ))
     .child(primary_btn(
         "task-save",
-        move || tr("action.save"),
+        move || {
+            tr(if from_message {
+                "code.adoptDraft"
+            } else {
+                "action.save"
+            })
+        },
         move || {
             d.pending.get()
                 || fields.project.with(|id| {
@@ -1432,10 +1468,20 @@ fn draft(d: Desk) -> impl IntoElement {
             if let Some(task) = &edit {
                 d.change(task, TaskChange::Edit(brief))
             } else if let Some(project) = fields.project.get_untracked() {
+                let source = match optional(fields.github) {
+                    None => fields.source.get_untracked(),
+                    Some(input) => {
+                        let Ok(number) = input.parse::<i32>() else {
+                            toast_error(tr("said.taskGithubNumber"));
+                            return;
+                        };
+                        Some(Source::GitHub(GitHubNumber { number }))
+                    }
+                };
                 d.submit(TaskAction::Create {
                     project,
                     brief,
-                    source: fields.source.get_untracked(),
+                    source,
                     parent: None,
                 })
             }
@@ -1473,6 +1519,13 @@ fn detail(d: Desk, task: Task) -> impl IntoElement {
             None => tr("code.fromMessage"),
         };
         top = top.child(caption(from));
+    }
+    if let Some(Source::GitHub(object)) = &task.source {
+        let (kind, number) = (object.object_type, object.number);
+        top = top.child(caption(move || match kind {
+            GitHubType::Issue => trf!("code.githubIssue", number = number),
+            GitHubType::PullRequest => trf!("code.githubPr", number = number),
+        }));
     }
     for item in &task.brief.criteria {
         top = top.child(label(format!("• {item}")));
@@ -1563,7 +1616,7 @@ fn task_actions(d: Desk, task: Task) -> impl IntoElement {
                             Some(edit.clone()),
                             edit.brief.title.clone(),
                             edit.brief.goal.clone(),
-                            edit.source.clone(),
+                            None,
                         )
                     },
                 ))

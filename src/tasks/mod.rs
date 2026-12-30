@@ -102,9 +102,32 @@ pub struct Brief {
 /// One source has at most one task in a project that is not cancelled.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Source {
+pub enum Source<G = GitHubObject> {
     /// A message of a chat in Boki.
     Message { thread: String, message: String },
+    #[serde(rename = "github")]
+    GitHub(G),
+}
+
+/// The owner picks a number in the chosen project. Only the Host can supply its identity.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct GitHubNumber {
+    pub number: i32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitHubObject {
+    pub host: String,
+    pub repository_id: u64,
+    pub node_id: String,
+    pub number: i32,
+    pub object_type: GitHubType,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GitHubType {
+    Issue,
+    PullRequest,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,7 +168,7 @@ pub enum TaskAction {
     Create {
         project: String,
         brief: Brief,
-        source: Option<Source>,
+        source: Option<Source<GitHubNumber>>,
         parent: Option<String>,
     },
     Change {
@@ -337,21 +360,6 @@ pub enum TaskError {
     Refused(&'static str),
     #[error(transparent)]
     Store(#[from] StoreError),
-}
-
-impl Source {
-    fn checked(self) -> Result<Self, TaskError> {
-        let Self::Message { thread, message } = &self;
-        if [thread, message]
-            .iter()
-            .any(|id| id.is_empty() || id.len() > ID_MAX)
-        {
-            return Err(TaskError::Refused(
-                "Boki can’t tell which message this is from.",
-            ));
-        }
-        Ok(self)
-    }
 }
 
 impl Brief {

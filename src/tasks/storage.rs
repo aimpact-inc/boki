@@ -18,6 +18,7 @@ use crate::rows::{MAX_CAS_RETRIES, json_change, keys};
 
 const REGISTRY: &str = "boki.project_registry";
 const PROJECT_FORMAT: u32 = 3;
+const TASK_FORMAT: u32 = 2;
 const TASKS: &str = "boki.task";
 const SOURCES: &str = "boki.task_source";
 const REQUESTS: &str = "boki.task_request";
@@ -306,7 +307,28 @@ impl TaskStore {
                     id: format!("task-{}", &sha256_hex(request.as_bytes())[..32]),
                     project: project.clone(),
                     brief: brief.clone().checked()?,
-                    source: source.clone().map(Source::checked).transpose()?,
+                    source: match source {
+                        None => None,
+                        Some(Source::Message { thread, message }) => {
+                            if [thread, message]
+                                .iter()
+                                .any(|id| id.is_empty() || id.len() > ID_MAX)
+                            {
+                                return Err(TaskError::Refused(
+                                    "Boki can’t tell which message this is from.",
+                                ));
+                            }
+                            Some(Source::Message {
+                                thread: thread.clone(),
+                                message: message.clone(),
+                            })
+                        }
+                        Some(Source::GitHub(selected)) => Some(Source::GitHub(
+                            self.deps
+                                .github_object(ready, &owner, selected.number)
+                                .await?,
+                        )),
+                    },
                     parent: parent.clone(),
                     dependencies: BTreeSet::new(),
                     order: 0,
@@ -822,10 +844,10 @@ fn repository(folder: &str) -> Result<(String, String), TaskError> {
 struct Registry {}
 
 fn format_for(area: &str) -> u32 {
-    if area == PROJECTS {
-        PROJECT_FORMAT
-    } else {
-        FORMAT
+    match area {
+        PROJECTS => PROJECT_FORMAT,
+        TASKS => TASK_FORMAT,
+        _ => FORMAT,
     }
 }
 
@@ -908,6 +930,13 @@ fn place(index: &str, group: &str, at: u64) -> Place {
 fn source_key(project: &str, source: &Source) -> Result<String, StoreError> {
     match source {
         Source::Message { thread, message } => digest(&("message", project, thread, message)),
+        Source::GitHub(object) => digest(&(
+            "github",
+            project,
+            &object.host,
+            object.repository_id,
+            &object.node_id,
+        )),
     }
 }
 

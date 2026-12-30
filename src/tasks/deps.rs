@@ -1,7 +1,7 @@
 //! The Host owns the readiness decision. A repository check also reads its viewer and target in
 //! the same GitHub response, so a switch of accounts cannot reuse the earlier identity.
 
-use super::{GitHubBinding, TaskError, git_ref};
+use super::{GitHubBinding, GitHubObject, GitHubType, Project, TaskError, git_ref};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use std::path::{Path, PathBuf};
@@ -284,33 +284,13 @@ impl Dependencies {
         serde_json::from_str(body).map_err(|_| GhOffline)
     }
 
-    pub(crate) async fn repository(
+    async fn repository_query<T: DeserializeOwned>(
         &self,
         ready: &Ready,
-        (root, common_dir): (&str, &str),
-        remote: Option<&str>,
-        target: Option<&str>,
-    ) -> Result<(GitHubBinding, String), TaskError> {
-        let (remote, owner, name) = self.remote_name((root, common_dir), remote).await?;
-        let branch = target.map(|s| git_ref(s.to_owned())).transpose()?;
-        let requested = branch.as_deref().unwrap_or_default();
-        let result = self
-            .github::<Graph>(
-                &[
-                    "graphql",
-                    "-f",
-                    QUERY,
-                    "-f",
-                    &format!("owner={owner}"),
-                    "-f",
-                    &format!("name={name}"),
-                    "-f",
-                    &format!("branch=refs/heads/{requested}"),
-                ],
-                Some((root, common_dir)),
-            )
-            .await;
-        let graph = match result {
+        folders: (&str, &str),
+        args: &[&str],
+    ) -> Result<T, TaskError> {
+        let graph = match self.github::<Graph<T>>(args, Some(folders)).await {
             Ok(graph) => graph.data,
             Err(DependencyError::GhOffline) => return Err(TaskError::RepositoryUnavailable),
             Err(error) => {
@@ -322,7 +302,89 @@ impl Dependencies {
             self.publish(CodeAccess::Unavailable(DependencyError::GhLogin));
             return Err(TaskError::BindingChanged);
         }
-        let repo = graph.repository.ok_or(TaskError::RepositoryUnavailable)?;
+        graph.repository.ok_or(TaskError::RepositoryUnavailable)
+    }
+
+    pub(super) async fn github_object(
+        &self,
+        ready: &Ready,
+        project: &Project,
+        number: i32,
+    ) -> Result<GitHubObject, TaskError> {
+        let missing =
+            || TaskError::Refused("Check the issue or pull request number in this repository.");
+        if number < 1 {
+            return Err(missing());
+        }
+        let binding = project.binding.as_ref().ok_or(TaskError::BindingChanged)?;
+        let (owner, name) = binding
+            .full_name
+            .split_once('/')
+            .ok_or(TaskError::BindingChanged)?;
+        let repo: ObjectRepository = self
+            .repository_query(
+                ready,
+                (&project.root, &project.common_dir),
+                &[
+                    "graphql",
+                    "-f",
+                    OBJECT_QUERY,
+                    "-f",
+                    &format!("owner={owner}"),
+                    "-f",
+                    &format!("name={name}"),
+                    "-F",
+                    &format!("number={number}"),
+                ],
+            )
+            .await?;
+        if repo.database_id != binding.repository_id {
+            return Err(TaskError::BindingChanged);
+        }
+        let object = repo.issue_or_pull_request.ok_or_else(missing)?;
+        if object.repository.database_id != binding.repository_id {
+            return Err(TaskError::BindingChanged);
+        }
+        if object.number != number || object.id.trim().is_empty() || object.id.len() > super::ID_MAX
+        {
+            return Err(missing());
+        }
+        Ok(GitHubObject {
+            host: binding.host.clone(),
+            repository_id: repo.database_id,
+            node_id: object.id,
+            number,
+            object_type: object.object_type,
+        })
+    }
+
+    pub(crate) async fn repository(
+        &self,
+        ready: &Ready,
+        (root, common_dir): (&str, &str),
+        remote: Option<&str>,
+        target: Option<&str>,
+    ) -> Result<(GitHubBinding, String), TaskError> {
+        let (remote, owner, name) = self.remote_name((root, common_dir), remote).await?;
+        let branch = target.map(|s| git_ref(s.to_owned())).transpose()?;
+        let requested = branch.as_deref().unwrap_or_default();
+        let repo: Repository = self
+            .repository_query(
+                ready,
+                (root, common_dir),
+                &[
+                    "graphql",
+                    "-f",
+                    QUERY,
+                    "-f",
+                    &format!("owner={owner}"),
+                    "-f",
+                    &format!("name={name}"),
+                    "-f",
+                    &format!("branch=refs/heads/{requested}"),
+                ],
+            )
+            .await?;
         let chosen = if branch.is_some() {
             repo.requested
         } else {
@@ -376,15 +438,49 @@ const QUERY: &str = "query=query($owner:String!, $name:String!, $branch:String!)
     }
 }";
 
+const OBJECT_QUERY: &str = "query=query($owner:String!, $name:String!, $number:Int!) {
+    viewer { databaseId }
+    repository(owner:$owner, name:$name) {
+        databaseId
+        issueOrPullRequest(number:$number) {
+            __typename
+            ... on Issue { id number repository { databaseId } }
+            ... on PullRequest { id number repository { databaseId } }
+        }
+    }
+}";
+
 #[derive(Deserialize)]
-struct Graph {
-    data: Data,
+#[serde(rename_all = "camelCase")]
+struct ObjectRepository {
+    database_id: u64,
+    issue_or_pull_request: Option<Object>,
 }
 
 #[derive(Deserialize)]
-struct Data {
+struct Object {
+    repository: RepositoryId,
+    id: String,
+    number: i32,
+    #[serde(rename = "__typename")]
+    object_type: GitHubType,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RepositoryId {
+    database_id: u64,
+}
+
+#[derive(Deserialize)]
+struct Graph<T> {
+    data: Data<T>,
+}
+
+#[derive(Deserialize)]
+struct Data<T> {
     viewer: Viewer,
-    repository: Option<Repository>,
+    repository: Option<T>,
 }
 
 #[derive(Deserialize)]

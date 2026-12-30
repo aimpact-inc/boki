@@ -12,16 +12,33 @@ case "$5" in
 user) printf '{"id":17,"login":"fixture"}' ;;
 graphql)
   [ "$(cat state)" != revoked ] || exit 1
+  number=
   for arg in "$@"; do
     case "$arg" in
     owner=*) owner=${arg#owner=} ;;
     name=*) name=${arg#name=} ;;
     branch=*) branch=${arg#branch=refs/heads/} ;;
+    number=*) number=${arg#number=} ;;
     esac
   done
   [ "$(cat state)" != revoked-first ] || [ "$name" != first ] || exit 1
   id=42
   [ "$name" != second ] || id=43
+  if [ -n "$number" ]; then
+    object=
+    actual=$id
+    kind=Issue
+    case "$number" in
+    12) kind=PullRequest ;;
+    13) actual=99 ;;
+    14) object=null ;;
+    esac
+    if [ -z "$object" ]; then
+      object=$(printf '{"__typename":"%s","id":"node-%d-%d","number":%d,"repository":{"databaseId":%d}}' "$kind" "$actual" "$number" "$number" "$actual")
+    fi
+    printf '{"data":{"viewer":{"databaseId":17},"repository":{"databaseId":%d,"issueOrPullRequest":%s}}}' "$id" "$object"
+    exit 0
+  fi
   sha=$(cat sha)
   printf '{"data":{"viewer":{"databaseId":17},"repository":{"databaseId":%d,"nameWithOwner":"%s/%s","defaultBranchRef":{"name":"main","target":{"oid":"%s"}},"requested":{"name":"%s","target":{"oid":"%s"}}}}}' "$id" "$owner" "$name" "$sha" "$branch" "$sha"
   ;;

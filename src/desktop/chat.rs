@@ -234,10 +234,29 @@ fn message_foot(
                         when(
                             move || super::code::tasks_ready(code),
                             move || {
+                                let chief = message.with(|m| {
+                                    m.as_ref().is_some_and(|m| {
+                                        m.author == MessageAuthor::Assistant
+                                            && _nav.board.with(|board| {
+                                                board.agents.iter().any(|bot| {
+                                                    bot.main == m.thread_id.as_ref()
+                                                        && board.chiefs.iter().any(|chief| {
+                                                            chief.bot_id.as_ref().is_some_and(
+                                                                |id| id.as_str() == bot.id,
+                                                            )
+                                                        })
+                                                })
+                                            })
+                                    })
+                                });
                                 icon_btn(
                                     "task-from-message",
                                     "list-checks",
-                                    "code.fromMessage",
+                                    if chief {
+                                        "code.fromChief"
+                                    } else {
+                                        "code.fromMessage"
+                                    },
                                     false,
                                     move || {
                                         if let Some(m) = message.get_untracked() {
