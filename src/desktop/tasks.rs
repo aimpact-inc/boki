@@ -569,7 +569,8 @@ impl Desk {
                             next = Action::Inspect;
                             continue;
                         }
-                        Err(error) => trouble = Some(error),
+                        // The last phase is no reason to go on asking.
+                        Err(error) => (phase, trouble) = (None, Some(error)),
                     }
                     let shown = refused.clone().or(trouble);
                     if self.failure.with_untracked(|old| *old != shown) {
