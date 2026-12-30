@@ -24,22 +24,31 @@ pub struct WorktreeIdentity {
 
 #[cfg(target_os = "macos")]
 impl WorktreeIdentity {
-    /// Both directions must still name this checkout. Never start Git in an unverified folder.
-    pub(crate) fn matches(&self, copy: &Path) -> bool {
+    /// Both directions must still name this checkout before running Git there.
+    pub(crate) fn linked(copy: &Path) -> Option<(PathBuf, Self)> {
         let link = copy.join(".git");
-        if !link.symlink_metadata().is_ok_and(|m| m.is_file()) {
-            return false;
+        if !link.symlink_metadata().ok()?.is_file() {
+            return None;
         }
-        let Some(admin) = linked_dir(copy).and_then(|path| path.canonicalize().ok()) else {
-            return false;
-        };
-        Self::identify(copy, &admin).as_ref() == Some(self)
-            && fs::read_to_string(admin.join("gitdir")).is_ok_and(|back| {
-                admin
-                    .join(back.trim_end())
-                    .canonicalize()
-                    .is_ok_and(|target| target == link)
-            })
+        let admin = linked_dir(copy)?.canonicalize().ok()?;
+        let back = fs::read_to_string(admin.join("gitdir")).ok()?;
+        if admin.join(back.trim_end()).canonicalize().ok()? != link {
+            return None;
+        }
+        let owner = Self::identify(copy, &admin)?;
+        Some((admin, owner))
+    }
+
+    pub(crate) fn matches(&self, copy: &Path) -> bool {
+        Self::linked(copy).is_some_and(|(_, found)| found == *self)
+    }
+
+    pub(crate) fn was_created_in(&self, folder: &fs::File) -> bool {
+        use std::os::unix::fs::MetadataExt as _;
+
+        folder
+            .metadata()
+            .is_ok_and(|m| (m.dev(), m.ino()) == self.directory)
     }
 
     pub fn identify(copy: &Path, git_dir: &Path) -> Option<Self> {

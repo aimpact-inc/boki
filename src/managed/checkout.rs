@@ -76,7 +76,7 @@ pub(super) fn idle(dir: &Path) -> Result<(), TaskError> {
     }
 }
 
-/// A new copy with the files of `commit`. Its own Git directory.
+/// A new copy with the files of `commit`, its private Git directory and their identities.
 pub(super) fn open(
     tools: &Tools,
     project: &Project,
@@ -91,20 +91,32 @@ pub(super) fn open(
     let moved = TaskError::Refused("The working copy destination is already in use or has moved.");
     let parent = dir.parent().ok_or(TaskError::NoRepository)?;
     std::fs::create_dir_all(parent).map_err(|e| TaskError::Execution(e.to_string()))?;
-    if parent.canonicalize().ok().as_deref() != Some(parent) || dir.symlink_metadata().is_ok() {
+    if parent.canonicalize().ok().as_deref() != Some(parent) {
         return Err(moved);
     }
+    // Git accepts an empty directory. Keep it open so a move during registration
+    // cannot pass a replacement off as the copy we made, even by reusing its inode.
+    std::fs::create_dir(dir).map_err(|_| moved)?;
+    let created = std::fs::File::open(dir).map_err(|_| TaskError::BindingChanged)?;
     let name = dir.to_str().ok_or(TaskError::NoRepository)?;
     let add = ["worktree", "add", "--no-checkout", "--detach", name, commit];
     work(&main, root, &add, &[], &[])?.success()?;
+    let (admin, owner) = WorktreeIdentity::linked(dir).ok_or(TaskError::BindingChanged)?;
+    if !owner.was_created_in(&created) {
+        return Err(TaskError::BindingChanged);
+    }
     // Settings can be for this copy alone, so only now is it known which programs to leave out.
     let own = git(tools, project, Some(dir))?;
-    if location(&own, dir, "--git-common-dir")? != Path::new(&project.common_dir) {
+    if location(&own, dir, "--git-common-dir")? != Path::new(&project.common_dir)
+        || location(&own, dir, "--git-dir")? != admin
+        || !owner.matches(dir)
+    {
         return Err(TaskError::BindingChanged);
     }
     work(&own, dir, &["reset", "--hard", "--quiet"], &[], &[])?.success()?;
-    let admin = location(&own, dir, "--git-dir")?;
-    let owner = WorktreeIdentity::identify(dir, &admin).ok_or(TaskError::BindingChanged)?;
+    if !owner.matches(dir) {
+        return Err(TaskError::BindingChanged);
+    }
     Ok((admin, owner))
 }
 
