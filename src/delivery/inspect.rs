@@ -379,6 +379,23 @@ pub(crate) fn compare(git: &Git, folder: &Path, from: &str, to: &str) -> Result<
     Ok(paths)
 }
 
+/// Whether some file that the candidate changed is at `now` again as it was in `base`, so that a part
+/// of it was taken back. A file that somebody changed further is not.
+pub(crate) fn taken_back(
+    git: &Git,
+    folder: &Path,
+    base: &str,
+    candidate: &str,
+    now: &str,
+) -> Result<bool, Fault> {
+    let changed = |to| -> Result<HashSet<PathBuf>, Fault> {
+        let paths = compare(git, folder, base, to)?;
+        let names = paths.added.into_iter().chain(paths.kept);
+        Ok(names.chain(paths.removed).collect())
+    };
+    Ok(!changed(candidate)?.is_subset(&changed(now)?))
+}
+
 /// It reads the contents, so they have to be there.
 fn measure(git: &Git, folder: &Path, from: &str, to: &str) -> Result<Change, Fault> {
     let range = format!("{from}..{to}");

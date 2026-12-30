@@ -15,7 +15,7 @@ use tokio::sync::OnceCell;
 
 use super::checkout;
 use super::checks::Environment;
-use super::controller::{Controller, blocking, error};
+use super::controller::{Controller, blocking};
 use super::judge::now;
 use crate::delivery::{
     self, Aim, Checkout, Close, Deliveries, Delivery, DeliveryError, Keep, Order, Outcome, Place,
@@ -26,6 +26,8 @@ use crate::tasks::{
     TaskChange, TaskError, TaskState, TaskStore, UserStep, Verdict, decide,
 };
 
+const NOT_KNOWN: &str =
+    "Boki lost the answer of the merge, so it can’t say yet whether it was done. Look again.";
 const MERGING: &str = "Boki is still merging this version.";
 
 const SHELL_WITHIN: Duration = Duration::from_secs(20);
@@ -97,6 +99,14 @@ pub(super) struct Handing {
     /// The tasks whose version goes into its branch right now.
     merging: Arc<Mutex<HashSet<String>>>,
     closed: AtomicBool,
+}
+
+/// What came of a write that was ordered.
+enum Written {
+    /// The record says it, or that it isn't known yet.
+    Recorded,
+    /// Nothing was written.
+    Not(TaskError),
 }
 
 struct Merging(Arc<Mutex<HashSet<String>>>, String);
@@ -250,7 +260,8 @@ impl Controller {
         if accepted(&basis.record).is_some_and(|(_, it)| it.candidate == version.id) {
             facts.delivered = self.past(basis).await?.state();
         }
-        // Someone merged it by hand and went on from there.
+        // Someone merged it by hand and went on from there. Its commits alone don't show that: a
+        // later one can have taken them back.
         if facts.delivered == Delivered::No
             && let Some(tip) = &facts.tip
             && *tip != version.base
@@ -258,10 +269,12 @@ impl Controller {
         {
             let (tools, project) = (self.tools(), basis.project.clone());
             let (tip, commit) = (tip.clone(), version.commit.clone());
+            let base = version.base.clone();
             let has_it = blocking(move || {
                 let git = checkout::git(&tools, &project, None)?;
                 let root = Path::new(&project.root);
-                Ok(delivery::inspect::contains(&git, root, &tip, &commit)?)
+                Ok(delivery::inspect::contains(&git, root, &tip, &commit)?
+                    && !delivery::inspect::taken_back(&git, root, &base, &commit, &tip)?)
             });
             if has_it.await.unwrap_or(false) {
                 facts.tip = Some(version.commit.clone());
@@ -403,17 +416,18 @@ impl Controller {
         let begun = begun.await;
         // The write goes on without it.
         drop(guard);
-        let merged = match begun {
-            Ok(Some((order, checks, merging))) => self.write(order, checks, merging).await,
-            Ok(None) => Ok(()),
-            Err(error) => Err(error),
+        let error = match begun {
+            Ok(Some((order, checks, merging))) => match self.write(order, checks, merging).await? {
+                Written::Recorded => return Ok(()),
+                Written::Not(error) => error,
+            },
+            Ok(None) => return Ok(()),
+            Err(error) => error,
         };
-        merged.map_err(|error| {
-            if accept.is_some() {
-                TaskError::Execution(format!("Accepted, but not merged. {error}"))
-            } else {
-                error
-            }
+        Err(if accept.is_some() {
+            TaskError::Execution(format!("Accepted, but not merged. {error}"))
+        } else {
+            error
         })
     }
 
@@ -454,10 +468,14 @@ impl Controller {
         let (Some(accepted), true) = (accepted, may) else {
             return Err(TaskError::Refused("This can’t be done with this task now."));
         };
-        let run = self.load(task).await?.filter(|run| {
-            let made = run.made.as_ref();
-            made.is_some_and(|made| made.commit == version.commit)
-        });
+        let run = match self.load(task).await {
+            // It only says which copy can go afterwards.
+            Err(TaskError::NeedsNewerBoki) => None,
+            run => run?.filter(|run| {
+                let made = run.made.as_ref();
+                made.is_some_and(|made| made.commit == version.commit)
+            }),
+        };
         let aim = aim(&basis, &merge.expected, &version.commit).ok_or(TaskError::Stale)?;
         let order = Order {
             request: merge.request,
@@ -480,22 +498,43 @@ impl Controller {
         Ok(Some((order, checks, merging)))
     }
 
-    /// Goes on when the caller stops waiting.
+    /// Goes on when the caller stops waiting. An error says that nobody knows whether it was merged.
     async fn write(
         self: &Arc<Self>,
         order: Order,
         checks: Vec<byok_store::runs::RowCheck>,
         merging: Merging,
-    ) -> Result<(), TaskError> {
+    ) -> Result<Written, TaskError> {
         let this = self.clone();
         let done = tokio::spawn(async move {
             let _merging = merging;
-            let deliveries = this.handing.ready().await?;
-            let delivery = deliveries.deliver(order, checks, now()).await?;
-            this.clear_after(&delivery);
-            Ok(())
+            let (request, acceptance) = (order.request.clone(), order.acceptance.clone());
+            let delivered = match this.handing.ready().await {
+                Ok(deliveries) => deliveries.deliver(order, checks, now()).await,
+                Err(error) => return Ok(Written::Not(error)),
+            };
+            let error = match delivered {
+                Ok(delivery) => {
+                    this.clear_after(&delivery);
+                    return Ok(Written::Recorded);
+                }
+                Err(error) => error,
+            };
+            // The intent is saved before anything is written. Without it nothing was.
+            let known = this.handing.records().of(&acceptance).await;
+            let known = known.map_err(|_| TaskError::Refused(NOT_KNOWN))?;
+            let mut readable = known.deliveries.iter().map(|it| &it.request);
+            let is_known = readable.any(|it| *it == request)
+                || known.newer.contains(&request)
+                || known.damaged.contains(&request);
+            if !is_known {
+                return Ok(Written::Not(error.into()));
+            }
+            // What stays unknown has a button on the page.
+            let _ = this.look_back(&request, false).await;
+            Ok(Written::Recorded)
         });
-        done.await.map_err(error)?
+        done.await.map_err(|_| TaskError::Refused(NOT_KNOWN))?
     }
 
     /// What an earlier Boki left, one after the other. A new delivery waits for it.

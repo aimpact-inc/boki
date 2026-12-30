@@ -7,6 +7,7 @@ mod common;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
+use std::io::{Read as _, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -1009,6 +1010,101 @@ async fn what_the_user_merged_by_hand_is_noted_and_not_written_again() {
     };
     let lapsed = press(&host, &task, lapsed).await;
     assert!(matches!(lapsed, Err(TaskError::Refused(_))), "{lapsed:?}");
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_was_merged_by_hand_and_taken_back_is_not_done() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let task = shop.ready(&host, "Task", "a.txt").await;
+    let made = commit_of(&look(&host, &task).await);
+    git(&shop.repo, &["merge", "-q", "--ff-only", &made]);
+    git(&shop.repo, &["revert", "--no-edit", &made]);
+    let to = shop.tip();
+    let work = look(&host, &task).await;
+    assert_eq!(work.verdict.missing[0], Missing::TargetMoved { to });
+    assert!(!work.verdict.allows(Step::Accept));
+    // It is there again, and more on top of it.
+    git(&shop.repo, &["revert", "--no-edit", "HEAD"]);
+    write(&shop.repo.join("a.txt"), "newer\n");
+    commit(&shop.repo, "newer");
+    let work = look(&host, &task).await;
+    assert_eq!(work.verdict.stage, Stage::ToAccept);
+    let done = press(&host, &task, accept_and_merge(&work, 1))
+        .await
+        .unwrap();
+    assert_eq!(done.verdict.stage, Stage::Finished);
+    assert_eq!(read(&shop.repo.join("a.txt")), "newer\n");
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_that_is_lost_after_the_write_is_not_called_unmerged() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let task = shop.ready(&host, "Task", "a.txt").await;
+    let work = look(&host, &task).await;
+    // The branch has moved, and nothing can be saved for longer than anyone waits.
+    let database = shop.root.join("state/host/byok.sqlite");
+    shop.around(
+        "after",
+        r#"case "$*" in *update-ref*) touch "$here/held"; until [ -e "$here/go" ]; do sleep 0.02; done;; esac"#,
+    );
+    let pressed = {
+        let (host, task, action) = (host.clone(), task.clone(), accept_and_merge(&work, 1));
+        tokio::spawn(async move { press(&host, &task, action).await })
+    };
+    let held = shop.root.join("held");
+    until("the branch has moved", async || held.exists().then_some(())).await;
+    let mut lock = Command::new("/usr/bin/sqlite3")
+        .arg(&database)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let input = lock.stdin.as_mut().unwrap();
+    input
+        .write_all(b"BEGIN IMMEDIATE;\nSELECT 'locked';\n")
+        .unwrap();
+    let mut said = [0; 6];
+    lock.stdout.as_mut().unwrap().read_exact(&mut said).unwrap();
+    write(&shop.root.join("go"), "");
+    let work = pressed.await.unwrap().unwrap();
+    assert!(matches!(outcome(&work), Outcome::Unknown { .. }));
+    assert_eq!((shop.tip(), acceptances(&work)), (commit_of(&work), 1));
+    drop(lock.stdin.take());
+    lock.wait().unwrap();
+    let settle = WorkAction::Settle {
+        request: "merge-1".into(),
+    };
+    let done = press(&host, &task, settle).await.unwrap();
+    assert_eq!(done.verdict.stage, Stage::Finished);
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_of_another_boki_does_not_stop_a_merge() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let task = shop.ready(&host, "Task", "a.txt").await;
+    let store = SqliteStore::open(&shop.root.join("state/host/byok.sqlite")).unwrap();
+    let run = byok_store::runs::RowChange {
+        area: "boki.code_run".into(),
+        key: task.id.clone(),
+        expected: None,
+        body: json!({ "format": 99 }).to_string(),
+        places: vec![],
+        wake: None,
+    };
+    byok_store::runs::write_rows(&store, &tenant(), vec![], vec![run])
+        .await
+        .unwrap();
+    let work = look(&host, &task).await;
+    let done = press(&host, &task, accept_and_merge(&work, 1))
+        .await
+        .unwrap();
+    assert_eq!(done.verdict.stage, Stage::Finished);
     host.shutdown().await;
 }
 
