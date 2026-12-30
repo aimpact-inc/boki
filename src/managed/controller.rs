@@ -103,6 +103,7 @@ pub(crate) struct Controller {
     /// run has a copy of its own, and must not be refused for what is still done in the last one.
     live: Arc<std::sync::Mutex<HashSet<String>>>,
     pub(super) checks: super::checks::Runner,
+    pub(super) reviews: super::review::Reviews,
 }
 
 /// While it is held, nobody else works on the working copy of this run.
@@ -138,6 +139,7 @@ impl Controller {
             owner,
             bot,
             checks: super::checks::Runner::new(&root, environment),
+            reviews: super::review::Reviews::new(),
             root,
             gate: Mutex::new(()),
             live: Arc::default(),
@@ -808,6 +810,7 @@ impl Controller {
     /// What a crash has left. The checks first: their processes may still be there.
     pub(crate) async fn recover(self: &Arc<Self>) -> Result<(), TaskError> {
         self.recover_checks().await?;
+        self.recover_reviews(None).await?;
         let _guard = self.gate.lock().await;
         for run in self.pending().await? {
             if run.report.phase == Phase::Collecting {

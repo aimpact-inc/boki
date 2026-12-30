@@ -1,14 +1,23 @@
 //! A chat model on this computer that does what it is told.
 #![allow(dead_code)]
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
 /// A chat model that calls what the last message of the owner lists after `[[calls]]`, and then
-/// answers with everything that the tools said.
+/// answers with everything that the tools said. Whoever asks without any tool gets what the test has
+/// for it, and waits until there is something.
 #[derive(Clone, Default)]
-pub struct Model(Arc<Mutex<Vec<Value>>>);
+pub struct Model(Arc<Mutex<Vec<Value>>>, Arc<Mutex<VecDeque<Said>>>);
+
+enum Said {
+    /// With what the service says about how much it read.
+    Words(String, Option<Value>),
+    Status(u16),
+}
 
 pub fn text(content: &Value) -> String {
     match content.as_array() {
@@ -23,14 +32,58 @@ impl Model {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/v1", listener.local_addr().unwrap());
         let model = self.clone();
-        let answer = move |body: String| std::future::ready(model.answer(&body));
+        let answer = move |body: String| {
+            let model = model.clone();
+            async move { model.answer(&body).await }
+        };
         let app = axum::Router::new().fallback(answer);
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         url
     }
 
-    fn answer(&self, body: &str) -> axum::http::Response<String> {
+    /// For the next one who asks without a tool.
+    pub fn say(&self, words: impl Into<String>) {
+        let said = Said::Words(words.into(), None);
+        self.1.lock().unwrap().push_back(said);
+    }
+
+    /// It says too that it read so many tokens, all of them from its cache.
+    pub fn say_after(&self, tokens: usize, words: impl Into<String>) {
+        self.say_with(tokens, tokens, words);
+    }
+
+    /// Some services leave the cached tokens out of the others.
+    pub fn say_with(&self, tokens: usize, cached: usize, words: impl Into<String>) {
+        let usage = json!({"prompt_tokens": tokens, "completion_tokens": 9,
+            "total_tokens": tokens + 9, "prompt_tokens_details": {"cached_tokens": cached}});
+        let said = Said::Words(words.into(), Some(usage));
+        self.1.lock().unwrap().push_back(said);
+    }
+
+    /// It answers with this HTTP status instead.
+    pub fn fail(&self, status: u16) {
+        self.1.lock().unwrap().push_back(Said::Status(status));
+    }
+
+    async fn answer(&self, body: &str) -> axum::http::Response<String> {
         let body: Value = serde_json::from_str(body).unwrap();
+        if !has_tools(&body) {
+            self.0.lock().unwrap().push(body);
+            loop {
+                let said = self.1.lock().unwrap().pop_front();
+                match said {
+                    Some(Said::Words(words, usage)) => {
+                        let delta = json!({"role": "assistant", "content": words});
+                        return stream(delta, "stop", usage);
+                    }
+                    Some(Said::Status(status)) => {
+                        let answer = axum::http::Response::builder().status(status);
+                        return answer.body("no".to_owned()).unwrap();
+                    }
+                    None => tokio::time::sleep(Duration::from_millis(20)).await,
+                }
+            }
+        }
         let messages = body["messages"].as_array().unwrap();
         let last = messages.iter().rposition(|it| it["role"] == "user");
         let turn = &messages[last.unwrap()..];
@@ -67,18 +120,41 @@ impl Model {
             }
         };
         self.0.lock().unwrap().push(body);
-        let chunk = |delta: Value, finish: Option<&str>| {
-            let choice = json!({"index": 0, "delta": delta, "finish_reason": finish});
-            let chunk = json!({"id": "chat", "object": "chat.completion.chunk", "created": 0,
-                "model": "test", "choices": [choice]});
-            format!("data: {chunk}\n\n")
-        };
-        let body = chunk(delta, None) + &chunk(json!({}), Some(finish)) + "data: [DONE]\n\n";
-        let answer = axum::http::Response::builder().header("content-type", "text/event-stream");
-        answer.body(body).unwrap()
+        stream(delta, finish, None)
     }
 
     pub fn requests(&self) -> Vec<Value> {
         self.0.lock().unwrap().clone()
     }
+
+    /// Those without a tool.
+    pub fn questions(&self) -> Vec<Value> {
+        let mut all = self.requests();
+        all.retain(|body| !has_tools(body));
+        all
+    }
+}
+
+fn has_tools(body: &Value) -> bool {
+    body["tools"].as_array().is_some_and(|it| !it.is_empty())
+}
+
+fn stream(delta: Value, finish: &str, usage: Option<Value>) -> axum::http::Response<String> {
+    let chunk = |delta: Value, finish: Option<&str>| {
+        let choice = json!({"index": 0, "delta": delta, "finish_reason": finish});
+        let chunk = json!({"id": "chat", "object": "chat.completion.chunk", "created": 0,
+            "model": "test", "choices": [choice]});
+        format!("data: {chunk}\n\n")
+    };
+    let usage = usage.map(|usage| {
+        let chunk = json!({"id": "chat", "object": "chat.completion.chunk", "created": 0,
+            "model": "test", "choices": [], "usage": usage});
+        format!("data: {chunk}\n\n")
+    });
+    let body = chunk(delta, None)
+        + &chunk(json!({}), Some(finish))
+        + &usage.unwrap_or_default()
+        + "data: [DONE]\n\n";
+    let answer = axum::http::Response::builder().header("content-type", "text/event-stream");
+    answer.body(body).unwrap()
 }

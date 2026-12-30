@@ -114,6 +114,13 @@ pub trait StoreBackend: 'static {
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     fn active_code_task(&self, _answer: Answer<Option<crate::managed::Active>>) {}
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    fn review_recovery(
+        &self,
+        _action: crate::managed::ReviewRecovery,
+        _answer: Answer<Option<crate::managed::ReviewHandle>>,
+    ) {
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     fn manage(
         &self,
         _task: String,
@@ -807,6 +814,16 @@ impl BokiStore {
     pub fn active_code_task(&self, answer: Answer<Option<crate::managed::Active>>) {
         if let Some(backend) = self.backend.with(|b| b.clone()) {
             backend.active_code_task(answer);
+        }
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    pub fn review_recovery(
+        &self,
+        action: crate::managed::ReviewRecovery,
+        answer: Answer<Option<crate::managed::ReviewHandle>>,
+    ) {
+        if let Some(backend) = self.backend.with(|b| b.clone()) {
+            backend.review_recovery(action, answer);
         }
     }
     #[cfg(not(any(target_os = "ios", target_os = "android")))]

@@ -103,7 +103,7 @@ pub struct Facts {
 impl Facts {
     /// The digest of what is reviewed and accepted. The title is no part of it. Kept for good, so it
     /// is spelled out.
-    pub(crate) fn brief(&self) -> String {
+    pub fn brief(&self) -> String {
         let brief = &self.task.brief;
         digest(&("brief-1", &brief.goal, &brief.criteria, &brief.delivery))
     }
@@ -127,6 +127,8 @@ pub struct Verdict {
     pub attempt: u32,
     /// The review round of the candidate.
     pub round: Option<u8>,
+    /// Another review can go on from this version, see [`Round::since`]. None: it has to read all.
+    pub since: Option<String>,
     /// The last time the user accepted something.
     pub accepted: Option<Accepted>,
 }
@@ -937,6 +939,13 @@ pub fn decide(record: &Record, facts: &Facts) -> Verdict {
             }
         }
     }
+    let brief = facts.brief();
+    let asks = facts.policy.as_ref().and_then(Policy::reviews);
+    let asks = asks.map(|(count, other_model)| Asks {
+        count,
+        other_model,
+        brief: &brief,
+    });
     let complete = missing.is_empty();
     // A delivery adds nothing here, so what was accepted in time can still go out, as long as there
     // is room for a failure to stop it.
@@ -975,6 +984,9 @@ pub fn decide(record: &Record, facts: &Facts) -> Verdict {
         evidence,
         fixes: Found::all(&rounds.fixes).collect(),
         round: current.and_then(|now| rounds.number(&now.id)),
+        since: current
+            .zip(asks)
+            .and_then(|(now, asks)| rounds.since(&now.id, asks)),
         candidate: current.cloned(),
         attempt: record.attempt(),
         accepted,

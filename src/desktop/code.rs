@@ -725,7 +725,8 @@ pub fn code_page(nav: Nav, code: CodeStore) -> impl IntoElement {
                                 false,
                                 move || code.try_again(),
                             ))
-                            .child(nav.tasks.safe_stop()),
+                            .child(nav.tasks.safe_stop())
+                            .child(nav.tasks.safe_review_stop()),
                     )
                     .into_element()
             } else if board {

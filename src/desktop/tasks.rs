@@ -78,6 +78,8 @@ pub struct Desk {
     /// The version that the user is about to send back, as it was then.
     back: Signal<Option<Box<Work>>>,
     reason: Signal<SharedString>,
+    /// What Boki wrote into it. The user has not touched it while they are the same.
+    offered: Stored<SharedString>,
     /// The result that is open, and what its check printed once that is read.
     opened: Signal<Option<(String, Option<Printed>)>>,
     rules: rules::Form,
@@ -142,6 +144,7 @@ impl Desk {
             work: signal(None),
             back: signal(None),
             reason: field(),
+            offered: stored(SharedString::default()),
             opened: signal(None),
             rules: rules::Form::new(),
             active: signal(None),
@@ -240,6 +243,7 @@ impl Desk {
         self.work.set(None);
         self.back.set(None);
         self.reason.set(SharedString::default());
+        self.offered.replace(SharedString::default());
         self.opened.set(None);
         self.screen.set(screen);
     }
@@ -389,9 +393,31 @@ impl Desk {
             .with(|r| r.as_ref().is_some_and(|r| r.phase.is_open()))
     }
 
-    fn checking(self) -> bool {
-        self.work
-            .with(|work| work.as_ref().is_some_and(|work| work.checking.is_some()))
+    /// A check or a reviewer goes on by itself.
+    fn verifying(self) -> bool {
+        self.work.with(|work| {
+            work.as_ref()
+                .is_some_and(|work| work.checking.is_some() || review::is_open(work))
+        })
+    }
+
+    /// The findings are there to start from, unless the user has written something.
+    fn open_back(self) {
+        let work = self.work.get_untracked();
+        if self.reason.get_untracked() == self.offered.get() {
+            let reason = work.as_ref().map(review::reason).unwrap_or_default();
+            self.offered.replace(reason.clone());
+            self.reason.set(reason);
+        }
+        self.back.set(work.map(Box::new));
+    }
+
+    /// Without the findings above it. Boki hands them over itself, as the words of the reviewers.
+    fn own_reason(self) -> String {
+        let (reason, offered) = (self.reason.get_untracked(), self.offered.get());
+        let rest = reason.trim().strip_prefix(offered.trim());
+        let rest = rest.filter(|rest| rest.is_empty() || rest.starts_with('\n'));
+        rest.unwrap_or(&reason).trim().to_owned()
     }
 
     fn look_at(self, task: Task) {
@@ -422,6 +448,7 @@ impl Desk {
                     Ok(work) => {
                         if clears {
                             self.reason.set(SharedString::default());
+                            self.offered.replace(SharedString::default());
                         }
                         self.work.set(Some(work));
                         None
@@ -540,7 +567,7 @@ impl Desk {
                         self.failure.set(shown);
                     }
                     let goes_on = if on_page() {
-                        untracked(|| self.running() || self.checking())
+                        untracked(|| self.running() || self.verifying())
                     } else {
                         phase.is_some_and(|phase| phase.is_active())
                     };
@@ -769,6 +796,53 @@ impl Desk {
                 self.active.set(active);
             }
         });
+    }
+
+    /// The unavailable page has no project data. The Host can still stop its live batch,
+    /// including after the user navigates away from the task that requested it.
+    pub(super) fn safe_review_stop(self) -> impl IntoElement {
+        use crate::managed::ReviewRecovery;
+        let active = signal(None);
+        let busy = signal(false);
+        spawn(async move {
+            if let Ok(handle) =
+                ask(|answer| self.store.review_recovery(ReviewRecovery::Current, answer)).await
+            {
+                active.set(handle);
+            }
+        });
+        dynamic(move || {
+            let Some(handle) = active.get() else {
+                return view().into_element();
+            };
+            quiet_btn(
+                "code-stop-reviews",
+                move || tr("work.stopReviews"),
+                busy,
+                move || {
+                    let stop = ReviewRecovery::Stop(handle.clone());
+                    busy.set(true);
+                    spawn(async move {
+                        let result = ask(|answer| self.store.review_recovery(stop, answer)).await;
+                        busy.set(false);
+                        match result {
+                            Ok(handle) => active.set(handle),
+                            Err(error) => {
+                                toast_error(error);
+                                if let Ok(handle) = ask(|answer| {
+                                    self.store.review_recovery(ReviewRecovery::Current, answer)
+                                })
+                                .await
+                                {
+                                    active.set(handle);
+                                }
+                            }
+                        }
+                    });
+                },
+            )
+            .into_element()
+        })
     }
 
     /// Capture the displayed attempt in the button. A later attempt must never receive
