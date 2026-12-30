@@ -168,7 +168,12 @@ fn judged(d: Desk, work: &Work) -> impl IntoElement {
     if let Some(facts) = delivery::facts(d, work) {
         body = body.child(facts);
     }
-    let stage = delivery::stage(work).unwrap_or(stage(verdict.stage));
+    let stage = if work.basis.record.unread.is_empty() {
+        delivery::stage(work).unwrap_or(stage(verdict.stage))
+    } else {
+        // What the rest of the record comes to is not known.
+        "code.otherBoki"
+    };
     section_with(stage, actions(d, work), body)
 }
 
