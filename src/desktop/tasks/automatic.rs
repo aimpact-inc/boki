@@ -197,6 +197,15 @@ fn ground(ground: Ground) -> SharedString {
     })
 }
 
+/// The same afterwards.
+fn because(ground: Ground) -> SharedString {
+    tr(match ground {
+        Ground::NotRun => "auto.becauseNotRun",
+        Ground::Unfinished => "auto.becauseUnfinished",
+        Ground::OtherDefinition => "auto.becauseOther",
+    })
+}
+
 fn attempt(attempt: usize) -> SharedString {
     trf!("auto.attempt", attempt = attempt, max = TRIES_MAX)
 }
@@ -344,10 +353,10 @@ fn begun(work: &Work, intent: &Intent) -> impl IntoElement {
     });
     let mut facts = vec![
         result,
-        ground(intent.ground),
         attempt(work.automatic.attempt(intent)),
+        because(intent.ground),
     ];
-    facts.extend(version);
     facts.push(when_at(intent.at));
+    facts.extend(version);
     inner_row().child(row_text(step(&intent.step), each(&facts)))
 }

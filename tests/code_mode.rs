@@ -1989,9 +1989,9 @@ fn a_task_says_what_boki_does_by_itself_and_why_it_stopped() -> Result<(), Strin
     t.app.wait_for(why)?;
     t.app.press("id:automatic-steps")?;
     t.app
-        .wait_for("text:/Passed · The last run didn’t finish · Attempt 2 of 3 · Version beef42/")?;
+        .wait_for("text:/Passed · Attempt 2 of 3 · Started because the run before didn’t finish .* Version beef42/")?;
     t.app
-        .wait_for("text:/No result · No result for this version yet · Attempt 1 of 3/")?;
+        .wait_for("text:/No result · Attempt 1 of 3 · Started because there was no result yet/")?;
     Ok(())
 }
 
