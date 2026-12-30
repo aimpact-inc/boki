@@ -77,8 +77,14 @@ pub(super) fn facts(work: &Work) -> Option<AnyElement> {
             (title, vec![say(why), back])
         }
     };
-    let words: Vec<_> = words.iter().map(SharedString::as_str).collect();
-    Some(line(StatusLook::ATTENTION, title, words.join("\n")).into_element())
+    let mut words = words.into_iter();
+    let why = words.next().unwrap_or_default();
+    // Each on a line of its own, so that the sign stands beside the reason.
+    let more = view()
+        .app_class("w-full gap-1")
+        .children(words.map(caption));
+    let line = line(StatusLook::ATTENTION, title, why).child(more);
+    Some(line.into_element())
 }
 
 /// Below a version that Boki put on another base.

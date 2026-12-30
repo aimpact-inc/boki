@@ -343,6 +343,24 @@ async fn an_allowed_review_goes_on_counting_only_for_exactly_the_same_patch() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whoever_read_it_on_the_old_base_is_not_the_second_reviewer() {
+    let stage = Bench::new(2, true).await;
+    let task = stage.ready("Task", EDIT).await;
+    let one = now(&stage.look(&task).await);
+    stage.shop.model.say(PASS);
+    stage.shop.model.say("It looks good to me.");
+    ask(&stage.host, &task, &one).await.unwrap();
+    over(&stage.host, &task).await;
+    stage.move_on(first_line);
+    let two = now(&stage.rebase(&task, &one).await.unwrap());
+    assert_eq!(two.carried().len(), 1);
+    stage.check(&task).await;
+    let work = stage.passes(&task).await;
+    assert_eq!(work.verdict.stage, Stage::ToAccept);
+    stage.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_conflict_changes_nothing_and_the_next_run_goes_on_from_there() {
     let stage = Bench::new(0, false).await;
     let shop = &stage.shop;
@@ -422,6 +440,8 @@ async fn no_program_of_the_project_runs_and_no_setting_changes_the_result() {
         fs::rename(repo.join("list.txt"), repo.join("items.txt")).unwrap();
     });
     git(repo, &["config", "--unset", "core.hooksPath"]);
+    // Nor does what the user has not committed.
+    write(&repo.join(".gitattributes"), "*.txt merge=binary\n");
     let work = stage.rebase(&task, &old).await.unwrap();
     let items = stage.show(&format!("{}:items.txt", now(&work).commit));
     assert!(items.starts_with("one\n") && items.contains("twenty-nine"));

@@ -1067,7 +1067,7 @@
   "rebase.back": "退回这个版本后，下次执行会从新的 %{branch} 开始，把改动搬过去。",
   "rebase.cant": "这次改动不能接到现在位于 %{commit} 的 %{branch}",
   "rebase.origin": "Boki 把版本 %{commit} 接到了新基线，没有代理再改过它。",
-  "rebase.carriedShort": "来自换基线之前",
+  "rebase.carriedShort": "换基线后沿用",
   "rebase.carried": "这份答复针对版本 %{commit}。这里的改动内容完全一样，项目允许这样的复核继续有效。复核者没有看过新基线。",
   "work.worthNotCarried": "来自换基线之前",
   "rules.carry": "换基线后沿用复核",

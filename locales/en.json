@@ -1067,7 +1067,7 @@
   "rebase.back": "When you send this version back, the next run starts on the new %{branch} and brings the change over.",
   "rebase.cant": "This change can’t be put on %{branch}, now at %{commit}",
   "rebase.origin": "Boki put version %{commit} on the new base. No agent worked on it again.",
-  "rebase.carriedShort": "From before the new base",
+  "rebase.carriedShort": "Kept on the new base",
   "rebase.carried": "This answer is about version %{commit}. The change here is exactly the same, and this project lets such reviews count. The reviewer has not seen the new base.",
   "work.worthNotCarried": "From before the new base",
   "rules.carry": "Keep reviews on a new base",
