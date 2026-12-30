@@ -89,6 +89,8 @@ pub struct Work {
     pub verdict: Verdict,
     pub checking: Option<Checking>,
     pub reviewing: Option<Reviewing>,
+    /// Seats that this process brings to an end. Nobody works on an open one that is not here.
+    pub seats_held: Vec<String>,
     /// Why the result of its last check could not be kept, until another check begins.
     pub unkept: Option<String>,
     pub unkept_reviews: Vec<UnkeptReview>,

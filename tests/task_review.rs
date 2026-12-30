@@ -325,6 +325,28 @@ async fn each_of_two_reviewers_counts_and_the_second_round_is_the_last() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whoever_is_asked_is_held_until_their_answer_is_there() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let Ready { task, made, .. } = ready(&host, &shop, 2, &[makes("a.txt", "a")]).await;
+    shop.model.say(PASS);
+    shop.model.say(PASS);
+    let mut work = ask(&host, &task, &made).await.unwrap();
+    assert_eq!(open_seats(&work).len(), 2);
+    loop {
+        let open = open_seats(&work);
+        for seat in &open {
+            assert!(work.seats_held.contains(&seat.id), "{seat:?} {work:#?}");
+        }
+        if open.is_empty() {
+            break;
+        }
+        work = look(&host, &task).await;
+    }
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn only_an_answer_in_the_form_is_an_answer() {
     let shop = Shop::new().await;
     let host = shop.open().await;

@@ -178,8 +178,8 @@ fn waits(work: &Work, seat: &Seat) -> (StatusLook, SharedString) {
             let since = when_at(now.since);
             (StatusLook::BUSY, trf!("work.reviewReads", time = since))
         }
-        Some(_) => (StatusLook::QUIET, tr("work.reviewWaits")),
-        None => (StatusLook::ATTENTION, tr("work.reviewLost")),
+        _ if work.seats_held.contains(&seat.id) => (StatusLook::QUIET, tr("work.reviewWaits")),
+        _ => (StatusLook::ATTENTION, tr("work.reviewLost")),
     }
 }
 

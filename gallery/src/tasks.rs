@@ -431,6 +431,10 @@ fn work(id: &str) -> Work {
         basis,
         verdict,
         checking,
+        seats_held: match &reviewing {
+            Some(_) => vec!["review-1-0".into(), "review-1-1".into()],
+            None => vec![],
+        },
         reviewing,
         unkept: None,
         unkept_reviews,

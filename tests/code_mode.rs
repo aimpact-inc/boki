@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use boki_app::code::CodeStore;
 use boki_app::desktop::desktop_shell;
-use boki_app::managed::{Action, Checking, Phase, REVIEWER, Report, Reviewing, Work, WorkAction};
+use boki_app::managed::{Action, Checking, Phase, REVIEWER, Report, Work, WorkAction};
 use boki_app::store::{
     ApprovalChoice, ApprovalTier, BokiState, BokiStore, DesktopTab, NeedsYouReason,
     PendingApproval, ThreadKind, ThreadStatus, ThreadSummary, TurnId,
@@ -960,8 +960,8 @@ struct BoardFixture {
     active: std::cell::Cell<bool>,
     record: std::cell::RefCell<Vec<Entry>>,
     checking: std::cell::Cell<bool>,
-    /// The seat at which somebody reads.
-    reading: std::cell::RefCell<Option<String>>,
+    /// The seat of who is asked, before they read.
+    seat: std::cell::RefCell<Option<String>>,
     rules: std::cell::RefCell<Option<Rules>>,
 }
 
@@ -999,16 +999,12 @@ impl BoardFixture {
             check: "Tests".into(),
             since: 1,
         });
-        let reviewing = self.reading.borrow().clone().map(|seat| Reviewing {
-            candidate: "v1".into(),
-            seat,
-            since: 1,
-        });
         Work {
             basis,
             verdict,
             checking,
-            reviewing,
+            reviewing: None,
+            seats_held: self.seat.borrow().iter().cloned().collect(),
             unkept: None,
             unkept_reviews: vec![],
         }
@@ -1063,11 +1059,11 @@ impl BoardFixture {
                 input: "all".into(),
             }],
         }));
-        self.reading.replace(Some(seat));
+        self.seat.replace(Some(seat));
     }
 
     fn answer(&self, opinion: Opinion) {
-        let review = self.reading.take().unwrap();
+        let review = self.seat.take().unwrap();
         let by = match opinion {
             Opinion::Ended => By::Boki,
             _ => By::Agent(Agent {
@@ -1486,6 +1482,7 @@ fn a_review_is_asked_for_read_and_sent_back() -> Result<(), String> {
     t.app.wait_for("The goal, the project rules, the check results, all changes and earlier findings go as text to the service of the model chosen for tasks, once for each reviewer. This uses that account’s allowance. Reviewers have no tools and can’t reach your files.")?;
     t.app.press("id:task-reviews-ask")?;
     t.app.wait_for("Reviewer 1")?;
+    t.app.wait_for("Waiting for its turn")?;
     t.app.wait_for("id:task-reviews-stop")?;
     assert!(!t.app.screen().matches("id:task-reviews-ask")?);
     t.app.press("id:task-reviews-stop")?;

@@ -124,6 +124,13 @@ impl Reviews {
         self.with(|now| now.as_ref().filter(|it| it.task == task)?.working.clone())
     }
 
+    pub fn held(&self, task: &str) -> Vec<String> {
+        self.with(|now| {
+            let now = now.as_ref().filter(|it| it.task == task);
+            now.map_or(vec![], |it| it.seats.clone())
+        })
+    }
+
     fn works_on(&self, seat: &str) -> bool {
         self.with(|now| {
             now.as_ref()
