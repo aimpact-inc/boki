@@ -69,11 +69,25 @@ impl Run {
     }
 }
 
+/// Where the branches of the projects are during one look.
+pub(super) type Tips = BTreeMap<(String, String), Option<String>>;
+
 impl Controller {
     /// `task` is as it is stored. The branch is read where the delivery will write.
     pub(super) async fn facts(&self, basis: &Basis) -> Result<Facts, TaskError> {
         let tip = self.local_tip(basis).await;
         self.facts_at(basis, tip).await
+    }
+
+    /// [`Self::local_tip`], asked once for each branch.
+    pub(super) async fn tip_in(&self, basis: &Basis, tips: &mut Tips) -> Option<String> {
+        let branch = basis.task.brief.delivery.as_ref()?;
+        let key = (basis.project.id.clone(), branch.clone());
+        if !tips.contains_key(&key) {
+            let tip = self.tip(&basis.project, branch).await;
+            tips.insert(key.clone(), tip);
+        }
+        tips[&key].clone()
     }
 
     pub(super) async fn local_tip(&self, basis: &Basis) -> Option<String> {
@@ -119,7 +133,7 @@ impl Controller {
         &self,
         tasks: impl Iterator<Item = &String>,
     ) -> Result<(BTreeMap<String, Stage>, Vec<String>), TaskError> {
-        let mut tips = BTreeMap::new();
+        let mut tips = Tips::new();
         let (mut stages, mut unread) = (BTreeMap::new(), vec![]);
         for id in tasks {
             let basis = match self.tasks.basis(id).await {
@@ -135,17 +149,7 @@ impl Controller {
             if basis.record.candidates().next().is_none() || basis.project.binding.is_none() {
                 continue;
             }
-            let tip = match &basis.task.brief.delivery {
-                None => None,
-                Some(branch) => {
-                    let key = (basis.project.id.clone(), branch.clone());
-                    if !tips.contains_key(&key) {
-                        let tip = self.tip(&basis.project, branch).await;
-                        tips.insert(key.clone(), tip);
-                    }
-                    tips[&key].clone()
-                }
-            };
+            let tip = self.tip_in(&basis, &mut tips).await;
             let facts = self.facts_at(&basis, tip).await?;
             stages.insert(id.clone(), decide(&basis.record, &facts).stage);
         }

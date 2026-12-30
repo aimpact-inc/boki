@@ -6,9 +6,9 @@ use crate::tasks::{
 };
 
 use super::advance::{Idle, Next};
-use super::controller::{AREA, Controller, error};
+use super::controller::{Controller, error};
+use super::judge::Tips;
 use super::{Phase, Waiting};
-use crate::rows::keys;
 use byok_bot_collaboration::ThreadId;
 use byok_host::runs::Runs;
 
@@ -42,34 +42,19 @@ impl Controller {
     /// For the Inbox of Code, of the projects that `hc` and GitHub are there for. Approvals have a row
     /// of their own there, and what only needs a decision is on the board.
     pub(crate) async fn waiting(&self, runs: &Runs) -> Result<Vec<Waiting>, TaskError> {
-        let ready = self.tasks.dependencies().readable().await?;
-        let mut all = vec![];
-        for id in keys(&*self.db, &self.tenant, AREA, "runs", "").await? {
-            let task = match self.tasks.task(&id).await {
-                Err(TaskError::NoTask | TaskError::NeedsNewerBoki) => continue,
-                task => task?,
-            };
-            let project = match self.tasks.project(&task.project).await {
-                Err(TaskError::NoProject | TaskError::NeedsNewerBoki) => continue,
-                project => project?,
-            };
-            let is_here = project.core_id.as_deref() == Some(ready.core_id.as_str())
-                && project
-                    .binding
-                    .as_ref()
-                    .is_some_and(|it| it.account_id == ready.account_id);
-            if !is_here {
-                continue;
+        // As it is known: to look asks GitHub nothing.
+        let ready = match self.access() {
+            CodeAccess::Ready(ready) => ready,
+            CodeAccess::Checking => self.tasks.dependencies().readable().await?,
+            CodeAccess::Unavailable(why) => return Err(why.into()),
+        };
+        let (mut all, mut tips) = (vec![], Tips::new());
+        for (task, root) in self.tasks.of_account(&ready).await? {
+            if let Some((_, why @ (CodeWait::StateUnknown | CodeWait::Failed))) =
+                self.wait_of(&task, runs, &mut tips).await?
+            {
+                all.push(Waiting { task, root, why });
             }
-            let why = match self.wait_of(&task, runs).await? {
-                Some((_, why @ (CodeWait::StateUnknown | CodeWait::Failed))) => why,
-                _ => continue,
-            };
-            all.push(Waiting {
-                task,
-                root: project.root,
-                why,
-            });
         }
         self.tasks.dependencies().still_current(&ready)?;
         Ok(all)
@@ -81,12 +66,12 @@ impl Controller {
         newer: Vec<String>,
         runs: &Runs,
     ) -> Result<CodeWaits, TaskError> {
-        let mut all = CodeWaits::new();
+        let (mut all, mut tips) = (CodeWaits::new(), Tips::new());
         for id in newer {
             all.insert(format!("{id}/newer"), CodeWait::StateUnknown);
         }
         for task in tasks {
-            if let Some((what, kind)) = self.wait_of(&task, runs).await? {
+            if let Some((what, kind)) = self.wait_of(&task, runs, &mut tips).await? {
                 all.insert(format!("{}/{what}", task.id), kind);
             }
         }
@@ -98,6 +83,7 @@ impl Controller {
         &self,
         task: &Task,
         runs: &Runs,
+        tips: &mut Tips,
     ) -> Result<Option<(String, CodeWait)>, TaskError> {
         if task.state == TaskState::Cancelled {
             return Ok(None);
@@ -139,17 +125,18 @@ impl Controller {
             }
             basis => basis?,
         };
-        self.wait_of_version(&basis).await
+        self.wait_of_version(&basis, tips).await
     }
 
     async fn wait_of_version(
         &self,
         basis: &Basis,
+        tips: &mut Tips,
     ) -> Result<Option<(String, CodeWait)>, TaskError> {
         if !basis.record.unread.is_empty() {
             return Ok(Some(("record".into(), CodeWait::StateUnknown)));
         }
-        let facts = self.facts_at(basis, self.local_tip(basis).await).await?;
+        let facts = self.facts_at(basis, self.tip_in(basis, tips).await).await?;
         let verdict = decide(&basis.record, &facts);
         let Some(version) = &verdict.candidate else {
             return Ok((verdict.stage == Stage::Blocked)

@@ -4,12 +4,13 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use boki_app::board::CodeWait;
 use boki_app::managed::advance::{
     AutoStep, Automation, Before, Ground, Intent, Place, Queue, Snapshot, Stop, Waits,
 };
 use boki_app::managed::{
-    Action, Checking, OnNewBase, Phase, Picture, REVIEWER, Report, Reviewing, UnkeptReview, Work,
-    WorkAction,
+    Action, Checking, OnNewBase, Phase, Picture, REVIEWER, Report, Reviewing, UnkeptReview,
+    Waiting, Work, WorkAction,
 };
 use boki_app::store::StoreBackend;
 use boki_app::tasks::{
@@ -920,6 +921,20 @@ impl StoreBackend for Tasks {
             newer_tasks: vec![],
             other_runs: vec![],
         }));
+    }
+
+    fn waiting_code_tasks(&self, answer: Answer<Vec<Waiting>>) {
+        let all = [
+            ("failed", CodeWait::Failed),
+            ("conflict", CodeWait::Failed),
+            ("unknown", CodeWait::StateUnknown),
+        ];
+        let all = all.map(|(id, why)| Waiting {
+            task: (0..TASKS.len()).map(task).find(|it| it.id == id).unwrap(),
+            root: project().root,
+            why,
+        });
+        let _ = answer.send(Ok(all.into()));
     }
 
     fn manage(&self, id: String, _: u64, _: Action, answer: Answer<Option<Report>>) {

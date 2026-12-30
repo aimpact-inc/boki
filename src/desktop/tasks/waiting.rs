@@ -9,56 +9,45 @@ use crate::board::CodeWait;
 use crate::code::CodeStore;
 use crate::desktop::code::tasks_ready;
 use crate::managed::Waiting;
-use crate::store::DesktopTab;
 use crate::ui::{Line, StatusLook, icon_tile, line_row, section, tr};
 
 const LOOK_EVERY: Duration = Duration::from_secs(30);
+
 impl Desk {
-    /// Looks for as long as the Inbox is there, and once when tasks can be read.
+    /// Looks every now and then, and at once when the user comes back from the tasks.
     pub(in crate::desktop) fn track_waits(self, code: CodeStore) {
-        let ready = computed(move || tasks_ready(code));
-        let shown = computed(move || {
-            self.store.read(|s| s.desktop_tab) == DesktopTab::Code
-                && !self.open.get()
-                && code.selected().is_none()
-        });
-        let looks = stored(0u64);
+        let ready = computed(move || tasks_ready(code).then(|| code.identity()));
         effect(move || {
-            let (ready, shown) = (ready.get(), shown.get());
-            let look = looks.get() + 1;
-            looks.replace(look);
-            if !ready {
-                self.waits.set(vec![]);
+            let identity = ready.get();
+            self.open.get();
+            self.board.with(|_| ());
+            // What another account or core has says nothing here.
+            if self.waits.with_untracked(|it| it.0) != identity {
+                self.waits.set((identity, vec![]));
+            }
+            if identity.is_none() {
                 return;
             }
-            self.owner.run(|| {
-                spawn(async move {
-                    loop {
-                        let now = ask(|answer| self.store.waiting_code_tasks(answer)).await;
-                        if looks.get() != look {
-                            return;
-                        }
-                        // What it knew stays while nobody can tell.
-                        if let Ok(now) = now {
-                            self.waits.set(now);
-                        }
-                        if !shown {
-                            return;
-                        }
-                        tokio::time::sleep(LOOK_EVERY).await;
-                        if looks.get() != look {
-                            return;
-                        }
+            spawn(async move {
+                loop {
+                    // What it knew stays while nobody can tell.
+                    if let Ok(now) = ask(|answer| self.store.waiting_code_tasks(answer)).await {
+                        self.waits.set((identity, now));
                     }
-                })
+                    tokio::time::sleep(LOOK_EVERY).await;
+                }
             });
         });
     }
 
     fn problems_in(self, project: Option<&str>) -> Vec<Waiting> {
-        let is_there = |it: &&Waiting| project.is_none_or(|only| it.root == only);
+        // A run that has begun again since the last look asks here already.
+        let asks = self.waiting_tasks();
+        let is_there = |it: &&Waiting| {
+            project.is_none_or(|only| it.root == only) && !asks.contains_key(&it.task.id)
+        };
         self.waits
-            .with(|all| all.iter().filter(is_there).cloned().collect())
+            .with(|(_, all)| all.iter().filter(is_there).cloned().collect())
     }
 
     pub(super) fn problem_count(self, project: Option<&str>) -> usize {

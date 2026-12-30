@@ -113,8 +113,8 @@ pub struct Desk {
     active: Signal<Vec<Active>>,
     approval_owners: Signal<BTreeMap<String, ApprovalOwner>>,
     approval_projects: Signal<BTreeMap<String, String>>,
-    /// The tasks that are unknown or have failed, as this window last heard.
-    waits: Signal<Vec<Waiting>>,
+    /// The tasks that are unknown or have failed, as this window last heard, and for whom.
+    waits: Signal<(Option<u64>, Vec<Waiting>)>,
     inspected: Signal<bool>,
     generation: Stored<u64>,
     opening: Stored<u64>,
@@ -195,7 +195,7 @@ impl Desk {
             rules: rules::Form::new(),
             active: signal(vec![]),
             approval_owners: signal(BTreeMap::new()),
-            waits: signal(vec![]),
+            waits: signal((None, vec![])),
             approval_projects: signal(BTreeMap::new()),
             inspected: signal(false),
             generation: stored(0),

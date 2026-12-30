@@ -1871,10 +1871,15 @@ fn attach_backend(store: BokiStore, ask: bool) {
                                 });
                                 continue;
                             }
-                            DesktopCmd::WaitingCode(answer) => {
+                            DesktopCmd::WaitingCode(mut answer) => {
                                 let bridge=Arc::clone(&bridge);
                                 tokio::spawn(async move{
-                                    let _=answer.send(bridge.waiting_code_tasks().await);
+                                    // The window has asked again since.
+                                    let all=tokio::select!{
+                                        all=bridge.waiting_code_tasks()=>all,
+                                        ()=answer.closed()=>return,
+                                    };
+                                    let _=answer.send(all);
                                 });
                                 continue;
                             }
