@@ -2496,6 +2496,7 @@ fn a_session_becomes_a_task_only_after_the_owner_confirms_a_project() -> Result<
     t.app.wait_for("id:side-approval-bar")?;
     assert!(t.app.screen().enabled("id:side-approve-once")?);
     assert!(t.app.screen().enabled("id:side-approve-reject")?);
+    t.app.wait_for("id:task-pause")?;
     assert!(t.app.screen().id("task-edit").is_err());
     let access = ACCESS.lock().unwrap().take().unwrap();
     access.send_replace(Some(DependencyError::GhOffline));
