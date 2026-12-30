@@ -11,6 +11,7 @@ use std::time::Duration;
 use byok_runtime::{
     Event, FailureClass, Launch, PrepareInput, PreparedLaunch, Runtime, TurnEnd, open_unless,
 };
+use tokio::sync::mpsc::Receiver;
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
@@ -163,7 +164,7 @@ impl Model {
             Err(_) => failed(),
             Ok(()) => {
                 tokio::select! {
-                    reply = self.read(&mut session.events) => reply,
+                    reply = self.read(&mut session.events, input.tokens_min()) => reply,
                     _ = stop.wait_for(|stop| *stop) => stopped(),
                     () = tokio::time::sleep_until(until) => {
                         Reply::none("The model took too long.")
@@ -185,7 +186,7 @@ impl Model {
         reply
     }
 
-    async fn read(&self, events: &mut tokio::sync::mpsc::Receiver<Event>) -> Reply {
+    async fn read(&self, events: &mut Receiver<Event>, tokens_min: u64) -> Reply {
         let (mut answer, mut used) = (String::new(), None);
         loop {
             match events.recv().await {
@@ -198,11 +199,12 @@ impl Model {
                 Some(Event::ToolStarted { .. } | Event::ToolEnded { .. }) => {
                     return Reply::none("The model used a tool, which it must not have.");
                 }
+                // What came from the cache of the service is in `input_tokens` already.
                 Some(Event::Usage {
                     input_tokens,
                     output_tokens,
                     ..
-                }) => used = input_tokens.map(|input| input + output_tokens.unwrap_or(0)),
+                }) => used = input_tokens.map(|input| (input, output_tokens.unwrap_or(0))),
                 Some(Event::RateLimits(_)) => {}
                 Some(Event::TurnEnded(TurnEnd::Completed)) => break,
                 Some(Event::TurnEnded(TurnEnd::Failed { class, .. })) => {
@@ -216,7 +218,12 @@ impl Model {
         let provider = self.launch.provider.as_ref();
         let limits = match used {
             None => vec!["The service didn’t say how much of the text the model read.".to_owned()],
-            Some(used) if provider.is_some_and(|it| used >= it.context_tokens) => {
+            Some((input, _)) if input < tokens_min => {
+                return Reply::none("The model read only a part of the text.");
+            }
+            Some((input, output))
+                if provider.is_some_and(|it| input + output >= it.context_tokens) =>
+            {
                 return Reply::none("There was more to read than the model has room for.");
             }
             Some(_) => vec![],

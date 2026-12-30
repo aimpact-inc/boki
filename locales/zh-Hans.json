@@ -927,6 +927,7 @@
   "said.reviewUsedTool": "模型用了它不该有的工具。",
   "said.reviewProgramEnded": "模型程序提前结束。",
   "said.reviewReadUnknown": "服务商没有说明模型读了多少文字。",
+  "said.reviewReadPart": "模型只读了一部分文字。",
   "said.reviewNoRoom": "要读的内容超出模型的容量。",
   "said.reviewKey": "模型的服务商拒绝了密钥。",
   "said.reviewQuota": "账号目前没有可用额度。",

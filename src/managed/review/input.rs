@@ -14,6 +14,8 @@ use crate::tasks::{Basis, By, Candidate, Fact, Outcome, TaskError, Verdict, Wort
 /// So many files of a kind are named, and so much of each name. The reviewer sees all of them.
 const NAMED_MAX: usize = 10;
 const NAME_MAX: usize = 100;
+/// Bytes. A token of code or Chinese has about three to six, and other languages come to about ten.
+const TOKEN_MAX: usize = 16;
 
 #[derive(Serialize)]
 pub(super) struct Input {
@@ -152,6 +154,12 @@ impl Input {
 
     pub fn len(&self) -> usize {
         self.instructions.len() + self.prompt.len()
+    }
+
+    /// No model reads it as fewer. A row of the same letter counts once, because it can be one token.
+    pub fn tokens_min(&self) -> u64 {
+        let letters = |text: &str| text.as_bytes().chunk_by(|a, b| a == b).count();
+        ((letters(&self.instructions) + letters(&self.prompt)) / TOKEN_MAX) as u64
     }
 }
 

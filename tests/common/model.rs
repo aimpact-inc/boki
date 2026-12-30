@@ -14,7 +14,8 @@ use serde_json::{Value, json};
 pub struct Model(Arc<Mutex<Vec<Value>>>, Arc<Mutex<VecDeque<Said>>>);
 
 enum Said {
-    Words(String),
+    /// With what the service says about how much it read.
+    Words(String, Option<Value>),
     Status(u16),
 }
 
@@ -42,7 +43,16 @@ impl Model {
 
     /// For the next one who asks without a tool.
     pub fn say(&self, words: impl Into<String>) {
-        self.1.lock().unwrap().push_back(Said::Words(words.into()));
+        let said = Said::Words(words.into(), None);
+        self.1.lock().unwrap().push_back(said);
+    }
+
+    /// It says too that it read so many tokens, all of them from its cache.
+    pub fn say_after(&self, tokens: usize, words: impl Into<String>) {
+        let usage = json!({"prompt_tokens": tokens, "completion_tokens": 9,
+            "total_tokens": tokens + 9, "prompt_tokens_details": {"cached_tokens": tokens}});
+        let said = Said::Words(words.into(), Some(usage));
+        self.1.lock().unwrap().push_back(said);
     }
 
     /// It answers with this HTTP status instead.
@@ -57,8 +67,9 @@ impl Model {
             loop {
                 let said = self.1.lock().unwrap().pop_front();
                 match said {
-                    Some(Said::Words(words)) => {
-                        return stream(json!({"role": "assistant", "content": words}), "stop");
+                    Some(Said::Words(words, usage)) => {
+                        let delta = json!({"role": "assistant", "content": words});
+                        return stream(delta, "stop", usage);
                     }
                     Some(Said::Status(status)) => {
                         let answer = axum::http::Response::builder().status(status);
@@ -104,7 +115,7 @@ impl Model {
             }
         };
         self.0.lock().unwrap().push(body);
-        stream(delta, finish)
+        stream(delta, finish, None)
     }
 
     pub fn requests(&self) -> Vec<Value> {
@@ -123,14 +134,22 @@ fn has_tools(body: &Value) -> bool {
     body["tools"].as_array().is_some_and(|it| !it.is_empty())
 }
 
-fn stream(delta: Value, finish: &str) -> axum::http::Response<String> {
+fn stream(delta: Value, finish: &str, usage: Option<Value>) -> axum::http::Response<String> {
     let chunk = |delta: Value, finish: Option<&str>| {
         let choice = json!({"index": 0, "delta": delta, "finish_reason": finish});
         let chunk = json!({"id": "chat", "object": "chat.completion.chunk", "created": 0,
             "model": "test", "choices": [choice]});
         format!("data: {chunk}\n\n")
     };
-    let body = chunk(delta, None) + &chunk(json!({}), Some(finish)) + "data: [DONE]\n\n";
+    let usage = usage.map(|usage| {
+        let chunk = json!({"id": "chat", "object": "chat.completion.chunk", "created": 0,
+            "model": "test", "choices": [], "usage": usage});
+        format!("data: {chunk}\n\n")
+    });
+    let body = chunk(delta, None)
+        + &chunk(json!({}), Some(finish))
+        + &usage.unwrap_or_default()
+        + "data: [DONE]\n\n";
     let answer = axum::http::Response::builder().header("content-type", "text/event-stream");
     answer.body(body).unwrap()
 }

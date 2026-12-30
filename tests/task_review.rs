@@ -194,6 +194,8 @@ async fn one_bot_with_one_model_gets_a_review_from_text_alone() {
         panic!("{evidence:?}")
     };
     assert_eq!(reviewer.model, None);
+    // This service gave no number.
+    assert!(evidence.limits.contains("didn’t say how much of the text"));
     assert!(
         !made.implementers.iter().any(
             |by| matches!(by, By::Agent(it) if it.id == reviewer.id || it.run == reviewer.run)
@@ -385,6 +387,32 @@ async fn only_an_answer_in_the_form_is_an_answer() {
     assert_eq!(findings.len(), 1);
     assert_eq!(findings[0].problem, "it loses data");
     assert!(!work.verdict.allows(Step::Accept));
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_to_a_part_of_the_text_is_none() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let Ready { task, made, .. } = ready(&host, &shop, 1, &[makes("a.txt", "a")]).await;
+    // Some services silently drop what is too long for them, and answer all the same.
+    shop.model.say_after(60, PASS);
+    ask(&host, &task, &made).await.unwrap();
+    let work = over(&host, &task).await;
+    let (opinion, evidence, worth) = reviews(&work).pop().unwrap();
+    assert_eq!((opinion, worth), (Opinion::Ended, Worth::NoAnswer));
+    let only_a_part = "The model read only a part of the text.";
+    assert!(evidence.limits.contains(only_a_part), "{evidence:?}");
+    assert_eq!(work.verdict.stage, Stage::InReview);
+
+    let question = &shop.model.questions()[0];
+    let sent = system(question).len() + read_by(question).len();
+    shop.model.say_after(sent / 6, PASS);
+    ask(&host, &task, &made).await.unwrap();
+    let work = over(&host, &task).await;
+    assert_eq!(work.verdict.stage, Stage::ToAccept, "{work:#?}");
+    let (_, evidence, _) = reviews(&work).pop().unwrap();
+    assert!(!evidence.limits.contains("didn’t say how much"));
     host.shutdown().await;
 }
 

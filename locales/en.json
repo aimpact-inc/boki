@@ -927,6 +927,7 @@
   "said.reviewUsedTool": "The model used a tool, which it must not have.",
   "said.reviewProgramEnded": "The model’s program ended before it was done.",
   "said.reviewReadUnknown": "The service didn’t say how much of the text the model read.",
+  "said.reviewReadPart": "The model read only a part of the text.",
   "said.reviewNoRoom": "There was more to read than the model has room for.",
   "said.reviewKey": "The model’s service refused the key.",
   "said.reviewQuota": "The account has no more room at the moment.",
