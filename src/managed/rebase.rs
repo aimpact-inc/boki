@@ -198,7 +198,9 @@ fn commit(
     ];
     let mut message = git.read(root, &message)?.trim_ascii_end().to_vec();
     message.push(b'\n');
-    candidate::keep(git, root, task, (onto, tree), &message, known.iter())
+    let (change, known) = ((onto, tree), known.iter());
+    // No copy has a part in it.
+    candidate::keep(git, root, task, change, &message, known, || Ok(()))
 }
 
 impl Controller {

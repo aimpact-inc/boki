@@ -550,15 +550,25 @@ async fn rules_that_change_after_the_press_still_stop_the_write() {
     let host = shop.open().await;
     let task = shop.ready(&host, "Task", "a.txt").await;
     let project = project(&host, &shop).await;
+    git(&shop.repo, &["branch", "release"]);
+    let first = create(&host, &project, "First", Some("release"), &[]).await;
+    let first_work = shop.put_up(&host, &first, "b.txt").await;
     let work = look(&host, &task).await;
-    // As another Boki that works on this repository. The press waits for it.
-    let turn = fs::File::open(shop.repo.join(".git")).unwrap();
-    turn.lock().unwrap();
-    shop.calm();
-    let pressed = {
-        let (host, task, action) = (host.clone(), task.clone(), accept_and_merge(&work, 1));
+    let spawn = |task: &TaskDone, action| {
+        let (host, task) = (host.clone(), task.clone());
         tokio::spawn(async move { press(&host, &task, action).await })
     };
+    // A merge into another branch of this repository. The press waits for it, however long.
+    shop.around(
+        "before",
+        r#"case "$*" in *update-ref*) touch "$here/held";
+            until [ -e "$here/go" ] || [ ! -d "$here" ]; do sleep 0.02; done;; esac"#,
+    );
+    let merged = spawn(&first, accept_and_merge(&first_work, 2));
+    let held = shop.root.join("held");
+    until("the first one writes", async || held.exists().then_some(())).await;
+    shop.calm();
+    let pressed = spawn(&task, accept_and_merge(&work, 1));
     until("it is about to write", async || {
         handover(&look(&host, &task).await).merging.then_some(())
     })
@@ -566,7 +576,8 @@ async fn rules_that_change_after_the_press_still_stop_the_write() {
     let mut other = rules();
     other.checks[0].command = "true # again".into();
     set(&host, &project, 1, other).await;
-    drop(turn);
+    write(&shop.root.join("go"), "");
+    assert_eq!(outcome(&merged.await.unwrap().unwrap()), DELIVERED);
     let refused = pressed.await.unwrap();
     let Err(TaskError::Execution(why)) = refused else {
         panic!("{refused:?}");

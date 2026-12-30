@@ -53,11 +53,20 @@ pub(super) fn location(git: &Git, folder: &Path, what: &str) -> Result<PathBuf, 
     path.map_err(|_| TaskError::BindingChanged)
 }
 
+/// Git can reuse both a removed worktree's name and the path of its private directory.
+pub(super) fn original(run: &Run) -> Result<&Path, TaskError> {
+    let dir = Path::new(&run.report.checkout);
+    run.owner
+        .as_ref()
+        .filter(|owner| owner.matches(dir))
+        .map(|_| dir)
+        .ok_or(TaskError::BindingChanged)
+}
+
 /// Whether the copy is still the one that Boki made for this run.
 pub(super) fn verify(git: &Git, run: &Run) -> Result<(), TaskError> {
-    let dir = Path::new(&run.report.checkout);
-    if dir.canonicalize().map_err(|_| TaskError::BindingChanged)? != dir
-        || location(git, dir, "--show-toplevel")? != dir
+    let dir = original(run)?;
+    if location(git, dir, "--show-toplevel")? != dir
         || location(git, dir, "--git-common-dir")? != Path::new(&run.common)
         || location(git, dir, "--git-dir")? != run.git_dir
     {

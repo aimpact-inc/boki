@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::checkout::{idle, verify, work};
+use super::checkout::{idle, original, verify, work};
 use super::controller::{Run, error};
 use crate::command::{Answer, Fault, Git};
 use crate::delivery::inspect::{compare, entries, filtered, needs_filter, path};
@@ -189,6 +189,7 @@ pub(super) fn make<'a>(
         (base, &tree),
         message.as_bytes(),
         known,
+        || original(run).map(|_| ()),
     )?;
 
     let ignored = [
@@ -237,7 +238,7 @@ pub(super) fn can_take(git: &Git, dir: &Path, base: &str, tree: &str) -> Result<
 }
 
 /// The commit of `tree` on `base`, with a ref. One of the `known` versions with the same content is
-/// taken again.
+/// taken again. `still` is asked before each of the two writes.
 pub(super) fn keep<'a>(
     git: &Git,
     dir: &Path,
@@ -245,6 +246,7 @@ pub(super) fn keep<'a>(
     (base, tree): (&str, &str),
     message: &[u8],
     known: impl Iterator<Item = &'a Candidate>,
+    still: impl Fn() -> Result<(), TaskError>,
 ) -> Result<String, TaskError> {
     let mut commit = None;
     for known in known.filter(|known| known.base == base) {
@@ -252,10 +254,12 @@ pub(super) fn keep<'a>(
             commit = Some(known.commit.clone());
         }
     }
+    still()?;
     let commit = match commit {
         Some(commit) => commit,
         None => write(git, dir, base, tree, message)?,
     };
+    still()?;
     // Without a ref Git would delete it one day.
     let name = format!("refs/boki/candidates/{task}/{commit}");
     let update = ["update-ref", "--no-deref", &name, &commit];
