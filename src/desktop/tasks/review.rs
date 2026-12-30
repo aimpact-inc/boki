@@ -23,7 +23,6 @@ const REASON_MAX: usize = 4_000;
 /// None: it is not about a review, or the list of reviewers says it.
 pub(super) fn missing(missing: &Missing) -> Option<SharedString> {
     Some(match missing {
-        Missing::ImplementerModelUnknown => tr("work.missingImplementerModel"),
         Missing::Blocking(fix) => trf!(
             "work.missingBlocking",
             problem = fix.finding.problem,
@@ -102,12 +101,13 @@ pub(super) fn is_open(work: &Work) -> bool {
     work.reviewing.is_some() || missing.any(|it| matches!(it, Missing::OpenReview(_)))
 }
 
-/// Who reads this version, what they said, and the button to ask.
+/// Who reads this version, what they said, and the button to ask or why nobody can be asked.
 pub(super) fn panel(d: Desk, work: &Work) -> Option<impl IntoElement> {
     let verdict = &work.verdict;
     let can_ask = verdict.steps.contains(&Step::AskReview);
     let seats = seats(work);
-    if !can_ask && seats.is_empty() && work.reviewing.is_none() {
+    let hopeless = verdict.missing.contains(&Missing::ImplementerModelUnknown);
+    if !can_ask && !hopeless && seats.is_empty() && work.reviewing.is_none() {
         return None;
     }
     let task = work.basis.task.clone();
@@ -140,6 +140,9 @@ pub(super) fn panel(d: Desk, work: &Work) -> Option<impl IntoElement> {
         body = body.child(caption(move || {
             trf!("work.reviewsRound", round = round, max = ROUNDS_MAX)
         }));
+    }
+    if hopeless {
+        body = body.child(label(move || tr("work.missingImplementerModel")));
     }
     if can_ask {
         body = body.child(caption(move || tr("work.reviewsSent")));
