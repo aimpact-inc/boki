@@ -977,8 +977,8 @@ fn session_terminal(code: CodeStore, session: Memo<Option<Session>>, id: Id) -> 
                             let Some(version) = *result.borrow_and_update() else {
                                 continue;
                             };
-                            if asked_for == Some(version)
-                                || stream.result_at_attach == Some(version)
+                            if asked_for.is_some_and(|asked| asked >= version)
+                                || stream.result_at_attach.is_some_and(|shown| shown >= version)
                                 || !code.still_viewing(&id, &core)
                             {
                                 continue;

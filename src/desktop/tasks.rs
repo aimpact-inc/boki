@@ -328,7 +328,6 @@ impl Desk {
                             view.stages = old.stages;
                         }
                         self.active.set(view.active.clone());
-                        self.remember_approvals(&view);
                         self.board.set(Some(view));
                     }
                     Err(error) => self.failure.set(Some(error)),
@@ -750,6 +749,9 @@ impl Desk {
                 self.approval_projects.set(BTreeMap::new());
                 return;
             }
+            // A board refresh can prompt a fresh lookup, but its slower response
+            // must never overwrite the current attempt's approval ownership.
+            self.board.with(|_| ());
             self.owner.run(|| {
                 spawn(async move {
                     let current = || {

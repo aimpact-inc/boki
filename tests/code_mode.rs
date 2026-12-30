@@ -622,6 +622,11 @@ fn a_displayed_result_can_be_known_before_its_subscription_event() -> Result<(),
     }
     t.app.press("id:code-session >> text:Lagging")?;
     t.app.wait_for("result ahead of the subscription")?;
+    // An older notification arriving late must not start another viewer.
+    t.core.tell(&status_at("t1", "done", 10));
+    t.core
+        .tell(&json!({"seq": 3, "terminal":"t1", "type":"title", "data":{"title":"Behind"}}));
+    t.app.wait_for("Behind")?;
     t.core.tell(&status_at("t1", "done", 11));
     t.core.tell(
         &json!({"seq": 3, "terminal": "t1", "type": "title", "data": {"title": "Caught up"}}),
