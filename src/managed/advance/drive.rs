@@ -187,13 +187,13 @@ impl Controller {
             .tasks
             .queued(&basis.project, &basis.task, generation)
             .await?;
+        let starts = self.tasks.allowance(&basis.project).await?;
         let before = match basis.record.candidate() {
-            Some(_) => vec![],
-            None => self.before(&basis.task).await?,
+            Some(_) if !starts.fixes => vec![],
+            _ => self.before(&basis.task).await?,
         };
-
         Ok(Known {
-            starts: self.tasks.allowance(&basis.project).await?,
+            starts,
             has_room: self.has_room().await?,
             queued,
             before,
@@ -227,17 +227,21 @@ impl Controller {
     }
 
     fn decided(&self, basis: &Basis, verdict: &Verdict, known: &Known, place: Place) -> Next {
+        let queue = Queue {
+            left: known.starts.left,
+            before: &known.before,
+            has_room: known.has_room,
+        };
         next(&Snapshot {
             basis,
             verdict,
             phase: known.run.as_ref().map(|(_, phase, _)| *phase),
             thread: known.run.as_ref().map(|(thread, ..)| thread.as_str()),
             on: known.automatic.on,
-            queue: known.queued.on.then_some(Queue {
-                left: known.starts.left,
-                before: &known.before,
-                has_room: known.has_room,
-            }),
+            queue: known.queued.on.then_some(queue),
+            fixes: known.starts.fixes.then_some(queue),
+            asked: self.checks.waits(&basis.task.id).is_some(),
+            reading: self.reviews.is_on(&basis.task.id),
             paused: known.pause.on,
             stop: known.stopped.as_ref().map(|(_, stop)| stop),
             place,
@@ -263,7 +267,10 @@ impl Controller {
             has_room: known.has_room,
             queued: known.queued,
             starts: known.starts,
-            before: known.before,
+            before: match basis.record.candidate() {
+                Some(_) => vec![],
+                None => known.before,
+            },
             begun: known.intents.unwrap_or_default(),
         })
     }
@@ -369,7 +376,7 @@ impl Controller {
         // Every version counts, whoever made it. Not each one has a run of its own.
         for task in self.tasks.of_projects(projects).await? {
             match self.look_ahead(task).await {
-                Ok(Some((it, Next::Now(_)))) => ready.push(it),
+                Ok(Some((it, Next::Now(due)))) if !due.step.starts_agent() => ready.push(it),
                 Ok(Some((_, Next::Waits(_, Waits::Until(at))))) => sooner(retry, at),
                 Ok(_) => {}
                 // One that can't be read must not hold up the others.
@@ -380,7 +387,8 @@ impl Controller {
         Ok(())
     }
 
-    /// The first queued task whose turn it is, if one more agent can work.
+    /// The first task whose turn it is of those that are queued or can be put right, if one more agent
+    /// can work.
     async fn look_for_runs(
         self: &Arc<Self>,
         projects: &BTreeSet<String>,
@@ -390,8 +398,8 @@ impl Controller {
     ) -> Result<(), TaskError> {
         let mut ready = vec![];
         for task in self.tasks.of_projects(projects).await? {
-            match self.look_at_queued(task).await {
-                Ok(Some((it, Next::Now(_)))) => ready.push(it),
+            match self.look_for_agent(task).await {
+                Ok(Some((it, Next::Now(due)))) if due.step.starts_agent() => ready.push(it),
                 Ok(Some((_, Next::Waits(_, Waits::Until(at))))) => sooner(retry, at),
                 Ok(_) => {}
                 Err(_) => log::warn!("Boki could not look whether one Code task can start"),
@@ -520,8 +528,8 @@ impl Controller {
         Ok(Some((ready, found.next)))
     }
 
-    /// None: it is not queued, or this Boki can't read all of it.
-    async fn look_at_queued(&self, task: Task) -> Result<Option<(Ready, Next)>, TaskError> {
+    /// None: Boki may not start an agent for it, or can't read all of it.
+    async fn look_for_agent(&self, task: Task) -> Result<Option<(Ready, Next)>, TaskError> {
         if task.state != TaskState::Todo {
             return Ok(None);
         }
@@ -531,7 +539,7 @@ impl Controller {
         let generation = run.map_or(0, |run| run.report.generation);
         let project = self.tasks.project(&task.project).await?;
         let queued = self.tasks.queued(&project, &task, generation).await?;
-        if !queued.on {
+        if !queued.on && !self.tasks.allowance(&project).await?.fixes {
             return Ok(None);
         }
         let Some(basis) = ours(self.tasks.basis(&task.id).await)? else {
@@ -550,8 +558,8 @@ impl Controller {
         Ok(Some((ready, next)))
     }
 
-    /// Starts the agent of a queued task. The run, what it takes from the project and all that the
-    /// decision came from are one commit. False: it is not due any more.
+    /// Starts the agent of a task that is queued or can be put right. The run, what it takes from the
+    /// project and all that the decision came from are one commit. False: it is not due any more.
     async fn begin_run(
         self: &Arc<Self>,
         task: &str,
@@ -568,14 +576,21 @@ impl Controller {
         let (Next::Now(due), Some(service)) = (next, known.starts.service.clone()) else {
             return Ok(false);
         };
-        if due.step != AutoStep::Run {
-            return Ok(false);
-        }
-        let (mut checks, mut rows) = TaskStore::unless_paused(known.pause)?;
-        let (queued, taken) =
-            TaskStore::take_start(&basis.project, &known.starts, &basis.task, known.queued)?;
-        checks.push(queued);
-        rows.push(taken);
+        let (checks, mut rows) = match due.step {
+            AutoStep::Run => {
+                let (mut checks, rows) = TaskStore::unless_paused(known.pause)?;
+                checks.push(TaskStore::still_queued(&basis.task, known.queued));
+                (checks, rows)
+            }
+            AutoStep::SendBack => {
+                let mut held =
+                    TaskStore::unless_held(&basis.project, known.automatic, known.pause)?;
+                Self::unless_stopped(task, &known.stopped, (&mut held.0, &mut held.1))?;
+                held
+            }
+            AutoStep::Check { .. } | AutoStep::AskReviews => return Ok(false),
+        };
+        rows.push(TaskStore::take_start(&basis.project, &known.starts)?);
         let grant = Grant {
             service,
             checks,
@@ -583,7 +598,7 @@ impl Controller {
             intent: Intent {
                 task: task.to_owned(),
                 project: basis.project.id.clone(),
-                candidate: None,
+                candidate: verdict.candidate.as_ref().map(|it| it.id.clone()),
                 record: basis.record.revision(),
                 step: due.step,
                 ground: due.ground,
@@ -612,7 +627,8 @@ impl Controller {
     ) -> Result<bool, TaskError> {
         let basis = self.tasks.basis(task).await?;
         let verdict = decide(&basis.record, &self.facts(&basis).await?);
-        if !matches!(self.automation(&basis, &verdict).await?.next, Next::Now(_)) {
+        let next = self.automation(&basis, &verdict).await?.next;
+        if !matches!(next, Next::Now(due) if !due.step.starts_agent()) {
             return Ok(false);
         }
         let verified = match self.verified_tip(&basis).await {

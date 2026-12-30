@@ -42,6 +42,10 @@ struct Case {
     on: bool,
     /// How many starts are left, what comes first, and whether one more agent can work.
     queue: Option<(u32, Vec<Before>, bool)>,
+    /// The same, for a repair.
+    fixes: Option<(u32, Vec<Before>, bool)>,
+    asked: bool,
+    reading: bool,
     paused: bool,
     /// The version, or the run, that the user stopped.
     stop: Option<Stop>,
@@ -162,6 +166,9 @@ impl Case {
             phase: Some(Phase::Ended),
             on: true,
             queue: None,
+            fixes: None,
+            asked: false,
+            reading: false,
             paused: false,
             stop: None,
             place: Place::Free,
@@ -279,16 +286,22 @@ impl Case {
         let basis = self.basis();
         let mut facts = basis.facts(self.tip.clone(), NOW).unwrap();
         facts.delivered = self.delivered;
+        fn queue((left, before, has_room): &(u32, Vec<Before>, bool)) -> Queue<'_> {
+            Queue {
+                left: *left,
+                before,
+                has_room: *has_room,
+            }
+        }
         next(&Snapshot {
             basis: &basis,
             verdict: &decide(&basis.record, &facts),
             phase: self.phase,
             on: self.on,
-            queue: self.queue.as_ref().map(|(left, before, has_room)| Queue {
-                left: *left,
-                before,
-                has_room: *has_room,
-            }),
+            queue: self.queue.as_ref().map(queue),
+            fixes: self.fixes.as_ref().map(queue),
+            asked: self.asked,
+            reading: self.reading,
             paused: self.paused,
             stop: self.stop.as_ref(),
             thread: self.phase.map(|_| "run"),
@@ -689,6 +702,175 @@ fn a_queued_task_starts_only_when_all_that_it_needs_is_there() {
             "nobody queued it",
             queued().having(|it| it.queue = None),
             Nothing(Idle::Off),
+        ),
+    ];
+    for (name, case, expected) in cases {
+        assert_eq!(case.next(), expected, "{name}");
+    }
+}
+
+#[test]
+fn a_repair_needs_a_clear_failure_and_the_second_one_that_it_gets_better() {
+    use Next::{NeedsYou, Nothing, Now, Waits as Waiting};
+    let of = |check: &Check, version: &str, outcome| {
+        let Entry::Evidence(mut it) = result(check, outcome) else {
+            unreachable!()
+        };
+        it.candidate = version.into();
+        Entry::Evidence(it)
+    };
+    let back = |version: &str, failed: &[&Check]| -> Entry {
+        let failed = failed
+            .iter()
+            .map(|it| json!({"check": it.name, "evidence": "e1", "errors": [it.definition()]}));
+        let by = json!({"kind": "boki", "failed": failed.collect::<Vec<_>>()});
+        let entry = json!({"kind": "sent_back", "candidate": version, "by": by});
+        serde_json::from_value(entry).unwrap()
+    };
+    let (good, bad) = (Outcome::Passed, Outcome::Failed);
+    let both = |version: &str, one, two| [of(&tests(), version, one), of(&style(), version, two)];
+    let may = |case: Case| case.having(|it| it.fixes = Some((1, vec![], true)));
+    let failed = || may(Case::new().with(both("v1", bad, good)));
+    let (docs, named) = (check("docs", "make docs"), check("unit", "make test"));
+    // The second version, after a repair because of `before`.
+    let again = |before: &[&Check], one, two| {
+        let case = Case::new().with([back("v1", before), moved("v2", Some("run"))]);
+        may(case.with(both("v2", one, two)))
+    };
+    let due = |attempt| Due {
+        step: AutoStep::SendBack,
+        ground: Ground::Failed,
+        attempt,
+    };
+    let needs = |why| NeedsYou(Some(AutoStep::SendBack), why);
+    let first = |is_gone| {
+        vec![Before {
+            title: "first".into(),
+            is_gone,
+        }]
+    };
+    let cases: Vec<(&str, Case, Next)> = vec![
+        ("a check failed", failed(), Now(due(1))),
+        (
+            "nobody has allowed it",
+            failed().having(|it| it.fixes = None),
+            needs(Need::CostsModel),
+        ),
+        (
+            "checks don’t run by themselves",
+            failed().having(|it| it.on = false),
+            Nothing(Idle::Off),
+        ),
+        (
+            "another check has no result yet",
+            may(Case::new().with([result(&tests(), bad)])),
+            Now(self::due(&style(), Ground::NotRun, 1)),
+        ),
+        (
+            "another check never finished",
+            may(Case::new().with(both("v1", bad, Outcome::Unfinished))).having(|it| {
+                it.intents = Some((1..=3).map(|n| intent(&style(), n)).collect());
+            }),
+            NeedsYou(Some(step(&style())), Need::Tries),
+        ),
+        (
+            "the user stopped it",
+            failed().having(|it| it.stop = stop(Some("v1"), None)),
+            needs(Need::Stopped),
+        ),
+        (
+            "a review has no answer, and nobody is there any more to bring one",
+            failed().asked(None),
+            Now(due(1)),
+        ),
+        (
+            "a reviewer still reads another version",
+            failed().having(|it| it.reading = true),
+            Nothing(Idle::Reviewing),
+        ),
+        (
+            "the user has asked for the checks again",
+            failed().having(|it| it.asked = true),
+            Nothing(Idle::Checking),
+        ),
+        (
+            "the pass of another check is too old",
+            failed().having(|it| it.rules.as_mut().unwrap().valid_ms = Some(5)),
+            NeedsYou(None, Need::Expired),
+        ),
+        (
+            "there is no room for another version",
+            failed().with((0..895).map(|_| of(&style(), "v1", bad)).chain([of(
+                &style(),
+                "v1",
+                good,
+            )])),
+            NeedsYou(None, Need::RecordFull),
+        ),
+        (
+            "no start is left",
+            failed().having(|it| it.fixes = Some((0, vec![], true))),
+            needs(Need::Starts),
+        ),
+        (
+            "as many agents work as can",
+            failed().having(|it| it.fixes = Some((1, vec![], false))),
+            Waiting(due(1), Waits::Agent),
+        ),
+        (
+            "another task comes first",
+            failed().having(|it| it.fixes = Some((1, first(false), true))),
+            Waiting(due(1), Waits::Tasks),
+        ),
+        (
+            "what comes first was cancelled",
+            failed().having(|it| it.fixes = Some((1, first(true), true))),
+            needs(Need::Before),
+        ),
+        (
+            "everything is held back",
+            failed().having(|it| it.paused = true),
+            Nothing(Idle::AllPaused),
+        ),
+        (
+            "the old error is gone, and another one shows",
+            again(&[&tests()], good, bad),
+            Now(due(2)),
+        ),
+        (
+            "one of two is left",
+            again(&[&tests(), &style()], bad, good),
+            Now(due(2)),
+        ),
+        (
+            "the same error",
+            again(&[&tests()], bad, good),
+            needs(Need::NoBetter),
+        ),
+        (
+            "more errors",
+            again(&[&tests()], bad, bad),
+            needs(Need::NoBetter),
+        ),
+        (
+            "the old error is gone, and two others show",
+            again(&[&tests()], good, bad)
+                .with([of(&docs, "v2", bad)])
+                .having(|it| it.rules.as_mut().unwrap().checks.push(docs.clone())),
+            needs(Need::NoBetter),
+        ),
+        (
+            "the check that failed has another name now",
+            again(&[&named], bad, good),
+            needs(Need::NoBetter),
+        ),
+        (
+            "two repairs are all",
+            may(Case::new()
+                .with([back("v1", &[&tests()]), moved("v2", Some("run"))])
+                .with([back("v2", &[&style()]), moved("v3", Some("run"))])
+                .with(both("v3", bad, good))),
+            needs(Need::Fixes),
         ),
     ];
     for (name, case, expected) in cases {
@@ -2129,6 +2311,11 @@ fn service(host: &PersonalHostBridge) -> ReviewProfile {
 
 /// Boki may start so many queued tasks of the project.
 async fn allow(host: &PersonalHostBridge, project: &str, count: u32) {
+    allow_with(host, project, count, false).await;
+}
+
+/// With `fixes` it may also put right what fails its checks.
+async fn allow_with(host: &PersonalHostBridge, project: &str, count: u32, fixes: bool) {
     let revision = board(host).await.starts[project].revision;
     let action = TaskAction::AllowStarts {
         project: project.into(),
@@ -2136,6 +2323,7 @@ async fn allow(host: &PersonalHostBridge, project: &str, count: u32) {
         allow: Some(Starts {
             count,
             service: service(host),
+            fixes,
             project: project_of(host, project).await.revision,
         }),
     };
@@ -2612,6 +2800,208 @@ async fn a_crash_in_the_middle_of_a_start_costs_it_and_repeats_nothing() {
     assert_eq!(board(&host).await.starts[&project].left, 2);
     assert_eq!(shop.model.requests(), Vec::<Value>::new());
     assert_eq!(look(&host, &task).await.automatic.begun.len(), 1);
+    host.shutdown().await;
+}
+
+/// A task of which every run adds a line to its file, so that each has a version of its own.
+async fn adds_a_line(host: &PersonalHostBridge, project: &str) -> TaskDone {
+    let calls = [runs("echo line >>lines.txt")];
+    create(host, project, "lines", Some("main"), &calls).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_fails_its_checks_is_put_right_twice_at_most() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let project = shop.project(&host).await;
+    let store = SqliteStore::open(&shop.root.join("state/host/byok.sqlite")).unwrap();
+    // Each version fails another one.
+    let fails_at = |n: u32| {
+        let line = format!("test $(wc -l <lines.txt) -ne {n}");
+        check(&format!("not-{n}"), &line)
+    };
+    set(&host, &project, 0, [1, 2, 3].map(fails_at).into()).await;
+    switch_on(&host, &project).await;
+    let task = adds_a_line(&host, &project).await;
+    // The user has started it, and allowed only what they queue.
+    allow(&host, &project, 5).await;
+    version(&host, &task, Action::Start).await;
+    ends(&shop, &task, 3).await;
+    rests().await;
+    let next = look(&host, &task).await.automatic.next;
+    let costs = Next::NeedsYou(Some(AutoStep::SendBack), Need::CostsModel);
+    assert_eq!((next, runs_of(&store, &task).await), (costs, 1));
+
+    allow_with(&host, &project, 5, true).await;
+    until("the third version is checked", async || {
+        approve(&host).await;
+        (ended(&record(&shop, &task).await).len() == 9).then_some(())
+    })
+    .await;
+    rests().await;
+    let work = look(&host, &task).await;
+    let next = Next::NeedsYou(Some(AutoStep::SendBack), Need::Fixes);
+    assert_eq!(work.automatic.next, next);
+    let record = &work.basis.record;
+    let failed = record.fixes().map(|failed| {
+        let [it] = failed else { panic!("{failed:?}") };
+        let (_, evidence) = record
+            .evidence()
+            .find(|(id, _)| *id == it.evidence)
+            .unwrap();
+        let versions = record.candidates().position(|v| v.id == evidence.candidate);
+        (versions.unwrap(), it.check.as_str())
+    });
+    assert_eq!(failed.collect::<Vec<_>>(), [(0, "not-1"), (1, "not-2")]);
+    let told = prompt(&shop.model);
+    assert!(
+        told.contains("- not-2: test $(wc -l <lines.txt) -ne 2"),
+        "{told}"
+    );
+
+    // It is for good: neither another look nor a new start of Boki brings more of them.
+    host.shutdown().await;
+    drop(host);
+    let host = shop.open().await;
+    look_anew(&host).await;
+    rests().await;
+    assert_eq!(runs_of(&store, &task).await, 3);
+    assert_eq!(board(&host).await.starts[&project].left, 3);
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_repair_after_which_the_same_check_fails_is_the_last() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let project = shop.project(&host).await;
+    let store = SqliteStore::open(&shop.root.join("state/host/byok.sqlite")).unwrap();
+    set(&host, &project, 0, vec![check("never", "false")]).await;
+    switch_on(&host, &project).await;
+    allow_with(&host, &project, 5, true).await;
+    let task = adds_a_line(&host, &project).await;
+    enqueue(&host, &task).await;
+    until("the second version is checked", async || {
+        approve(&host).await;
+        (ended(&record(&shop, &task).await).len() == 2).then_some(())
+    })
+    .await;
+    rests().await;
+    let automatic = look(&host, &task).await.automatic;
+    let next = Next::NeedsYou(Some(AutoStep::SendBack), Need::NoBetter);
+    assert_eq!(automatic.next, next);
+    let agents = automatic.begun.iter().filter(|it| it.step.starts_agent());
+    let grounds: Vec<_> = agents.map(|it| it.ground).collect();
+    assert_eq!(grounds, [Ground::Queued, Ground::Failed]);
+    assert_eq!(runs_of(&store, &task).await, 2);
+    assert_eq!(board(&host).await.starts[&project].left, 3);
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_version_that_is_not_in_the_folder_stays_and_costs_nothing() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let project = shop.project(&host).await;
+    let store = SqliteStore::open(&shop.root.join("state/host/byok.sqlite")).unwrap();
+    set(&host, &project, 0, vec![check("never", "false")]).await;
+    let task = adds_a_line(&host, &project).await;
+    let version = version(&host, &task, Action::Start).await;
+    checked(&host, &task, &version).await;
+    let folder = shop.root.join("moved");
+    let from = shop.repo.to_str().unwrap();
+    // Otherwise Git takes over all objects, whether a branch leads to them or not.
+    let clone = ["clone", "-q", "--no-local", from, folder.to_str().unwrap()];
+    git(&shop.root, &clone);
+    shop.code.connect(&folder, "sample/shop");
+    move_to(&host, &project, &folder).await;
+    switch_on(&host, &project).await;
+    allow_with(&host, &project, 1, true).await;
+    let why = until("it could not begin", async || {
+        look(&host, &task).await.automatic.failed
+    })
+    .await;
+    assert!(why.contains("not in the project folder"), "{why}");
+    assert_eq!(record(&shop, &task).await.candidate(), Some(&version));
+    assert_eq!(runs_of(&store, &task).await, 1);
+    assert_eq!(board(&host).await.starts[&project].left, 1);
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_repair_does_not_begin_where_the_version_did_not() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let project = shop.project(&host).await;
+    let store = SqliteStore::open(&shop.root.join("state/host/byok.sqlite")).unwrap();
+    set(&host, &project, 0, vec![check("never", "false")]).await;
+    let task = adds_a_line(&host, &project).await;
+    let version = version(&host, &task, Action::Start).await;
+    checked(&host, &task, &version).await;
+    // The user has taken it over by hand, so the branch is at the version itself.
+    git(&shop.repo, &["merge", "-q", "--ff-only", &version.commit]);
+    switch_on(&host, &project).await;
+    allow_with(&host, &project, 1, true).await;
+    let why = until("it could not begin", async || {
+        look(&host, &task).await.automatic.failed
+    })
+    .await;
+    assert!(why.contains("branch has moved"), "{why}");
+    assert_eq!(record(&shop, &task).await.candidate(), Some(&version));
+    assert_eq!(runs_of(&store, &task).await, 1);
+    assert_eq!(board(&host).await.starts[&project].left, 1);
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn taking_the_starts_back_calls_off_a_repair_at_every_moment() {
+    let shop = Shop::new().await;
+    stands_still(&shop);
+    let host = shop.open().await;
+    let project = shop.project(&host).await;
+    let store = SqliteStore::open(&shop.root.join("state/host/byok.sqlite")).unwrap();
+    set(&host, &project, 0, vec![check("never", "false")]).await;
+    let task = adds_a_line(&host, &project).await;
+    let version = version(&host, &task, Action::Start).await;
+    checked(&host, &task, &version).await;
+    pause(&host, 0, true).await;
+    switch_on(&host, &project).await;
+    let held = shop.root.join("held");
+    let begun = look(&host, &task).await.automatic.begun;
+    let asked = shop.model.requests().len();
+    let mut moments = 0;
+    for at in 1.. {
+        allow_with(&host, &project, 5, true).await;
+        stand_still_at(&shop, at);
+        pause(&host, 2 * at as u64 - 1, false).await;
+        let is_held = until("it stands still or is past it", async || {
+            let is_over = runs_of(&store, &task).await > 1;
+            (held.exists() || is_over).then_some(!is_over)
+        })
+        .await;
+        if !is_held {
+            write(&shop.root.join("go"), "");
+            break;
+        }
+        let action = TaskAction::AllowStarts {
+            project: project.clone(),
+            revision: 0,
+            allow: None,
+        };
+        command(&host, &format!("off-{at}"), action).await.unwrap();
+        write(&shop.root.join("go"), "");
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        // It is still the version to judge: one that is sent back has somebody who works on it.
+        let now = record(&shop, &task).await;
+        assert_eq!(now.candidate(), Some(&version), "at call {at} of Git");
+        assert_eq!(runs_of(&store, &task).await, 1);
+        assert_eq!(look(&host, &task).await.automatic.begun, begun);
+        assert_eq!(shop.model.requests().len(), asked);
+        pause(&host, 2 * at as u64, true).await;
+        std::fs::remove_file(shop.root.join("at")).unwrap();
+        moments += 1;
+    }
+    assert!(moments > 1, "{moments}");
     host.shutdown().await;
 }
 

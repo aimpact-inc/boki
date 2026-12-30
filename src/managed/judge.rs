@@ -14,8 +14,8 @@ use super::fence::Fence;
 use super::{Work, WorkAction};
 use crate::bridge::{HostClock, PersonalHostBridge};
 use crate::tasks::{
-    Basis, By, Entry, Fact, Facts, HostStep, Missing, Outcome, Project, Ready, Sender, Stage,
-    Submission, TaskError, UserStep, Verdict, decide,
+    Basis, By, Entry, Fact, Facts, FailedCheck, HostStep, Missing, Outcome, Project, Ready, Sender,
+    Stage, Submission, TaskError, UserStep, Verdict, decide,
 };
 
 /// Bytes of what the next run is told. Only the earlier changes give way to it: the findings count
@@ -340,10 +340,11 @@ impl Controller {
                 Entry::SentBack { reason, by, .. } => Some((reason, by)),
                 _ => None,
             });
-        let reason = match sender {
-            Some((reason, Sender::User)) => Some(reason.trim()),
-            // The checks that didn't pass are named below.
-            Some((_, Sender::Boki { .. })) | None => None,
+        // The checks that Boki sent it back for are named below.
+        let (reason, failed) = match sender {
+            Some((reason, Sender::User)) => (Some(reason.trim()), failed_checks(basis)),
+            Some((_, Sender::Boki { failed })) => (None, named(basis, failed)),
+            None => (None, failed_checks(basis)),
         };
         if let Some(reason) = reason.filter(|reason| !reason.is_empty()) {
             words.push(format!("The user sent it back: {}", reason));
@@ -370,7 +371,6 @@ impl Controller {
                 fence.around(&fixes.join("\n"))
             ));
         }
-        let failed = failed_checks(basis);
         if !failed.is_empty() {
             words.push(format!("These checks didn’t pass:\n{}", failed.join("\n")));
         }
@@ -398,6 +398,15 @@ impl Controller {
         }
         Ok(words.join("\n"))
     }
+}
+
+fn named(basis: &Basis, failed: &[FailedCheck]) -> Vec<String> {
+    let line = |it: &FailedCheck| {
+        let mut all = basis.record.evidence();
+        let (_, evidence) = all.find(|(id, _)| *id == it.evidence)?;
+        Some(format!("- {}: {}", it.check, evidence.covers))
+    };
+    failed.iter().filter_map(line).collect()
 }
 
 /// The last result of each check of the last version, if it is not a pass.

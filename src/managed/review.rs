@@ -17,7 +17,7 @@ use byok_platform::directory::Directory;
 use byok_store::runs::{Place, RunStore as _, write_rows};
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 use self::call::Reply;
 use self::input::Input;
@@ -86,11 +86,13 @@ struct Now {
 }
 
 /// The one place for reviewers.
-struct Turn(Arc<Mutex<Option<Now>>>);
+struct Turn(Arc<Mutex<Option<Now>>>, Arc<Notify>);
 
 impl Drop for Turn {
     fn drop(&mut self) {
         *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        // A repair can have waited for this.
+        self.1.notify_one();
     }
 }
 
@@ -106,7 +108,7 @@ impl Reviews {
         read(&mut self.now.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
-    fn enter(&self, task: &str) -> Option<(Turn, watch::Receiver<bool>)> {
+    fn enter(&self, task: &str, wake: &Arc<Notify>) -> Option<(Turn, watch::Receiver<bool>)> {
         self.with(|now| {
             if now.is_some() || self.closed.load(Ordering::SeqCst) {
                 return None;
@@ -119,7 +121,7 @@ impl Reviews {
                 working: None,
                 stop: Arc::new(stop),
             });
-            Some((Turn(self.now.clone()), stopped))
+            Some((Turn(self.now.clone(), wake.clone()), stopped))
         })
     }
 
@@ -146,6 +148,12 @@ impl Reviews {
 
     pub fn reviewing(&self, task: &str) -> Option<Reviewing> {
         self.with(|now| now.as_ref().filter(|it| it.task == task)?.working.clone())
+    }
+
+    /// Whether anything it was asked to read of this task is not settled yet, whichever version that
+    /// is about.
+    pub fn is_on(&self, task: &str) -> bool {
+        self.with(|now| now.as_ref().is_some_and(|it| it.task == task))
     }
 
     pub fn held(&self, task: &str) -> Vec<String> {
@@ -188,7 +196,7 @@ impl Controller {
         candidate: &str,
     ) -> Result<(), TaskError> {
         self.tasks.verified_task(task).await?;
-        let Some((turn, stop)) = self.reviews.enter(task) else {
+        let Some((turn, stop)) = self.reviews.enter(task, &self.driver.wake) else {
             return Err(TaskError::Refused("Another review is still running."));
         };
         // This process works on none, so what is open is from before.

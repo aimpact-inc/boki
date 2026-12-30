@@ -16,8 +16,8 @@ const TASK: &str = "task";
 pub(super) const PROJECT: &str = "project";
 pub(super) const STARTED: &str = "started";
 const STOPS: &str = "boki.advance_stop";
-/// Any new field, step or ground needs the next number. In 1 there was no run.
-const INTENT_FORMAT: u32 = 2;
+/// Any new field, step or ground needs the next number. In 1 there was no run, in 2 no repair.
+const INTENT_FORMAT: u32 = 3;
 /// Any new field needs the next number.
 const STOP_FORMAT: u32 = 1;
 
@@ -45,7 +45,7 @@ pub(in crate::managed) type Stopped = Option<(u64, Stop)>;
 
 impl Intent {
     /// The same check of the same task is the same intent until something new is on record. Kept for
-    /// good, so it is spelled out. A run has a thread of its own instead.
+    /// good, so it is spelled out. What starts an agent has the thread of its run instead.
     pub(super) fn request(&self) -> Result<String, TaskError> {
         let super::AutoStep::Check { check, definition } = &self.step else {
             return Err(TaskError::Refused("This can’t be done with this task now."));
@@ -68,7 +68,7 @@ impl Intent {
         };
         // An agent and a check don't take the turn of each other.
         let turn = match self.step {
-            super::AutoStep::Run => STARTED,
+            super::AutoStep::Run | super::AutoStep::SendBack => STARTED,
             _ => PROJECT,
         };
         let places = vec![place(TASK, &self.task), place(turn, &self.project)];
@@ -96,8 +96,8 @@ impl Controller {
         Ok(all)
     }
 
-    /// When Boki last did something by itself in a project, if that was after `since`: a check for [`PROJECT`], an
-    /// agent for [`STARTED`].
+    /// When Boki last did something by itself in a project, if that was after `since`: a check for
+    /// [`PROJECT`], an agent for [`STARTED`].
     pub(super) async fn served(
         &self,
         turn: &str,

@@ -1,11 +1,13 @@
-//! What Boki does by itself: the switch of a project, how many queued tasks it may start there, the
+//! What Boki does by itself: the switch of a project, how often it may start an agent there, the
 //! pause for all of them, and on the page of a task what comes next and why, or why nothing does.
 
 use nsh_core::prelude::*;
 use nsh_design::{toast_error, toast_info};
 
 use super::{Desk, ask, project_name};
-use crate::managed::advance::{AutoStep, Due, Ground, Idle, Intent, Need, Next, TRIES_MAX, Waits};
+use crate::managed::advance::{
+    AutoStep, Due, FIXES_MAX, Ground, Idle, Intent, Need, Next, TRIES_MAX, Waits,
+};
 use crate::managed::{AGENTS_MAX, Action, Phase, Work};
 use crate::tasks::{
     Allowance, Consent, Fact, Project, ReviewProfile, STARTS_MAX, Shown, Starts, Switch, Task,
@@ -35,6 +37,7 @@ impl Desk {
                     TaskAction::AllowStarts { project, allow, .. } => {
                         let now = Allowance {
                             left: allow.as_ref().map_or(0, |it| it.count),
+                            fixes: allow.as_ref().is_some_and(|it| it.fixes),
                             service: allow.map(|it| it.service),
                             revision,
                         };
@@ -195,7 +198,8 @@ pub(super) fn safe_pause(d: Desk) -> impl IntoElement {
     })
 }
 
-/// In the rules of a project: how many of its queued tasks Boki may start, and with which service.
+/// In the rules of a project: how often Boki may start an agent there, for what, and with which
+/// service.
 pub(super) fn starts(d: Desk, project: Project) -> impl IntoElement {
     let (id, revision) = (project.id, project.revision);
     let of = id.clone();
@@ -204,6 +208,7 @@ pub(super) fn starts(d: Desk, project: Project) -> impl IntoElement {
             .with(|board| board.as_ref()?.starts.get(&of).cloned())
     });
     let (service, count) = (super::field(), signal(SharedString::from("1")));
+    let fixes = signal(false);
     let chosen = move || {
         let hash = service.get();
         d.store.read(|state| {
@@ -227,7 +232,8 @@ pub(super) fn starts(d: Desk, project: Project) -> impl IntoElement {
                     let words = move || {
                         let now = now.get().unwrap_or_default();
                         let name = now.service.map(|it| it.name).unwrap_or_default();
-                        trf!("queue.left", count = now.left, service = name)
+                        let words = if now.fixes { "fix.left" } else { "queue.left" };
+                        trf!(words, count = now.left, service = name)
                     };
                     view()
                         .app_class("flex-row items-center justify-between gap-3")
@@ -280,6 +286,18 @@ pub(super) fn starts(d: Desk, project: Project) -> impl IntoElement {
                                 count,
                             ),
                         ))
+                        .child(
+                            view()
+                                .app_class("flex-row items-center justify-between gap-3")
+                                .child(label(move || tr("fix.switch")))
+                                .child(toggle(
+                                    "project-starts-fixes",
+                                    "fix.switch",
+                                    move || fixes.get(),
+                                    d.pending,
+                                    move |on| fixes.set(on),
+                                )),
+                        )
                         .child(super::controls().child(quiet_btn(
                             "project-starts-allow",
                             move || tr("queue.allow"),
@@ -288,12 +306,16 @@ pub(super) fn starts(d: Desk, project: Project) -> impl IntoElement {
                                 let count = count.get_untracked().parse().ok();
                                 let seen = (now.get_untracked(), untracked(chosen), count);
                                 if let (Some(now), Some(service), Some(count)) = seen {
+                                    let with_fixes = fixes.get_untracked();
+                                    // The next number is another decision.
+                                    fixes.set(false);
                                     d.switch(TaskAction::AllowStarts {
                                         project: id.clone(),
                                         revision: now.revision,
                                         allow: Some(Starts {
                                             count,
                                             service,
+                                            fixes: with_fixes,
                                             project: revision,
                                         }),
                                     });
@@ -302,7 +324,8 @@ pub(super) fn starts(d: Desk, project: Project) -> impl IntoElement {
                         )))
                 },
             ))
-            .child(caption(move || trf!("queue.consent", max = AGENTS_MAX))),
+            .child(caption(move || trf!("queue.consent", max = AGENTS_MAX)))
+            .child(caption(move || trf!("fix.consent", max = FIXES_MAX))),
     )
 }
 
@@ -449,6 +472,7 @@ fn ground(ground: Ground) -> SharedString {
         Ground::Unfinished => "auto.groundUnfinished",
         Ground::OtherDefinition => "auto.groundOther",
         Ground::Queued => "queue.ground",
+        Ground::Failed => "fix.ground",
     })
 }
 
@@ -459,11 +483,16 @@ fn because(ground: Ground) -> SharedString {
         Ground::Unfinished => "auto.becauseUnfinished",
         Ground::OtherDefinition => "auto.becauseOther",
         Ground::Queued => "queue.because",
+        Ground::Failed => "fix.because",
     })
 }
 
-fn attempt(attempt: usize) -> SharedString {
-    trf!("auto.attempt", attempt = attempt, max = TRIES_MAX)
+fn attempt(step: &AutoStep, attempt: usize) -> SharedString {
+    let max = match step {
+        AutoStep::SendBack => FIXES_MAX,
+        _ => TRIES_MAX,
+    };
+    trf!("auto.attempt", attempt = attempt, max = max)
 }
 
 fn step(step: &AutoStep) -> SharedString {
@@ -489,7 +518,10 @@ fn need(why: Need, of: Option<&AutoStep>) -> SharedString {
         (Need::CostsModel, Some(AutoStep::AskReviews)) => tr("auto.needReviews"),
         (Need::CostsModel, Some(AutoStep::SendBack)) => tr("auto.needSendBack"),
         (Need::CostsModel, _) => tr("auto.needRun"),
+        (Need::Starts, Some(AutoStep::SendBack)) => tr("fix.needStarts"),
         (Need::Starts, _) => tr("queue.needStarts"),
+        (Need::Fixes, _) => trf!("fix.needFixes", max = FIXES_MAX),
+        (Need::NoBetter, _) => tr("fix.needNoBetter"),
         (Need::Before, _) => tr("queue.needBefore"),
         (Need::Expired, _) => tr("auto.needExpired"),
         (Need::Rules, _) => tr("auto.needRules"),
@@ -528,7 +560,7 @@ fn state(work: &Work) -> (StatusLook, SharedString, SharedString) {
         Some(_) => return (StatusLook::QUIET, tr("auto.yours"), tr("auto.yoursHint")),
         None => {}
     }
-    let facts = |due: &Due| [ground(due.ground), attempt(due.attempt)];
+    let facts = |due: &Due| [ground(due.ground), attempt(&due.step, due.attempt)];
     let until = |at: u64| {
         let again = trf!("auto.waitsUntilHint", time = when_at(at));
         match work.automatic.failed.as_deref() {
@@ -540,11 +572,18 @@ fn state(work: &Work) -> (StatusLook, SharedString, SharedString) {
         Next::Now(due) if due.step == AutoStep::Run => {
             (StatusLook::QUIET, tr("queue.next"), ground(due.ground))
         }
-        Next::Waits(due, why) if due.step == AutoStep::Run => {
+        Next::Now(due) if due.step == AutoStep::SendBack => {
+            (StatusLook::QUIET, tr("fix.next"), each(&facts(due)))
+        }
+        Next::Waits(due, why) if due.step.starts_agent() => {
+            let waits = match due.step {
+                AutoStep::SendBack => "fix.waits",
+                _ => "queue.queued",
+            };
             let (title, hint) = match why {
-                Waits::Tasks => ("queue.queued", tr("queue.waitsTasks")),
-                Waits::Agent | Waits::Turn => ("queue.queued", tr("queue.waitsAgent")),
-                Waits::Access => ("queue.queued", tr("queue.waitsAccess")),
+                Waits::Tasks => (waits, tr("queue.waitsTasks")),
+                Waits::Agent | Waits::Turn => (waits, tr("queue.waitsAgent")),
+                Waits::Access => (waits, tr("queue.waitsAccess")),
                 Waits::Until(at) => ("queue.waitsUntil", until(*at)),
             };
             (StatusLook::QUIET, tr(title), hint)
@@ -555,7 +594,7 @@ fn state(work: &Work) -> (StatusLook, SharedString, SharedString) {
         } => {
             let begun = work.automatic.begun.iter().rev().find(|it| it.step == *now);
             let why = begun.map(|it| ground(it.ground));
-            let words: Vec<_> = why.into_iter().chain([attempt(*at)]).collect();
+            let words: Vec<_> = why.into_iter().chain([attempt(now, *at)]).collect();
             let title = trf!("auto.runs", check = step(now));
             (StatusLook::BUSY, title, each(&words))
         }
@@ -629,6 +668,17 @@ fn begun(work: &Work, intent: &Intent) -> impl IntoElement {
         return inner_row().child(row_text(step(&intent.step), each(&facts)));
     }
     let record = &work.basis.record;
+    let versions = record.candidates();
+    let mut versions = versions.filter(|it| Some(&it.id) == intent.candidate.as_ref());
+    let version = versions.next().map(|it| {
+        let short: String = it.commit.chars().take(10).collect();
+        trf!("auto.version", commit = short)
+    });
+    if intent.step == AutoStep::SendBack {
+        let mut facts = vec![because(intent.ground), when_at(intent.at)];
+        facts.extend(version);
+        return inner_row().child(row_text(step(&intent.step), each(&facts)));
+    }
     let result = record.evidence().find(|(id, _)| *id == intent.request);
     let result = match result.map(|(_, it)| &it.fact) {
         Some(Fact::Check { outcome, .. }) => tr(super::work::outcome(*outcome)),
@@ -637,15 +687,9 @@ fn begun(work: &Work, intent: &Intent) -> impl IntoElement {
         }
         _ => tr("auto.noResult"),
     };
-    let versions = record.candidates();
-    let mut versions = versions.filter(|it| Some(&it.id) == intent.candidate.as_ref());
-    let version = versions.next().map(|it| {
-        let short: String = it.commit.chars().take(10).collect();
-        trf!("auto.version", commit = short)
-    });
     let mut facts = vec![
         result,
-        attempt(work.automatic.attempt(intent)),
+        attempt(&intent.step, work.automatic.attempt(intent)),
         because(intent.ground),
     ];
     facts.push(when_at(intent.at));

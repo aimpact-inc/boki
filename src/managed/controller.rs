@@ -1,7 +1,9 @@
+use super::advance::{self, AutoStep};
 use super::candidate::Made;
 use super::{Action, Phase, Report, candidate, checkout};
 use crate::bridge::CodeHost;
 use crate::command::Tools;
+use crate::delivery::inspect::is_commit;
 use crate::execution::{self, Launch, Receipt};
 use crate::rows::{json_change, keys};
 use crate::tasks::{
@@ -81,6 +83,7 @@ pub(super) struct Grant {
     pub service: ReviewProfile,
     pub checks: Vec<RowCheck>,
     pub rows: Vec<RowChange>,
+    /// To send the present version back is a part of the start.
     pub intent: super::advance::Intent,
 }
 
@@ -460,7 +463,7 @@ impl Controller {
         host: &CodeHost,
         task: &Task,
         previous: Option<Run>,
-        grant: Option<Grant>,
+        mut grant: Option<Grant>,
     ) -> Result<Run, TaskError> {
         if task.state != TaskState::Todo {
             return Err(error("Resume the task before starting it."));
@@ -482,11 +485,27 @@ impl Controller {
         if current.revision != task.revision {
             return Err(TaskError::Stale);
         }
-        let basis = self.tasks.basis(&task.id).await?;
+        let mut basis = self.tasks.basis(&task.id).await?;
         if !basis.record.unread.is_empty() {
             return Err(TaskError::OtherBoki);
         }
+        let mut token = [0u8; 16];
+        getrandom::fill(&mut token).map_err(error)?;
+        let thread = format!("code-{:032x}", u128::from_le_bytes(token));
         let facts = basis.facts(None, super::judge::now())?;
+        let mut repaired = None;
+        if let Some(grant) = &grant
+            && grant.intent.step == AutoStep::SendBack
+        {
+            if basis.record.revision() != grant.intent.record {
+                return Err(TaskError::Stale);
+            }
+            let request = format!("back-{thread}");
+            let before = basis.record.clone();
+            basis.record.send_back(&request, &facts)?;
+            let version = before.candidate().cloned().ok_or(TaskError::Stale)?;
+            repaired = Some((before, request, version));
+        }
         let verdict = decide(&basis.record, &facts);
         if verdict.candidate.is_some() {
             return Err(TaskError::Refused("Send this version back first."));
@@ -503,12 +522,28 @@ impl Controller {
             Some(given) if given.base == base => given.commit.clone(),
             _ => base.clone(),
         };
+        // Nobody has decided about another base, or to begin without the work so far.
+        if let Some((_, _, version)) = &repaired {
+            if version.base != base {
+                return Err(TaskError::Refused(
+                    "The branch has moved since this version was made. Send it back yourself to go on from there.",
+                ));
+            }
+            let (tools, project, version) = (self.tools(), project.clone(), version.clone());
+            let is_there = blocking(move || {
+                let git = checkout::git(&tools, &project, None)?;
+                let root = project.root.as_ref();
+                Ok(is_commit(&git, root, &version.commit)?)
+            });
+            if given.is_none() || !is_there.await? {
+                return Err(TaskError::Refused(
+                    "This version is not in the project folder, so it can’t be repaired there.",
+                ));
+            }
+        }
         let more = self
             .instructions(&basis, &verdict, given.as_ref(), &project, &base)
             .await?;
-        let mut token = [0u8; 16];
-        getrandom::fill(&mut token).map_err(error)?;
-        let thread = format!("code-{:032x}", u128::from_le_bytes(token));
         let path = self
             .root
             .canonicalize()
@@ -552,6 +587,20 @@ impl Controller {
         let Some(_live) = self.enter(&run.report.thread) else {
             return Err(TaskError::Stale);
         };
+        // While this looked around, they can have asked for the checks again or for a review, and a
+        // pass can have become too old.
+        if let (Some(grant), Some((mut before, request, _))) = (&mut grant, repaired) {
+            if self.checks.waits(&task.id).is_some()
+                || self.checks.place(&task.id) == advance::Place::User
+                || self.reviews.is_on(&task.id)
+            {
+                return Err(TaskError::Stale);
+            }
+            let facts = basis.facts(None, super::judge::now())?;
+            let (check, rows) = before.send_back(&request, &facts)?;
+            grant.checks.push(check);
+            grant.rows.extend(rows);
+        }
         // Commit the intent before creating a directory. Recovery never repeats a launch.
         let beside = match grant {
             None => (vec![], vec![]),
