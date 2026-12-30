@@ -856,7 +856,7 @@ pub fn chats_pane(nav: Nav) -> impl IntoElement {
         store.read(|s| {
             s.threads
                 .iter()
-                .filter(|t| t.kind != ThreadKind::Main)
+                .filter(|t| t.kind != ThreadKind::Main && !crate::managed::owns(t.id.as_ref()))
                 .filter(|t| s.board.thread_bots.get(t.id.as_ref()) == bot.as_ref())
                 .cloned()
                 .collect::<Vec<_>>()

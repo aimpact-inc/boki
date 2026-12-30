@@ -366,7 +366,7 @@ impl Controller {
         let turn_open = tv.thread.running().is_some() || tv.thread.next().is_some();
         if let Some(launch) = &run.launch {
             match execution::inspect(launch).await.map_err(error)? {
-                Some(receipt) => {
+                Some(mut receipt) => {
                     if let Some(old) = &run.receipt
                         && (old.address != receipt.address
                             || old.created_ms != receipt.created_ms
@@ -376,12 +376,20 @@ impl Controller {
                     }
                     run.report.terminal = Some(receipt.address.clone());
                     let finished = receipt.finished;
-                    run.receipt = Some(receipt);
                     if !finished {
-                        if run.report.phase != Phase::Stopping {
-                            run.set(Phase::Running, "Worker running");
+                        if run.report.phase == Phase::Stopping && tv.thread.running().is_none() {
+                            execution::stop(launch, &receipt).await.map_err(error)?;
+                            receipt.finished = true;
+                            run.receipt = Some(receipt);
+                        } else {
+                            run.receipt = Some(receipt);
+                            if run.report.phase != Phase::Stopping {
+                                run.set(Phase::Running, "Worker running");
+                            }
+                            return Ok(());
                         }
-                        return Ok(());
+                    } else {
+                        run.receipt = Some(receipt);
                     }
                 }
                 None if tv.thread.running().is_some() && run.receipt.is_none() => return Ok(()),

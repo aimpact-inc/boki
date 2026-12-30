@@ -439,6 +439,10 @@ impl BokiState {
 
     /// Selects a thread without auto-marking `ready-for-review` read/accepted/closed.
     pub fn select_thread(&mut self, thread_id: &str) {
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        if crate::managed::owns(thread_id) {
+            return;
+        }
         if self.threads.iter().any(|t| t.id.as_ref() == thread_id) {
             self.active_thread_id = SharedString::from(thread_id.to_owned());
         }

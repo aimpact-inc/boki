@@ -80,12 +80,19 @@ fn optional(field: Signal<SharedString>) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
+fn task_error(error: crate::tasks::TaskError) -> SharedString {
+    match error {
+        crate::tasks::TaskError::Dependency(e) => tr(e.key()),
+        other => say(&other.to_string()),
+    }
+}
+
 async fn ask<T>(send: impl FnOnce(Answer<T>)) -> Result<T, SharedString> {
     let (tx, rx) = oneshot::channel();
     send(tx);
     rx.await
         .map_err(|_| tr("code.hostGone"))?
-        .map_err(|error| say(&error.to_string()))
+        .map_err(task_error)
 }
 
 impl Desk {
@@ -356,6 +363,7 @@ impl Desk {
         if self.pending.get_untracked() {
             return;
         }
+        let stopping = matches!(action, Action::Stop(_));
         let generation = self.generation.get() + 1;
         self.generation.replace(generation);
         self.failure.set(None);
@@ -370,33 +378,43 @@ impl Desk {
                         return;
                     }
                     self.pending.set(false);
-                    match result {
+                    let (active, is_stopping) = match result {
                         Ok(report) => {
-                            if let Some(r) = report.as_ref().filter(|r| is_active(r.phase)) {
+                            let active = report.as_ref().is_some_and(|r| is_active(r.phase));
+                            let is_stopping =
+                                report.as_ref().is_some_and(|r| r.phase == Phase::Stopping);
+                            if let Some(r) = report.as_ref().filter(|_| active) {
                                 self.active.set(Some((id.clone(), revision, r.generation)));
-                            } else if self.active.with_untracked(|active| {
-                                active.as_ref().is_some_and(|(at, _, _)| *at == id)
+                            } else if self.active.with_untracked(|current| {
+                                current.as_ref().is_some_and(|(at, _, _)| *at == id)
                             }) {
                                 self.active.set(None);
                             }
                             let current = self.screen.with_untracked(
                                 |page| matches!(page, Screen::Detail(task) if task.id == id),
                             );
-                            if !current {
+                            if current {
+                                self.run.set(report);
+                                self.inspected.set(true);
+                            } else if !stopping {
                                 return;
                             }
-                            self.run.set(report);
-                            self.inspected.set(true);
+                            (active, is_stopping)
                         }
                         Err(error) => {
                             self.failure.set(Some(error));
                             return;
                         }
-                    }
-                    if !untracked(|| self.running()) {
+                    };
+                    if !active {
                         return;
                     }
-                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    let delay = if is_stopping {
+                        Duration::from_millis(250)
+                    } else {
+                        Duration::from_secs(2)
+                    };
+                    tokio::time::sleep(delay).await;
                     if self.generation.get() != generation {
                         return;
                     }
@@ -404,6 +422,197 @@ impl Desk {
                 }
             })
         });
+    }
+
+    pub fn waiting(self) -> usize {
+        self.store.read(|s| {
+            s.pending_approvals
+                .keys()
+                .filter(|id| crate::managed::owns(id))
+                .count()
+        })
+    }
+
+    fn pending_approval(self) -> Option<(SharedString, crate::store::PendingApproval)> {
+        self.store.read(|s| {
+            s.pending_approvals
+                .iter()
+                .find(|(id, _)| crate::managed::owns(id))
+                .map(|(id, ask)| (id.clone(), ask.clone()))
+        })
+    }
+
+    fn active_project_root(self) -> Option<String> {
+        let (task_id, _, _) = self.active.get()?;
+        self.board.with(|board| {
+            let board = board.as_ref()?;
+            let task = board.tasks.iter().find(|t| t.id == task_id)?;
+            board
+                .projects
+                .iter()
+                .find(|p| p.id == task.project)
+                .map(|p| p.root.clone())
+        })
+    }
+
+    pub(super) fn waiting_in_filter(self, project: Option<String>) -> bool {
+        self.waiting() > 0
+            && match (project, self.active_project_root()) {
+                (Some(only), Some(root)) => only == root,
+                _ => true,
+            }
+    }
+
+    pub(super) fn waiting_elsewhere(self, project: Option<String>) -> usize {
+        if self.waiting() > 0 && !self.waiting_in_filter(project) {
+            self.waiting()
+        } else {
+            0
+        }
+    }
+
+    pub(super) fn sync_waiting(self, code: CodeStore) {
+        if self.waiting() == 0
+            || self.pending.get_untracked()
+            || !untracked(|| super::code::ready(code))
+        {
+            return;
+        }
+        if self.board.with_untracked(Option::is_none) {
+            self.load(false);
+        }
+        if self.active.with_untracked(Option::is_none) {
+            let generation = self.generation.get();
+            self.owner.run(|| {
+                spawn(async move {
+                    let Ok(active) = ask(|answer| self.store.active_code_task(answer)).await else {
+                        return;
+                    };
+                    if generation == self.generation.get()
+                        && self.active.with_untracked(Option::is_none)
+                    {
+                        self.active.set(active);
+                    }
+                })
+            });
+        }
+    }
+
+    pub fn open_waiting(self, code: CodeStore) {
+        code.to_inbox();
+        self.open.set(true);
+        self.store.set_desktop_tab(DesktopTab::Code);
+        let existing = self.active.get_untracked().and_then(|(id, _, _)| {
+            self.board
+                .with_untracked(|b| b.as_ref()?.tasks.iter().find(|t| t.id == id).cloned())
+        });
+        if let Some(task) = existing {
+            self.go(Screen::Detail(Box::new(task.clone())));
+            self.manage(task, Action::Inspect);
+            return;
+        }
+        if self.pending.get_untracked() {
+            return;
+        }
+        let generation = self.generation.get() + 1;
+        self.generation.replace(generation);
+        self.pending.set(true);
+        self.failure.set(None);
+        self.owner.run(|| {
+            spawn(async move {
+                let active = ask(|answer| self.store.active_code_task(answer)).await;
+                let board = ask(|answer| {
+                    self.store.tasks(
+                        TaskQuery {
+                            limit: PAGE,
+                            ..Default::default()
+                        },
+                        answer,
+                    )
+                })
+                .await;
+                if self.generation.get() != generation {
+                    return;
+                }
+                self.pending.set(false);
+                if let Ok(active) = active {
+                    self.active.set(active);
+                }
+                match board {
+                    Ok(view) => {
+                        let target = self
+                            .active
+                            .get_untracked()
+                            .or_else(|| view.active.clone())
+                            .and_then(|(id, _, _)| view.tasks.iter().find(|t| t.id == id).cloned());
+                        if view.active.is_some() {
+                            self.active.set(view.active.clone());
+                        }
+                        self.board.set(Some(view));
+                        if let Some(task) = target {
+                            self.go(Screen::Detail(Box::new(task.clone())));
+                            self.manage(task, Action::Inspect);
+                        } else {
+                            self.go(Screen::Board);
+                        }
+                    }
+                    Err(error) => self.failure.set(Some(error)),
+                }
+            })
+        });
+    }
+
+    pub(super) fn inbox_row(self, code: CodeStore) -> impl IntoElement {
+        when(
+            move || self.waiting_in_filter(code.project()),
+            move || {
+                let title = computed(move || {
+                    let active = self.active.get();
+                    self.board
+                        .with(|b| {
+                            let (id, _, _) = active.as_ref()?;
+                            Some(
+                                b.as_ref()?
+                                    .tasks
+                                    .iter()
+                                    .find(|t| t.id == *id)?
+                                    .brief
+                                    .title
+                                    .clone()
+                                    .into(),
+                            )
+                        })
+                        .unwrap_or_else(|| tr("code.task"))
+                });
+                let detail = computed(move || {
+                    let mut parts = vec![tr("status.needsYou").to_string()];
+                    if let Some((_, ask)) = self.pending_approval()
+                        && !ask.target.is_empty()
+                    {
+                        parts.push(say(&ask.target).to_string());
+                    }
+                    if let Some(root) = self.active_project_root() {
+                        parts.push(code.read(|s| s.project_name(&root)));
+                    }
+                    SharedString::from(parts.join(" · "))
+                });
+                let line = crate::ui::Line {
+                    title,
+                    detail,
+                    look: computed(|| crate::ui::thread_look(crate::store::ThreadStatus::NeedsYou)),
+                    unread: computed(|| false),
+                    selected: computed(|| false),
+                };
+                crate::ui::line_row(
+                    "code-task-inbox-row",
+                    line,
+                    false,
+                    crate::ui::icon_tile("square-kanban"),
+                    view(),
+                    move || self.open_waiting(code),
+                )
+            },
+        )
     }
 
     /// Recovery belongs to the unavailable page. Do not load the board or replace a
@@ -668,6 +877,9 @@ fn list(d: Desk) -> impl IntoElement {
                     cancelled = counts.cancelled
                 )
             }));
+            let waiting_task = (d.waiting() > 0)
+                .then(|| d.active.get().map(|(id, _, _)| id))
+                .flatten();
             for word in [
                 "status.working",
                 "code.review",
@@ -687,7 +899,14 @@ fn list(d: Desk) -> impl IntoElement {
                             .find(|p| p.id == t.project)
                             .map_or_else(|| tr("code.unbound"), project_name);
                         let detail = if let Some(state) = board.phases.get(&t.id) {
-                            format!("{} · {}", tr(phase(*state)), project).into()
+                            let status = if *state == Phase::Running
+                                && waiting_task.as_deref() == Some(t.id.as_str())
+                            {
+                                "status.needsYou"
+                            } else {
+                                phase(*state)
+                            };
+                            format!("{} · {}", tr(status), project).into()
                         } else if t.pause_reason.is_empty() {
                             project
                         } else {
@@ -899,7 +1118,17 @@ fn detail(d: Desk, task: Task) -> impl IntoElement {
         top = top.child(label(task.brief.goal.clone()));
     }
     if let Some(Source::Message { thread, .. }) = &task.source {
-        top = top.child(caption(format!("{} · {}", tr("code.fromMessage"), thread)));
+        let name = d.store.read_untracked(|s| {
+            s.threads
+                .iter()
+                .find(|t| t.id.as_ref() == thread)
+                .map(|t| crate::conversation::thread_name(s, t))
+        });
+        let from = match name.filter(|name| !name.is_empty()) {
+            Some(name) => SharedString::from(format!("{} · {name}", tr("code.fromMessage"))),
+            None => tr("code.fromMessage"),
+        };
+        top = top.child(caption(from));
     }
     for item in &task.brief.criteria {
         top = top.child(label(format!("• {item}")));
@@ -1125,16 +1354,14 @@ fn run_panel(d: Desk, task: Task) -> impl IntoElement {
             };
             let mut body = panel("task-execution").child(heading(tr(phase(r.phase))));
             if !r.summary.is_empty() {
-                body = body.child(label(r.summary));
+                body = body.child(label(say(&r.summary)));
             }
             if !r.checkout.is_empty() {
                 body = body.child(mono(r.checkout));
             }
             if !r.base.is_empty() {
-                body = body.child(mono(r.base));
-            }
-            if let Some(terminal) = r.terminal {
-                body = body.child(caption(terminal));
+                let short: String = r.base.chars().take(12).collect();
+                body = body.child(mono(short));
             }
             if !r.check.is_empty() {
                 body = body.child(section("code.checks", mono(r.check)));
