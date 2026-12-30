@@ -1,6 +1,7 @@
 //! The desktop task board. Only the owning window may submit a command. A conversation
 //! contributes a draft; choosing its project and saving it are separate user actions.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use nsh_core::prelude::*;
@@ -18,8 +19,8 @@ use crate::code::CodeStore;
 use crate::managed::{Action, Phase, Report, Work, WorkAction};
 use crate::store::{BokiStore, DesktopTab};
 use crate::tasks::{
-    Answer, Brief, Column, Project, Source, Step, Task, TaskAction, TaskChange, TaskCommand,
-    TaskQuery, TaskState, TaskView,
+    Answer, ApprovalOwner, Brief, Column, GitHubNumber, GitHubType, Project, Source, Step, Task,
+    TaskAction, TaskChange, TaskCommand, TaskQuery, TaskState, TaskView,
 };
 use crate::trf;
 use crate::ui::{
@@ -52,7 +53,8 @@ impl Screen {
 #[derive(Clone, Copy)]
 struct Draft {
     edit: Signal<Option<Task>>,
-    source: Signal<Option<Source>>,
+    source: Signal<Option<Source<GitHubNumber>>>,
+    github: Signal<SharedString>,
     title: Signal<SharedString>,
     goal: Signal<SharedString>,
     criteria: Signal<SharedString>,
@@ -65,6 +67,7 @@ struct Registration {
     change: Signal<Option<Project>>,
     folder: Signal<SharedString>,
     remote: Signal<SharedString>,
+    remotes: Signal<Option<(String, Vec<String>)>>,
     target: Signal<SharedString>,
     preview: Signal<Option<Project>>,
     resume: Signal<bool>,
@@ -95,10 +98,11 @@ pub struct Desk {
     opened: Signal<Option<(String, Option<Printed>)>>,
     rules: rules::Form,
     active: Signal<Option<(String, u64, u64)>>,
-    /// The active task when the board does not list it.
-    beyond: Signal<Option<Box<(Task, Project)>>>,
+    approval_owners: Signal<BTreeMap<String, ApprovalOwner>>,
+    approval_projects: Signal<BTreeMap<String, String>>,
     inspected: Signal<bool>,
     generation: Stored<u64>,
+    opening: Stored<u64>,
 }
 
 fn field() -> Signal<SharedString> {
@@ -137,6 +141,7 @@ impl Desk {
             draft: Draft {
                 edit: signal(None),
                 source: signal(None),
+                github: field(),
                 title: field(),
                 goal: field(),
                 criteria: field(),
@@ -147,6 +152,7 @@ impl Desk {
                 change: signal(None),
                 folder: field(),
                 remote: field(),
+                remotes: signal(None),
                 target: field(),
                 preview: signal(None),
                 resume: signal(false),
@@ -161,9 +167,11 @@ impl Desk {
             opened: signal(None),
             rules: rules::Form::new(),
             active: signal(None),
-            beyond: signal(None),
+            approval_owners: signal(BTreeMap::new()),
+            approval_projects: signal(BTreeMap::new()),
             inspected: signal(false),
             generation: stored(0),
+            opening: stored(0),
         }
     }
 
@@ -189,7 +197,13 @@ impl Desk {
         });
     }
 
-    pub fn compose(self, code: CodeStore, title: String, goal: String, source: Option<Source>) {
+    pub fn compose(
+        self,
+        code: CodeStore,
+        title: String,
+        goal: String,
+        source: Option<Source<GitHubNumber>>,
+    ) {
         if !untracked(|| super::code::tasks_ready(code)) || self.pending.get_untracked() {
             return;
         }
@@ -203,7 +217,13 @@ impl Desk {
         self.load(false);
     }
 
-    fn write(self, edit: Option<Task>, title: String, goal: String, source: Option<Source>) {
+    fn write(
+        self,
+        edit: Option<Task>,
+        title: String,
+        goal: String,
+        source: Option<Source<GitHubNumber>>,
+    ) {
         let d = self.draft;
         d.title.set(title.into());
         d.goal.set(goal.into());
@@ -229,6 +249,7 @@ impl Desk {
             }));
         d.edit.set(edit);
         d.source.set(source);
+        d.github.set(SharedString::default());
         self.go(Screen::Write);
     }
 
@@ -250,6 +271,7 @@ impl Desk {
                 .unwrap_or_default()
                 .into(),
         );
+        r.remotes.set(None);
         r.target.set(
             project
                 .as_ref()
@@ -309,10 +331,6 @@ impl Desk {
                         }
                         self.active.set(view.active.clone());
                         self.board.set(Some(view));
-                        if untracked(|| self.waiting() > 0) {
-                            // Without its title the row still leads to it.
-                            let _ = self.look_beyond().await;
-                        }
                     }
                     Err(error) => self.failure.set(Some(error)),
                 }
@@ -401,12 +419,50 @@ impl Desk {
         };
         let original = values();
         let (folder, remote, target) = original.clone();
+        r.preview.set(None);
+        let same_folder = r
+            .remotes
+            .with_untracked(|seen| seen.as_ref().is_some_and(|(at, _)| at == &folder));
+        let from_this_checkout = r.change.with_untracked(|project| {
+            project
+                .as_ref()
+                .is_some_and(|project| project.root == folder)
+        });
+        let remote = remote.filter(|_| same_folder || from_this_checkout);
         self.pending.set(true);
         self.failure.set(None);
         self.owner.run(|| {
             spawn(async move {
+                let listed = ask(|answer| self.store.project_remotes(folder.clone(), answer)).await;
+                if original != values() {
+                    self.pending.set(false);
+                    return;
+                }
+                let listed = match listed {
+                    Ok(listed) => listed,
+                    Err(error) => {
+                        self.pending.set(false);
+                        self.failure.set(Some(error));
+                        return;
+                    }
+                };
+                let selected = remote.filter(|remote| listed.contains(remote));
+                let selected = selected.or_else(|| (listed.len() == 1).then(|| listed[0].clone()));
+                if selected.is_none() {
+                    r.remote.set(SharedString::default());
+                    r.remotes.set(Some((folder, listed.clone())));
+                    self.pending.set(false);
+                    self.failure.set(Some(tr(if listed.is_empty() {
+                        "code.noRemotes"
+                    } else {
+                        "code.remoteHint"
+                    })));
+                    return;
+                }
+                r.remotes.set(Some((folder.clone(), listed)));
                 let result =
-                    ask(|answer| self.store.preview_project(folder, remote, target, answer)).await;
+                    ask(|answer| self.store.preview_project(folder, selected, target, answer))
+                        .await;
                 self.pending.set(false);
                 if original != values() {
                     return;
@@ -450,6 +506,52 @@ impl Desk {
         let rest = reason.trim().strip_prefix(offered.trim());
         let rest = rest.filter(|rest| rest.is_empty() || rest.starts_with('\n'));
         rest.unwrap_or(&reason).trim().to_owned()
+    }
+
+    fn can_open_task(self, code: CodeStore) -> bool {
+        if !untracked(|| super::code::tasks_ready(code)) {
+            return false;
+        }
+        if self.pending.get_untracked() {
+            toast_info(tr("code.waitForBoard"));
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn open_found_task(self, code: CodeStore, id: String) {
+        if !self.can_open_task(code) {
+            return;
+        }
+        let generation = self.generation.get();
+        let opening = self.opening.get() + 1;
+        self.opening.replace(opening);
+        let identity = untracked(|| code.identity());
+        self.owner.run(|| {
+            spawn(async move {
+                let found = ask(|answer| self.store.work(id, WorkAction::Look, answer)).await;
+                if self.generation.get() != generation
+                    || self.opening.get() != opening
+                    || untracked(|| code.identity()) != identity
+                    || self.store.read_untracked(|s| s.desktop_tab) != DesktopTab::Code
+                    || !untracked(|| super::code::tasks_ready(code))
+                    || self.pending.get_untracked()
+                {
+                    return;
+                }
+                match found {
+                    Ok(work) => {
+                        code.to_inbox();
+                        self.open.set(true);
+                        self.store.set_desktop_tab(DesktopTab::Code);
+                        self.look_at(work.basis.task);
+                    }
+                    Err(error) => {
+                        toast_error(error);
+                    }
+                }
+            })
+        });
     }
 
     fn look_at(self, task: Task) {
@@ -621,203 +723,202 @@ impl Desk {
         });
     }
 
-    pub fn waiting(self) -> usize {
-        self.store.read(|s| {
-            s.pending_approvals
-                .keys()
-                .filter(|id| crate::managed::owns(id))
-                .count()
-        })
-    }
-
-    fn pending_approval(self) -> Option<(SharedString, crate::store::PendingApproval)> {
+    fn pending_approval_threads(self) -> BTreeMap<String, String> {
         self.store.read(|s| {
             s.pending_approvals
                 .iter()
-                .find(|(id, _)| crate::managed::owns(id))
-                .map(|(id, ask)| (id.clone(), ask.clone()))
+                .filter(|(thread, _)| crate::managed::owns(thread))
+                .map(|(thread, ask)| (thread.to_string(), ask.attempt_id.to_string()))
+                .collect()
         })
     }
 
-    fn active_task(self) -> Option<(Task, Project)> {
-        let (id, _, _) = self.active.get()?;
-        let listed = self.board.with(|board| {
-            let board = board.as_ref()?;
-            let task = board.tasks.iter().find(|t| t.id == id)?;
-            let project = board.projects.iter().find(|p| p.id == task.project)?;
-            Some((task.clone(), project.clone()))
+    fn remember_approvals(self, view: &TaskView) {
+        self.approval_projects.set(
+            view.projects
+                .iter()
+                .map(|p| (p.id.clone(), p.root.clone()))
+                .collect(),
+        );
+        self.approval_owners.set(view.approval_owners.clone());
+    }
+
+    pub(super) fn track_approvals(self, code: CodeStore) {
+        let pending = computed(move || self.pending_approval_threads());
+        let ready = computed(move || super::code::tasks_ready(code).then(|| code.identity()));
+        let requests = stored(0u64);
+        effect(move || {
+            let expected = pending.get();
+            let request = requests.get() + 1;
+            requests.replace(request);
+            let current_identity = ready.get();
+            self.approval_owners.update(|owners| {
+                owners.retain(|thread, owner| {
+                    current_identity == Some(owner.identity)
+                        && expected.get(thread) == Some(&owner.attempt)
+                })
+            });
+            let Some(identity) = current_identity.filter(|_| !expected.is_empty()) else {
+                self.approval_projects.set(BTreeMap::new());
+                return;
+            };
+            // A board refresh can prompt a fresh lookup, but its slower response
+            // must never overwrite the current attempt's approval ownership.
+            self.board.with(|_| ());
+            self.owner.run(|| {
+                spawn(async move {
+                    let current = || {
+                        requests.get() == request
+                            && pending.get_untracked() == expected
+                            && ready.get_untracked() == Some(identity)
+                    };
+                    while current() {
+                        let answer = ask(|answer| {
+                            self.store.tasks(
+                                TaskQuery {
+                                    approvals_only: true,
+                                    limit: 1,
+                                    ..Default::default()
+                                },
+                                answer,
+                            )
+                        })
+                        .await;
+                        if !current() {
+                            return;
+                        }
+                        if let Ok(view) = answer
+                            && view
+                                .approval_owners
+                                .values()
+                                .all(|owner| owner.identity == identity)
+                        {
+                            self.remember_approvals(&view);
+                            // A pending event can precede its durable launch. Keep matching
+                            // owners visible while the missing association catches up.
+                            if expected.iter().all(|(thread, attempt)| {
+                                view.approval_owners
+                                    .get(thread)
+                                    .is_some_and(|owner| &owner.attempt == attempt)
+                            }) {
+                                return;
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    }
+                })
+            });
         });
-        listed.or_else(|| {
-            self.beyond
-                .with(|it| it.as_deref().filter(|(task, _)| task.id == id).cloned())
+    }
+
+    fn waiting_tasks(self) -> BTreeMap<String, (Task, usize, SharedString)> {
+        self.approval_owners.with(|owners| {
+            self.store.read(|state| {
+                let mut waiting = BTreeMap::new();
+                for (thread, owner) in owners {
+                    let Some(ask) = state
+                        .pending_approvals
+                        .get(thread.as_str())
+                        .filter(|ask| ask.attempt_id.as_ref() == owner.attempt)
+                    else {
+                        continue;
+                    };
+                    let (_, count, _) = waiting
+                        .entry(owner.task.id.clone())
+                        .or_insert_with(|| (owner.task.clone(), 0, ask.target.clone()));
+                    *count += 1;
+                }
+                waiting
+            })
         })
     }
 
-    /// The board lists one page of the tasks, of one project at times. Asks for the active task when
-    /// it is not there.
-    async fn look_beyond(self) -> Result<(), SharedString> {
-        let Some((id, _, _)) = self.active.get_untracked() else {
-            return Ok(());
-        };
-        if untracked(|| self.active_task().is_some()) {
-            return Ok(());
-        }
-        let work = ask(|answer| self.store.work(id, WorkAction::Look, answer)).await?;
-        let found = (work.basis.task, work.basis.project);
-        self.beyond.set(Some(Box::new(found)));
-        Ok(())
+    pub fn waiting(self) -> usize {
+        self.waiting_tasks().len()
     }
 
-    fn active_project_root(self) -> Option<String> {
-        self.active_task().map(|(_, project)| project.root)
+    fn waiting_project(self, task: &Task, project: Option<&str>) -> bool {
+        project.is_none_or(|only| {
+            self.approval_projects
+                .with(|projects| projects.get(&task.project).is_some_and(|root| root == only))
+        })
     }
 
     pub(super) fn waiting_in_filter(self, project: Option<String>) -> bool {
-        self.waiting() > 0
-            && match (project, self.active_project_root()) {
-                (Some(only), Some(root)) => only == root,
-                _ => true,
-            }
+        self.waiting_tasks()
+            .into_values()
+            .any(|(task, _, _)| self.waiting_project(&task, project.as_deref()))
     }
 
     pub(super) fn waiting_elsewhere(self, project: Option<String>) -> usize {
-        if self.waiting() > 0 && !self.waiting_in_filter(project) {
-            self.waiting()
-        } else {
-            0
-        }
+        self.waiting_tasks()
+            .into_values()
+            .filter(|(task, _, _)| !self.waiting_project(task, project.as_deref()))
+            .count()
     }
 
-    pub(super) fn sync_waiting(self, code: CodeStore) {
-        if self.waiting() == 0
-            || self.pending.get_untracked()
-            || !untracked(|| super::code::tasks_ready(code))
-        {
-            return;
-        }
-        if self.board.with_untracked(Option::is_none) {
-            self.load(false);
-        }
-        let generation = self.generation.get();
-        self.owner.run(|| {
-            spawn(async move {
-                if self.active.with_untracked(Option::is_none) {
-                    let Ok(active) = ask(|answer| self.store.active_code_task(answer)).await else {
-                        return;
-                    };
-                    if generation == self.generation.get()
-                        && self.active.with_untracked(Option::is_none)
-                    {
-                        self.active.set(active);
-                    }
-                }
-                // A board that is still to come looks by itself.
-                if self.board.with_untracked(Option::is_some) {
-                    let _ = self.look_beyond().await;
-                }
-            })
-        });
-    }
-
-    pub fn open_waiting(self, code: CodeStore) {
-        code.to_inbox();
-        self.open.set(true);
-        self.store.set_desktop_tab(DesktopTab::Code);
-        if let Some((task, _)) = untracked(|| self.active_task()) {
-            self.look_at(task);
-            return;
-        }
-        if self.pending.get_untracked() {
-            return;
-        }
-        let generation = self.generation.get() + 1;
-        self.generation.replace(generation);
-        self.pending.set(true);
-        self.failure.set(None);
-        self.owner.run(|| {
-            spawn(async move {
-                let active = ask(|answer| self.store.active_code_task(answer)).await;
-                let board = ask(|answer| {
-                    self.store.tasks(
-                        TaskQuery {
-                            limit: PAGE,
-                            ..Default::default()
-                        },
-                        answer,
-                    )
-                })
-                .await;
-                if self.generation.get() != generation {
-                    return;
-                }
-                if let Ok(active) = active {
-                    self.active.set(active);
-                }
-                let view = match board {
-                    Ok(view) => view,
-                    Err(error) => {
-                        self.pending.set(false);
-                        self.failure.set(Some(error));
-                        return;
-                    }
-                };
-                if view.active.is_some() {
-                    self.active.set(view.active.clone());
-                }
-                self.board.set(Some(view));
-                let looked = self.look_beyond().await;
-                if self.generation.get() != generation {
-                    return;
-                }
-                self.pending.set(false);
-                match untracked(|| self.active_task()) {
-                    Some((task, _)) => self.look_at(task),
-                    None => {
-                        self.go(Screen::Board);
-                        self.failure.set(looked.err());
-                    }
-                }
-            })
-        });
-    }
-
-    pub(super) fn inbox_row(self, code: CodeStore) -> impl IntoElement {
-        when(
-            move || super::code::tasks_ready(code) && self.waiting_in_filter(code.project()),
-            move || {
-                let title = computed(move || {
-                    self.active_task()
-                        .map_or_else(|| tr("code.task"), |(task, _)| task.brief.title.into())
-                });
-                let detail = computed(move || {
-                    let mut parts = vec![tr("status.needsYou").to_string()];
-                    if let Some((_, ask)) = self.pending_approval()
-                        && !ask.target.is_empty()
-                    {
-                        parts.push(say(&ask.target).to_string());
-                    }
-                    if let Some(root) = self.active_project_root() {
-                        parts.push(code.read(|s| s.project_name(&root)));
-                    }
-                    SharedString::from(parts.join(" · "))
-                });
-                let line = crate::ui::Line {
-                    title,
-                    detail,
-                    look: computed(|| crate::ui::thread_look(crate::store::ThreadStatus::NeedsYou)),
-                    unread: computed(|| false),
-                    selected: computed(|| false),
-                };
-                crate::ui::line_row(
-                    "code-task-inbox-row",
-                    line,
-                    false,
-                    crate::ui::icon_tile("square-kanban"),
-                    view(),
-                    move || self.open_waiting(code),
+    pub(super) fn inbox_rows(self, code: CodeStore) -> impl IntoElement {
+        dynamic(move || {
+            let project = code.project();
+            view()
+                .children(
+                    self.waiting_tasks()
+                        .into_values()
+                        .filter(|(task, _, _)| self.waiting_project(task, project.as_deref()))
+                        .map(|(task, count, target)| {
+                            let mut detail = vec![tr("status.needsYou").to_string()];
+                            if count > 1 {
+                                detail
+                                    .push(trf!("code.pendingApprovals", count = count).to_string());
+                            } else if !target.is_empty() {
+                                detail.push(say(&target).to_string());
+                            }
+                            let root = self
+                                .approval_projects
+                                .with(|projects| projects.get(&task.project).cloned());
+                            if let Some(root) = root {
+                                detail.push(code.read(|s| s.project_name(&root)));
+                            }
+                            let line = crate::ui::Line {
+                                title: computed({
+                                    let title = task.brief.title.clone();
+                                    move || title.clone().into()
+                                }),
+                                detail: computed({
+                                    let detail = SharedString::from(detail.join(" · "));
+                                    move || detail.clone()
+                                }),
+                                look: computed(|| {
+                                    crate::ui::thread_look(crate::store::ThreadStatus::NeedsYou)
+                                }),
+                                unread: computed(|| false),
+                                selected: computed(|| false),
+                            };
+                            crate::ui::line_row(
+                                "code-task-inbox-row",
+                                line,
+                                false,
+                                crate::ui::icon_tile("square-kanban"),
+                                view(),
+                                move || {
+                                    if !self.can_open_task(code)
+                                        || !untracked(|| {
+                                            self.waiting_tasks().contains_key(&task.id)
+                                        })
+                                    {
+                                        return;
+                                    }
+                                    code.to_inbox();
+                                    self.open.set(true);
+                                    self.store.set_desktop_tab(DesktopTab::Code);
+                                    self.look_at(task.clone());
+                                },
+                            )
+                        })
+                        .collect::<Vec<_>>(),
                 )
-            },
-        )
+                .into_element()
+        })
     }
 
     /// Recovery belongs to the unavailable page. Do not load the board or replace a
@@ -903,7 +1004,7 @@ impl Desk {
     }
 }
 
-pub fn page(nav: Nav) -> impl IntoElement {
+pub fn page(nav: Nav, code: CodeStore) -> impl IntoElement {
     let d = nav.tasks;
     let page = element_ref();
     let shown = stored(d.screen.get_untracked());
@@ -962,6 +1063,11 @@ pub fn page(nav: Nav) -> impl IntoElement {
                     },
                 )),
         )
+        .child(
+            view()
+                .app_class("px-5")
+                .child(super::code::last_confirmed(code)),
+        )
         .child(when(move || d.pending.get(), spinner))
         .child(when(
             move || d.failure.with(Option::is_some),
@@ -1005,6 +1111,14 @@ fn project_name(p: &Project) -> SharedString {
     }
 }
 
+fn project_for_board(p: &Project, needs_check: bool) -> SharedString {
+    if needs_check {
+        format!("{} · {}", project_name(p), tr("code.projectUnverified")).into()
+    } else {
+        project_name(p)
+    }
+}
+
 fn projects(d: Desk, filter: bool) -> impl IntoElement {
     dynamic(move || {
         let selected = if filter {
@@ -1028,7 +1142,8 @@ fn projects(d: Desk, filter: bool) -> impl IntoElement {
         if let Some(board) = d.board.get() {
             for p in board.projects {
                 let checked = selected.as_ref() == Some(&p.id);
-                let name = project_name(&p);
+                let needs_check = board.projects_needing_verification.contains(&p.id);
+                let name = project_for_board(&p, needs_check);
                 if checked {
                     label = name.clone();
                 }
@@ -1040,7 +1155,7 @@ fn projects(d: Desk, filter: bool) -> impl IntoElement {
                             d.draft.project.set(Some(p.id.clone()));
                         }
                     })
-                    .disabled(!filter && p.binding.is_none()),
+                    .disabled(!filter && (p.binding.is_none() || needs_check)),
                 );
             }
         }
@@ -1104,20 +1219,23 @@ fn list(d: Desk) -> impl IntoElement {
             }
             let filter = d.filter.get();
             for p in &board.projects {
-                if filter.as_ref() == Some(&p.id) || (filter.is_none() && p.binding.is_none()) {
+                let needs_check = board.projects_needing_verification.contains(&p.id);
+                if filter.as_ref() == Some(&p.id)
+                    || (filter.is_none() && (p.binding.is_none() || needs_check))
+                {
                     let project = p.clone();
                     let rules = p.clone();
                     list = list.child(
                         rows().child(
                             row()
                                 .child(row_text(
-                                    project_name(p),
+                                    project_for_board(p, needs_check),
                                     p.target.clone().unwrap_or_default(),
                                 ))
                                 .child(quiet_btn(
                                     "project-rules",
                                     move || tr("rules.open"),
-                                    d.pending,
+                                    move || d.pending.get() || needs_check,
                                     move || d.rules_of(rules.clone()),
                                 ))
                                 .child(quiet_btn(
@@ -1152,9 +1270,7 @@ fn list(d: Desk) -> impl IntoElement {
                     cancelled = counts.cancelled
                 )
             }));
-            let waiting_task = (d.waiting() > 0)
-                .then(|| d.active.get().map(|(id, _, _)| id))
-                .flatten();
+            let waiting_tasks = d.waiting_tasks();
             for word in [
                 "status.working",
                 "code.review",
@@ -1177,7 +1293,7 @@ fn list(d: Desk) -> impl IntoElement {
                         // Once there is a version, that tells more than its run.
                         let stage = board.stages.get(&t.id).map(|it| work::stage(*it));
                         let phase = board.phases.get(&t.id).map(|it| (*it, phase(*it)));
-                        let waits = waiting_task.as_deref() == Some(t.id.as_str());
+                        let waits = waiting_tasks.contains_key(&t.id);
                         let state = match (stage, phase) {
                             (_, Some((Phase::Running, _))) if waits => Some("status.needsYou"),
                             (Some(stage), Some((Phase::Ended, _))) => Some(stage),
@@ -1225,16 +1341,34 @@ fn registration(d: Desk) -> impl IntoElement {
             "code.folder",
             folder_input("project-folder", "project-choose", "code.folder", r.folder),
         ))
-        .child(form_field(
-            "code.remote",
-            text_input(
-                "project-remote",
+        .child(dynamic(move || {
+            let folder = r.folder.get();
+            let Some((_, remotes)) = r.remotes.get().filter(|(at, _)| at == folder.trim()) else {
+                return view().into_element();
+            };
+            if remotes.len() < 2 {
+                return view().into_element();
+            }
+            let selected = r.remote.get();
+            let label = if selected.is_empty() {
+                tr("code.remoteHint")
+            } else {
+                selected.clone()
+            };
+            let picks = remotes
+                .into_iter()
+                .map(|remote| {
+                    Pick::choice(remote.clone(), remote == selected.as_ref(), move || {
+                        r.remote.set(remote.clone().into())
+                    })
+                })
+                .collect();
+            form_field(
                 "code.remote",
-                "code.remoteHint",
-                true,
-                r.remote,
-            ),
-        ))
+                pick_btn("project-remote", false, label, picks),
+            )
+            .into_element()
+        }))
         .child(form_field(
             "code.target",
             text_input(
@@ -1314,8 +1448,23 @@ fn draft(d: Desk) -> impl IntoElement {
             )),
         ))
     };
+    let from_message = fields.source.get_untracked().is_some();
+    let body = if edit.is_none() && !from_message {
+        body.child(form_field(
+            "code.githubNumber",
+            text_input(
+                "task-github",
+                "code.githubNumber",
+                "code.githubNumberHint",
+                true,
+                fields.github,
+            ),
+        ))
+    } else {
+        body
+    };
     body.child(when(
-        move || fields.source.with(Option::is_some),
+        move || from_message,
         || caption(move || tr("code.confirmMessage")),
     ))
     .child(form_field(
@@ -1347,10 +1496,28 @@ fn draft(d: Desk) -> impl IntoElement {
     ))
     .child(primary_btn(
         "task-save",
-        move || tr("action.save"),
+        move || {
+            tr(if from_message {
+                "code.adoptDraft"
+            } else {
+                "action.save"
+            })
+        },
         move || {
             d.pending.get()
-                || fields.project.with(Option::is_none)
+                || fields.project.with(|id| {
+                    id.as_ref().is_none_or(|id| {
+                        d.board.with(|board| {
+                            board.as_ref().is_none_or(|board| {
+                                !board
+                                    .projects
+                                    .iter()
+                                    .any(|p| p.id == *id && p.binding.is_some())
+                                    || board.projects_needing_verification.contains(id)
+                            })
+                        })
+                    })
+                })
                 || fields.title.with(|s| s.trim().is_empty())
         },
         move || {
@@ -1368,10 +1535,20 @@ fn draft(d: Desk) -> impl IntoElement {
             if let Some(task) = &edit {
                 d.change(task, TaskChange::Edit(brief))
             } else if let Some(project) = fields.project.get_untracked() {
+                let source = match optional(fields.github) {
+                    None => fields.source.get_untracked(),
+                    Some(input) => {
+                        let Ok(number) = input.parse::<i32>() else {
+                            toast_error(tr("said.taskGithubNumber"));
+                            return;
+                        };
+                        Some(Source::GitHub(GitHubNumber { number }))
+                    }
+                };
                 d.submit(TaskAction::Create {
                     project,
                     brief,
-                    source: fields.source.get_untracked(),
+                    source,
                     parent: None,
                 })
             }
@@ -1409,6 +1586,13 @@ fn detail(d: Desk, task: Task) -> impl IntoElement {
             None => tr("code.fromMessage"),
         };
         top = top.child(caption(from));
+    }
+    if let Some(Source::GitHub(object)) = &task.source {
+        let (kind, number) = (object.object_type, object.number);
+        top = top.child(caption(move || match kind {
+            GitHubType::Issue => trf!("code.githubIssue", number = number),
+            GitHubType::PullRequest => trf!("code.githubPr", number = number),
+        }));
     }
     for item in &task.brief.criteria {
         top = top.child(label(format!("• {item}")));
@@ -1499,7 +1683,7 @@ fn task_actions(d: Desk, task: Task) -> impl IntoElement {
                             Some(edit.clone()),
                             edit.brief.title.clone(),
                             edit.brief.goal.clone(),
-                            edit.source.clone(),
+                            None,
                         )
                     },
                 ))

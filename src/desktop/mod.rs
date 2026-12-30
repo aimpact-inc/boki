@@ -608,6 +608,36 @@ fn settings_sidebar(nav: Nav) -> impl IntoElement {
 fn search_dialog(nav: Nav) -> impl IntoElement {
     let store = nav.store;
     let open = nav.searching;
+    #[cfg(target_os = "macos")]
+    let code_tasks = {
+        let matches = signal(Vec::<crate::tasks::TaskSearchItem>::new());
+        let available = computed(move || {
+            let code = nav.code?;
+            (open.get()
+                && store.read(|s| s.desktop_tab) == DesktopTab::Code
+                && code::tasks_ready(code))
+            .then(|| code.identity())
+        });
+        let wanted = stored(0u64);
+        effect(move || {
+            let request = wanted.get() + 1;
+            wanted.replace(request);
+            matches.set(vec![]);
+            if let Some(identity) = available.get() {
+                let (answer, receive) = tokio::sync::oneshot::channel();
+                store.search_code_tasks(answer);
+                spawn(async move {
+                    if let Ok(Ok(found)) = receive.await
+                        && available.get_untracked() == Some(identity)
+                        && request == wanted.get()
+                    {
+                        matches.set(found);
+                    }
+                });
+            }
+        });
+        matches
+    };
     let items = computed(move || {
         let mut items = Vec::new();
         if !open.get() {
@@ -621,6 +651,15 @@ fn search_dialog(nav: Nav) -> impl IntoElement {
         #[cfg(target_os = "macos")]
         if let Some((DesktopTab::Code, found)) = &coding {
             items.extend(found.iter().cloned());
+            if nav.code.is_some_and(code::tasks_ready) {
+                items.extend(code_tasks.get().into_iter().map(|task| {
+                    CommandItem::new(
+                        format!("task/{}", task.id),
+                        format!("{} · {}", task.title, task.project),
+                    )
+                    .group(tr("code.board"))
+                }));
+            }
         }
         nav.board.with(|b| {
             items.extend(nav::bots(b).map(|a| {

@@ -579,6 +579,8 @@ impl StoreBackend for Tasks {
             phases: phases.collect(),
             stages,
             active: None,
+            approval_owners: Default::default(),
+            projects_needing_verification: Default::default(),
             next: None,
             totals: TaskTotals {
                 todo: 3,

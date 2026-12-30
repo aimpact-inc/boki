@@ -809,11 +809,15 @@ impl Controller {
         self: &Arc<Self>,
         query: crate::tasks::TaskQuery,
     ) -> Result<crate::tasks::TaskView, TaskError> {
+        let ready = self.tasks.dependencies().readable().await?;
         let guard = self.gate.lock().await;
-        self.tasks.dependencies().readable().await?;
+        self.tasks.dependencies().still_current(&ready)?;
         let mut active = None;
+        let mut approval_owners = BTreeMap::new();
+        let mut approval_projects = BTreeMap::new();
         let (mut phases, mut other_runs) = (BTreeMap::new(), vec![]);
-        for id in keys(&*self.db, &self.tenant, AREA, "runs", "").await? {
+        let index = if query.approvals_only { ACTIVE } else { "runs" };
+        for id in keys(&*self.db, &self.tenant, AREA, index, "").await? {
             let mut run = match self.load(&id).await {
                 Ok(Some(run)) => run,
                 Ok(None) => continue,
@@ -823,18 +827,74 @@ impl Controller {
                 }
                 Err(error) => return Err(error),
             };
-            self.reconcile(&mut run).await?;
+            if !query.approvals_only {
+                self.reconcile(&mut run).await?;
+            }
             if run.report.phase.is_active() {
                 active = Some((run.task.clone(), run.revision, run.report.generation));
+            }
+            if run.report.phase == Phase::Running
+                && let Some(launch) = &run.launch
+                && launch.core_id == ready.core_id
+                && launch.socket == ready.socket
+                && let Some((task, project)) = self.approval_project(&run, &ready).await?
+            {
+                approval_projects.insert(project.id.clone(), project);
+                approval_owners.insert(
+                    run.report.thread.clone(),
+                    crate::tasks::ApprovalOwner {
+                        task,
+                        identity: ready.identity,
+                        attempt: launch.attempt.clone(),
+                    },
+                );
             }
             phases.insert(id, run.report.phase);
         }
         drop(guard);
+        // A slow or unavailable unrelated repository must not hide a pending approval.
+        // Actual approval always rechecks the task, project, live attempt and worktree.
+        if query.approvals_only {
+            self.tasks.dependencies().still_current(&ready)?;
+            return Ok(crate::tasks::TaskView {
+                approval_owners,
+                projects: approval_projects.into_values().collect(),
+                ..Default::default()
+            });
+        }
         let stages = self.stages(phases.keys()).await?;
-        let mut view = self.tasks.with_runs(query, phases, stages).await?;
+        let mut view = self.tasks.with_runs(&ready, query, phases, stages).await?;
         view.active = active;
+        view.approval_owners = approval_owners;
         view.other_runs = other_runs;
         Ok(view)
+    }
+
+    // This is only the local association. Approving separately checks the current remote
+    // permissions, attempt and checkout.
+    async fn approval_project(
+        &self,
+        run: &Run,
+        ready: &crate::tasks::Ready,
+    ) -> Result<Option<(Task, Project)>, TaskError> {
+        let task = match self.tasks.task(&run.task).await {
+            Ok(task) => task,
+            Err(TaskError::NoTask | TaskError::NeedsNewerBoki) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let project = match self.tasks.project(&task.project).await {
+            Ok(project) => project,
+            Err(TaskError::NoProject | TaskError::NeedsNewerBoki) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let bound = project.core_id.as_deref() == Some(ready.core_id.as_str())
+            && project.revision == run.project_revision
+            && project.common_dir == run.common
+            && project
+                .binding
+                .as_ref()
+                .is_some_and(|binding| binding.account_id == ready.account_id);
+        Ok(bound.then_some((task, project)))
     }
 
     /// What a crash has left. The checks first: their processes may still be there.

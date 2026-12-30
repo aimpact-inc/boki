@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use boki_app::bridge::{PersonalHostBridge, PersonalHostConfig, RuntimeSource};
 use boki_app::tasks::{
-    Brief, CoreSocket, DependencyError, Source, TaskAction, TaskChange, TaskCommand, TaskDone,
-    TaskError, TaskQuery, TaskState, TaskStore, TaskTotals, TaskView,
+    Brief, CoreSocket, DependencyError, GitHubNumber, GitHubType, Source, TaskAction, TaskChange,
+    TaskCommand, TaskDone, TaskError, TaskQuery, TaskState, TaskStore, TaskTotals, TaskView,
 };
 use byok_kernel::TenantId;
 use byok_remote::{
@@ -368,6 +368,66 @@ async fn a_new_task_goes_last_whatever_the_clock_says() {
 }
 
 #[tokio::test]
+async fn github_links_use_the_confirmed_repository_and_the_objects_stable_id() {
+    let home = Home::new();
+    let host = home.open();
+    let first = run(&host, register(&home.repository("one"))).await.unwrap();
+    let other = home.repository("two");
+    home.code.connect(&other, "sample/second");
+    let second = run(&host, register(&other)).await.unwrap();
+    let link = |project: &TaskDone, number, title| TaskAction::Create {
+        project: project.id.clone(),
+        brief: brief(title),
+        source: Some(Source::GitHub(GitHubNumber { number })),
+        parent: None,
+    };
+
+    let issue = run(&host, link(&first, 11, "First issue")).await.unwrap();
+    run(&host, link(&second, 11, "Same number")).await.unwrap();
+    run(&host, link(&first, 12, "Review changes"))
+        .await
+        .unwrap();
+    assert!(matches!(
+        run(&host, link(&first, 13, "Transferred")).await,
+        Err(TaskError::BindingChanged)
+    ));
+    assert!(matches!(
+        run(&host, link(&first, 14, "Missing")).await,
+        Err(TaskError::Refused(_))
+    ));
+    host.shutdown().await;
+    drop(host);
+
+    let host = home.open();
+    let duplicate = run(&host, link(&first, 11, "Another goal")).await.unwrap();
+    assert_eq!((duplicate.id, duplicate.created), (issue.id, false));
+    let view = all(&host).await;
+    assert_eq!(view.tasks.len(), 3);
+    for (title, repo, number, kind) in [
+        ("First issue", 42, 11, GitHubType::Issue),
+        ("Same number", 43, 11, GitHubType::Issue),
+        ("Review changes", 42, 12, GitHubType::PullRequest),
+    ] {
+        let task = view
+            .tasks
+            .iter()
+            .find(|task| task.brief.title == title)
+            .unwrap();
+        let Some(Source::GitHub(object)) = &task.source else {
+            panic!("lost GitHub source");
+        };
+        assert_eq!(object.host, "github.com");
+        assert_eq!(object.repository_id, repo);
+        assert_eq!(object.number, number);
+        assert_eq!(object.object_type, kind);
+        assert_eq!(object.node_id, format!("node-{repo}-{number}"));
+        assert_eq!(task.state, TaskState::Todo);
+        assert!(!view.phases.contains_key(&task.id));
+    }
+    host.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_cancelled_task_gives_its_source_back() {
     let home = Home::new();
     let host = home.open();
@@ -462,7 +522,7 @@ async fn what_a_newer_boki_wrote_stays_as_it_is_and_hides_nothing_else() {
         group: group.into(),
         at: 1,
     };
-    let body = json!({ "format": 2, "state": "running" }).to_string();
+    let body = json!({ "format": 3, "state": "running" }).to_string();
     let change_of = RowChange {
         area: area.into(),
         key: newer.id.clone(),
@@ -800,7 +860,28 @@ async fn a_host_without_either_dependency_cannot_write_tasks() {
         Err(TaskError::RepositoryUnavailable)
     ));
     home.code.state("ok");
-    assert!(all(&host).await.tasks.is_empty());
+    let available = home.repository("independent");
+    home.code.connect(&available, "sample/second");
+    let other = run(&host, register(&available)).await.unwrap();
+    home.code.state("revoked-first");
+    let list = all(&host).await;
+    assert_eq!(
+        list.projects_needing_verification,
+        [registered.id.clone()].into()
+    );
+    assert!(matches!(
+        run(&host, create(&registered.id, "Still refused")).await,
+        Err(TaskError::RepositoryUnavailable)
+    ));
+    let task = run(&host, create(&other.id, "Continue")).await.unwrap();
+    assert_eq!(all(&host).await.tasks[0].id, task.id);
+    home.code.state("ok");
+    assert!(all(&host).await.projects_needing_verification.is_empty());
+    home.code.state("changed-viewer");
+    assert!(matches!(
+        host.tasks(TaskQuery::default()).await,
+        Err(TaskError::Dependency(DependencyError::GhLogin))
+    ));
 }
 
 #[tokio::test]
@@ -1000,6 +1081,25 @@ async fn real_hc_and_github_verify_a_project_before_the_host_registers_it() {
     assert_eq!(view.projects[0].binding, preview.binding);
     assert_eq!(view.tasks[0].project, saved.id);
     assert_eq!(view.tasks[0].id, task.id);
+    let link = || TaskAction::Create {
+        project: saved.id.clone(),
+        brief: brief("Linked change"),
+        source: Some(Source::GitHub(GitHubNumber { number: 89 })),
+        parent: None,
+    };
+    let first = run(&reopened, link()).await.unwrap();
+    let again = run(&reopened, link()).await.unwrap();
+    assert!(first.created && !again.created);
+    assert_eq!(first.id, again.id);
+    let tasks = all(&reopened).await.tasks;
+    assert_eq!(tasks.len(), 2);
+    let linked = tasks.iter().find(|t| t.id == first.id).unwrap();
+    let Some(Source::GitHub(pr)) = &linked.source else {
+        panic!("expected a verified GitHub source");
+    };
+    assert_eq!(pr.object_type, GitHubType::PullRequest);
+    assert_eq!(pr.repository_id, 1_502_991_783);
+    assert!(!pr.node_id.is_empty());
     reopened.shutdown().await;
 }
 

@@ -103,6 +103,10 @@ pub trait StoreBackend: 'static {
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     fn board_action(&self, _action: crate::board::BoardAction) {}
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    fn search_code_tasks(&self, _answer: Answer<Vec<crate::tasks::TaskSearchItem>>) {}
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    fn project_remotes(&self, _folder: String, _answer: Answer<Vec<String>>) {}
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     fn preview_project(
         &self,
         _folder: String,
@@ -807,6 +811,20 @@ impl BokiStore {
             backend.board_action(action)
         }
     }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    pub fn search_code_tasks(&self, answer: Answer<Vec<crate::tasks::TaskSearchItem>>) {
+        if let Some(backend) = self.backend.with(|b| b.clone()) {
+            backend.search_code_tasks(answer);
+        }
+    }
+
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    pub fn project_remotes(&self, folder: String, answer: Answer<Vec<String>>) {
+        if let Some(backend) = self.backend.with(|b| b.clone()) {
+            backend.project_remotes(folder, answer);
+        }
+    }
+
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     pub fn preview_project(
         &self,

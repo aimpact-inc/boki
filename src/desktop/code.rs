@@ -2,7 +2,7 @@
 //! project, and the terminal of the one at hand.
 
 use nsh_base::{Terminal, TerminalApi};
-use nsh_core::prelude::*;
+use nsh_core::{element::after_answer, prelude::*};
 use nsh_design::{
     ButtonSize, ButtonVariant, CollapsibleOpen, CollapsibleTriggerLook, CommandItem, TabsValue,
     ToggleGroupValue, ToggleSize, button, collapsible, collapsible_trigger, sidebar_content,
@@ -57,6 +57,7 @@ pub fn mode_switch(nav: Nav, code: CodeStore) -> impl IntoElement {
         }
     });
     let waiting = waiting(nav, code);
+    nav.tasks.track_approvals(code);
     view().app_class("px-2 pb-1").child(
         tabs()
             .value(move || TabsValue::Controlled(Some(shown.get().into())))
@@ -465,11 +466,6 @@ fn inbox(nav: Nav, code: CodeStore) -> impl IntoElement {
         code.waiting_elsewhere() + tasks
     });
     let task_waits = computed(move || tasks.get() && nav.tasks.waiting_in_filter(code.project()));
-    effect(move || {
-        if tasks.get() && nav.tasks.waiting() > 0 {
-            nav.tasks.sync_waiting(code);
-        }
-    });
     let going_on = move || trf!("code.progress", count = working.with(Vec::len));
     let from = CameFrom {
         id: code.back_from(),
@@ -536,9 +532,14 @@ fn inbox(nav: Nav, code: CodeStore) -> impl IntoElement {
                                 "status.needsYou",
                                 view()
                                     .app_class("gap-0.5")
-                                    .child(
-                                        view().app_class("-mx-2").child(nav.tasks.inbox_row(code)),
-                                    )
+                                    .child(when(
+                                        move || task_waits.get(),
+                                        move || {
+                                            view()
+                                                .app_class("-mx-2")
+                                                .child(nav.tasks.inbox_rows(code))
+                                        },
+                                    ))
                                     .child(when(move || asks.with(|all| !all.is_empty()), {
                                         let from = from.clone();
                                         move || inbox_rows(code, asks, from.clone())
@@ -684,6 +685,10 @@ pub fn open_found(nav: Nav, code: CodeStore, kind: &str, id: &str) -> bool {
         return false;
     }
     match kind {
+        "task" => {
+            nav.tasks.open_found_task(code, id.to_owned());
+            return true;
+        }
         "tasks" => nav.tasks.show(code),
         "inbox" => code.to_inbox(),
         "project" => code.to_project(id.to_owned()),
@@ -752,7 +757,7 @@ pub fn code_page(nav: Nav, code: CodeStore) -> impl IntoElement {
             let content = match gate {
                 Gate::Open if board => {
                     nav.tasks.arrive();
-                    return super::tasks::page(nav).into_element();
+                    return super::tasks::page(nav, code).into_element();
                 }
                 Gate::Open => return sessions_page(nav, code).into_element(),
                 Gate::Checking => terminals::working().into_element(),
@@ -780,12 +785,27 @@ pub fn code_page(nav: Nav, code: CodeStore) -> impl IntoElement {
                     view()
                         .app_class("flex-1 items-center justify-center px-8 gap-4")
                         .child(content)
+                        .child(last_confirmed(code))
                         .child(nav.tasks.safe_stop())
                         .child(nav.tasks.safe_review_stop()),
                 )
                 .into_element()
         })
     })
+}
+
+pub(super) fn last_confirmed(code: CodeStore) -> impl IntoElement {
+    when(
+        move || code.last_confirmed().is_some(),
+        move || {
+            caption(move || {
+                code.last_confirmed()
+                    .map_or_else(SharedString::default, |ms| {
+                        trf!("code.lastConfirmed", time = when_at(ms))
+                    })
+            })
+        },
+    )
 }
 
 fn sessions_page(nav: Nav, code: CodeStore) -> impl IntoElement {
@@ -893,20 +913,23 @@ fn session_terminal(code: CodeStore, session: Memo<Option<Session>>, id: Id) -> 
             }
         });
     };
-    // Selection can outlive a failed attach. Only a viewer that has painted this terminal
-    // can acknowledge its results, including turns that finish while it stays open.
-    let painted = signal(false);
-    let viewing = id.clone();
-    effect(move || {
-        if painted.get()
-            && let Some(s) = session.get()
-            && s.id == viewing
-        {
-            untracked(|| code.look_at(&s));
-        }
-    });
     let lost = signal(false);
     let (tell_size, mut size) = watch::channel(None::<(u16, u16)>);
+    let (tell_result, mut result) = watch::channel(None);
+    effect({
+        let id = id.clone();
+        move || {
+            let wanted = session
+                .get()
+                .filter(|s| s.id == id && Class::of(s.status) == Class::Result)
+                .map(|s| s.since);
+            tell_result.send_if_modified(|before| {
+                let changed = *before != wanted;
+                *before = wanted;
+                changed
+            });
+        }
+    });
 
     spawn(async move {
         let mut again = false;
@@ -928,31 +951,97 @@ fn session_terminal(code: CodeStore, session: Memo<Option<Session>>, id: Id) -> 
                 background,
                 again,
             };
-            let opened = background_attach(socket, core, id.clone(), viewer).await;
+            let mut asked_for = *result.borrow_and_update();
+            let opened =
+                background_attach(socket.clone(), core.clone(), id.clone(), viewer.clone()).await;
             if let (Some(mut stream), Some(api)) = (opened, screen.api::<TerminalApi>()) {
-                if again {
-                    api.reset();
-                } else {
+                api.reset();
+                if !again {
                     api.focus();
                 }
                 let now = *size.borrow_and_update();
                 if let Some((cols, rows)) = now.filter(|now| *now != (cols, rows)) {
                     let _ = stream.input.send(Input::Size(cols, rows));
                 }
+                let mut first_paint = true;
                 input.replace(Some(stream.input.clone()));
                 lost.set(false);
-                while let Some(mut bytes) = stream.output.recv().await {
-                    while let Ok(more) = stream.output.try_recv() {
-                        bytes.extend(more);
+                loop {
+                    tokio::select! {
+                        changed = result.changed() => {
+                            if changed.is_err() {
+                                return;
+                            }
+                            let Some(version) = *result.borrow_and_update() else {
+                                continue;
+                            };
+                            if asked_for.is_some_and(|asked| asked >= version)
+                                || stream.result_at_attach.is_some_and(|shown| shown >= version)
+                                || !code.still_viewing(&id, &core)
+                            {
+                                continue;
+                            }
+                            asked_for = Some(version);
+
+                            // The live stream has no version on its DATA frames. Request a
+                            // fresh screen of the selected terminal, without taking its size.
+                            let (cols, rows) = (*size.borrow_and_update()).unwrap_or((cols, rows));
+                            let resumed = Viewer { cols, rows, again: true, ..viewer.clone() };
+                            let refreshed = background_attach(
+                                socket.clone(), core.clone(), id.clone(), resumed,
+                            ).await;
+                            if let Some(next) = refreshed.filter(|next| {
+                                next.result_at_attach == Some(version)
+                                    && *result.borrow() == Some(version)
+                                    && code.still_viewing(&id, &core)
+                            }) {
+                                api.reset();
+                                first_paint = true;
+                                input.replace(Some(next.input.clone()));
+                                if let Some((cols, rows)) = (*size.borrow_and_update())
+                                    .filter(|now| *now != (cols, rows))
+                                {
+                                    let _ = next.input.send(Input::Size(cols, rows));
+                                }
+                                stream = next;
+                            }
+                        }
+                        received = stream.output.recv() => {
+                            let Some(mut bytes) = received else {
+                                break;
+                            };
+                            // hc sends the attach paint as the first DATA frame on this
+                            // channel. Keep it separate even when live bytes are queued.
+                            let paint = std::mem::take(&mut first_paint);
+                            if !paint {
+                                while let Ok(more) = stream.output.try_recv() {
+                                    bytes.extend(more);
+                                }
+                            }
+                            api.write_bytes(&bytes);
+                            let count = u32::try_from(bytes.len()).expect("no more than the credit");
+                            let _ = stream.input.send(Input::Drawn(count));
+
+                            if paint
+                                && let Some(version) = stream.result_at_attach
+                                && !api.text().trim().is_empty()
+                            {
+                                let (id, core) = (id.clone(), core.clone());
+                                let (rendered, drawing) = tokio::sync::oneshot::channel();
+                                after_answer(move || {
+                                    if screen.api::<TerminalApi>()
+                                        .is_some_and(|api| !api.text().trim().is_empty())
+                                    {
+                                        code.saw_result(&id, &core, version);
+                                    }
+                                    let _ = rendered.send(());
+                                });
+                                // Live bytes must not replace this paint before the view renders it.
+                                let _ = drawing.await;
+                            }
+                        }
                     }
-                    api.write_bytes(&bytes);
-                    if !bytes.is_empty() && !painted.get_untracked() {
-                        painted.set(true);
-                    }
-                    let count = u32::try_from(bytes.len()).expect("no more than the credit");
-                    let _ = stream.input.send(Input::Drawn(count));
                 }
-                painted.set(false);
                 input.replace(None);
                 again = true;
             }

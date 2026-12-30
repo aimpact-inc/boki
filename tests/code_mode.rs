@@ -37,6 +37,7 @@ use nsh_testing::{DialogAnswer, Headless};
 use serde_json::{Value, json};
 
 const DATA: u8 = 0;
+const CREDIT: u8 = 1;
 const RESIZE: u8 = 3;
 const AUTOMATIC_INPUT: u8 = 6;
 
@@ -76,8 +77,10 @@ struct Core {
     listeners: Vec<UnixStream>,
     /// What a terminal shows, in the pieces the socket gives it.
     shows: Vec<Vec<u8>>,
+    after_credit: Option<Vec<u8>>,
     /// The terminals that were opened, one after the other.
     opened: Vec<String>,
+    resumed: Vec<bool>,
     /// The kind and the payload of every frame that came for a terminal.
     heard: Vec<(u8, Vec<u8>)>,
     /// Nobody answers.
@@ -153,6 +156,7 @@ impl Fake {
         let terminal = {
             let mut core = self.lock();
             core.opened.push(address.as_str()?.to_owned());
+            core.resumed.push(asked["params"]["resumed"] == true);
             core.terminals
                 .iter()
                 .find(|t| t["address"] == *address)?
@@ -169,7 +173,19 @@ impl Fake {
             thread::sleep(Duration::from_millis(15));
         }
         while let Some(heard) = read_frame(&mut from) {
-            self.lock().heard.push(heard);
+            let after = {
+                let mut core = self.lock();
+                let got_credit = heard.0 == CREDIT;
+                core.heard.push(heard);
+                if got_credit {
+                    core.after_credit.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(after) = after {
+                stream.write_all(&after).ok()?;
+            }
         }
         Some(())
     }
@@ -533,6 +549,199 @@ fn the_inbox_shows_what_waits_in_many_projects() -> Result<(), String> {
     t.core.tell(&status_at("t5", "done", 11));
     t.app.wait_for("52 in progress")?;
     assert_eq!(counts(&t.app), (2, 2, 4));
+    Ok(())
+}
+
+#[test]
+fn a_later_result_stays_unread_until_the_terminal_shows_it() -> Result<(), String> {
+    let mut t = open(
+        vec![terminal("t1", Some("claude-code"), "done", "Earlier")],
+        |core| {
+            core.shows.push(frame(4, DATA, b"old result only"));
+        },
+    );
+    t.enter_code()?;
+    t.app.wait_for("id:code-inbox-row >> text:Earlier")?;
+    t.app.press("id:code-inbox-row >> text:Earlier")?;
+    t.app.wait_for("old result only")?;
+    t.core.tell(&status_at("t1", "working", 10));
+    t.core.tell(&status_at("t1", "done", 11));
+    t.core
+        .tell(&json!({"seq": 3, "terminal": "t1", "type": "title", "data": {"title": "Later"}}));
+    t.app.wait_for("Later")?;
+    t.app.press("id:code-back")?;
+    t.app.wait_for("id:code-inbox-page")?;
+    assert_eq!(inbox(&t.app, "Ready for you"), 1);
+
+    // Reattaching to a snapshot that still describes the earlier result is insufficient.
+    t.app.press("id:code-inbox-row >> text:Later")?;
+    t.app.wait_for("old result only")?;
+    t.app.press("id:code-back")?;
+    t.app.wait_for("id:code-inbox-page")?;
+    assert_eq!(inbox(&t.app, "Ready for you"), 1);
+
+    {
+        let mut core = t.core.lock();
+        core.terminals[0]["status_ms"] = json!(11);
+        core.shows = vec![frame(4, DATA, b"new result")];
+    }
+    t.app.press("id:code-inbox-row >> text:Later")?;
+    t.app.wait_for("new result")?;
+    t.app.press("id:code-back")?;
+    t.app.wait_for("id:code-inbox-page")?;
+    assert_eq!(inbox(&t.app, "Ready for you"), 0);
+    Ok(())
+}
+
+#[test]
+fn clearing_an_attached_screen_does_not_acknowledge_a_result() -> Result<(), String> {
+    let mut t = open(
+        vec![terminal(
+            "t1",
+            Some("claude-code"),
+            "done",
+            "Awaiting result",
+        )],
+        |core| {
+            core.shows
+                .push(frame(4, DATA, b"\x1b[2J\x1b[H\x1b]0;Not body text\x07"));
+        },
+    );
+    t.enter_code()?;
+    t.app.press("id:code-inbox-row >> text:Awaiting result")?;
+    let core = t.core.clone();
+    t.app.wait_until("control bytes consumed", SOON, |_| {
+        !core.heard(CREDIT).is_empty()
+    })?;
+    t.app.press("id:code-back")?;
+    t.app.wait_for("id:code-inbox-page")?;
+    assert_eq!(inbox(&t.app, "Ready for you"), 1);
+    Ok(())
+}
+
+#[test]
+fn live_bytes_cannot_acknowledge_a_blank_attach_paint() -> Result<(), String> {
+    for queued in [true, false] {
+        let mut t = open(
+            vec![terminal(
+                "t1",
+                Some("claude-code"),
+                "done",
+                "Awaiting result",
+            )],
+            |core| {
+                let mut paint = frame(4, DATA, b"\x1b[2J\x1b[H");
+                let live = frame(4, DATA, b"unrelated live output");
+                if queued {
+                    paint.extend(live);
+                } else {
+                    core.after_credit = Some(live);
+                }
+                core.shows.push(paint);
+            },
+        );
+        t.enter_code()?;
+        t.app.press("id:code-inbox-row >> text:Awaiting result")?;
+        t.app.wait_for("unrelated live output")?;
+        t.app.press("id:code-back")?;
+        t.app.wait_for("id:code-inbox-page")?;
+        assert_eq!(inbox(&t.app, "Ready for you"), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn an_older_attach_does_not_restore_an_already_seen_badge() -> Result<(), String> {
+    let mut t = open(
+        vec![terminal("t1", Some("claude-code"), "done", "Viewed")],
+        |core| {
+            core.terminals[0]["status_ms"] = json!(11);
+            core.shows = vec![frame(4, DATA, b"seen result version 11")];
+        },
+    );
+    t.enter_code()?;
+    t.app.press("id:code-inbox-row >> text:Viewed")?;
+    t.app.wait_for("seen result version 11")?;
+    t.app.press("id:code-back")?;
+    t.app.wait_for("id:code-inbox-page")?;
+    assert_eq!(inbox(&t.app, "Ready for you"), 0);
+    {
+        let mut core = t.core.lock();
+        core.terminals[0]["status_ms"] = json!(10);
+        core.shows = vec![frame(4, DATA, b"stale result version 10")];
+    }
+    t.app.press("id:code-session >> text:Viewed")?;
+    t.app.wait_for("stale result version 10")?;
+    t.app.press("id:code-back")?;
+    t.app.wait_for("id:code-inbox-page")?;
+    assert_eq!(inbox(&t.app, "Ready for you"), 0);
+    Ok(())
+}
+
+#[test]
+fn a_displayed_result_can_be_known_before_its_subscription_event() -> Result<(), String> {
+    let mut t = open(
+        vec![terminal("t1", Some("claude-code"), "working", "Lagging")],
+        |_| {},
+    );
+    t.enter_code()?;
+    t.app.wait_for("id:code-session >> text:Lagging")?;
+    {
+        let mut core = t.core.lock();
+        core.terminals[0]["status"]["state"] = json!("done");
+        core.terminals[0]["status_ms"] = json!(11);
+        core.shows = vec![frame(4, DATA, b"result ahead of the subscription")];
+    }
+    t.app.press("id:code-session >> text:Lagging")?;
+    t.app.wait_for("result ahead of the subscription")?;
+    // An older notification arriving late must not start another viewer.
+    t.core.tell(&status_at("t1", "done", 10));
+    t.core
+        .tell(&json!({"seq": 3, "terminal":"t1", "type":"title", "data":{"title":"Behind"}}));
+    t.app.wait_for("Behind")?;
+    t.core.tell(&status_at("t1", "done", 11));
+    t.core.tell(
+        &json!({"seq": 3, "terminal": "t1", "type": "title", "data": {"title": "Caught up"}}),
+    );
+    t.app.wait_for("Caught up")?;
+    t.app.press("id:code-back")?;
+    t.app.wait_for("id:code-inbox-page")?;
+    assert_eq!(inbox(&t.app, "Ready for you"), 0);
+    assert_eq!(t.core.opened(), ["t1"]);
+    Ok(())
+}
+
+#[test]
+fn a_result_finishing_in_the_view_is_acknowledged_from_its_current_screen() -> Result<(), String> {
+    let mut t = open(
+        vec![terminal("t1", Some("claude-code"), "working", "Watched")],
+        |core| {
+            core.shows = vec![frame(4, DATA, b"still running")];
+        },
+    );
+    t.enter_code()?;
+    t.app.press("id:code-session >> text:Watched")?;
+    t.app.wait_for("still running")?;
+    t.app.type_text("label:Watched", "continue")?;
+    let core = t.core.clone();
+    t.app
+        .wait_until("input reached the original view", SOON, |_| {
+            core.heard(DATA) == b"continue"
+        })?;
+    {
+        let mut core = t.core.lock();
+        core.terminals[0]["status"]["state"] = json!("done");
+        core.terminals[0]["status_ms"] = json!(11);
+        core.shows = vec![frame(4, DATA, b"completed while watched")];
+    }
+    t.core.tell(&status_at("t1", "done", 11));
+    t.app.wait_for("completed while watched")?;
+    t.app.press("id:code-back")?;
+    t.app.wait_for("id:code-inbox-page")?;
+    assert_eq!(inbox(&t.app, "Ready for you"), 0);
+    assert_eq!(t.core.opened(), ["t1", "t1"]);
+    assert_eq!(t.core.lock().resumed, [false, true]);
+    assert_eq!(t.core.heard(DATA), b"continue");
     Ok(())
 }
 
@@ -2051,9 +2260,39 @@ impl boki_app::store::StoreBackend for BoardFixture {
                 Default::default()
             },
             active: self.active.get().then(|| ("task1".into(), 1, 7)),
+            approval_owners: self
+                .active
+                .get()
+                .then(|| {
+                    self.tasks
+                        .borrow()
+                        .iter()
+                        .find(|task| task.id == "task1")
+                        .cloned()
+                })
+                .flatten()
+                .into_iter()
+                .flat_map(|task| {
+                    [
+                        ("code-123", "attempt-1"),
+                        ("code-old", "replacement-attempt"),
+                    ]
+                    .map(|(thread, attempt)| {
+                        (
+                            thread.into(),
+                            boki_app::tasks::ApprovalOwner {
+                                identity: 0,
+                                task: task.clone(),
+                                attempt: attempt.into(),
+                            },
+                        )
+                    })
+                })
+                .collect(),
             phases,
             projects,
             tasks,
+            projects_needing_verification: Default::default(),
             next: None,
             totals,
             newer_projects: vec![],
@@ -2297,6 +2536,28 @@ impl boki_app::store::StoreBackend for BoardFixture {
         let _ = answer.send(Ok(self.rules.borrow().clone()));
     }
 
+    fn search_code_tasks(&self, answer: Answer<Vec<boki_app::tasks::TaskSearchItem>>) {
+        let _ = answer.send(Ok(self
+            .tasks
+            .borrow()
+            .iter()
+            .map(|task| boki_app::tasks::TaskSearchItem {
+                id: task.id.clone(),
+                title: task.brief.title.clone(),
+                project: "smith/widgets".into(),
+            })
+            .collect()));
+    }
+
+    fn project_remotes(&self, folder: String, answer: Answer<Vec<String>>) {
+        let list = if folder == "/tmp/fork" {
+            vec!["origin".into(), "upstream".into()]
+        } else {
+            vec!["origin".into()]
+        };
+        let _ = answer.send(Ok(list));
+    }
+
     fn preview_project(
         &self,
         folder: String,
@@ -2348,6 +2609,47 @@ impl boki_app::store::StoreBackend for BoardFixture {
             created: true,
         }));
     }
+}
+
+#[test]
+fn a_fork_requires_an_explicit_remote_choice() -> Result<(), String> {
+    let mut t = open(vec![], |_| {});
+    t.enter_code()?;
+    t.app.press("id:code-board")?;
+    t.app.wait_for("id:task-board")?;
+    t.app.press("id:project-add")?;
+    t.app.type_text("id:project-folder", "/tmp/fork")?;
+    t.app.press("id:project-verify")?;
+    t.app.wait_for("id:project-remote")?;
+    assert!(t.app.screen().id("project-confirm").is_err());
+    t.app.press("id:project-remote")?;
+    t.app.press("text:upstream")?;
+    t.app.press("id:project-verify")?;
+    t.app.wait_for("upstream · main · ace123")?;
+    assert!(t.app.screen().enabled("id:project-confirm")?);
+    Ok(())
+}
+
+#[test]
+fn code_search_opens_a_task_beyond_the_first_board_page() -> Result<(), String> {
+    let mut t = open(vec![], |_| {
+        *BOARD.lock().unwrap() = Some(|board| {
+            board.put_up();
+            let newer = (0..30).map(|n| Task {
+                id: format!("newer{n}"),
+                ..new_task("test-project".into(), Brief::default())
+            });
+            board.tasks.borrow_mut().splice(0..0, newer);
+        });
+    });
+    t.enter_code()?;
+    t.app.press_key("mod+k")?;
+    t.app.wait_for("id:desktop-quick-dialog")?;
+    t.app.type_text("text:Go to…", "Export dates")?;
+    t.app.wait_for("Export dates · smith/widgets")?;
+    t.app.press_key("enter")?;
+    t.app.wait_for("id:task-detail >> text:Export dates")?;
+    Ok(())
 }
 
 #[test]
@@ -2725,26 +3027,56 @@ fn a_managed_task_approval_waits_in_code_inbox_and_stays_out_of_boki_chats() -> 
 /// The board lists 30 tasks at first, and the one that waits can be an older one.
 #[test]
 fn a_waiting_task_beyond_the_first_page_opens_with_its_approval() -> Result<(), String> {
-    let mut t = open(vec![], |_| {
-        *BOARD.lock().unwrap() = Some(|board| {
-            board.put_up();
-            let newer = (0..30).map(|n| Task {
-                id: format!("newer{n}"),
-                ..new_task("test-project".into(), Brief::default())
+    let mut t = open(
+        vec![terminal(
+            "t1",
+            Some("claude-code"),
+            "blocked",
+            "Local question",
+        )],
+        |_| {
+            *BOARD.lock().unwrap() = Some(|board| {
+                board.put_up();
+                let newer = (0..30).map(|n| Task {
+                    id: format!("newer{n}"),
+                    ..new_task("test-project".into(), Brief::default())
+                });
+                board.tasks.borrow_mut().splice(0..0, newer);
+                board.manage(
+                    "task1".into(),
+                    1,
+                    Action::Start,
+                    tokio::sync::oneshot::channel().0,
+                );
+                board.store.update(|state| {
+                    let mut old = state.pending_approvals["code-123"].clone();
+                    old.attempt_id = "old-attempt".into();
+                    old.target = "Wrong attempt".into();
+                    state.pending_approvals.insert("code-old".into(), old);
+                });
             });
-            board.tasks.borrow_mut().splice(0..0, newer);
-            board.manage(
-                "task1".into(),
-                1,
-                Action::Start,
-                tokio::sync::oneshot::channel().0,
-            );
-        });
-    });
+        },
+    );
     t.enter_code()?;
     t.app
         .wait_for("id:code-task-inbox-row >> text:Export dates")?;
     t.app.wait_for("id:code-task-inbox-row >> text:/widgets/")?;
+    assert_eq!(t.app.screen().count("id:code-task-inbox-row")?, 1);
+    t.app
+        .wait_for("id:code-task-inbox-row >> text:/Write tests/")?;
+    assert_eq!(
+        t.app
+            .screen()
+            .count("id:code-task-inbox-row >> text:/Wrong attempt/")?,
+        0
+    );
+    let access = ACCESS.lock().unwrap().take().unwrap();
+    access.send_replace(Some(DependencyError::GhOffline));
+    t.app.wait_for_gone("id:code-task-inbox-row", SOON)?;
+    t.app.wait_for("id:code-inbox-row >> text:Local question")?;
+    access.send_replace(None);
+    t.app
+        .wait_for("id:code-task-inbox-row >> text:Export dates")?;
     t.app.press("id:code-task-inbox-row")?;
     t.app.wait_for("id:task-detail >> text:Export dates")?;
     t.app.wait_for("id:side-approval-bar")?;

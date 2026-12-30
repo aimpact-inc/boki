@@ -5487,6 +5487,16 @@ impl PersonalHostBridge {
         self.tasks.dependencies().clone()
     }
 
+    /// Local remote names for a folder the desktop owner is registering.
+    pub async fn project_remotes(&self, folder: &str) -> Result<Vec<String>, TaskError> {
+        self.tasks.remotes(folder).await
+    }
+
+    /// Only the local desktop command palette reads this index.
+    pub async fn search_code_tasks(&self) -> Result<Vec<crate::tasks::TaskSearchItem>, TaskError> {
+        self.tasks.search().await
+    }
+
     pub async fn preview_project(
         &self,
         folder: &str,
