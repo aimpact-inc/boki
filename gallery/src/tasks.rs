@@ -31,6 +31,7 @@ fn project() -> Project {
         id: "shop".into(),
         root: "/work/shop".into(),
         common_dir: "/work/shop/.git".into(),
+        core_id: Some("sample".into()),
         binding: Some(GitHubBinding {
             host: "github.com".into(),
             account_id: 1,
