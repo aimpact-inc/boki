@@ -60,6 +60,16 @@ fn contents(git: &Git, folder: &Path, candidate: &str) -> Result<Vec<Keep>, Faul
     }
 
     let mut found = vec![];
+    let lock = [
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-path",
+        "index.lock",
+    ];
+    let lock = git.read(folder, &lock)?;
+    if exists(&path(lock.strip_suffix(b"\n").unwrap_or(&lock))) {
+        found.push(Keep::Locked);
+    }
     if !marked(git, folder)?.is_empty() {
         found.push(Keep::Overlooked);
     }

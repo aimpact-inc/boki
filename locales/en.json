@@ -793,6 +793,7 @@
   "deliver.lapsedPolicy": "The project rules have changed since.",
   "deliver.notPushedByBoki": "Boki pushed nothing to GitHub",
   "deliver.keepTakenBack": "It was at commits that no branch has. git log -g in there shows them.",
+  "deliver.keepLocked": "Git has locked it. If no Git command runs in it any more, delete the file that git rev-parse --git-path index.lock names there, then try again.",
   "deliver.stageMerging": "Accepted, merging",
   "deliver.stageUnknown": "Accepted, merge not settled",
   "deliver.keepNothing": "Nothing in it would be lost, but Git didn’t remove it. Try again.",

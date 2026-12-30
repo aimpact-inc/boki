@@ -627,8 +627,12 @@ impl Controller {
     }
 
     /// Removes the copy only when the look right before it found nothing that would be lost. Then its
-    /// own `HEAD` and index are put on the version, without the branch that it may be on, so that Git
+    /// own index and `HEAD` are put on the version, without the branch that it may be on, so that Git
     /// removes it without force. Git refuses what came in since, but not a file that it ignores.
+    ///
+    /// The index is merged from the old `HEAD` to the version: under its own lock Git changes only
+    /// entries that are as in the one or the other. What somebody has staged since the look stays,
+    /// and is then in the way of the removal.
     async fn clear(&self, task: &str, checkout: &Checkout) -> Result<(), TaskError> {
         let deliveries = self.handing.ready().await?;
         let project = self.tasks.basis(task).await?.project;
@@ -653,8 +657,23 @@ impl Controller {
         let removed = blocking(move || {
             let copy = Path::new(&folder);
             let git = checkout::git(&tools, &project, Some(copy))?;
+            // A name without content, as after `git add -N`, would be in the way of the merge. Git
+            // takes no entry out whose content is neither in the file nor in `HEAD`.
+            let names = ["diff-files", "--diff-filter=A", "--name-only", "-z"];
+            let names = git.read(copy, &names)?;
+            if !names.is_empty() {
+                let out = [
+                    "--literal-pathspecs",
+                    "rm",
+                    "--cached",
+                    "--quiet",
+                    "--pathspec-from-file=-",
+                    "--pathspec-file-nul",
+                ];
+                checkout::work(&git, copy, &out, &[], &names)?.success()?;
+            }
             // In this order the look understands a clean-up that broke off in between.
-            let files = ["read-tree", &candidate];
+            let files = ["read-tree", "-i", "-m", &head, &candidate];
             checkout::work(&git, copy, &files, &[], &[])?.success()?;
             let detach = ["update-ref", "--no-deref", "HEAD", &candidate, &head];
             checkout::work(&git, copy, &detach, &[], &[])?.success()?;

@@ -1540,13 +1540,22 @@ async fn a_clean_up_that_broke_off_can_be_done_again() {
     let shop = Shop::new().await;
     let host = shop.open().await;
     let project = project(&host, &shop).await;
-    // Of the two commands that prepare the removal the second fails, and then the removal itself.
+    // Of the two commands that prepare the removal the second fails, and then the removal itself. The
+    // third time Git is killed while it writes the index.
     let steps = [
-        r#"case "$*" in *update-ref\ --no-deref*|*core.sparseCheckout=false\ read-tree\ [0-9a-f]*)
+        (
+            r#"case "$*" in *update-ref\ --no-deref*|*core.sparseCheckout=false\ read-tree\ -i\ -m*)
             [ -z "$GIT_INDEX_FILE" ] && { [ -e "$here/one" ] && exit 1; touch "$here/one"; };; esac"#,
-        r#"case "$*" in *worktree\ remove*) exit 1;; esac"#,
+            vec![],
+        ),
+        (r#"case "$*" in *worktree\ remove*) exit 1;; esac"#, vec![]),
+        (
+            r#"case "$*" in *read-tree\ -i\ -m*) [ -z "$GIT_INDEX_FILE" ] &&
+            { touch "$(/usr/bin/git rev-parse --git-path index.lock)"; exit 137; };; esac"#,
+            vec![Keep::Locked],
+        ),
     ];
-    for (n, script) in (1..).zip(steps) {
+    for (n, (script, reasons)) in (1..).zip(steps) {
         let line = runs(&format!("echo a >{n}.txt"));
         let task = create(&host, &project, &format!("Task-{n}"), Some("main"), &[line]).await;
         let copy = run(&host, &task, Action::Start).await;
@@ -1557,11 +1566,60 @@ async fn a_clean_up_that_broke_off_can_be_done_again() {
             .unwrap();
         let left = left_of(&host, &task).await;
         let folder = copy.to_str().unwrap().to_owned();
-        let reasons = vec![];
+        let locked = !reasons.is_empty();
         assert_eq!(left, Leftover::Kept { folder, reasons }, "{script}");
         shop.calm();
+        if locked {
+            // Only the user knows that nothing works there any more.
+            let lock = git(&copy, &["rev-parse", "--git-path", "index.lock"]);
+            fs::remove_file(lock).unwrap();
+        }
         press(&host, &task, WorkAction::ClearCopy).await.unwrap();
         assert_eq!(left_of(&host, &task).await, Leftover::Removed, "{script}");
+    }
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_is_staged_after_the_look_is_not_lost() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let project = project(&host, &shop).await;
+    // The first command that changes the index of the copy, and each one after it.
+    let index = r"*read-tree*|*rm\ --cached*";
+    for (n, line, at) in [
+        (1, "echo a >1.txt", index),
+        (2, "echo a >2.txt; git add -N 2.txt", index),
+        (3, "echo a >3.txt", r"*update-ref\ --no-deref\ HEAD*"),
+        (4, "echo a >4.txt", r"*worktree\ remove*"),
+    ] {
+        let task = format!("Task-{n}");
+        let task = create(&host, &project, &task, Some("main"), &[runs(line)]).await;
+        let copy = run(&host, &task, Action::Start).await;
+        let work = checked(&host, &task).await;
+        let folder = copy.to_str().unwrap();
+        // The file is as before afterwards, so only the index has it.
+        shop.around(
+            "before",
+            &format!(
+                r#"case "$*" in {at}) if [ -z "$GIT_INDEX_FILE" ] && [ ! -e "$here/{n}" ] &&
+                    {{ [ "$PWD" = '{folder}' ] || [ {n} = 4 ]; }}; then
+                    touch "$here/{n}"; cd '{folder}'; echo mine >{n}.txt
+                    /usr/bin/git add {n}.txt; echo a >{n}.txt; cd "$OLDPWD"; fi;; esac"#
+            ),
+        );
+        press(&host, &task, accept_and_merge(&work, n))
+            .await
+            .unwrap();
+        let left = left_of(&host, &task).await;
+        assert!(shop.root.join(n.to_string()).exists(), "{line}: staged");
+        let Leftover::Kept { reasons, .. } = left else {
+            panic!("{line}: it is lost");
+        };
+        assert_eq!(reasons, [Keep::NotInCandidate], "{line}");
+        let staged = git(&copy, &["show", &format!(":{n}.txt")]);
+        assert_eq!(staged, "mine", "{line}");
+        shop.calm();
     }
     host.shutdown().await;
 }

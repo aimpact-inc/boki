@@ -466,6 +466,7 @@ fn copy(d: Desk, work: &Work, leftover: &Leftover) -> AnyElement {
             Keep::Ignored => "deliver.keepIgnored",
             Keep::Overlooked => "deliver.keepOverlooked",
             Keep::TakenBack => "deliver.keepTakenBack",
+            Keep::Locked => "deliver.keepLocked",
         })
     });
     let mut words: Vec<_> = words.map(|it| it.to_string()).collect();

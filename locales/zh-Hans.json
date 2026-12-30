@@ -793,6 +793,7 @@
   "deliver.lapsedPolicy": "之后项目规则有修改。",
   "deliver.notPushedByBoki": "Boki 没有推送到 GitHub",
   "deliver.keepTakenBack": "它曾经位于没有分支指向的提交。在里面运行 git log -g 可以看到。",
+  "deliver.keepLocked": "Git 锁定了它。如果里面已经没有 Git 命令在运行，删除在里面运行 git rev-parse --git-path index.lock 得到的文件，再重试。",
   "deliver.stageMerging": "已验收，正在合入",
   "deliver.stageUnknown": "已验收，合入结果待核对",
   "deliver.keepNothing": "里面没有会丢失的内容，但 Git 没有移除它。请重试。",

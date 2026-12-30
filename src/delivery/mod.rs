@@ -298,6 +298,8 @@ pub enum Keep {
     Overlooked,
     /// Its `HEAD` was at commits that no branch has. Only the log in there still names them.
     TakenBack,
+    /// Its index is locked: a Git command runs there, or one was killed.
+    Locked,
 }
 
 /// Deliveries in the order they were made.
