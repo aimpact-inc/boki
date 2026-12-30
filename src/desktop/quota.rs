@@ -306,7 +306,7 @@ pub(super) fn usage_foot(store: BokiStore) -> impl IntoElement {
             popover()
                 .placement(Placement::Top)
                 .align(Align::Start)
-                .popup_class("w-[440px] gap-4 p-4")
+                .popup_class("w-[480px] gap-4 p-4")
                 .trigger(
                     button()
                         .test_id("code-usage")
