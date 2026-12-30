@@ -295,11 +295,13 @@ const SOON: Duration = Duration::from_secs(5);
 impl Test {
     /// Nothing is listed until `hc` and GitHub have answered.
     fn enter_code(&mut self) -> Result<(), String> {
+        let words: Value = serde_json::from_str(include_str!("../locales/en.json")).unwrap();
+        let checking = words["code.checking"].as_str().unwrap();
         self.app.press("id:mode-code")?;
         self.app
             .wait_until("an answer of hc and GitHub", SOON, |screen| {
                 let mut texts = screen.texts().into_iter();
-                !texts.any(|it| it.contains("Checking hc and GitHub"))
+                !texts.any(|it| it.contains(checking))
             })
     }
 }
@@ -2212,7 +2214,7 @@ fn a_review_is_asked_for_read_and_sent_back() -> Result<(), String> {
 #[test]
 fn a_managed_task_approval_waits_in_code_inbox_and_stays_out_of_boki_chats() -> Result<(), String> {
     let mut t = open(vec![], |_| {});
-    t.app.press("id:mode-code")?;
+    t.enter_code()?;
     t.app.press("id:code-board")?;
     t.app.wait_for("id:task-board")?;
     t.app.press("id:task-new")?;
