@@ -967,6 +967,7 @@ struct BoardFixture {
     seat: std::cell::RefCell<Option<String>>,
     rules: std::cell::RefCell<Option<Rules>>,
     handover: std::cell::RefCell<Option<Handover>>,
+    looked: std::cell::Cell<bool>,
     /// The ids of the presses that accept or merge.
     pressed: std::cell::RefCell<Vec<String>>,
 }
@@ -1051,6 +1052,33 @@ impl BoardFixture {
         }));
     }
 
+    fn merged(&self, leftover: Leftover) {
+        self.handover.replace(Some(Handover {
+            last: Some(delivery(CameOfIt::Delivered {
+                folder: FolderNow::Candidate,
+                found: false,
+            })),
+            leftover: Some(leftover),
+            ..Handover::default()
+        }));
+    }
+
+    /// A merge that runs, and then the look at its copy, end between two looks of the page.
+    fn go_on(&self) {
+        let now = self.handover.borrow().clone().unwrap_or_default();
+        if !(now.merging || now.leftover == Some(Leftover::Checking)) {
+            return;
+        }
+        if self.looked.replace(true) {
+            self.looked.set(false);
+            self.merged(if now.merging {
+                Leftover::Checking
+            } else {
+                Leftover::Removed
+            });
+        }
+    }
+
     fn saw(&self, look: &Work, merge: &Merge) {
         let preview = look.handover.as_ref().unwrap().preview.as_ref().unwrap();
         assert_eq!(merge.expected, *preview.now.as_ref().unwrap());
@@ -1090,6 +1118,8 @@ impl BoardFixture {
         let last = handover.as_ref().and_then(|it| it.last.as_ref());
         if last.is_some_and(|it| matches!(it.outcome, CameOfIt::Delivered { .. })) {
             facts.delivered = Delivered::Yes;
+        } else if handover.as_ref().is_some_and(|it| it.merging) {
+            facts.delivered = Delivered::Unsettled;
         }
         let verdict = decide(&basis.record, facts);
         let checking = self.checking.get().then(|| Checking {
@@ -1359,7 +1389,7 @@ impl boki_app::store::StoreBackend for BoardFixture {
     fn work(&self, id: String, action: WorkAction, answer: Answer<Work>) {
         assert_eq!(id, "task1");
         match action {
-            WorkAction::Look => {}
+            WorkAction::Look => self.go_on(),
             WorkAction::AskReviews { candidate } => {
                 assert_eq!(candidate, "v1");
                 // Whoever is asked again answers before anybody looks.
@@ -1441,14 +1471,7 @@ impl boki_app::store::StoreBackend for BoardFixture {
                 let pressed = self.pressed.borrow();
                 let ids: std::collections::BTreeSet<_> = pressed.iter().collect();
                 assert_eq!(ids.len(), 3, "every press has an id of its own");
-                self.handover.replace(Some(Handover {
-                    last: Some(delivery(CameOfIt::Delivered {
-                        folder: FolderNow::Candidate,
-                        found: false,
-                    })),
-                    leftover: Some(Leftover::Removed),
-                    ..Handover::default()
-                }));
+                self.merged(Leftover::Removed);
             }
             WorkAction::Settle { request } => self.pressed.borrow_mut().push(request),
             WorkAction::GiveUp { request } => {
@@ -1657,6 +1680,31 @@ fn one_press_accepts_and_merges_and_what_failed_can_be_done_again() -> Result<()
     ] {
         assert!(!screen.matches(gone)?, "{gone}");
     }
+    Ok(())
+}
+
+#[test]
+fn a_merge_that_runs_is_followed_until_its_copy_is_gone() -> Result<(), String> {
+    let mut t = open(vec![], |_| {
+        *BOARD.lock().unwrap() = Some(|board| {
+            to_accept(board, Merges::Ready);
+            board.accept();
+            board.handover.replace(Some(Handover {
+                merging: true,
+                ..Handover::default()
+            }));
+        });
+    });
+    t.app.press("id:mode-code")?;
+    t.app.press("id:code-board")?;
+    t.app.press("id:task-open")?;
+    t.app.wait_for("Merging into main…")?;
+    for gone in ["id:task-merge", "id:task-send-back"] {
+        assert!(!t.app.screen().matches(gone)?, "{gone}");
+    }
+    // Nobody presses anything.
+    t.app.wait_for("Merged into local main")?;
+    t.app.wait_for("The working copy was removed")?;
     Ok(())
 }
 
