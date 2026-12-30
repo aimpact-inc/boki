@@ -275,7 +275,7 @@ impl Controller {
         })
     }
 
-    fn access(&self) -> CodeAccess {
+    pub(in crate::managed) fn access(&self) -> CodeAccess {
         self.tasks.dependencies().subscribe().borrow().clone()
     }
 

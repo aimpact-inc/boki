@@ -1,32 +1,42 @@
 //! What waits for the user in Code, from the rows of this computer alone.
 
 use crate::board::{CodeWait, CodeWaits};
-use crate::tasks::{Basis, CheckGap, Missing, Stage, Task, TaskError, TaskState, decide};
+use crate::tasks::{
+    Basis, CheckGap, CodeAccess, Missing, Stage, Task, TaskError, TaskState, decide,
+};
 
 use super::Phase;
-use super::advance::Next;
+use super::advance::{Idle, Next};
 use super::controller::{Controller, error};
 use byok_bot_collaboration::ThreadId;
 use byok_host::runs::Runs;
 
 impl Controller {
-    /// For the Chief, of the projects that the user lets it hear about.
-    pub(crate) async fn waits_for_chief(&self, runs: &Runs) -> Result<CodeWaits, TaskError> {
+    /// For the Chief. None: the user lets it hear about no project. An error: nobody can tell now,
+    /// also while `hc` or GitHub is away, when the user can't get at the switch either.
+    pub(crate) async fn waits_for_chief(
+        &self,
+        runs: &Runs,
+    ) -> Result<Option<CodeWaits>, TaskError> {
         let (tasks, newer, consents) = self.tasks.for_chief().await?;
-        let mut all = CodeWaits {
-            consents,
-            ..CodeWaits::default()
-        };
+        if consents.is_empty() {
+            return Ok(None);
+        }
+        if let CodeAccess::Unavailable(why) = self.access() {
+            return Err(why.into());
+        }
+        let mut all = CodeWaits::new();
         for id in newer {
-            all.all
-                .insert(format!("{id}/newer"), CodeWait::StateUnknown);
+            all.insert(format!("{id}/newer"), CodeWait::StateUnknown);
         }
         for task in tasks {
             if let Some((what, kind)) = self.wait_of(&task, runs).await? {
-                all.all.insert(format!("{}/{what}", task.id), kind);
+                all.insert(format!("{}/{what}", task.id), kind);
             }
         }
-        Ok(all)
+        // The user can have taken it back, or moved a project, while this looked around.
+        let (.., still) = self.tasks.for_chief().await?;
+        Ok((still == consents).then_some(all))
     }
 
     /// The first thing that this task waits for the user with, and what tells it from the next one.
@@ -61,7 +71,7 @@ impl Controller {
                     };
                     let ask = runs.pending_approval(&self.tenant, &running.run).await;
                     return Ok(ask.map_err(error)?.map(|ask| {
-                        let what = format!("approval-{}", ask.approval_id);
+                        let what = format!("approval-{}-{}", ask.attempt, ask.approval_id);
                         (what, CodeWait::NeedsApproval)
                     }));
                 }
@@ -91,18 +101,34 @@ impl Controller {
             return Ok((verdict.stage == Stage::Blocked)
                 .then(|| ("blocked".into(), CodeWait::NeedsDecision)));
         };
+        if verdict.missing.contains(&Missing::TargetUnknown) {
+            return Ok(Some((
+                format!("target-{}", version.id),
+                CodeWait::StateUnknown,
+            )));
+        }
         let has_failed = |it: &Missing| matches!(it, Missing::Check { why, .. } if matches!(why, CheckGap::Failed { .. }));
         let kind = match verdict.stage {
             Stage::ToAccept | Stage::ToDeliver | Stage::Blocked => CodeWait::NeedsDecision,
             Stage::Verifying | Stage::InReview if verdict.missing.iter().any(has_failed) => {
-                let next = self.automation(basis, &verdict).await?.next;
-                if matches!(next, Next::Runs { .. } | Next::Now(_) | Next::Waits(..)) {
+                let automatic = self.automation(basis, &verdict).await?;
+                let is_held = matches!(
+                    automatic.next,
+                    Next::NeedsYou(..)
+                        | Next::Nothing(Idle::Off | Idle::AllPaused | Idle::TaskPaused)
+                );
+                // What runs or waits can also be another check, and then nobody puts this right.
+                if automatic.starts.fixes && !is_held {
                     return Ok(None);
                 }
                 CodeWait::Failed
             }
             _ => return Ok(None),
         };
-        Ok(Some((format!("{:?}-{}", verdict.stage, version.id), kind)))
+        let what = match kind {
+            CodeWait::Failed => "checks".to_owned(),
+            _ => format!("{:?}", verdict.stage),
+        };
+        Ok(Some((format!("{what}-{}", version.id), kind)))
     }
 }

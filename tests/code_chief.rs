@@ -150,12 +150,16 @@ async fn the_chief_hears_numbers_alone_and_each_change_once() {
         ["needs_approval 1/1"]
     );
 
-    // It makes a version, and the project asks for nothing else.
+    // It makes a version, which waits for nobody until its check fails.
     approve(&host).await;
     assert_eq!(end(&host, &task).await.phase, Phase::Ended);
     let made = look(&host, &task).await.verdict.stage;
     assert_eq!(made, Stage::Verifying);
     assert_eq!(counts(&asks(&shop, &host, "seven").await), [""; 0]);
+    set(&host, &project, 0, vec![check("never", "false")]).await;
+    let made = look(&host, &task).await.verdict.candidate.unwrap();
+    checked(&host, &task, &made).await;
+    assert_eq!(counts(&asks(&shop, &host, "eight").await), ["failed 1/1"]);
     host.shutdown().await;
 }
 
@@ -206,6 +210,11 @@ async fn what_did_not_reach_the_chief_is_said_again() {
     .await;
     let told = asks(&shop, &host, "more").await;
     assert_eq!(counts(&told), ["state_unknown 2/1"]);
+
+    // What the owner writes goes even when Boki can't tell what the Chief has heard.
+    put(&store, "boki.chief_code", "boki", &json!("?"), &[]).await;
+    let told = asks(&shop, &host, "still").await;
+    assert_eq!(counts(&told), [r#""unknown""#]);
     host.shutdown().await;
 }
 
@@ -220,10 +229,16 @@ async fn a_message_goes_without_waiting_for_a_repository_that_does_not_answer() 
     let calls = [makes("a.txt", "a")];
     let task = create(&host, &project, "One", Some("main"), &calls).await;
     version(&host, &task, Action::Start).await;
-    shop.around("before", "sleep 20");
     // Not that there is nothing.
+    let away = shop.root.join("away");
+    std::fs::rename(&shop.repo, &away).unwrap();
     let told = asks(&shop, &host, "one").await;
+    assert_eq!(counts(&told), ["state_unknown 1/1"]);
+    std::fs::rename(&away, &shop.repo).unwrap();
+    shop.around("before", "sleep 20");
+    let told = asks(&shop, &host, "two").await;
     assert_eq!(counts(&told), [r#""unknown""#]);
+    assert_eq!(counts(&asks(&shop, &host, "three").await), [""; 0]);
     shop.calm();
     host.shutdown().await;
 }

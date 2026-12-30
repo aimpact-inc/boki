@@ -2265,7 +2265,7 @@ impl HostRemoteHandler {
         message_key: Option<&str>,
         text: &str,
         now_ms: u64,
-        code: Option<Result<board::CodeWaits, ()>>,
+        code: Option<&str>,
     ) -> Result<String, BridgeError> {
         let trimmed = text.trim();
         if trimmed.is_empty() {
@@ -2303,23 +2303,7 @@ impl HostRemoteHandler {
             .prepare_chief_delta(tv.thread.bot(), tv.thread.is_main(), &new, now_ms)
             .await
             .map_err(|e| BridgeError::Bootstrap(e.to_string()))?;
-        if let Some(code) = code
-            && tv.thread.is_main()
-        {
-            let code = self
-                .board
-                .code_for_chief(self.turns.bots(), tv.thread.bot(), &new, code);
-            let code = code
-                .await
-                .map_err(|e| BridgeError::Bootstrap(e.to_string()))?;
-            delta.quoted.extend(code.quoted);
-            for check in code.basis {
-                if !delta.basis.contains(&check) {
-                    delta.basis.push(check);
-                }
-            }
-            delta.changes.extend(code.changes);
-        }
+        delta.quoted.extend(code.map(str::to_owned));
         let message = BotMessage {
             id: msg_id,
             text: text.to_owned(),
@@ -5175,31 +5159,53 @@ impl PersonalHostBridge {
             ));
         }
         self.look_when_nothing_answers(thread_id).await?;
-        let code = self.code_for_chief(thread_id).await;
-        self.remote_handler
+        let news = self.code_news(thread_id).await;
+        let code = news.as_ref().map(|it| it.block.as_str());
+        let turn = self
+            .remote_handler
             .submit_owner_message_inner(thread_id, request_key, message_key, text, now_ms, code)
-            .await
+            .await?;
+        if let Some(news) = news
+            && let Ok(turn) = BotTurnId::new(turn.as_str())
+            && let Err(why) = self.remote_handler.board.code_news_sent(news, turn).await
+        {
+            log::warn!("The Chief will hear the numbers of Code again: {why}");
+        }
+        Ok(turn)
     }
 
-    /// None: nobody in this conversation is to hear about Code. What can't be found out in time is
-    /// an error, and must not hold up the message.
+    /// Nothing here may hold up the message or keep it from going.
     #[cfg(target_os = "macos")]
-    async fn code_for_chief(&self, thread_id: &str) -> Option<Result<board::CodeWaits, ()>> {
+    async fn code_news(&self, thread_id: &str) -> Option<board::CodeNews> {
         const WITHIN: std::time::Duration = std::time::Duration::from_secs(3);
         let host = &self.remote_handler;
-        let thread = ThreadId::new(thread_id).ok()?;
-        let seen = host.views.thread(&host.tenant, &host.owner_id, &thread);
-        let thread = seen.await.ok()?.thread;
-        if !thread.is_main() || !host.board.is_chief_of_all(thread.bot()).await.ok()? {
-            return None;
-        }
+        let id = ThreadId::new(thread_id).ok()?;
+        let until = tokio::time::Instant::now() + WITHIN;
+        let chief = tokio::time::timeout_at(until, async {
+            let seen = host.views.thread(&host.tenant, &host.owner_id, &id);
+            let thread = seen.await.ok()?.thread;
+            let bot = thread.is_main().then(|| thread.bot().clone())?;
+            host.board.is_chief_of_all(&bot).await.ok()?.then_some(bot)
+        });
+        let bot = chief.await.ok()??;
         let waits = self.managed.waits_for_chief(&self.app.runs);
-        let waits = tokio::time::timeout(WITHIN, waits).await;
-        Some(waits.map_err(|_| ()).and_then(|it| it.map_err(|_| ())))
+        let waits = match tokio::time::timeout_at(until, waits).await {
+            Ok(Ok(None)) => return None,
+            Ok(Ok(waits)) => waits,
+            Ok(Err(_)) | Err(_) => None,
+        };
+        // Only rows of this computer, so a little longer does no harm.
+        let news = host
+            .board
+            .code_news(host.turns.bots(), &bot, waits.as_ref());
+        match tokio::time::timeout(WITHIN, news).await {
+            Ok(Ok(news)) => news,
+            Ok(Err(_)) | Err(_) => Some(board::CodeNews::unknown(&bot)),
+        }
     }
 
     #[cfg(not(target_os = "macos"))]
-    async fn code_for_chief(&self, _: &str) -> Option<Result<board::CodeWaits, ()>> {
+    async fn code_news(&self, _: &str) -> Option<board::CodeNews> {
         None
     }
 
