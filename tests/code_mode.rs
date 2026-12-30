@@ -1289,9 +1289,9 @@ fn the_list_the_tasks_and_the_terminals_go_to_the_settled_core() -> Result<(), S
     Ok(())
 }
 
-/// ADR-0007: hc alone does not open Code, and the page says what helps with either.
+/// ADR-0007: the page says what helps with `hc`, and the board what helps with GitHub.
 #[test]
-fn code_starts_hc_in_place_and_then_waits_for_github() -> Result<(), String> {
+fn code_starts_hc_in_place_and_the_board_waits_for_github() -> Result<(), String> {
     let home = Home::new(true);
     program(&home.dir.path().join("home/.local/bin/herdr-core"), "0.0.9");
     let state = home.dir.path().join("home/.local/state/herdr-core/default");
@@ -1305,11 +1305,11 @@ fn code_starts_hc_in_place_and_then_waits_for_github() -> Result<(), String> {
     app.press("id:hc-start")?;
     app.wait_until("a start", FIRST_RUN, |_| home.asked() == "server status\n")?;
     let _core = Fake::start(&state.join("default.sock"), Vec::new());
-    app.wait_for_within("Sign in to GitHub with gh auth login.", FIRST_RUN)?;
-    assert!(app.screen().id("hc-start").is_err());
-    assert!(app.screen().id("code-inbox").is_err());
+    app.wait_for_within("No coding agent is running", FIRST_RUN)?;
+    app.press("id:code-board")?;
+    app.wait_for("Sign in to GitHub with gh auth login.")?;
     access.send_replace(None);
-    app.wait_for("No coding agent is running")?;
+    app.wait_for("id:task-board")?;
     Ok(())
 }
 
@@ -1559,6 +1559,7 @@ fn the_bundled_hc_runs_the_terminals() -> Result<(), String> {
 fn an_offline_restart_can_stop_the_attempt_without_opening_the_board() -> Result<(), String> {
     let mut t = open_with_task(vec![], |_| {}, true);
     t.app.press("id:mode-code")?;
+    t.app.press("id:code-board")?;
     t.app.wait_for("id:code-unavailable")?;
     t.app.wait_for("id:task-stop")?;
     assert!(t.app.screen().id("task-board").is_err());
@@ -1568,27 +1569,59 @@ fn an_offline_restart_can_stop_the_attempt_without_opening_the_board() -> Result
     Ok(())
 }
 
+/// ADR-0007: the terminals of this computer need `hc` alone, tasks need GitHub as well.
 #[test]
-fn github_loss_hides_the_inbox_board_and_search_results() -> Result<(), String> {
-    let mut t = open(
-        vec![terminal("t1", Some("codex"), "blocked", "Separate project")],
-        |_| {},
-    );
-    let access = ACCESS.lock().unwrap().take().unwrap();
-    t.app.press("id:mode-code")?;
-    t.app.wait_for("id:code-inbox-page")?;
-    access.send_replace(Some(DependencyError::GhLogin));
-    t.app.wait_for("id:code-unavailable")?;
-    assert!(!t.app.shows("Separate project"));
-    assert!(t.app.screen().id("code-board").is_err());
-    t.app.press_key("mod+k")?;
-    t.app.type_text("text:Go to…", "Separate project")?;
-    assert!(!t.app.shows("Separate project · alpha"));
-    t.app.press_key("escape")?;
-    access.send_replace(None);
-    t.app
-        .wait_for_within("id:code-inbox-row >> text:Separate project", SOON)?;
-    assert!(t.core.opened().is_empty());
+fn without_github_the_sessions_work_and_the_board_tells_why() -> Result<(), String> {
+    for (lacks, why) in [
+        (
+            DependencyError::GhLogin,
+            "Sign in to GitHub with gh auth login.",
+        ),
+        (
+            DependencyError::GhOffline,
+            "Can’t reach GitHub. Check your connection.",
+        ),
+    ] {
+        let mut t = open(
+            vec![terminal("t1", Some("claude-code"), "blocked", "Talk")],
+            |_| {},
+        );
+        let access = ACCESS.lock().unwrap().take().unwrap();
+        // It is there while GitHub is still being checked.
+        access.send_replace(Some(DependencyError::Checking));
+        t.app.press("id:mode-code")?;
+        t.app.wait_for("id:code-inbox-row")?;
+        access.send_replace(Some(lacks));
+        t.app.wait_for("id:mode-code >> text:1")?;
+        t.app.press_key("mod+k")?;
+        t.app.type_text("text:Go to…", "Talk")?;
+        t.app.press_key("enter")?;
+        t.app.wait_for("id:terminal")?;
+        assert!(t.app.screen().id("task-from-session").is_err());
+        t.app.type_text("label:Talk", "yes")?;
+        let core = t.core.clone();
+        t.app
+            .wait_until("the answer", SOON, |_| core.heard(DATA) == b"yes")?;
+
+        t.app.press("id:code-board")?;
+        t.app.wait_for(why)?;
+        t.app.wait_for("id:code-retry")?;
+        assert!(t.app.screen().id("task-new").is_err());
+        t.app.press("id:code-back")?;
+        t.app.wait_for("id:code-inbox-page")?;
+        assert!(!t.app.shows(why));
+        // No session waits, which says nothing of the tasks.
+        t.core.tell(&status("t1", "working"));
+        t.app.wait_for("No session needs you")?;
+        t.app.wait_for("id:mode-code >> text:?")?;
+
+        t.app.press("id:code-board")?;
+        t.app.wait_for(why)?;
+        access.send_replace(None);
+        t.app.wait_for("id:task-board")?;
+        t.app.wait_for("id:task-new")?;
+        t.app.wait_for_gone("id:mode-code >> text:?", SOON)?;
+    }
     Ok(())
 }
 

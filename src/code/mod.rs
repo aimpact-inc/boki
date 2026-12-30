@@ -454,7 +454,13 @@ impl CodeStore {
         store
     }
 
-    /// What the Host lacks for Code; none once hc and GitHub are both ready.
+    /// The same with what the Host lacks, for a page without a Host.
+    pub fn lacking(self, what: Option<DependencyError>) -> Self {
+        self.access.set(what);
+        self
+    }
+
+    /// What the Host lacks for tasks; none once hc and GitHub are both ready.
     pub fn lacks(self) -> Option<DependencyError> {
         self.access.get()
     }

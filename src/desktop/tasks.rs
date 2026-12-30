@@ -134,13 +134,26 @@ impl Desk {
         code.to_inbox();
         self.open.set(true);
         self.store.set_desktop_tab(DesktopTab::Code);
-        if self.screen.get_untracked() == Screen::Board && !self.pending.get_untracked() {
+        if untracked(|| super::code::tasks_ready(code))
+            && self.screen.get_untracked() == Screen::Board
+        {
             self.load(false);
         }
     }
 
+    /// The board shows, perhaps opened before tasks could be read.
+    pub(super) fn arrive(self) {
+        spawn(async move {
+            let failed = self.failure.with_untracked(Option::is_some)
+                && self.screen.get_untracked() == Screen::Board;
+            if failed || self.board.with_untracked(Option::is_none) {
+                self.load(false);
+            }
+        });
+    }
+
     pub fn compose(self, code: CodeStore, title: String, goal: String, source: Option<Source>) {
-        if !untracked(|| super::code::ready(code)) || self.pending.get_untracked() {
+        if !untracked(|| super::code::tasks_ready(code)) || self.pending.get_untracked() {
             return;
         }
         if matches!(self.screen.get_untracked(), Screen::Project | Screen::Write) {
@@ -474,7 +487,7 @@ impl Desk {
     pub(super) fn sync_waiting(self, code: CodeStore) {
         if self.waiting() == 0
             || self.pending.get_untracked()
-            || !untracked(|| super::code::ready(code))
+            || !untracked(|| super::code::tasks_ready(code))
         {
             return;
         }
@@ -564,7 +577,7 @@ impl Desk {
 
     pub(super) fn inbox_row(self, code: CodeStore) -> impl IntoElement {
         when(
-            move || self.waiting_in_filter(code.project()),
+            move || super::code::tasks_ready(code) && self.waiting_in_filter(code.project()),
             move || {
                 let title = computed(move || {
                     let active = self.active.get();
@@ -626,7 +639,7 @@ impl Desk {
             };
             if generation == self.generation.get()
                 && previous == self.active.get_untracked()
-                && !untracked(|| super::code::ready(code))
+                && !untracked(|| super::code::tasks_ready(code))
             {
                 self.active.set(active);
             }

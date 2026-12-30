@@ -4,7 +4,7 @@
 - **关联文档**：[Code mode 方案](../code-mode.md)、[ADR-0001](0001-pure-rust-nsh-and-shell.md)、[ADR-0003](0003-mobile-remote-security-boundary.md)
 - **实现位置**：`src/code/`、`src/desktop/code.rs`、`src/ui/terminal.rs`，只在 macOS 编译
 
-本记录只约束用户自己的外部终端。Code 工作台的入口和恢复统一依照 [ADR-0007](0007-code-dependencies.md)，hc 与 GitHub 都是硬依赖。下列八条适用于通过依赖检查后的终端访问。
+本记录只约束用户自己的外部终端。Code 工作台的入口和恢复统一依照 [ADR-0007](0007-code-dependencies.md)，外部终端只需要 hc，任务还需要 GitHub。下列八条适用于终端访问。
 
 ## 背景
 
@@ -41,5 +41,5 @@
 
 ## 后果
 
-- 缺少 hc 时可隐藏 Code。hc 可用但 GitHub 未就绪时，仅提供连接与恢复提示。
+- 缺少 hc 时可隐藏 Code。hc 可用但 GitHub 未就绪时，终端照常可用，只有任务停用并给出恢复提示。
 - 退出或回退 Boki 不影响用户自行启动的 agent，外部终端没有数据要迁移。

@@ -815,6 +815,8 @@
   "code.waitsIn": "%{project}, waiting for you",
   "code.clear": "Nothing needs you",
   "code.clearIn": "Nothing needs you in %{project}",
+  "code.clearSessions": "No session needs you",
+  "code.clearSessionsIn": "No session needs you in %{project}",
   "code.progress": "%{count} in progress",
   "code.results": "New results",
   "code.elsewhere": "%{count} waiting for you in other projects",

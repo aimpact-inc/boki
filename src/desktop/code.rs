@@ -37,8 +37,14 @@ const CHIP_CLASS: &str = "justify-start px-2";
 /// How many lines of them there are.
 const CHIP_LINES: usize = 3;
 
-pub fn ready(code: CodeStore) -> bool {
-    code.lacks().is_none() && code.read(|s| s.link == Link::Ready)
+/// Whether the sessions of this computer can be shown: that takes `hc` alone.
+pub fn sessions_ready(code: CodeStore) -> bool {
+    code.read(|s| s.link == Link::Ready)
+}
+
+/// Whether tasks can be used: that takes GitHub too, as the Host found it.
+pub fn tasks_ready(code: CodeStore) -> bool {
+    sessions_ready(code) && code.lacks().is_none()
 }
 
 /// Boki or Code, over either sidebar.
@@ -79,14 +85,17 @@ pub fn mode_switch(nav: Nav, code: CodeStore) -> impl IntoElement {
 }
 
 /// How many sessions and tasks wait for the user, see [`CodeStore::waiting`]. Where none can run,
-/// none waits; while Code is not [`ready`], nobody can tell.
+/// none waits. While tasks are unknown the sessions count alone, but without one nobody can tell.
 fn waiting(nav: Nav, code: CodeStore) -> Memo<Option<usize>> {
     let hc = use_context::<HcStore>();
     computed(move || {
-        if ready(code) {
+        if tasks_ready(code) {
             return code.waiting().map(|n| n + nav.tasks.waiting());
         }
-        hc.is_some_and(|hc| hc.read(HcState::missing)).then_some(0)
+        if hc.is_some_and(|hc| hc.read(HcState::missing)) && !sessions_ready(code) {
+            return Some(0);
+        }
+        code.waiting().filter(|sessions| *sessions > 0)
     })
 }
 
@@ -96,7 +105,10 @@ fn status_word(status: Option<ThreadStatus>) -> SharedString {
 
 /// The way to the Inbox, the projects to choose from, and the sessions.
 pub fn sidebar(nav: Nav, code: CodeStore) -> impl IntoElement {
-    when(move || ready(code), move || available_sidebar(nav, code))
+    when(
+        move || sessions_ready(code),
+        move || available_sidebar(nav, code),
+    )
 }
 
 fn available_sidebar(nav: Nav, code: CodeStore) -> impl IntoElement {
@@ -123,7 +135,7 @@ fn available_sidebar(nav: Nav, code: CodeStore) -> impl IntoElement {
                             "square-kanban",
                             move || tr("code.board"),
                             computed(move || nav.tasks.open.get()),
-                            computed(move || Some(nav.tasks.waiting())),
+                            computed(move || tasks_ready(code).then(|| nav.tasks.waiting())),
                             move || nav.tasks.show(code),
                         )),
                 )
@@ -443,11 +455,18 @@ fn inbox(nav: Nav, code: CodeStore) -> impl IntoElement {
         Class::Working,
     ]
     .map(|class| computed(move || code.of_class(class)));
-    let elsewhere =
-        computed(move || code.waiting_elsewhere() + nav.tasks.waiting_elsewhere(code.project()));
-    let task_waits = computed(move || nav.tasks.waiting_in_filter(code.project()));
+    let tasks = computed(move || tasks_ready(code));
+    let elsewhere = computed(move || {
+        let tasks = if tasks.get() {
+            nav.tasks.waiting_elsewhere(code.project())
+        } else {
+            0
+        };
+        code.waiting_elsewhere() + tasks
+    });
+    let task_waits = computed(move || tasks.get() && nav.tasks.waiting_in_filter(code.project()));
     effect(move || {
-        if nav.tasks.waiting() > 0 {
+        if tasks.get() && nav.tasks.waiting() > 0 {
             nav.tasks.sync_waiting(code);
         }
     });
@@ -493,9 +512,17 @@ fn inbox(nav: Nav, code: CodeStore) -> impl IntoElement {
                         view()
                             .test_id("code-clear")
                             .app_class("gap-1")
-                            .child(heading(move || match project_at_hand(code) {
-                                Some(project) => trf!("code.clearIn", project = project),
-                                None => tr("code.clear"),
+                            .child(heading(move || {
+                                match (project_at_hand(code), tasks.get()) {
+                                    (Some(project), true) => {
+                                        trf!("code.clearIn", project = project)
+                                    }
+                                    (Some(project), false) => {
+                                        trf!("code.clearSessionsIn", project = project)
+                                    }
+                                    (None, true) => tr("code.clear"),
+                                    (None, false) => tr("code.clearSessions"),
+                                }
                             }))
                             .child(caption(going_on))
                     },
@@ -628,7 +655,7 @@ fn inbox_rows(code: CodeStore, sessions: Memo<Vec<Session>>, from: CameFrom) -> 
 
 /// The Inbox, the projects and the sessions as search lists them.
 pub fn search_items(code: CodeStore) -> Vec<CommandItem> {
-    if !ready(code) {
+    if !sessions_ready(code) {
         return vec![];
     }
     code.read(|s| {
@@ -653,7 +680,7 @@ pub fn search_items(code: CodeStore) -> Vec<CommandItem> {
 
 /// Opens what search found under `kind`, when it is one of [`search_items`].
 pub fn open_found(nav: Nav, code: CodeStore, kind: &str, id: &str) -> bool {
-    if !ready(code) {
+    if !sessions_ready(code) {
         return false;
     }
     match kind {
@@ -687,7 +714,7 @@ enum Shown {
     Terminal(Id),
 }
 
-/// What stands between the user and Code.
+/// What stands between the user and the page.
 #[derive(Clone, Copy, PartialEq)]
 enum Gate {
     Checking,
@@ -701,32 +728,38 @@ enum Gate {
 pub fn code_page(nav: Nav, code: CodeStore) -> impl IntoElement {
     use DependencyError::{Checking, CoreMissing, CoreOutdated, CoreUnavailable};
     let gate = computed(move || {
-        let gate = match (code.read(|s| s.link), code.lacks()) {
-            (Link::Connecting, _) => Gate::Checking,
-            (Link::Ready, None) => Gate::Open,
-            // The list has hc already, and the Host looks again.
-            (Link::Ready, Some(Checking | CoreMissing | CoreUnavailable | CoreOutdated)) => {
-                Gate::Checking
-            }
-            (Link::Ready, Some(error)) => Gate::Lacks(error),
-            (link, _) => Gate::Core(link),
+        let board = nav.tasks.open.get();
+        let gate = match code.read(|s| s.link) {
+            Link::Connecting => Gate::Checking,
+            Link::Ready if !board => Gate::Open,
+            Link::Ready => match code.lacks() {
+                None => Gate::Open,
+                // The list has hc already, and the Host looks again.
+                Some(Checking | CoreMissing | CoreUnavailable | CoreOutdated) => Gate::Checking,
+                Some(error) => Gate::Lacks(error),
+            },
+            link => Gate::Core(link),
         };
-        (gate, nav.tasks.open.get())
+        (gate, board)
     });
+    let back = move || {
+        nav.tasks.open.set(false);
+        code.to_inbox();
+    };
     dynamic(move || {
         let (gate, board) = gate.get();
         untracked(move || {
             let content = match gate {
-                Gate::Open if board => return super::tasks::page(nav).into_element(),
+                Gate::Open if board => {
+                    nav.tasks.arrive();
+                    return super::tasks::page(nav).into_element();
+                }
                 Gate::Open => return sessions_page(nav, code).into_element(),
                 Gate::Checking => terminals::working().into_element(),
                 Gate::Core(link) => terminals::unusable(code, link).into_element(),
-                Gate::Lacks(error) => terminals::blocked(
-                    tr(error.key()),
-                    Some(tr("code.unsure")),
-                    terminals::retry(code),
-                )
-                .into_element(),
+                Gate::Lacks(error) => {
+                    terminals::blocked(tr(error.key()), None, terminals::retry(code)).into_element()
+                }
             };
             nav.tasks.recover_active(code);
             view()
@@ -736,14 +769,12 @@ pub fn code_page(nav: Nav, code: CodeStore) -> impl IntoElement {
                     bar()
                         .child(sidebar_btn(nav))
                         .child(when(
-                            move || code.selected().is_some(),
-                            move || {
-                                icon_btn("code-back", "arrow-left", "code.back", false, move || {
-                                    code.to_inbox()
-                                })
-                            },
+                            move || board || code.selected().is_some(),
+                            move || icon_btn("code-back", "arrow-left", "code.back", false, back),
                         ))
-                        .child(bar_title(move || tr("code.code"))),
+                        .child(bar_title(move || {
+                            tr(if board { "code.board" } else { "code.code" })
+                        })),
                 )
                 .child(
                     view()
@@ -764,7 +795,11 @@ fn sessions_page(nav: Nav, code: CodeStore) -> impl IntoElement {
     let shown = computed(move || match code.selected() {
         Some(id) if session.with(Option::is_some) => Shown::Terminal(id),
         Some(_) => Shown::Ended,
-        None if code.read(|s| !s.sessions.is_empty()) || nav.tasks.waiting() > 0 => Shown::Inbox,
+        None if code.read(|s| !s.sessions.is_empty())
+            || (tasks_ready(code) && nav.tasks.waiting() > 0) =>
+        {
+            Shown::Inbox
+        }
         None => Shown::Nothing,
     });
     let middle = |content: AnyElement| {
@@ -796,7 +831,7 @@ fn sessions_page(nav: Nav, code: CodeStore) -> impl IntoElement {
                     })
                 }))
                 .child(when(
-                    move || session.with(Option::is_some),
+                    move || session.with(Option::is_some) && tasks_ready(code),
                     move || {
                         icon_btn(
                             "task-from-session",

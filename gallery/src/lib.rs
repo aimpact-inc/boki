@@ -26,6 +26,7 @@ use boki_app::store::{
     RelayUiState, SkillRecord, StartHelp, ThreadKind, ThreadStatus, ThreadSummary, TodoItem,
     TurnId,
 };
+use boki_app::tasks::DependencyError;
 use boki_app::ui::{ensure_boki_theme, window_title_bar};
 use nsh_core::desktop::WindowAttributes;
 use nsh_core::element::desktop::window as app_window;
@@ -181,7 +182,7 @@ pub fn Gallery() -> impl IntoElement {
             view().flex_1().child(dynamic(move || {
                 let at = scene.get();
                 #[cfg(target_os = "macos")]
-                let (state_of_hc, link) = hc_states().swap_remove(hc.get());
+                let (state_of_hc, link, lacks) = hc_states().swap_remove(hc.get());
                 untracked(move || {
                     let mut state = full();
                     SCENES[at](&mut state);
@@ -191,11 +192,14 @@ pub fn Gallery() -> impl IntoElement {
                     #[cfg(target_os = "macos")]
                     {
                         let last = at + 1 == SCENES.len();
-                        provide_context(coding(if last && link == Link::Ready {
-                            Link::Down
-                        } else {
-                            link
-                        }));
+                        provide_context(
+                            coding(if last && link == Link::Ready {
+                                Link::Down
+                            } else {
+                                link
+                            })
+                            .lacking(lacks),
+                        );
                         provide_context(HcStore::new(state_of_hc));
                     }
                     shell().into_element()
@@ -598,7 +602,7 @@ fn full() -> BokiState {
 
 /// `hc` as it can be, in the order F6 shows it.
 #[cfg(target_os = "macos")]
-fn hc_states() -> Vec<(HcState, Link)> {
+fn hc_states() -> Vec<(HcState, Link, Option<DependencyError>)> {
     let none = |step| HcState {
         step,
         copy: true,
@@ -608,8 +612,7 @@ fn hc_states() -> Vec<(HcState, Link)> {
         version: Some(version.into()),
         ..none(step)
     };
-    vec![
-        (some(Step::Installed, "0.1.23"), Link::Ready),
+    let mut states: Vec<_> = [
         (some(Step::Installed, "0.1.23"), Link::Down),
         (none(Step::Missing), Link::Down),
         (
@@ -654,6 +657,14 @@ fn hc_states() -> Vec<(HcState, Link)> {
             Link::Down,
         ),
     ]
+    .into_iter()
+    .map(|(state, link)| (state, link, None))
+    .collect();
+    // What works, and then the same without GitHub.
+    let works = |lacks| (some(Step::Installed, "0.1.23"), Link::Ready, lacks);
+    states.insert(0, works(None));
+    states.insert(1, works(Some(DependencyError::GhOffline)));
+    states
 }
 
 /// Coding agents in every state, in more projects than the filter has room for, two of them of one

@@ -815,6 +815,8 @@
   "code.waitsIn": "%{project}，等你處理",
   "code.clear": "沒有需要你處理的",
   "code.clearIn": "%{project} 沒有需要你處理的",
+  "code.clearSessions": "沒有對話需要你處理",
+  "code.clearSessionsIn": "%{project} 沒有對話需要你處理",
   "code.progress": "%{count} 個進行中",
   "code.results": "新結果",
   "code.elsewhere": "其他專案還有 %{count} 件等你處理",
