@@ -178,17 +178,19 @@ impl TaskStore {
     }
 
     pub async fn view(&self, query: TaskQuery) -> Result<TaskView, TaskError> {
-        self.with_runs(query, Default::default(), Default::default())
+        let ready = self.deps.readable().await?;
+        self.with_runs(&ready, query, Default::default(), Default::default())
             .await
     }
 
     pub(crate) async fn with_runs(
         &self,
+        ready: &Ready,
         query: TaskQuery,
         phases: std::collections::BTreeMap<String, crate::managed::Phase>,
         stages: std::collections::BTreeMap<String, Stage>,
     ) -> Result<TaskView, TaskError> {
-        let ready = self.deps.readable().await?;
+        self.deps.still_current(ready)?;
         let (index, group) = match &query.project {
             Some(project) => (PROJECT, project.as_str()),
             None => (ALL, ""),
@@ -223,7 +225,6 @@ impl TaskStore {
             .try_filter_map(|id| std::future::ready(Ok(id)))
             .try_collect()
             .await?;
-        self.deps.still_current(&ready)?;
         let mut totals = TaskTotals::default();
         for task in &tasks {
             let (phase, stage) = (phases.get(&task.id), stages.get(&task.id));
@@ -246,6 +247,7 @@ impl TaskStore {
         let limit = query.limit.clamp(1, PAGE_MAX);
         let next = (tasks.len() > limit).then(|| cursor(&tasks[limit - 1]));
         tasks.truncate(limit);
+        self.deps.still_current(ready)?;
         Ok(TaskView {
             phases,
             stages,
