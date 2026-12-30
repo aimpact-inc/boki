@@ -109,7 +109,7 @@
   "quota.creditsUnlimited": "Credits: unlimited",
   "quota.accounts": "Account usage",
   "quota.weekUsed": "%{percent}% of week used",
-  "quota.weekUsedOld": "%{percent}% of week, may be old",
+  "quota.weekUsedOld": "Was %{percent}% of week used",
   "quota.usedUp": "Limit used up",
   "quota.checkingShort": "Checking…",
   "quota.noneShort": "Not checked",

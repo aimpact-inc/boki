@@ -286,15 +286,13 @@ impl Foot {
 /// is open. Neither asks a service, only the button in it does.
 #[cfg(target_os = "macos")]
 pub(super) fn usage_foot(store: BokiStore) -> impl IntoElement {
-    // One whose program is not here has nothing to say.
-    let is_shown = |account: &AccountRecord| {
-        account.supports_quota_probe
-            && !account.paused
-            && (account.active || account.verification_required || account.look_again)
-    };
     let accounts = computed(move || {
         store.read(|s| {
-            let shown = s.accounts.iter().filter(|account| is_shown(account));
+            // An added account stays when its program is removed, and has nothing to say then.
+            let is_here = |id: &str| s.agents.iter().any(|agent| agent.id == id);
+            let shown = s.accounts.iter().filter(|account| {
+                account.supports_quota_probe && !account.paused && is_here(&account.runtime)
+            });
             shown.cloned().collect::<Vec<_>>()
         })
     });
@@ -349,10 +347,17 @@ fn usage_of_all(
     };
     let of_one = move |account: AccountRecord| {
         let place = view().app_class("w-full gap-1");
+        let name = account_name(&account);
+        // Accounts of two services can have the same name.
+        let title = if account.is_default {
+            name
+        } else {
+            SharedString::from(format!("{name} · {}", service_name(&account.runtime)))
+        };
         view()
             .test_id("code-usage-account")
             .app_class("gap-1")
-            .child(label_strong(account_name(&account)))
+            .child(label_strong(title))
             .child(usage_lines(place, account.quota, now))
     };
     view()

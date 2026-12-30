@@ -3000,7 +3000,7 @@ fn desktop_accounts_show_an_answer_that_arrives_later() -> Result<(), String> {
 fn the_foot_of_code_tells_the_week_of_whole_accounts() -> Result<(), String> {
     use boki_app::code::{CodeState, CodeStore, Link};
     use boki_app::quota::{Answer, Quota, QuotaState, Scope, SignIn, Usage, Used, Window};
-    use boki_app::store::{AccountRecord, StoreBackend};
+    use boki_app::store::{AccountRecord, AgentState, LocalAgent, StoreBackend};
     use std::sync::Mutex;
     const MINUTE: u64 = 60_000;
     static ASKED: Mutex<Vec<(String, Option<String>)>> = Mutex::new(Vec::new());
@@ -3054,19 +3054,28 @@ fn the_foot_of_code_tells_the_week_of_whole_accounts() -> Result<(), String> {
             let asked = (runtime.to_owned(), account.map(str::to_owned));
             ASKED.lock().unwrap().push(asked);
             let now = nsh_core::time::unix_ms() as u64;
-            self.0.update(|s| match account {
+            let quota = if account.is_some() {
+                // The five hours are used up, though much of the week is left.
+                let mut hours = week(Scope::Account, 100.0);
+                hours.length_ms = Some(5 * 60 * MINUTE);
+                let mut windows = vec![hours, week(Scope::Account, 20.0)];
+                for window in &mut windows {
+                    window.resets_at = Some(now + 60 * MINUTE);
+                }
+                told(now, true, windows)
+            } else {
                 // Somebody else has signed in there.
-                None => {
-                    s.accounts[0].quota = QuotaState {
-                        dropped: true,
-                        ..QuotaState::default()
-                    }
+                QuotaState {
+                    dropped: true,
+                    ..QuotaState::default()
                 }
-                Some(_) => {
-                    let mut full = week(Scope::Account, 100.0);
-                    full.resets_at = Some(now + 60 * MINUTE);
-                    s.accounts[1].quota = told(now, true, vec![full]);
-                }
+            };
+            self.0.update(|s| {
+                let mut accounts = s.accounts.iter_mut();
+                let asked = accounts.find(|a| {
+                    a.runtime == runtime && account.map_or(a.is_default, |id| a.id == id)
+                });
+                asked.expect("an account it lists").quota = quota;
             });
         }
     }
@@ -3079,15 +3088,39 @@ fn the_foot_of_code_tells_the_week_of_whole_accounts() -> Result<(), String> {
             told(0, false, vec![week(Scope::Account, 95.0)]),
         );
         paused.paused = true;
-        let mut not_here = account("gemini", None, QuotaState::default());
-        not_here.active = false;
+        // Its program was removed, the account stays.
+        let gone = account(
+            "gemini",
+            Some("Gone"),
+            told(0, false, vec![week(Scope::Account, 96.0)]),
+        );
+        let mut no_length = week(Scope::Account, 98.0);
+        no_length.length_ms = None;
+        let here = |id: &str| LocalAgent {
+            id: id.into(),
+            version: None,
+            state: AgentState::Ready,
+            subscribed: true,
+            never_asks: false,
+            can_only_read: true,
+            effort: false,
+            allowed: false,
+            can_resume: false,
+            models: Vec::new(),
+        };
         let claude = vec![
             week(Scope::Model("Opus".into()), 88.0),
             week(Scope::Account, 61.0),
         ];
         let store = BokiStore::new_with_state(BokiState {
             desktop_tab: DesktopTab::Code,
+            agents: vec![here("claude"), here("codex")],
             accounts: vec![
+                account(
+                    "codex",
+                    None,
+                    told(0, false, vec![week(Scope::Account, 40.0)]),
+                ),
                 account("claude", None, told(0, false, claude)),
                 account(
                     "codex",
@@ -3098,11 +3131,12 @@ fn the_foot_of_code_tells_the_week_of_whole_accounts() -> Result<(), String> {
                         vec![
                             week(Scope::Model("Mini".into()), 99.0),
                             week(Scope::NotStated, 97.0),
+                            no_length,
                         ],
                     ),
                 ),
                 paused,
-                not_here,
+                gone,
             ],
             ..BokiState::default()
         });
@@ -3138,15 +3172,15 @@ fn the_foot_of_code_tells_the_week_of_whole_accounts() -> Result<(), String> {
 
     app.press("id:code-usage")?;
     app.wait_for("1 week · Opus only")?;
-    assert!(has(&app, "Work"));
-    assert!(!has(&app, "Resting") && !has(&app, "Gemini"));
+    assert!(has(&app, "Work · Codex"));
+    assert!(!has(&app, "Resting") && !has(&app, "Gone"));
     app.press("id:code-usage")?;
     app.wait_until("closed", Duration::from_secs(5), |screen| {
         screen.id("code-usage-all").is_err()
     })?;
 
     app.run_for(Duration::from_secs(90))?;
-    assert!(has(&app, "61% of week, may be old"));
+    assert!(has(&app, "Was 61% of week used"));
     // The week began anew, and what was used of the last one says nothing.
     app.run_for(Duration::from_secs(2 * 60))?;
     assert!(has(&app, "No weekly figure") && !has(&app, "61%"));
@@ -3159,6 +3193,7 @@ fn the_foot_of_code_tells_the_week_of_whole_accounts() -> Result<(), String> {
     assert_eq!(
         *ASKED.lock().unwrap(),
         [
+            ("codex".to_owned(), None),
             ("claude".to_owned(), None),
             ("codex".to_owned(), Some("Work".to_owned())),
         ]
