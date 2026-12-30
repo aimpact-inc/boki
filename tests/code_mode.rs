@@ -2028,6 +2028,7 @@ impl BoardFixture {
                     base: "main".into(),
                     method: Method::Squash,
                     gaps,
+                    checks: 1,
                     merge_commit: None,
                     at: 5,
                 }),

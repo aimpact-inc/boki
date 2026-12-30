@@ -379,24 +379,29 @@ impl Git {
     /// settings: the account is that of `gh`. Whether it arrived is for GitHub to say.
     pub fn push(&self, common_dir: &Path, push: &Push) -> Result<(), Fault> {
         let place = tempfile::tempdir().map_err(|_| Fault)?;
+        let home = self.environment.iter().find(|(name, _)| name == "HOME");
+        let home = home.map(|(_, value)| value).ok_or(Fault)?;
         let own = |arguments: &[&str]| {
             let mut command = self.command(place.path());
+            // A `.netrc` in the home of the user would come before the account of `gh`.
             command
+                .env("HOME", place.path())
+                .env("BOKI_GH", &push.gh)
+                .env("BOKI_GH_HOME", home)
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .env("GIT_ALLOW_PROTOCOL", "https")
                 .env("GIT_ASKPASS", "/usr/bin/false")
-                .env(
-                    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-                    common_dir.join("objects"),
-                )
                 .args(arguments);
             command
         };
         let init = own(&["init", "-q", "--bare", "--template=", "."]);
         run(init, &[], READ_WITHIN, "KILL")?.success()?;
-        let gh = push.gh.to_str().ok_or(Fault)?.replace('\'', r"'\''");
-        let helper = format!("credential.helper=!'{gh}' auth git-credential");
+        let mut objects = common_dir.join("objects").into_os_string();
+        objects.push("\n");
+        let borrowed = place.path().join("objects/info/alternates");
+        fs::write(borrowed, objects.as_bytes()).map_err(|_| Fault)?;
+        let helper = r#"credential.helper=!HOME="$BOKI_GH_HOME" "$BOKI_GH" auth git-credential"#;
         let before = push.before.as_deref().unwrap_or_default();
         let lease = format!("--force-with-lease={}:{before}", push.branch);
         let what = format!("{}:{}", push.commit, push.branch);
@@ -404,7 +409,7 @@ impl Git {
             "-c",
             "credential.helper=",
             "-c",
-            &helper,
+            helper,
             "push",
             "--quiet",
             "--no-verify",

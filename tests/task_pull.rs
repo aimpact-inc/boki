@@ -142,6 +142,14 @@ fn open(work: &Work) -> WorkAction {
     WorkAction::OpenPull {
         candidate: work.verdict.candidate.clone().unwrap().id,
         shown: work.shown(),
+        number: work
+            .pull
+            .as_ref()
+            .and_then(|it| it.last.as_ref())
+            .and_then(|it| {
+                let seen = it.seen.as_ref();
+                Some(seen.filter(|it| it.status == PullStatus::Open)?.number)
+            }),
         words: Words {
             title: " Fix the dates ".into(),
             body: "Only new files.\n\"quoted\"".into(),
@@ -219,9 +227,22 @@ async fn an_accepted_version_goes_into_a_pull_request_and_is_merged_there() {
     assert!(!shop.repo.join("hooked").exists() && !shop.repo.join("stolen").exists());
     assert_eq!(git(&other, &["count-objects"]), "0 objects, 0 kilobytes");
 
+    // A `.netrc` of the user would come before the account of `gh`, which has their home again.
+    let environment = std::fs::read_to_string(shop.root.join("environment")).unwrap();
+    let is = |name: &str| {
+        let mut lines = environment.lines();
+        lines
+            .find_map(|it| it.strip_prefix(&format!("{name}=")))
+            .unwrap()
+            .to_owned()
+    };
+    assert!(!is("HOME").is_empty() && is("HOME") != is("BOKI_GH_HOME"));
+    assert_eq!(is("BOKI_GH"), shop.code.gh().to_str().unwrap());
+
     let work = press(&host, &task, merge(&work)).await.unwrap();
     assert_eq!(status(&work), Some(PullStatus::Merged));
     assert_eq!(work.verdict.stage, Stage::Finished);
+    assert!(!work.handover.as_ref().unwrap().merging);
     let merged: Value = serde_json::from_str(&shop.code.got("merged")).unwrap();
     assert_eq!(
         merged,
@@ -366,12 +387,19 @@ async fn an_answer_that_never_came_is_looked_up_and_nothing_is_done_twice() {
     let pushes = std::fs::read_to_string(shop.root.join("pushed")).unwrap();
     assert_eq!(pushes.lines().count(), 2);
 
+    // A refusal is an answer. It is over once somebody has merged it by hand, see below.
+    shop.code.pull("PUT", Some("refused"));
+    let work = press(&host, &task, merge(&work)).await.unwrap();
+    let last = pull(&work).last.clone().unwrap();
+    assert_eq!((last.failed, last.pending), (Some(Failed::NotMerged), None));
+
     // GitHub fails while it merges, so nobody knows what came of it. Until then nothing else is done with the task.
     shop.code.pull("PUT", Some("broken"));
     let work = press(&host, &task, merge(&work)).await.unwrap();
     let last = pull(&work).last.clone().unwrap();
     assert!(matches!(last.pending, Some(Pending::Merge { .. })));
     assert!(!pull(&work).may_merge && !pull(&work).may_open);
+    assert!(!work.handover.as_ref().unwrap().merging);
     refused(press(&host, &task, merge(&work)).await);
     refused(press(&host, &task, open(&work)).await);
     let cancel = TaskAction::Change {
@@ -386,7 +414,7 @@ async fn an_answer_that_never_came_is_looked_up_and_nothing_is_done_twice() {
             .lines()
             .filter(|it| it.starts_with("PUT"))
             .count(),
-        1
+        2
     );
 
     // It was merged all the same, and another Boki finds that out.
@@ -395,15 +423,20 @@ async fn an_answer_that_never_came_is_looked_up_and_nothing_is_done_twice() {
     let host = shop.open().await;
     shop.code.pull("head", Some(&commit_of(&work)));
     shop.code.pull("state", Some("MERGED"));
+    // Not to wait any longer says nothing about the merge, and the target can be gone by now.
+    let work = press(&host, &task, WorkAction::GiveUpPull).await.unwrap();
+    assert_eq!(work.verdict.stage, Stage::ToDeliver);
+    shop.code.has_branch("main", false);
     let work = press(&host, &task, WorkAction::CheckPull).await.unwrap();
     assert_eq!(work.verdict.stage, Stage::Finished);
+    assert_eq!(pull(&work).last.clone().unwrap().failed, None);
     assert_eq!(
         shop.code
             .got("written")
             .lines()
             .filter(|it| it.starts_with("PUT"))
             .count(),
-        1
+        2
     );
     host.shutdown().await;
 }
@@ -492,5 +525,61 @@ async fn a_row_of_another_boki_stops_the_task_and_stays_as_it_is() {
     assert!(pull(&now).unreadable && !pull(&now).may_open);
     assert!(press(&host, &task, open(&work)).await.is_err());
     assert_eq!(shop.code.got("written"), "");
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn commits_that_only_this_computer_has_are_not_published_with_a_version() {
+    let shop = Shop::new().await;
+    write(&shop.repo.join("private.txt"), "private\n");
+    commit(&shop.repo, "never pushed");
+    let host = shop.open().await;
+    let (task, work) = shop.accepted(&host).await;
+    refused(press(&host, &task, open(&work)).await);
+    assert!(!shop.root.join("pushed").exists());
+
+    // Now they are the user's own to publish.
+    git(
+        &shop.repo,
+        &["push", "-q", shop.code.hub().to_str().unwrap(), "main"],
+    );
+    shop.code.set_sha(&shop.tip());
+    let work = press(&host, &task, open(&work)).await.unwrap();
+    assert!(pull(&work).may_merge);
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_update_never_opens_another_pull_request() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let (task, work) = shop.accepted(&host).await;
+    press(&host, &task, open(&work)).await.unwrap();
+    common::shop::send_back(&host, &task, "back", "Not yet").await;
+    let work = shop.version(&host, &task, "b.txt").await;
+    shop.code.pull("state", Some("CLOSED"));
+    let stale = press(&host, &task, open(&work)).await;
+    assert!(matches!(stale, Err(TaskError::Stale)), "{stale:?}");
+    assert_eq!(shop.code.got("written").lines().count(), 1);
+
+    // The page shows that, and what it offers now is a new one.
+    let work = look(&host, &task).await;
+    assert_eq!(status(&work), Some(PullStatus::Closed));
+    let work = press(&host, &task, open(&work)).await.unwrap();
+    assert_eq!(status(&work), Some(PullStatus::Open));
+    assert_eq!(shop.code.got("written").lines().count(), 2);
+
+    // An update that doesn't arrive leaves the earlier version there.
+    common::shop::send_back(&host, &task, "back-2", "Not yet").await;
+    let work = shop.version(&host, &task, "c.txt").await;
+    let hook = shop.code.hub().join("hooks/pre-receive");
+    write(&hook, "#!/bin/sh\nexit 1\n");
+    let may_run = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(&hook, may_run).unwrap();
+    let work = press(&host, &task, open(&work)).await.unwrap();
+    let last = pull(&work).last.clone().unwrap();
+    assert_eq!(last.failed, Some(Failed::NotPushed));
+    assert_eq!(last.placed, last.seen.map(|it| it.head));
+    assert!(pull(&work).may_open && !pull(&work).may_merge);
     host.shutdown().await;
 }

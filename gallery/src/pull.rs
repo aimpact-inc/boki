@@ -30,6 +30,7 @@ pub fn work(id: &str, now: u64) -> Option<PullWork> {
             head: COMMIT.into(),
             base: "main".into(),
             method: Method::Squash,
+            checks: if id == "pull-ready" { 12 } else { 3 },
             gaps,
             merge_commit: None,
             at: now - 3 * 60_000,

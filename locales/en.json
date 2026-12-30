@@ -1310,7 +1310,7 @@
   "pull.mergedOther": "It had other commits than the version here.",
   "pull.closed": "Pull request #%{number} was closed without a merge",
   "pull.older": "The pull request has an earlier version",
-  "pull.olderHint": "Once you accept this version, you can update it.",
+  "pull.olderHint": "Accept this version, then update the pull request.",
   "pull.clear": "Nothing is in the way on GitHub",
   "pull.clearHint": "Boki checks once more before it merges.",
   "pull.otherHead": "Somebody changed the branch of this pull request",
@@ -1340,5 +1340,10 @@
   "said.pullTaken": "GitHub has a branch of that name with other commits. Boki leaves it as it is.",
   "said.pullTitle": "Give the pull request a title.",
   "said.pullShorter": "Make the text shorter.",
-  "said.pullOrLocal": "Choose for each branch between a local merge and a pull request."
+  "said.pullOrLocal": "Choose for each branch between a local merge and a pull request.",
+  "pull.noChecks": "GitHub has no checks for it yet",
+  "pull.noChecksHint": "Either the repository runs none, or they haven’t started. Nothing else is in the way.",
+  "pull.giveUpText": "Boki sends nothing. It doesn’t know whether GitHub did what you asked, and looks there first when you try again.",
+  "said.pullElsewhere": "The pull request of this task goes into another branch. Close it on GitHub first.",
+  "said.pullUnpublished": "This version is based on commits that GitHub’s branch doesn’t have. Push those yourself first, then try again."
 }

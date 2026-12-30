@@ -258,9 +258,14 @@ impl Controller {
             WorkAction::OpenPull {
                 candidate,
                 shown,
+                number,
                 words,
-            } => self.open_pull(task, &candidate, shown, words).await?,
+            } => {
+                self.open_pull(task, &candidate, shown, (number, words))
+                    .await?
+            }
             WorkAction::CheckPull => self.check_pull(task).await?,
+            WorkAction::GiveUpPull => self.give_up_pull(task).await?,
             WorkAction::MergePull {
                 candidate,
                 shown,

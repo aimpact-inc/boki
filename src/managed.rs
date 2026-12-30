@@ -139,11 +139,16 @@ pub enum WorkAction {
     OpenPull {
         candidate: String,
         shown: Shown,
+        /// The open one that gets the version instead, and keeps its words.
+        number: Option<i32>,
         words: Words,
     },
     /// Asks GitHub how the pull request stands. It changes nothing there.
     #[cfg(target_os = "macos")]
     CheckPull,
+    /// Stops waiting for what came of the last press, because GitHub can't be asked any more.
+    #[cfg(target_os = "macos")]
+    GiveUpPull,
     /// Has GitHub merge the pull request that the page has shown.
     #[cfg(target_os = "macos")]
     MergePull {

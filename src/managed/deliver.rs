@@ -310,7 +310,13 @@ impl Controller {
         }
         if accepted(&basis.record).is_some_and(|(_, it)| it.candidate == version.id) {
             facts.delivered = self.past(basis).await?.state();
-            self.at_github(basis, version, &mut facts).await?;
+            if facts.delivered == Delivered::No {
+                let (delivered, holds_target) = self.at_github(basis, version).await?;
+                facts.delivered = delivered;
+                if holds_target {
+                    facts.tip = Some(version.base.clone());
+                }
+            }
         }
         // Someone merged it by hand and went on from there. Its commits alone don't show that: a
         // later one can have taken them back.
@@ -356,7 +362,11 @@ impl Controller {
         let past = self.past(basis).await?;
         // A merge has begun or ended since the verdict, and the next look has both.
         let is_accepted = accepted(&basis.record).is_some_and(|(_, it)| it.candidate == version.id);
-        let changed = is_accepted && past.state() != facts.delivered;
+        let mut now = past.state();
+        if now == Delivered::No {
+            now = self.at_github(basis, version).await?.0;
+        }
+        let changed = is_accepted && now != facts.delivered;
         let done = past.is_done();
         let last = past.all.into_iter().next_back();
         let mut handover = Handover {

@@ -1310,7 +1310,7 @@
   "pull.mergedOther": "其中的提交和这里的版本不同。",
   "pull.closed": "拉取请求 #%{number} 已关闭，没有合并",
   "pull.older": "拉取请求中是较早的版本",
-  "pull.olderHint": "验收这个版本后就可以更新。",
+  "pull.olderHint": "先验收这个版本，再更新拉取请求。",
   "pull.clear": "GitHub 上没有阻碍",
   "pull.clearHint": "合并前 Boki 会再查一次。",
   "pull.otherHead": "有人改了这个拉取请求的分支",
@@ -1340,5 +1340,10 @@
   "said.pullTaken": "GitHub 上已有同名分支，提交不同。Boki 不会改动它。",
   "said.pullTitle": "请填写拉取请求的标题。",
   "said.pullShorter": "请缩短文字。",
-  "said.pullOrLocal": "每个分支只能选本地合入或拉取请求。"
+  "said.pullOrLocal": "每个分支只能选本地合入或拉取请求。",
+  "pull.noChecks": "GitHub 上还没有它的检查",
+  "pull.noChecksHint": "可能是仓库没有设置检查，也可能还没开始。没有其他阻碍。",
+  "pull.giveUpText": "Boki 不会发送任何内容。它不知道 GitHub 是否已完成你的要求，下次重试时会先去查看。",
+  "said.pullElsewhere": "这个任务的拉取请求指向另一个分支。请先在 GitHub 关闭它。",
+  "said.pullUnpublished": "这个版本基于 GitHub 分支上没有的提交。请先自行推送那些提交，再试一次。"
 }

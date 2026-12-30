@@ -80,6 +80,8 @@ pub struct PullSeen {
     pub method: Method,
     /// Empty only when nothing is in the way. Only of an open one.
     pub gaps: Vec<Gap>,
+    /// How many checks GitHub knows for the commit. None can also mean that they are still to come.
+    pub checks: usize,
     pub merge_commit: Option<String>,
     pub at: u64,
 }
@@ -342,7 +344,10 @@ impl Pull {
         at: u64,
     ) -> PullSeen {
         let status = self.state;
+        let last = self.commits.nodes.first();
+        let rollup = last.and_then(|it| it.commit.status_check_rollup.as_ref());
         PullSeen {
+            checks: rollup.map_or(0, |it| it.contexts.total_count),
             number: self.number,
             status,
             gaps: match status {

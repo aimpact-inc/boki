@@ -9,7 +9,7 @@ use crate::managed::{Failed, Pending, Pull, PullWork, Words, Work, WorkAction};
 use crate::tasks::{Gap, Method, PullStatus, Step};
 use crate::trf;
 use crate::ui::{
-    StatusLook, caption, copy_btn, form_field, held_dialog, primary_btn, quiet_btn, rows,
+    StatusLook, caption, confirm, copy_btn, form_field, held_dialog, primary_btn, quiet_btn, rows,
     text_area, text_input, tr, when_at,
 };
 
@@ -73,13 +73,14 @@ fn is_open(pull: &Pull) -> bool {
     seen.is_some_and(|it| it.status == PullStatus::Open)
 }
 
-fn send(d: Desk, work: &Work, words: Words) {
+fn send(d: Desk, work: &Work, number: Option<i32>, words: Words) {
     let Some(version) = &work.verdict.candidate else {
         return;
     };
     let action = WorkAction::OpenPull {
         candidate: version.id.clone(),
         shown: work.shown(),
+        number,
         words,
     };
     d.act(&work.basis.task, action);
@@ -119,11 +120,12 @@ pub(super) fn action(d: Desk, work: &Work) -> Option<AnyElement> {
         return None;
     }
     // It keeps the words that it has on GitHub.
-    if last.is_some_and(is_open) {
+    let open = last.filter(|it| is_open(it) && it.base == branch(&work));
+    if let Some(number) = open.and_then(|it| Some(it.seen.as_ref()?.number)) {
         let update = move || {
             let title = work.basis.task.brief.title.clone();
             let body = String::new();
-            send(d, &work, Words { title, body })
+            send(d, &work, Some(number), Words { title, body })
         };
         let word = move || tr("pull.update");
         return Some(primary_btn("task-pull-update", word, d.pending, update).into_element());
@@ -159,7 +161,7 @@ pub(super) fn dialog(d: Desk, task: String) -> impl IntoElement {
         move || {
             let work = form.of.get_untracked();
             if let Some(work) = work.filter(|it| it.basis.task.id == task) {
-                send(d, &work, form.words());
+                send(d, &work, None, form.words());
             }
         },
         view()
@@ -252,8 +254,11 @@ fn lines(d: Desk, work: &Work, pull: &PullWork) -> Vec<AnyElement> {
                 .into_element(),
         );
         if seen.status == PullStatus::Open {
-            if !is_of_version(work, last) {
+            let is_older = !is_ours && last.placed.as_ref() == Some(&seen.head);
+            if is_older || !is_of_version(work, last) {
                 lines.push(warns(tr("pull.older"), tr("pull.olderHint")));
+            } else if seen.gaps.is_empty() && seen.checks == 0 {
+                lines.push(warns(tr("pull.noChecks"), tr("pull.noChecksHint")));
             } else if seen.gaps.is_empty() {
                 let line = line(StatusLook::GOOD, tr("pull.clear"), tr("pull.clearHint"));
                 lines.push(line.into_element());
@@ -272,7 +277,25 @@ fn lines(d: Desk, work: &Work, pull: &PullWork) -> Vec<AnyElement> {
         d.pending,
         move || d.act(&task, WorkAction::CheckPull),
     );
-    lines.push(super::controls().child(check).into_element());
+    let mut all = super::controls().child(check);
+    if last.pending.is_some() {
+        let task = work.basis.task.clone();
+        all = all.child(quiet_btn(
+            "task-pull-give-up",
+            move || tr("deliver.giveUp"),
+            d.pending,
+            move || {
+                let task = task.clone();
+                confirm(
+                    tr("deliver.giveUpTitle"),
+                    Some(tr("pull.giveUpText")),
+                    tr("deliver.giveUpDo"),
+                    move || d.act(&task, WorkAction::GiveUpPull),
+                )
+            },
+        ));
+    }
+    lines.push(all.into_element());
     lines
 }
 

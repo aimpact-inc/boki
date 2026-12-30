@@ -10,13 +10,15 @@ use byok_store::runs::{RowCheck, RunStore as _, write_rows};
 use byok_store::{StoreError, Versioned};
 use serde::{Deserialize, Serialize};
 
-use super::controller::Controller;
+use super::checkout;
+use super::controller::{Controller, blocking};
 use super::deliver::Shown;
 use super::judge::now;
+use crate::delivery::inspect::contains;
 use crate::rows::json_change;
 use crate::tasks::{
-    Basis, BranchSeen, Candidate, Delivered, Facts, Gap, Method, PullSeen, PullStatus, Ready,
-    Repository, Step, TaskError, Verdict, Wanted, decide,
+    Basis, BranchSeen, Candidate, Delivered, Gap, Method, PullSeen, PullStatus, Ready, Repository,
+    Step, TaskError, Verdict, Wanted, decide,
 };
 
 /// One row per task.
@@ -34,6 +36,9 @@ const LOOK_EVERY: Duration = Duration::from_secs(1);
 
 const NOT_NOW: &str = "This can’t be done with this task now.";
 const BUSY: &str = "Boki is still working on this pull request.";
+const ELSEWHERE: &str =
+    "The pull request of this task goes into another branch. Close it on GitHub first.";
+const UNPUBLISHED: &str = "This version is based on commits that GitHub’s branch doesn’t have. Push those yourself first, then try again.";
 const TAKEN: &str = "GitHub has a branch of that name with other commits. Boki leaves it as it is.";
 
 /// The pull request of a task, for the last version that the user wanted in one.
@@ -142,9 +147,13 @@ impl Pull {
             branch: &self.branch,
             base: &self.base,
             commit: &self.commit,
-            // One that was closed stays so, and another one can be opened.
+            // One that is over with other commits, or without a merge, makes room for another one.
             number: seen
-                .filter(|it| it.status != PullStatus::Closed)
+                .filter(|it| match it.status {
+                    PullStatus::Open => true,
+                    PullStatus::Merged => it.head == self.commit,
+                    PullStatus::Closed => false,
+                })
                 .map(|it| it.number),
         }
     }
@@ -177,31 +186,36 @@ impl Pull {
             self.placed = Some(self.commit.clone());
         }
         self.seen = saw.pull;
+        let mut open = false;
         match self.pending {
             None => {}
             // To do it again is safe at every point, so there is nothing to wait for.
             Some(Pending::Open { .. }) => {
                 self.pending = None;
-                let opened = self
-                    .seen
-                    .as_ref()
-                    .is_some_and(|it| it.status != PullStatus::Closed && it.head == self.commit);
-                self.failed = match (opened, there) {
-                    (true, _) => None,
-                    (false, true) => Some(Failed::NotOpened),
-                    (false, false) => Some(Failed::NotPushed),
-                };
+                open = true;
             }
             Some(Pending::Merge { at }) => {
                 if self.is(PullStatus::Merged) {
                     self.pending = None;
-                    self.failed = None;
                 } else if answered || now.saturating_sub(at) > MERGE_WITHIN {
                     self.pending = None;
                     self.failed = Some(Failed::NotMerged);
                 }
             }
         }
+        let seen = self.seen.as_ref();
+        let is_up =
+            seen.is_some_and(|it| it.status != PullStatus::Closed && it.head == self.commit);
+        // What was true after the press can be over by now, also through somebody else.
+        self.failed = match self.failed {
+            _ if is_up && !matches!(self.failed, Some(Failed::NotMerged)) => None,
+            Some(Failed::NotMerged) => self.failed.filter(|_| self.is(PullStatus::Open)),
+            None if !open => None,
+            // GitHub can take a moment to show the new version in one that is open.
+            _ if there && self.is(PullStatus::Open) => None,
+            _ if there => Some(Failed::NotOpened),
+            _ => Some(Failed::NotPushed),
+        };
     }
 }
 
@@ -287,36 +301,26 @@ impl Controller {
         }
     }
 
-    /// While the version is in a pull request, GitHub says where it stands to its target.
+    /// Whether GitHub has merged the version, and whether GitHub is the one that says where the
+    /// version stands to its target, because it is in an open pull request.
     pub(super) async fn at_github(
         &self,
         basis: &Basis,
         version: &Candidate,
-        facts: &mut Facts,
-    ) -> Result<(), TaskError> {
-        if facts.delivered != Delivered::No {
-            return Ok(());
-        }
+    ) -> Result<(Delivered, bool), TaskError> {
         let pull = match self.pull(&basis.task.id).await {
             Ok(Some(pull)) => pull.value,
-            Ok(None) => return Ok(()),
-            Err(TaskError::NeedsNewerBoki) => {
-                facts.delivered = Delivered::Unsettled;
-                return Ok(());
-            }
+            Ok(None) => return Ok((Delivered::No, false)),
+            Err(TaskError::NeedsNewerBoki) => return Ok((Delivered::Unsettled, false)),
             Err(error) => return Err(error),
         };
-        if pull.commit != version.commit || pull.candidate != version.id {
-            return Ok(());
-        }
-        if matches!(pull.pending, Some(Pending::Merge { .. })) {
-            facts.delivered = Delivered::Unsettled;
-        } else if pull.is_merged() {
-            facts.delivered = Delivered::Yes;
-        } else if pull.holds_target() {
-            facts.tip = Some(version.base.clone());
-        }
-        Ok(())
+        let is_its = pull.commit == version.commit && pull.candidate == version.id;
+        Ok(match pull.pending {
+            _ if !is_its => (Delivered::No, false),
+            Some(Pending::Merge { .. }) => (Delivered::Unsettled, false),
+            _ if pull.is_merged() => (Delivered::Yes, false),
+            _ => (Delivered::No, pull.holds_target()),
+        })
     }
 
     /// None: the project wants no pull request here, and there is none.
@@ -376,22 +380,53 @@ impl Controller {
     }
 
     /// The account, the project and the pull request that a press is about.
-    async fn verified(&self, task: &str) -> Result<(Basis, Ready), TaskError> {
-        let (_, project, ready, _) = self.tasks.verified_task(task).await?;
+    /// And where GitHub has the target.
+    async fn verified(&self, task: &str) -> Result<(Basis, Ready, String), TaskError> {
+        let (_, project, ready, github) = self.tasks.verified_task(task).await?;
         let basis = self.tasks.basis(task).await?;
         if project.revision != basis.project.revision {
             return Err(TaskError::Stale);
         }
-        Ok((basis, ready))
+        Ok((basis, ready, github))
     }
 
-    /// Looks again. It changes nothing on GitHub.
+    /// Looks again. It changes nothing on GitHub, and works also when the target is gone there.
     pub(super) async fn check_pull(&self, task: &str) -> Result<(), TaskError> {
         let _busy = self.pulls.enter(task)?;
-        let (basis, ready) = self.verified(task).await?;
+        let ready = self.tasks.dependencies().require().await?;
+        let basis = self.tasks.basis(task).await?;
         let pull = self.pull(task).await?.ok_or(TaskError::Refused(NOT_NOW))?;
         self.learn(&ready, &basis, pull, false).await?;
         Ok(())
+    }
+
+    /// For when nobody can ask GitHub any more. The next press looks there first all the same.
+    pub(super) async fn give_up_pull(&self, task: &str) -> Result<(), TaskError> {
+        let _busy = self.pulls.enter(task)?;
+        let mut pull = self.pull(task).await?.ok_or(TaskError::Refused(NOT_NOW))?;
+        if pull.value.pending.take().is_none() {
+            return Err(TaskError::Refused(NOT_NOW));
+        }
+        pull.value.seen = None;
+        self.keep_pull(task, pull.value, Some(pull.revision), vec![])
+            .await?;
+        Ok(())
+    }
+
+    /// Whether GitHub has all that the version is based on. The rest of it is what the user accepted.
+    async fn is_based_on(
+        &self,
+        basis: &Basis,
+        version: &Candidate,
+        github: String,
+    ) -> Result<bool, TaskError> {
+        let (tools, project) = (self.tools(), basis.project.clone());
+        let base = version.base.clone();
+        blocking(move || {
+            let git = checkout::git(&tools, &project, None)?;
+            Ok(contains(&git, project.root.as_ref(), &github, &base)?)
+        })
+        .await
     }
 
     /// Puts the accepted version at the branch of Boki, and opens a pull request from it. One that is
@@ -401,11 +436,11 @@ impl Controller {
         task: &str,
         candidate: &str,
         shown: Shown,
-        words: Words,
+        (number, words): (Option<i32>, Words),
     ) -> Result<(), TaskError> {
         let words = words.checked()?;
         let busy = self.pulls.enter(task)?;
-        let (basis, ready) = self.verified(task).await?;
+        let (basis, ready, github) = self.verified(task).await?;
         if !shown.is_of(&basis) || shown.seen.record != basis.record.revision() {
             return Err(TaskError::Stale);
         }
@@ -417,16 +452,26 @@ impl Controller {
             .ok_or(TaskError::Refused(NOT_NOW))?;
         let binding = basis.project.binding.as_ref();
         let binding = binding.ok_or(TaskError::BindingChanged)?;
-        let before = self.pull(task).await?;
-        let (revision, before) = match before {
-            Some(it) => (Some(it.revision), Some(it.value)),
-            None => (None, None),
-        };
-        if before.as_ref().is_some_and(|it| it.pending.is_some()) {
+        if !self.is_based_on(&basis, version, github).await? {
+            return Err(TaskError::Refused(UNPUBLISHED));
+        }
+        let mut before = self.pull(task).await?;
+        if before.as_ref().is_some_and(|it| it.value.pending.is_some()) {
             return Err(TaskError::Refused(BUSY));
         }
-        // Another target needs another pull request. The one before stays as it is.
-        let same = before.as_ref().filter(|it| it.base == base);
+        // The user has seen one that is open, or none. What is there now decides what a press may do.
+        if let Some(known) = before.take_if(|it| it.value.is(PullStatus::Open)) {
+            before = Some(self.learn(&ready, &basis, known, false).await?);
+        }
+        let open = before.as_ref().filter(|it| it.value.is(PullStatus::Open));
+        if open.is_some_and(|it| it.value.base != base) {
+            return Err(TaskError::Refused(ELSEWHERE));
+        }
+        let open = open.and_then(|it| it.value.seen.clone());
+        if open.as_ref().map(|it| it.number) != number {
+            return Err(TaskError::Stale);
+        }
+        let revision = before.as_ref().map(|it| it.revision);
         let mut pull = Pull {
             repository: version.repository.clone(),
             full_name: binding.full_name.clone(),
@@ -435,12 +480,10 @@ impl Controller {
             acceptance: acceptance.to_owned(),
             candidate: version.id.clone(),
             commit: version.commit.clone(),
-            placed: before.as_ref().and_then(|it| it.placed.clone()),
+            placed: before.and_then(|it| it.value.placed),
             pending: Some(Pending::Open { at: now() }),
             failed: None,
-            seen: same
-                .and_then(|it| it.seen.clone())
-                .filter(|it| it.status == PullStatus::Open),
+            seen: open,
         };
         let wanted = pull.wanted();
         let deps = self.tasks.dependencies();
@@ -449,12 +492,24 @@ impl Controller {
         if saw.tip.is_some() && !known.contains(&saw.tip.as_ref()) {
             return Err(TaskError::Refused(TAKEN));
         }
+        let is_over = |it: &PullSeen| it.status != PullStatus::Open;
+        if number.is_some() && saw.pull.as_ref().is_none_or(is_over) {
+            return Err(TaskError::Stale);
+        }
+        let is_done = saw.pull.as_ref().is_some_and(is_over);
+        if is_done {
+            pull.pending = None;
+        }
         pull.seen = saw.pull.clone();
         let guard = self.gate.lock().await;
         let kept = self
             .keep_pull(task, pull, revision, basis.checks()?)
             .await?;
         drop(guard);
+        // GitHub has merged this very version before, and Boki didn't know.
+        if is_done {
+            return Ok(());
+        }
         let this = self.clone();
         let done = tokio::spawn(async move {
             let _busy = busy;
@@ -467,9 +522,18 @@ impl Controller {
             }
             let saw = deps.branch(&ready, project, &wanted, now()).await?;
             let there = saw.tip.as_ref() == Some(&kept.value.commit);
-            if there && saw.pull.is_none() {
+            if there && saw.pull.is_none() && number.is_none() {
                 let words = (words.title.as_str(), words.body.as_str());
                 let _ = deps.open_pull(&ready, project, &wanted, words).await;
+            }
+            // GitHub can have the branch a moment before its pull request shows that.
+            for _ in 1..LOOKS {
+                let saw = deps.branch(&ready, project, &wanted, now()).await?;
+                let there = saw.tip.as_ref() == Some(&kept.value.commit);
+                if !there || saw.pull.is_none_or(|it| it.head == kept.value.commit) {
+                    break;
+                }
+                tokio::time::sleep(LOOK_EVERY).await;
             }
             this.learn(&ready, &basis, kept, true).await.map(drop)
         });
@@ -485,7 +549,7 @@ impl Controller {
         (number, method): (i32, Method),
     ) -> Result<(), TaskError> {
         let busy = self.pulls.enter(task)?;
-        let (basis, ready) = self.verified(task).await?;
+        let (basis, ready, _) = self.verified(task).await?;
         if !shown.is_of(&basis) || shown.seen.record != basis.record.revision() {
             return Err(TaskError::Stale);
         }
@@ -525,7 +589,9 @@ impl Controller {
             for look in 1..=LOOKS {
                 // Only a refusal is an answer. A yes that doesn't show yet is none, and neither is an
                 // error of GitHub's own: the merge can go on behind it.
-                let refused = answer.as_ref().is_ok_and(|it| (400..500).contains(it));
+                let refused = answer
+                    .as_ref()
+                    .is_ok_and(|it| (400..500).contains(it) && *it != 408);
                 kept = this.learn(&ready, &basis, kept, refused).await?;
                 if !took || kept.value.pending.is_none() || look == LOOKS {
                     break;

@@ -1310,7 +1310,7 @@
   "pull.mergedOther": "其中的提交和這裡的版本不同。",
   "pull.closed": "Pull Request #%{number} 已關閉，沒有合併",
   "pull.older": "Pull Request 中是較早的版本",
-  "pull.olderHint": "驗收這個版本後就可以更新。",
+  "pull.olderHint": "先驗收這個版本，再更新 Pull Request。",
   "pull.clear": "GitHub 上沒有阻礙",
   "pull.clearHint": "合併前 Boki 會再查一次。",
   "pull.otherHead": "有人改了這個 Pull Request 的分支",
@@ -1340,5 +1340,10 @@
   "said.pullTaken": "GitHub 上已有同名分支，提交不同。Boki 不會改動它。",
   "said.pullTitle": "請填寫 Pull Request 的標題。",
   "said.pullShorter": "請縮短文字。",
-  "said.pullOrLocal": "每個分支只能選本機合入或 Pull Request。"
+  "said.pullOrLocal": "每個分支只能選本機合入或 Pull Request。",
+  "pull.noChecks": "GitHub 上還沒有它的檢查",
+  "pull.noChecksHint": "可能是儲存庫沒有設定檢查，也可能還沒開始。沒有其他阻礙。",
+  "pull.giveUpText": "Boki 不會送出任何內容。它不知道 GitHub 是否已完成你的要求，下次重試時會先去查看。",
+  "said.pullElsewhere": "這個任務的 Pull Request 指向另一個分支。請先在 GitHub 關閉它。",
+  "said.pullUnpublished": "這個版本基於 GitHub 分支上沒有的提交。請先自行推送那些提交，再試一次。"
 }
