@@ -731,6 +731,7 @@
   "said.codeAttemptFailed": "本次执行未成功，请查看工作副本。",
   "said.codeStoppingWorker": "正在停止执行",
   "said.codeStoppedBefore": "已在执行前停止。",
+  "said.codeCopyUnread": "读不出工作副本。%{value}",
   "said.codeNoPackagedWorker": "未找到内置执行器。",
   "said.codeNoCheckout": "当前执行不再持有该工作副本。",
   "said.codeLostCheckout": "原执行已不再持有该工作副本。",

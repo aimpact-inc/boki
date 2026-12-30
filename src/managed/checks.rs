@@ -1,4 +1,4 @@
-//! Runs each project check in a fresh checkout. Only identifiable, clean copies are removed.
+//! Runs the checks of a project on a version, one at a time, in a fresh copy that is gone afterwards.
 //!
 //! Boki owns the processes itself. `hc` would keep the output only as lines of a terminal, can't take
 //! its own environment away from a program, and leaves what detached itself running when it ends one.
@@ -499,27 +499,24 @@ fn run(
     environment: Option<Environment>,
     stop: &AtomicBool,
 ) -> Ended {
-    let environment = match environment {
-        Some(environment) => environment,
-        None => match login_shell::environment(SHELL_WITHIN) {
-            Ok(environment) => environment,
-            Err(_) => return Ended::unfinished("The login shell gave no environment."),
-        },
-    };
+    let environment = environment.or_else(|| login_shell::environment(SHELL_WITHIN).ok());
     // Anew each time: whatever ran since can have set up more programs.
     let git = |copy| checkout::git(tools, project, copy);
     let copy = &*started.copy;
-    let mut ended = if !git(Some(copy)).is_ok_and(|git| {
+    let is_version = git(Some(copy)).is_ok_and(|git| {
         owned(&git, project, started) && candidate::is_in(&git, copy, &started.commit)
-    }) {
+    });
+    let mut ended = if !is_version {
         Ended::unfinished("The files of its copy were not those of this version.")
-    } else {
+    } else if let Some(environment) = environment {
         let mut ended = in_copy(started, trees, clean(environment), stop);
         if git(Some(copy)).is_ok_and(|git| changed(&git, copy)) {
             let why = "It changed files in its copy. This version doesn’t have those changes.";
             ended.limits.push(why.into());
         }
         ended
+    } else {
+        Ended::unfinished("The login shell gave no environment.")
     };
     if !git(None).is_ok_and(|git| remove(&git, project, started)) {
         ended.limits.push(kept(copy));
@@ -663,6 +660,8 @@ fn owned(git: &Git, project: &Project, started: &Started) -> bool {
             .is_ok_and(|head| head.trim_end() == started.commit)
 }
 
+/// Only the copy that Boki made for this check, still at the version, and in which nothing runs. Then
+/// it holds nothing but the version and what the check wrote, and all of it goes.
 fn remove(git: &Git, project: &Project, started: &Started) -> bool {
     let copy = &started.copy;
     if let Err(e) = fs::symlink_metadata(copy) {
@@ -678,23 +677,7 @@ fn remove(git: &Git, project: &Project, started: &Started) -> bool {
         return false;
     }
     let root = Path::new(&project.root);
-    // A check can generate ignored files too. Never discard them or force past Git's final check.
-    if !git
-        .read(
-            copy,
-            &[
-                "status",
-                "--porcelain=v1",
-                "--untracked-files=all",
-                "--ignored",
-                "-z",
-            ],
-        )
-        .is_ok_and(|v| v.is_empty())
-    {
-        return false;
-    }
-    let remove = ["worktree", "remove", name];
+    let remove = ["worktree", "remove", "--force", name];
     let done = checkout::work(git, root, &remove, &[], &[]);
     done.is_ok_and(|answer| answer.code == Some(0))
 }
