@@ -24,17 +24,17 @@
 
 在空闲的新对话中，波奇会回头摇尾。点击或用键盘激活「摸摸波奇」，它会比心两秒再恢复摇尾。这个动作不发送消息，也不会改动草稿。桌面「关于」页也可以互动。
 
-[六种场景贴纸](artwork/sticker/motions/README.md)读取 `product/scenes/` 下的 WebP，开启「减少动态效果」时使用同名 PNG。它们不改变任务状态、连接状态或审批结果。
+[六种场景贴纸](artwork/sticker/motions/README.md)读取 [`assets/brand/boki/product/`](../../assets/brand/boki/product) 中 `scenes/` 下的 WebP，开启「减少动态效果」时使用同名 PNG。它们不改变任务状态、连接状态或审批结果。
 
 ## 客户端素材
 
-[播放清单](manifest.json)记录每个动作的路径、时长、静态帧和精灵图网格。客户端从 `product/` 加载 128 × 128 透明素材。待机和小跑使用循环 WebP。歪头和递报告使用 PNG 序列，每帧 50 毫秒，单调时钟跳过已过期的帧。配对异常时保留待机静帧。
+[播放清单](manifest.json)记录每个动作的路径、时长、静态帧和精灵图网格。客户端从 `assets/brand/boki/product/` 加载 128 × 128 透明素材。待机和小跑使用循环 WebP。歪头和递报告使用 PNG 序列，每帧 50 毫秒，单调时钟跳过已过期的帧。配对异常时保留待机静帧。
 
-应用图标 `icon.svg` 和桌面托盘 `product/tray.png` 共用波奇的笑脸。应用图标用暖黄底，托盘用透明底。图标与十种动作共用 `sticker.cjs` 的白边和焦糖色外轮廓，便于在浅色背景上辨认。
+应用图标 `icon.svg` 和桌面托盘 `assets/brand/boki/product/tray.png` 共用波奇的笑脸。应用图标用暖黄底，托盘用透明底。图标与十种动作共用 `sticker.cjs` 的白边和焦糖色外轮廓，便于在浅色背景上辨认。
 
 ## 重新生成
 
-在仓库根目录使用 Node.js 24 运行以下命令。导出会更新 `icon.svg`、`product/`、`sprites/` 和本页预览。
+在仓库根目录使用 Node.js 24 运行以下命令。导出会更新 `icon.svg`、`assets/brand/boki/product/`、`sprites/` 和本页预览。
 
 ```sh
 tools=$(mktemp -d)

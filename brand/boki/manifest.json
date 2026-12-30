@@ -10,8 +10,8 @@
       "mode": "loop",
       "durationMs": 4000,
       "posterFrame": 0,
-      "static": "product/idle/static.png",
-      "source": "product/idle/loop.webp",
+      "static": "../../assets/brand/boki/product/idle/static.png",
+      "source": "../../assets/brand/boki/product/idle/loop.webp",
       "sprite": "sprites/idle.png",
       "columns": 9,
       "rows": 9
@@ -21,8 +21,8 @@
       "mode": "loop",
       "durationMs": 800,
       "posterFrame": 0,
-      "static": "product/working/static.png",
-      "source": "product/working/loop.webp",
+      "static": "../../assets/brand/boki/product/working/static.png",
+      "source": "../../assets/brand/boki/product/working/loop.webp",
       "sprite": "sprites/working.png",
       "columns": 4,
       "rows": 4
@@ -32,8 +32,8 @@
       "mode": "once-hold",
       "durationMs": 1100,
       "posterFrame": 21,
-      "static": "product/needs-you/static.png",
-      "source": "product/needs-you/frames/{000}.png",
+      "static": "../../assets/brand/boki/product/needs-you/static.png",
+      "source": "../../assets/brand/boki/product/needs-you/frames/{000}.png",
       "sprite": "sprites/needs-you.png",
       "columns": 5,
       "rows": 5
@@ -43,8 +43,8 @@
       "mode": "once-hold",
       "durationMs": 1600,
       "posterFrame": 31,
-      "static": "product/ready-for-review/static.png",
-      "source": "product/ready-for-review/frames/{000}.png",
+      "static": "../../assets/brand/boki/product/ready-for-review/static.png",
+      "source": "../../assets/brand/boki/product/ready-for-review/frames/{000}.png",
       "sprite": "sprites/ready-for-review.png",
       "columns": 6,
       "rows": 6
