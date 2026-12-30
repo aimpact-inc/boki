@@ -66,8 +66,8 @@ pub(super) fn verify(git: &Git, run: &Run) -> Result<(), TaskError> {
 }
 
 /// A result can come before the last process has ended, also one that the agent only started.
-pub(super) fn idle(git: &Git, dir: &Path) -> Result<(), TaskError> {
-    match working_in(git, dir)?.first() {
+pub(super) fn idle(dir: &Path) -> Result<(), TaskError> {
+    match working_in(dir)?.first() {
         None => Ok(()),
         Some(process) => Err(TaskError::Execution(format!(
             "The working copy is still used by process {process}."

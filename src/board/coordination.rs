@@ -1269,8 +1269,12 @@ impl ChannelsStore {
             }
         }
         let inbox = Outbox::new(self.store.clone())
-            .open(&self.tenant, owner, 50)
-            .await?;
+            .open(&self.tenant, owner, byok_bot_collaboration::views::PAGE_MAX)
+            .await?
+            .into_iter()
+            .filter(|item| !crate::managed::owns(item.thread.as_str()))
+            .take(50)
+            .collect();
         Ok(Board {
             reports: self.library(&agents).await?,
             thread_bots: BTreeMap::new(),

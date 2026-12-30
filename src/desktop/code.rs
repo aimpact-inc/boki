@@ -47,7 +47,13 @@ pub fn mode_switch(nav: Nav, code: CodeStore) -> impl IntoElement {
             "boki"
         }
     });
-    let waiting = computed(move || if ready(code) { code.waiting() } else { None });
+    let waiting = computed(move || {
+        if ready(code) {
+            code.waiting().map(|n| n + nav.tasks.waiting())
+        } else {
+            None
+        }
+    });
     view().app_class("px-2 pb-1").child(
         tabs()
             .value(move || TabsValue::Controlled(Some(shown.get().into())))
@@ -97,7 +103,7 @@ fn available_sidebar(nav: Nav, code: CodeStore) -> impl IntoElement {
                             "inbox",
                             move || tr("code.inbox"),
                             computed(move || code.selected().is_none() && !nav.tasks.open.get()),
-                            computed(move || code.waiting()),
+                            computed(move || code.waiting().map(|n| n + nav.tasks.waiting())),
                             move || {
                                 nav.tasks.open.set(false);
                                 code.to_inbox()
@@ -108,7 +114,7 @@ fn available_sidebar(nav: Nav, code: CodeStore) -> impl IntoElement {
                             "square-kanban",
                             move || tr("code.board"),
                             computed(move || nav.tasks.open.get()),
-                            computed(|| Some(0)),
+                            computed(move || Some(nav.tasks.waiting())),
                             move || nav.tasks.show(code),
                         )),
                 )
@@ -428,7 +434,14 @@ fn inbox(nav: Nav, code: CodeStore) -> impl IntoElement {
         Class::Working,
     ]
     .map(|class| computed(move || code.of_class(class)));
-    let elsewhere = computed(move || code.waiting_elsewhere());
+    let elsewhere =
+        computed(move || code.waiting_elsewhere() + nav.tasks.waiting_elsewhere(code.project()));
+    let task_waits = computed(move || nav.tasks.waiting_in_filter(code.project()));
+    effect(move || {
+        if nav.tasks.waiting() > 0 {
+            nav.tasks.sync_waiting(code);
+        }
+    });
     let going_on = move || trf!("code.progress", count = working.with(Vec::len));
     let from = CameFrom {
         id: code.back_from(),
@@ -465,6 +478,7 @@ fn inbox(nav: Nav, code: CodeStore) -> impl IntoElement {
                         [asks, failed, unknown]
                             .iter()
                             .all(|s| s.with(Vec::is_empty))
+                            && !task_waits.get()
                     },
                     move || {
                         view()
@@ -477,7 +491,26 @@ fn inbox(nav: Nav, code: CodeStore) -> impl IntoElement {
                             .child(caption(going_on))
                     },
                 ))
-                .child(inbox_section(code, "status.needsYou", asks, &from))
+                .child(when(
+                    move || task_waits.get() || asks.with(|all| !all.is_empty()),
+                    {
+                        let from = from.clone();
+                        move || {
+                            section(
+                                "status.needsYou",
+                                view()
+                                    .app_class("gap-0.5")
+                                    .child(
+                                        view().app_class("-mx-2").child(nav.tasks.inbox_row(code)),
+                                    )
+                                    .child(when(move || asks.with(|all| !all.is_empty()), {
+                                        let from = from.clone();
+                                        move || inbox_rows(code, asks, from.clone())
+                                    })),
+                            )
+                        }
+                    },
+                ))
                 .child(inbox_section(code, "status.failed", failed, &from))
                 .child(when(move || unknown.with(|all| !all.is_empty()), {
                     let from = from.clone();
@@ -712,7 +745,7 @@ fn sessions_page(nav: Nav, code: CodeStore) -> impl IntoElement {
     let shown = computed(move || match code.selected() {
         Some(id) if session.with(Option::is_some) => Shown::Terminal(id),
         Some(_) => Shown::Ended,
-        None if code.read(|s| !s.sessions.is_empty()) => Shown::Inbox,
+        None if code.read(|s| !s.sessions.is_empty()) || nav.tasks.waiting() > 0 => Shown::Inbox,
         None => Shown::Nothing,
     });
     let middle = |content: AnyElement| {

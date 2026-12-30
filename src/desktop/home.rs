@@ -403,6 +403,7 @@ fn chats(nav: Nav) -> impl IntoElement {
         store.read(|s| {
             s.threads
                 .iter()
+                .filter(|t| !crate::managed::owns(t.id.as_ref()))
                 .take(CHATS)
                 .map(|t| t.id.clone())
                 .collect::<Vec<_>>()
