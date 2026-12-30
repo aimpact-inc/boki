@@ -536,6 +536,51 @@ async fn pausing_does_not_stop_or_replace_the_running_attempt() {
     host.shutdown().await;
 }
 
+/// Phones can read what the main conversation answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_main_conversation_is_told_nothing_of_a_code_run() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let project = shop.project(&host).await;
+    let told = async |question: &str| {
+        let now = byok_remote::now_unix_ms();
+        host.submit_owner_message("thread-main", question, None, question, now)
+            .await
+            .unwrap();
+        until("the main conversation asks the model", async || {
+            let sent = shop.model.requests().into_iter();
+            sent.map(|it| it["messages"].to_string())
+                .find(|it| it.contains(question))
+        })
+        .await
+    };
+    let calls = [makes("a.txt", "a"), runs("echo swordfish")];
+    let task = create(&host, &project, "Hidden", None, &calls).await;
+    let begun = host.manage(&task.id, task.revision, Action::Start).await;
+    let thread = begun.unwrap().unwrap().thread;
+    until("the run asks for its first tool", async || {
+        let asks = host.snapshot().await.unwrap().pending_approvals;
+        asks.iter().any(|ask| ask.thread_id == thread).then_some(())
+    })
+    .await;
+    let during = told("What goes on?").await;
+
+    assert_eq!(end(&host, &task).await.phase, Phase::Ended);
+    let said = shop.model.requests().into_iter().any(|request| {
+        let mut messages = request["messages"].as_array().unwrap().iter();
+        messages.any(|it| it["role"] == "tool" && it["content"].to_string().contains("swordfish"))
+    });
+    assert!(said, "the run has it in its answer");
+    let after = told("What is new?").await;
+    let known = [during, after].map(|told| {
+        assert!(told.contains("# State of the Host now"), "{told}");
+        let words = [thread.as_str(), "code-", "Code task", "swordfish"];
+        words.map(|word| told.contains(word))
+    });
+    assert_eq!(known, [[false; 4]; 2]);
+    host.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_was_made_for_another_goal_is_no_answer_to_the_new_one() {
     let shop = Shop::new().await;
