@@ -1,7 +1,7 @@
 //! Reviewers of a version. Each is an identity of Boki that made nothing, and gets text alone: the
 //! input is made and kept before anybody is asked, and the same for all who are asked together.
 //!
-//! They work one after the other. None is told what another one said.
+//! At most two read in parallel. None is told what another one said.
 
 mod answer;
 mod call;
@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use byok_platform::directory::Directory;
 use byok_store::runs::{Place, RunStore as _, write_rows};
+use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
@@ -279,9 +280,10 @@ impl Controller {
         let this = self.clone();
         tokio::spawn(async move {
             let _turn = turn;
-            for asked in &mut all {
-                // What can't be put on record is for the next start, or for the button that stops.
-                if this.review(asked, &model, &input, &stop).await.is_err() {
+            for pair in all.chunks_mut(2) {
+                // Recheck the next pair after both replies are durable. Never abandon a live
+                // sibling if the other answer cannot be recorded.
+                if this.review_pair(pair, &model, &input, &stop).await.is_err() {
                     return;
                 }
             }
@@ -289,40 +291,55 @@ impl Controller {
         Ok(())
     }
 
-    async fn review(
+    async fn review_pair(
         &self,
-        asked: &mut Asked,
+        pair: &mut [Asked],
         model: &Model,
         input: &Input,
         stop: &watch::Receiver<bool>,
     ) -> Result<(), TaskError> {
-        let reply = if *stop.borrow() {
-            Reply::none("It was stopped before this reviewer was asked.")
-        } else if let Err(why) = self.is_wanted(asked).await {
-            Reply::none(why)
+        // The seats share one immutable round, candidate, policy and input fingerprint.
+        let wanted = self.is_wanted(&pair[0]).await;
+        let reason = if *stop.borrow() {
+            Some("It was stopped before this reviewer was asked.")
         } else {
-            asked.begun = true;
-            self.save_reviews(std::slice::from_mut(asked), true).await?;
-            self.show(Some(asked));
-            let folder = self.root.join(WORK).join(&asked.seat);
-            let reply = model.ask(input, &folder, stop.clone()).await;
-            self.show(None);
-            reply
+            wanted.err()
         };
-        self.file(asked, reply).await
-    }
-
-    fn show(&self, asked: Option<&Asked>) {
-        let working = asked.map(|asked| Reviewing {
-            candidate: asked.candidate.clone(),
-            seat: asked.seat.clone(),
-            since: now(),
-        });
+        if let Some(why) = reason {
+            for asked in pair {
+                self.file(asked, Reply::none(why)).await?;
+            }
+            return Ok(());
+        }
+        for asked in &mut *pair {
+            asked.begun = true;
+        }
+        self.save_reviews(pair, true).await?;
         self.reviews.with(|now| {
-            if let Some(now) = now {
-                now.working = working;
+            if let Some(active) = now {
+                let since = super::judge::now();
+                active.working = Some(Reviewing {
+                    candidate: pair[0].candidate.clone(),
+                    reading: pair.iter().map(|it| (it.seat.clone(), since)).collect(),
+                });
             }
         });
+        let calls = pair.iter_mut().map(|asked| async move {
+            let folder = self.root.join(WORK).join(&asked.seat);
+            let reply = model.ask(input, &folder, stop.clone()).await;
+            self.reviews.with(|now| {
+                if let Some(active) = now
+                    && let Some(working) = &mut active.working
+                {
+                    working.reading.remove(&asked.seat);
+                    if working.reading.is_empty() {
+                        active.working = None;
+                    }
+                }
+            });
+            self.file(asked, reply).await
+        });
+        join_all(calls).await.into_iter().collect()
     }
 
     /// Whether an answer could still count. Nothing may go to the model for one that can't.

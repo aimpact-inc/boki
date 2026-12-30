@@ -160,17 +160,17 @@ impl Model {
             _ => return failed(),
         };
         let control = session.control.clone();
-        let mut reply = match control.prompt(input.prompt.clone().into()).await {
-            Err(_) => failed(),
-            Ok(()) => {
-                tokio::select! {
-                    reply = self.read(&mut session.events, input.tokens_min()) => reply,
-                    _ = stop.wait_for(|stop| *stop) => stopped(),
-                    () = tokio::time::sleep_until(until) => {
-                        Reply::none("The model took too long.")
-                    }
-                }
+        let receive = async {
+            if control.prompt(input.prompt.clone().into()).await.is_err() {
+                return failed();
             }
+            self.read(&mut session.events, input.tokens_min()).await
+        };
+        let mut reply = tokio::select! {
+            biased;
+            _ = stop.wait_for(|stop| *stop) => stopped(),
+            () = tokio::time::sleep_until(until) => Reply::none("The model took too long."),
+            reply = receive => reply,
         };
         // It has nothing to finish. Closing ends its processes, and with them a request on its way.
         let closed = async {

@@ -518,8 +518,7 @@ fn work(id: &str) -> Work {
     };
     let reviewing = (id == "reading").then(|| Reviewing {
         candidate: "version-1".into(),
-        seat: "review-1-1".into(),
-        since: now() - MINUTE,
+        reading: [("review-1-1".into(), now() - MINUTE)].into(),
     });
     Work {
         basis,

@@ -164,7 +164,7 @@ fn can_check(work: &Work) -> bool {
 
 fn actions(d: Desk, work: &Work) -> impl IntoElement {
     let mut all = controls();
-    if work.basis.task.state != TaskState::Todo {
+    if work.basis.task.state != TaskState::Todo && work.checking.is_none() {
         return all;
     }
     let task = work.basis.task.clone();
@@ -185,6 +185,9 @@ fn actions(d: Desk, work: &Work) -> impl IntoElement {
                 d.act(&task, WorkAction::RunChecks { candidate })
             },
         ));
+    }
+    if work.basis.task.state != TaskState::Todo {
+        return all;
     }
     if let Some(delivery) = delivery::actions(d, work) {
         all = all.child(delivery);

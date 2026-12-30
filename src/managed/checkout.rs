@@ -45,7 +45,7 @@ pub(super) fn work(
     run(command, input, FILES_WITHIN, "TERM")
 }
 
-fn location(git: &Git, folder: &Path, what: &str) -> Result<PathBuf, TaskError> {
+pub(super) fn location(git: &Git, folder: &Path, what: &str) -> Result<PathBuf, TaskError> {
     let answer = git.read(folder, &["rev-parse", "--path-format=absolute", what])?;
     let path = String::from_utf8(answer).map_err(|_| Fault)?;
     let path = Path::new(path.trim_end()).canonicalize();

@@ -590,7 +590,9 @@ async fn a_check_that_does_not_end_by_itself_never_passes() {
     let (outcome, limits) = result("changes");
     assert_eq!(outcome, Outcome::Passed);
     assert!(
-        limits.contains("changed files") && limits.contains("left processes"),
+        limits.contains("changed files")
+            && limits.contains("left processes")
+            && limits.contains("could not be removed"),
         "{limits}"
     );
     let (outcome, limits) = result("slow");
@@ -600,7 +602,11 @@ async fn a_check_that_does_not_end_by_itself_never_passes() {
     );
     assert_eq!(result("killed").0, Outcome::Unfinished);
     assert!(!alive(&pids("left")) && !alive(&pids("slow")));
-    assert_eq!(shop.worktrees(), before);
+    assert_eq!(
+        shop.worktrees(),
+        before + 1,
+        "preserve the copy with uncommitted changes"
+    );
     assert_eq!(
         git(&shop.repo, &["show", &format!("{}:price.txt", a.commit)]),
         "1"
@@ -638,7 +644,11 @@ async fn a_check_that_does_not_end_by_itself_never_passes() {
         .filter(|(_, it)| it.covers.contains("/long"));
     assert_eq!(long.count(), 2);
     assert_eq!(results(&work)["long"].0, Outcome::Unfinished);
-    assert_eq!(shop.worktrees(), before);
+    assert_eq!(
+        shop.worktrees(),
+        before + 1,
+        "preserve the copy with uncommitted changes"
+    );
     host.shutdown().await;
 }
 
@@ -1125,5 +1135,69 @@ async fn a_crash_while_a_check_runs_proves_nothing() {
     let work = rested(&host, &task).await;
     assert_eq!(results(&work)["long"].0, Outcome::Passed);
     assert_eq!(work.verdict.stage, Stage::InReview);
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recovery_keeps_a_different_worktree_at_the_old_check_path() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let project = shop.project(&host).await;
+    let task = create(
+        &host,
+        &project,
+        "Replaced check",
+        Some("main"),
+        &[makes("a.txt", "a")],
+    )
+    .await;
+    let candidate = version(&host, &task, Action::Start).await;
+    let marker = shop.root.join("ready");
+    let command = format!(
+        "pwd -P >{0}.new; mv {0}.new {0}; exec sleep 300",
+        marker.display()
+    );
+    set(&host, &project, 0, vec![check("long", &command)]).await;
+    host.shutdown().await;
+    drop(host);
+    shop.crash(&task, Some(&candidate), &marker).await;
+    let recorded = std::fs::read_to_string(marker).unwrap();
+    let copy = Path::new(recorded.trim());
+    git(
+        &shop.repo,
+        &[
+            "worktree",
+            "move",
+            copy.to_str().unwrap(),
+            shop.root.join("original").to_str().unwrap(),
+        ],
+    );
+    git(
+        &shop.repo,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            copy.to_str().unwrap(),
+            &candidate.commit,
+        ],
+    );
+    write(&copy.join("personal.txt"), "untracked");
+    write(&copy.join("price.txt"), "edited");
+    let host = shop.open().await;
+    let evidence = until("recovery", async || {
+        results(&look(&host, &task).await).remove("long")
+    })
+    .await;
+    assert_eq!(evidence.0, Outcome::Unfinished);
+    assert!(evidence.1.limits.contains("could not be removed"));
+    assert_eq!(
+        std::fs::read_to_string(copy.join("personal.txt")).unwrap(),
+        "untracked"
+    );
+    assert_eq!(
+        std::fs::read_to_string(copy.join("price.txt")).unwrap(),
+        "edited"
+    );
     host.shutdown().await;
 }
