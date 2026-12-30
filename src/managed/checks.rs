@@ -347,7 +347,12 @@ impl Controller {
         })
         .await;
         let Ok(owner) = opened else {
-            return Ended::unfinished("There was no copy to run it in.");
+            let mut ended = Ended::unfinished("There was no copy to run it in.");
+            // Git can fail after it has made a part of it.
+            if fs::symlink_metadata(&started.copy).is_ok() {
+                ended.limits.push(kept(&started.copy));
+            }
+            return ended;
         };
         started.owner = Some(owner);
         if self.save_check(started, true).await.is_err() {
