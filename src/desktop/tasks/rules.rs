@@ -120,7 +120,6 @@ impl Form {
             input.with(|content| {
                 content
                     .lines()
-                    .map(str::trim)
                     .filter(|line| !line.is_empty())
                     .map(str::to_owned)
                     .collect()

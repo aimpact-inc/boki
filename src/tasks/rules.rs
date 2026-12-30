@@ -116,10 +116,14 @@ impl Rules {
         }
         for path in &self.high_risk_paths {
             if path.len() > 1024
+                || path.trim() != path
+                || path.contains(['*', '?', '[', ']'])
                 || path.contains(char::is_control)
                 || path.split('/').any(|part| matches!(part, "" | "." | ".."))
             {
-                return refused("Use project-relative files or directories for high-risk paths.");
+                return refused(
+                    "Use exact project-relative paths without patterns or surrounding spaces.",
+                );
             }
         }
         self.local_delivery.sort();

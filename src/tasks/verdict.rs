@@ -282,7 +282,7 @@ pub enum Worth {
     SameReviewer,
     /// The review ended without an answer.
     NoAnswer,
-    /// A review of only the changes can no longer rely on its earlier coverage.
+    /// The reviewer did not cover the full change or earlier coverage is no longer usable.
     CoverageUnknown,
 }
 
@@ -434,16 +434,7 @@ impl<'a> Version<'a> {
     /// As many independent reviewers as asked for have answered in a round that asked for the same,
     /// and no one is left.
     fn is_read(&self, asks: Asks, makers: &[&By]) -> bool {
-        self.is_read_for(asks, makers, |round, evidence| {
-            round.since.is_none()
-                || matches!(
-                    evidence.fact,
-                    Fact::Review {
-                        full_input: true,
-                        ..
-                    }
-                )
-        })
+        self.is_read_for(asks, makers, |_, _| true)
     }
 
     fn is_read_for(
@@ -458,6 +449,13 @@ impl<'a> Version<'a> {
         for evidence in &self.answers {
             if let By::Agent(agent) = &evidence.by
                 && !evidence.ended()
+                && matches!(
+                    evidence.fact,
+                    Fact::Review {
+                        full_input: true,
+                        ..
+                    }
+                )
                 && same.iter().any(|round| {
                     usable(round, evidence)
                         && round.seats.iter().any(|seat| evidence.answers(&seat.id))
@@ -639,13 +637,6 @@ impl<'a> Rounds<'a> {
         let full = |round: &Round, evidence: &Evidence| {
             round.since.is_none()
                 && round.incremental_policy.as_deref() == Some(stamp.as_str())
-                && matches!(
-                    evidence.fact,
-                    Fact::Review {
-                        full_input: true,
-                        ..
-                    }
-                )
                 && !expired(policy.valid_ms, facts.now, evidence.at)
         };
         self.versions[..at].iter().rev().find_map(|before| {
@@ -750,10 +741,12 @@ impl<'a> Case<'a> {
                 if self.expired(evidence) {
                     return Worth::Expired;
                 }
+                if !*full_input {
+                    return Worth::CoverageUnknown;
+                }
                 if let Some(round) = round
                     && let Some(since) = &round.since
-                    && (!*full_input
-                        || round.incremental_policy != policy.incremental_policy()
+                    && (round.incremental_policy != policy.incremental_policy()
                         || self.since != Some(since.as_str()))
                 {
                     return Worth::CoverageUnknown;
@@ -766,7 +759,9 @@ impl<'a> Case<'a> {
                 if relation == Relation::Implementer {
                     return Worth::NotIndependent;
                 }
-                if !relation.counts(other_model) {
+                if !relation.counts(other_model)
+                    || (other_model && !self.facts.attests_reviewer_model)
+                {
                     return Worth::NotOtherModel;
                 }
                 if add(counted, reviewer, other_model) {
@@ -1008,7 +1003,7 @@ pub fn decide(record: &Record, facts: &Facts) -> Verdict {
         if hopeless {
             missing.push(Missing::ImplementerModelUnknown);
         }
-        let unattested = other_model && !facts.attests_reviewer_model && have < needed;
+        let unattested = other_model && !facts.attests_reviewer_model;
         if unattested {
             missing.push(Missing::ReviewerModelUnknown);
         }

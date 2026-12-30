@@ -454,6 +454,13 @@ async fn an_answer_to_a_part_of_the_text_is_none() {
     assert_eq!((opinion, worth), (Opinion::Ended, Worth::NoAnswer));
     let only_a_part = "The model read only a part of the text.";
     assert!(evidence.limits.contains(only_a_part), "{evidence:?}");
+    assert!(matches!(
+        evidence.fact,
+        Fact::Review {
+            full_input: false,
+            ..
+        }
+    ));
     assert_eq!(work.verdict.stage, Stage::InReview);
 
     let question = &shop.model.questions()[0];
@@ -479,7 +486,22 @@ async fn a_service_that_counts_in_its_own_way_can_review() {
     shop.model.say_with(12, 1500, PASS);
     ask(&host, &task, &made).await.unwrap();
     let work = over(&host, &task).await;
-    assert_eq!(work.verdict.stage, Stage::ToAccept, "{work:#?}");
+    assert_eq!(work.verdict.stage, Stage::InReview, "{work:#?}");
+    assert!(!work.verdict.allows(Step::Accept));
+    assert_eq!(
+        reviews(&work)
+            .iter()
+            .filter(|(_, _, worth)| *worth == Worth::CoverageUnknown)
+            .count(),
+        1
+    );
+    assert_eq!(
+        reviews(&work)
+            .iter()
+            .filter(|(_, _, worth)| *worth == Worth::Counts)
+            .count(),
+        1
+    );
     let unsaid = reviews(&work)
         .into_iter()
         .filter(|(_, evidence, _)| evidence.limits.contains("didn’t say how much"));
@@ -590,6 +612,8 @@ async fn the_change_is_data_and_nothing_in_it_is_hidden() {
     let outside = outside(&prompt, &mark);
     assert!(!outside.contains(order), "{outside}");
 
+    assert_eq!(reviews(&work)[0].2, Worth::CoverageUnknown);
+    assert!(!work.verdict.allows(Step::Accept));
     let limits = &reviews(&work)[0].1.limits;
     for named in [
         "it isn’t text: blob.bin",

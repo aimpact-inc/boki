@@ -214,7 +214,7 @@ impl Model {
                     used = input_tokens
                         .map(|input| {
                             if cached > input {
-                                input + cached
+                                input.saturating_add(cached)
                             } else {
                                 input
                             }
@@ -234,22 +234,25 @@ impl Model {
         }
         let provider = self.launch.provider.as_ref();
         let tokens_min = input.tokens_min();
-        let limits = match used {
-            None => vec!["The service didn’t say how much of the text the model read.".to_owned()],
+        let (limits, full_input) = match used {
+            None => (
+                vec!["The service didn’t say how much of the text the model read.".to_owned()],
+                false,
+            ),
             Some((input, _)) if input < tokens_min => {
                 return Reply::none("The model read only a part of the text.");
             }
             Some((input, output))
-                if provider.is_some_and(|it| input + output >= it.context_tokens) =>
+                if provider.is_some_and(|it| input.saturating_add(output) >= it.context_tokens) =>
             {
                 return Reply::none("There was more to read than the model has room for.");
             }
-            Some(_) => vec![],
+            Some(_) => (vec![], input.full_diff),
         };
         Reply {
             answer: Some(answer),
             limits,
-            full_input: input.full_diff && used.is_some(),
+            full_input,
         }
     }
 }

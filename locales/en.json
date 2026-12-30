@@ -983,7 +983,7 @@
   "work.worthReplaced": "Replaced by a newer result",
   "work.worthOnlySaid": "Reported, not run by Boki",
   "work.worthNotTrusted": "Not one of the project’s checks",
-  "work.worthCoverageUnknown": "Earlier review coverage cannot be reused. Review the whole change.",
+  "work.worthCoverageUnknown": "Full review coverage is unverified. Review the complete change with a service that reports input usage.",
   "work.worthNotIndependent": "The reviewer worked on the change",
   "work.worthNotOtherModel": "Not known to be another model",
   "work.worthSameReviewer": "This reviewer already counts",

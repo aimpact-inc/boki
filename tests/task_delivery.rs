@@ -570,6 +570,20 @@ async fn a_high_risk_directory_requires_two_reviews_even_with_a_waiver() {
     let shop = Shop::new().await;
     let host = shop.open().await;
     let project = project(&host, &shop).await;
+    for (i, path) in ["billing/**", " billing"].iter().enumerate() {
+        let action = TaskAction::Rules {
+            project: project.clone(),
+            revision: 1,
+            rules: Rules {
+                high_risk_paths: vec![path.to_string()],
+                ..rules()
+            },
+        };
+        assert!(matches!(
+            command(&host, &format!("invalid-{i}"), action).await,
+            Err(TaskError::Refused(_))
+        ));
+    }
     set(
         &host,
         &project,

@@ -983,7 +983,7 @@
   "work.worthReplaced": "已有更新的结果",
   "work.worthOnlySaid": "只是转述，Boki 没有运行",
   "work.worthNotTrusted": "不是这个项目的检查",
-  "work.worthCoverageUnknown": "无法沿用上一轮覆盖范围。请复核完整变更。",
+  "work.worthCoverageUnknown": "无法确认复核覆盖完整。请使用能报告输入用量的服务重新复核完整变更。",
   "work.worthNotIndependent": "复核者参与过这次改动",
   "work.worthNotOtherModel": "无法确认是另一个模型",
   "work.worthSameReviewer": "这位复核者已经计入",

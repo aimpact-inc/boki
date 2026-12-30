@@ -1437,6 +1437,14 @@ async fn a_known_implementer_does_not_make_an_unattested_reviewer_available() {
     assert!(verdict.missing.contains(&Missing::ReviewerModelUnknown));
     assert!(!verdict.allows(Step::AskReview));
     assert!(refused(desk.ask(&one, vec![seat("r1", reader())]).await));
+    desk.facts.attests_reviewer_model = true;
+    desk.ask(&one, vec![seat("r1", reader())]).await.unwrap();
+    desk.facts.attests_reviewer_model = false;
+    let response = desk.report(answer(&one, reader(), "r1", passes())).await;
+    let after = desk.verdict().await;
+    assert_eq!(worth(&after, &response), Worth::NotOtherModel);
+    assert!(after.missing.contains(&Missing::ReviewerModelUnknown));
+    assert!(!after.allows(Step::Accept));
 }
 
 #[tokio::test]
