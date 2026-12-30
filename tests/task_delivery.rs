@@ -1186,8 +1186,9 @@ async fn a_crash_at_any_step_is_looked_at_and_never_repeated() {
         let work = until("it is settled", async || {
             let work = look(&host, &task).await;
             let last = handover(&work).last.as_ref();
-            last.is_none_or(|it| it.outcome.is_settled())
-                .then_some(work)
+            // It can end within a look, which then says that it still goes on.
+            let settled = last.is_none_or(|it| it.outcome.is_settled());
+            (settled && !handover(&work).merging).then_some(work)
         })
         .await;
         let last = handover(&work).last.as_ref().map(|it| it.outcome);
