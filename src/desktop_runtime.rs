@@ -52,6 +52,10 @@ enum DesktopCmd {
     TaskCommand(TaskCommand, Answer<TaskDone>),
     Tasks(TaskQuery, Answer<TaskView>),
     CodeRecovery(Answer<Option<crate::managed::Active>>),
+    ReviewRecovery(
+        crate::managed::ReviewRecovery,
+        Answer<Option<crate::managed::ReviewHandle>>,
+    ),
     Manage(
         String,
         u64,
@@ -629,6 +633,13 @@ impl StoreBackend for DesktopHostBackend {
     }
     fn active_code_task(&self, answer: Answer<Option<crate::managed::Active>>) {
         let _ = self.tx.send(DesktopCmd::CodeRecovery(answer));
+    }
+    fn review_recovery(
+        &self,
+        action: crate::managed::ReviewRecovery,
+        answer: Answer<Option<crate::managed::ReviewHandle>>,
+    ) {
+        let _ = self.tx.send(DesktopCmd::ReviewRecovery(action, answer));
     }
     fn manage(
         &self,
@@ -1264,6 +1275,10 @@ fn attach_backend(store: BokiStore, ask: bool) {
                                     let _=answer.send(Err(TaskError::Updating));
                                     continue;
                                 }
+                                DesktopCmd::ReviewRecovery(_,answer)=>{
+                                    let _=answer.send(Err(TaskError::Updating));
+                                    continue;
+                                }
                                 DesktopCmd::CodeRecovery(answer)=>{
                                     let _=answer.send(Err(TaskError::Updating));
                                     continue;
@@ -1779,6 +1794,10 @@ fn attach_backend(store: BokiStore, ask: bool) {
                                 tokio::spawn(async move {
                                     let _=answer.send(bridge.preview_project(&folder,remote.as_deref(),target.as_deref()).await);
                                 });
+                                continue;
+                            }
+                            DesktopCmd::ReviewRecovery(action,answer) => {
+                                let _=answer.send(bridge.review_recovery(action));
                                 continue;
                             }
                             DesktopCmd::CodeRecovery(answer) => {

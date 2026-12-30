@@ -5504,6 +5504,20 @@ impl PersonalHostBridge {
         Ok(None)
     }
 
+    /// Offline review recovery is local to this Host. No task, output or model input leaves it.
+    pub fn review_recovery(
+        &self,
+        action: crate::managed::ReviewRecovery,
+    ) -> Result<Option<crate::managed::ReviewHandle>, TaskError> {
+        #[cfg(target_os = "macos")]
+        return self.managed.review_recovery(action);
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = action;
+            Ok(None)
+        }
+    }
+
     pub async fn manage(
         &self,
         task: &str,

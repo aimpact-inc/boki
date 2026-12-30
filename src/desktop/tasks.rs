@@ -810,6 +810,53 @@ impl Desk {
         });
     }
 
+    /// The unavailable page has no project data. The Host can still stop its live batch,
+    /// including after the user navigates away from the task that requested it.
+    pub(super) fn safe_review_stop(self) -> impl IntoElement {
+        use crate::managed::ReviewRecovery;
+        let active = signal(None);
+        let busy = signal(false);
+        spawn(async move {
+            if let Ok(handle) =
+                ask(|answer| self.store.review_recovery(ReviewRecovery::Current, answer)).await
+            {
+                active.set(handle);
+            }
+        });
+        dynamic(move || {
+            let Some(handle) = active.get() else {
+                return view().into_element();
+            };
+            quiet_btn(
+                "code-stop-reviews",
+                move || tr("work.stopReviews"),
+                busy,
+                move || {
+                    let stop = ReviewRecovery::Stop(handle.clone());
+                    busy.set(true);
+                    spawn(async move {
+                        let result = ask(|answer| self.store.review_recovery(stop, answer)).await;
+                        busy.set(false);
+                        match result {
+                            Ok(handle) => active.set(handle),
+                            Err(error) => {
+                                toast_error(error);
+                                if let Ok(handle) = ask(|answer| {
+                                    self.store.review_recovery(ReviewRecovery::Current, answer)
+                                })
+                                .await
+                                {
+                                    active.set(handle);
+                                }
+                            }
+                        }
+                    });
+                },
+            )
+            .into_element()
+        })
+    }
+
     /// Capture the displayed attempt in the button. A later attempt must never receive
     /// a click that was meant for this one.
     pub fn safe_stop(self) -> impl IntoElement {

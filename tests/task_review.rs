@@ -691,12 +691,17 @@ async fn an_answer_stays_with_what_was_asked() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn who_is_stopped_gave_no_answer() {
+    use boki_app::managed::ReviewRecovery::{Current, Stop};
     let shop = Shop::new().await;
     let host = shop.open().await;
     let Ready { task, made, .. } = ready(&host, &shop, 3, &[makes("a.txt", "a")]).await;
     ask(&host, &task, &made).await.unwrap();
     asked(&shop, 2).await;
-    host.work(&task.id, WorkAction::StopReviews).await.unwrap();
+    shop.code.state("offline");
+    let first = host.review_recovery(Current).unwrap().unwrap();
+    assert_eq!(first.task, task.id);
+    assert_eq!(host.review_recovery(Stop(first.clone())).unwrap(), None);
+    shop.code.state("ok");
     let work = over(&host, &task).await;
     let limits: Vec<_> = reviews(&work)
         .into_iter()
@@ -713,6 +718,13 @@ async fn who_is_stopped_gave_no_answer() {
     // Boki quits with a pair in flight and one waiting.
     ask(&host, &task, &made).await.unwrap();
     asked(&shop, 4).await;
+    let next = host.review_recovery(Current).unwrap().unwrap();
+    assert_ne!(first.batch, next.batch);
+    assert!(matches!(
+        host.review_recovery(Stop(first)),
+        Err(TaskError::Stale)
+    ));
+    assert_eq!(host.review_recovery(Current).unwrap(), Some(next));
     host.shutdown().await;
     drop(host);
     let host = shop.open().await;

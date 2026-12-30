@@ -1140,13 +1140,18 @@ async fn a_crash_while_a_check_runs_proves_nothing() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn recovery_keeps_a_different_worktree_at_the_old_check_path() {
+    replaced_check_copy(false).await;
+    replaced_check_copy(true).await;
+}
+
+async fn replaced_check_copy(dirty: bool) {
     let shop = Shop::new().await;
     let host = shop.open().await;
     let project = shop.project(&host).await;
     let task = create(
         &host,
         &project,
-        "Replaced check",
+        "Replaced-check",
         Some("main"),
         &[makes("a.txt", "a")],
     )
@@ -1182,8 +1187,10 @@ async fn recovery_keeps_a_different_worktree_at_the_old_check_path() {
             &candidate.commit,
         ],
     );
-    write(&copy.join("personal.txt"), "untracked");
-    write(&copy.join("price.txt"), "edited");
+    if dirty {
+        write(&copy.join("personal.txt"), "untracked");
+        write(&copy.join("price.txt"), "edited");
+    }
     let host = shop.open().await;
     let evidence = until("recovery", async || {
         results(&look(&host, &task).await).remove("long")
@@ -1191,13 +1198,19 @@ async fn recovery_keeps_a_different_worktree_at_the_old_check_path() {
     .await;
     assert_eq!(evidence.0, Outcome::Unfinished);
     assert!(evidence.1.limits.contains("could not be removed"));
-    assert_eq!(
-        std::fs::read_to_string(copy.join("personal.txt")).unwrap(),
-        "untracked"
+    assert!(
+        copy.join(".git").is_file(),
+        "the replacement is still a worktree"
     );
-    assert_eq!(
-        std::fs::read_to_string(copy.join("price.txt")).unwrap(),
-        "edited"
-    );
+    if dirty {
+        assert_eq!(
+            std::fs::read_to_string(copy.join("personal.txt")).unwrap(),
+            "untracked"
+        );
+        assert_eq!(
+            std::fs::read_to_string(copy.join("price.txt")).unwrap(),
+            "edited"
+        );
+    }
     host.shutdown().await;
 }
