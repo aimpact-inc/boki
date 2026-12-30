@@ -612,21 +612,23 @@ fn search_dialog(nav: Nav) -> impl IntoElement {
     let code_tasks = {
         let matches = signal(Vec::<crate::tasks::TaskSearchItem>::new());
         let available = computed(move || {
-            open.get()
+            let code = nav.code?;
+            (open.get()
                 && store.read(|s| s.desktop_tab) == DesktopTab::Code
-                && nav.code.is_some_and(code::tasks_ready)
+                && code::tasks_ready(code))
+            .then(|| code.identity())
         });
         let wanted = stored(0u64);
         effect(move || {
             let request = wanted.get() + 1;
             wanted.replace(request);
             matches.set(vec![]);
-            if available.get() {
+            if let Some(identity) = available.get() {
                 let (answer, receive) = tokio::sync::oneshot::channel();
                 store.search_code_tasks(answer);
                 spawn(async move {
                     if let Ok(Ok(found)) = receive.await
-                        && available.get_untracked()
+                        && available.get_untracked() == Some(identity)
                         && request == wanted.get()
                     {
                         matches.set(found);

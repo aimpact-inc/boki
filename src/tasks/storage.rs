@@ -154,7 +154,7 @@ impl TaskStore {
     }
 
     pub async fn search(&self) -> Result<Vec<TaskSearchItem>, TaskError> {
-        self.deps.readable().await?;
+        let ready = self.deps.readable().await?;
         let (tasks, _) = self.tasks(ALL, "").await?;
         let (projects, _) = self.list::<Project>(PROJECTS, ALL, "").await?;
         let projects: std::collections::BTreeMap<_, _> = projects
@@ -165,7 +165,7 @@ impl TaskStore {
                 (p.id, label)
             })
             .collect();
-        Ok(tasks
+        let found = tasks
             .into_iter()
             .filter_map(|task| {
                 Some(TaskSearchItem {
@@ -174,7 +174,9 @@ impl TaskStore {
                     project: projects.get(&task.project)?.clone(),
                 })
             })
-            .collect())
+            .collect();
+        self.deps.still_current(&ready)?;
+        Ok(found)
     }
 
     pub async fn view(&self, query: TaskQuery) -> Result<TaskView, TaskError> {
@@ -421,9 +423,11 @@ impl TaskStore {
     }
 
     pub async fn remotes(&self, folder: &str) -> Result<Vec<String>, TaskError> {
-        self.deps.readable().await?;
+        let ready = self.deps.readable().await?;
         let (root, common_dir) = Self::local_repository(folder).await?;
-        self.deps.remotes((&root, &common_dir)).await
+        let names = self.deps.remotes((&root, &common_dir)).await?;
+        self.deps.still_current(&ready)?;
+        Ok(names)
     }
 
     async fn local_repository(folder: &str) -> Result<(String, String), TaskError> {

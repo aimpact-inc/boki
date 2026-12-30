@@ -809,8 +809,9 @@ impl Controller {
         self: &Arc<Self>,
         query: crate::tasks::TaskQuery,
     ) -> Result<crate::tasks::TaskView, TaskError> {
-        let guard = self.gate.lock().await;
         let ready = self.tasks.dependencies().readable().await?;
+        let guard = self.gate.lock().await;
+        self.tasks.dependencies().still_current(&ready)?;
         let mut active = None;
         let mut approval_owners = BTreeMap::new();
         let mut approval_projects = BTreeMap::new();
@@ -843,6 +844,7 @@ impl Controller {
                     run.report.thread.clone(),
                     crate::tasks::ApprovalOwner {
                         task,
+                        identity: ready.identity,
                         attempt: launch.attempt.clone(),
                     },
                 );

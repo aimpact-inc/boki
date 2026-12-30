@@ -242,6 +242,7 @@ pub struct TaskCursor {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApprovalOwner {
+    pub identity: u64,
     pub task: Task,
     pub attempt: String,
 }

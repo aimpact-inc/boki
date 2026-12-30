@@ -57,6 +57,8 @@ impl Settle {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ready {
+    /// Changes on loss of readiness or a different account, core or socket.
+    pub(crate) identity: u64,
     pub socket: PathBuf,
     pub core_id: String,
     pub account_id: u64,
@@ -134,8 +136,24 @@ impl Dependencies {
         self.state.subscribe()
     }
 
-    fn publish(&self, value: CodeAccess) -> CodeAccess {
+    fn publish(&self, mut value: CodeAccess) -> CodeAccess {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        // Even an A → B → A change invalidates a read started under the first A.
+        static NEXT: AtomicU64 = AtomicU64::new(1);
         self.state.send_if_modified(|old| {
+            if let CodeAccess::Ready(next) = &mut value {
+                next.identity = match old {
+                    CodeAccess::Ready(previous)
+                        if previous.account_id == next.account_id
+                            && previous.core_id == next.core_id
+                            && previous.socket == next.socket =>
+                    {
+                        previous.identity
+                    }
+                    _ => NEXT.fetch_add(1, Ordering::Relaxed),
+                };
+            }
             if *old == value {
                 return false;
             }
@@ -162,27 +180,26 @@ impl Dependencies {
 
     /// A read may reuse the latest observation. Commands always recheck both providers.
     pub(crate) async fn readable(&self) -> Result<Ready, TaskError> {
-        if self
+        let entered = match &*self.state.borrow() {
+            CodeAccess::Ready(current) => Some(current.clone()),
+            _ => None,
+        };
+        let fresh = self
             .checked
             .lock()
             .await
-            .is_some_and(|at| at.elapsed() < Duration::from_secs(15))
-            && let CodeAccess::Ready(ready) = &*self.state.borrow()
-        {
-            return Ok(ready.clone());
-        }
-        self.require().await
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(15));
+        let ready = match &entered {
+            Some(current) if fresh => current.clone(),
+            _ => self.require().await?,
+        };
+        self.still_current(entered.as_ref().unwrap_or(&ready))?;
+        Ok(ready)
     }
 
     pub(crate) fn still_current(&self, previous: &Ready) -> Result<(), TaskError> {
         match &*self.state.borrow() {
-            CodeAccess::Ready(current)
-                if current.account_id == previous.account_id
-                    && current.socket == previous.socket
-                    && current.core_id == previous.core_id =>
-            {
-                Ok(())
-            }
+            CodeAccess::Ready(current) if current.identity == previous.identity => Ok(()),
             CodeAccess::Unavailable(error) => Err((*error).into()),
             _ => Err(TaskError::BindingChanged),
         }
@@ -211,6 +228,7 @@ impl Dependencies {
             return Err(DependencyError::GhLogin);
         }
         Ok(Ready {
+            identity: 0,
             core_id,
             socket,
             account_id: user.id,
@@ -298,6 +316,18 @@ impl Dependencies {
         serde_json::from_str(body).map_err(|_| GhOffline)
     }
 
+    // A late error from an earlier session must not clear a newer login.
+    fn unavailable(&self, ready: &Ready, error: DependencyError) -> TaskError {
+        self.state.send_if_modified(|current| {
+            if !matches!(current, CodeAccess::Ready(now) if now.identity == ready.identity) {
+                return false;
+            }
+            *current = CodeAccess::Unavailable(error);
+            true
+        });
+        error.into()
+    }
+
     async fn repository_query<T: DeserializeOwned>(
         &self,
         ready: &Ready,
@@ -307,15 +337,12 @@ impl Dependencies {
         let graph = match self.github::<Graph<T>>(args, Some(folders)).await {
             Ok(graph) => graph.data,
             Err(DependencyError::GhOffline) => return Err(TaskError::RepositoryUnavailable),
-            Err(error) => {
-                self.publish(CodeAccess::Unavailable(error));
-                return Err(error.into());
-            }
+            Err(error) => return Err(self.unavailable(ready, error)),
         };
         if graph.viewer.database_id != ready.account_id {
-            self.publish(CodeAccess::Unavailable(DependencyError::GhLogin));
-            return Err(DependencyError::GhLogin.into());
+            return Err(self.unavailable(ready, DependencyError::GhLogin));
         }
+        self.still_current(ready)?;
         graph.repository.ok_or(TaskError::RepositoryUnavailable)
     }
 

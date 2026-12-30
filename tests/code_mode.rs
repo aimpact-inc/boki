@@ -2209,6 +2209,7 @@ impl boki_app::store::StoreBackend for BoardFixture {
                         (
                             thread.into(),
                             boki_app::tasks::ApprovalOwner {
+                                identity: 0,
                                 task: task.clone(),
                                 attempt: attempt.into(),
                             },

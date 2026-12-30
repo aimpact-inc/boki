@@ -102,6 +102,7 @@ pub struct Desk {
     approval_projects: Signal<BTreeMap<String, String>>,
     inspected: Signal<bool>,
     generation: Stored<u64>,
+    opening: Stored<u64>,
 }
 
 fn field() -> Signal<SharedString> {
@@ -170,6 +171,7 @@ impl Desk {
             approval_projects: signal(BTreeMap::new()),
             inspected: signal(false),
             generation: stored(0),
+            opening: stored(0),
         }
     }
 
@@ -522,10 +524,15 @@ impl Desk {
             return;
         }
         let generation = self.generation.get();
+        let opening = self.opening.get() + 1;
+        self.opening.replace(opening);
+        let identity = untracked(|| code.identity());
         self.owner.run(|| {
             spawn(async move {
                 let found = ask(|answer| self.store.work(id, WorkAction::Look, answer)).await;
                 if self.generation.get() != generation
+                    || self.opening.get() != opening
+                    || untracked(|| code.identity()) != identity
                     || self.store.read_untracked(|s| s.desktop_tab) != DesktopTab::Code
                     || !untracked(|| super::code::tasks_ready(code))
                     || self.pending.get_untracked()
@@ -738,17 +745,23 @@ impl Desk {
 
     pub(super) fn track_approvals(self, code: CodeStore) {
         let pending = computed(move || self.pending_approval_threads());
-        let ready = computed(move || super::code::tasks_ready(code));
+        let ready = computed(move || super::code::tasks_ready(code).then(|| code.identity()));
         let requests = stored(0u64);
         effect(move || {
             let expected = pending.get();
             let request = requests.get() + 1;
             requests.replace(request);
-            if expected.is_empty() || !ready.get() {
-                self.approval_owners.set(BTreeMap::new());
+            let current_identity = ready.get();
+            self.approval_owners.update(|owners| {
+                owners.retain(|thread, owner| {
+                    current_identity == Some(owner.identity)
+                        && expected.get(thread) == Some(&owner.attempt)
+                })
+            });
+            let Some(identity) = current_identity.filter(|_| !expected.is_empty()) else {
                 self.approval_projects.set(BTreeMap::new());
                 return;
-            }
+            };
             // A board refresh can prompt a fresh lookup, but its slower response
             // must never overwrite the current attempt's approval ownership.
             self.board.with(|_| ());
@@ -757,7 +770,7 @@ impl Desk {
                     let current = || {
                         requests.get() == request
                             && pending.get_untracked() == expected
-                            && ready.get_untracked()
+                            && ready.get_untracked() == Some(identity)
                     };
                     while current() {
                         let answer = ask(|answer| {
@@ -774,9 +787,22 @@ impl Desk {
                         if !current() {
                             return;
                         }
-                        if let Ok(view) = answer {
+                        if let Ok(view) = answer
+                            && view
+                                .approval_owners
+                                .values()
+                                .all(|owner| owner.identity == identity)
+                        {
                             self.remember_approvals(&view);
-                            return;
+                            // A pending event can precede its durable launch. Keep matching
+                            // owners visible while the missing association catches up.
+                            if expected.iter().all(|(thread, attempt)| {
+                                view.approval_owners
+                                    .get(thread)
+                                    .is_some_and(|owner| &owner.attempt == attempt)
+                            }) {
+                                return;
+                            }
                         }
                         tokio::time::sleep(Duration::from_secs(5)).await;
                     }
@@ -875,7 +901,11 @@ impl Desk {
                                 crate::ui::icon_tile("square-kanban"),
                                 view(),
                                 move || {
-                                    if !self.can_open_task(code) {
+                                    if !self.can_open_task(code)
+                                        || !untracked(|| {
+                                            self.waiting_tasks().contains_key(&task.id)
+                                        })
+                                    {
                                         return;
                                     }
                                     code.to_inbox();

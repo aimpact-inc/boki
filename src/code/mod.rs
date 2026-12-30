@@ -419,7 +419,7 @@ pub struct CodeStore {
 }
 
 /// Last successful Host verification remains useful when a later check fails.
-type AccessCapture = (Option<DependencyError>, Option<u64>);
+type AccessCapture = (Option<DependencyError>, Option<u64>, u64);
 
 impl CodeStore {
     /// One that stays as it is.
@@ -437,7 +437,7 @@ impl CodeStore {
             left: signal(DesktopTab::Chat),
             last: signal(false),
             wire: stored(None),
-            access: signal((None, None)),
+            access: signal((None, None, 0)),
             retry_access: stored(None),
         }
     }
@@ -448,10 +448,10 @@ impl CodeStore {
         mut access: watch::Receiver<Option<DependencyError>>,
     ) -> Self {
         let store = Self::observe(socket.into());
-        store.access.set((*access.borrow_and_update(), None));
+        store.access.set((*access.borrow_and_update(), None, 0));
         spawn(async move {
             while access.changed().await.is_ok() {
-                store.access.set((*access.borrow_and_update(), None));
+                store.access.set((*access.borrow_and_update(), None, 0));
             }
         });
         store
@@ -459,17 +459,21 @@ impl CodeStore {
 
     /// The same with what the Host lacks, for a page without a Host.
     pub fn lacking(self, what: Option<DependencyError>) -> Self {
-        self.access.set((what, None));
+        self.access.set((what, None, 0));
         self
     }
 
     /// What the Host lacks for tasks; none once hc and GitHub are both ready.
     pub fn lacks(self) -> Option<DependencyError> {
-        self.access.with(|(reason, _)| *reason)
+        self.access.with(|(reason, ..)| *reason)
     }
 
     pub(crate) fn last_confirmed(self) -> Option<u64> {
-        self.access.with(|(_, checked)| *checked)
+        self.access.with(|(_, checked, _)| *checked)
+    }
+
+    pub(crate) fn identity(self) -> u64 {
+        self.access.with(|access| access.2)
     }
 
     /// Standalone viewer used by the isolated gallery.
@@ -721,13 +725,13 @@ impl Drop for Monitor {
     fn drop(&mut self) {
         self.0.abort();
         self.1
-            .send_modify(|(reason, _)| *reason = Some(DependencyError::Checking));
+            .send_modify(|(reason, ..)| *reason = Some(DependencyError::Checking));
     }
 }
 
 impl AccessFeed {
     pub(crate) fn open(socket: CoreSocket) -> (Self, CodeStore) {
-        let (tx, mut rx) = watch::channel((Some(DependencyError::Checking), None));
+        let (tx, mut rx) = watch::channel((Some(DependencyError::Checking), None, 0));
         let code = CodeStore::observe(socket.clone());
         code.access.set(*rx.borrow_and_update());
         spawn(async move {
@@ -764,13 +768,13 @@ impl AccessFeed {
                     _=self.retry.notified()=>{dependencies.refresh().await;}
                     result=state.changed()=>if result.is_err(){break},
                 }
-                let (reason, checked) = match &*state.borrow_and_update() {
-                    CodeAccess::Checking => (Some(DependencyError::Checking), None),
-                    CodeAccess::Unavailable(error) => (Some(*error), None),
-                    CodeAccess::Ready(ready) => (None, Some(ready.checked_at)),
+                let (reason, checked, identity) = match &*state.borrow_and_update() {
+                    CodeAccess::Checking => (Some(DependencyError::Checking), None, 0),
+                    CodeAccess::Unavailable(error) => (Some(*error), None, 0),
+                    CodeAccess::Ready(ready) => (None, Some(ready.checked_at), ready.identity),
                 };
                 self.tx.send_if_modified(|old| {
-                    let next = (reason, checked.or(old.1));
+                    let next = (reason, checked.or(old.1), identity);
                     if *old == next {
                         false
                     } else {
