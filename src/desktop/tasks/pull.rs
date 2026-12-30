@@ -192,15 +192,17 @@ pub(super) fn dialog(d: Desk, task: String) -> impl IntoElement {
 /// Where the version stands on GitHub.
 pub(super) fn facts(d: Desk, work: &Work) -> Option<impl IntoElement> {
     let pull = work.pull.as_ref()?;
-    let lines = lines(d, work, pull);
+    let lines = lines(work, pull);
     (!lines.is_empty()).then(|| {
         view()
             .test_id("task-pull-facts")
+            .app_class("gap-3")
             .child(rows().children(lines))
+            .children(looks(d, work, pull))
     })
 }
 
-fn lines(d: Desk, work: &Work, pull: &PullWork) -> Vec<AnyElement> {
+fn lines(work: &Work, pull: &PullWork) -> Vec<AnyElement> {
     let warns = |title: SharedString, why: SharedString| {
         line(StatusLook::ATTENTION, title, why).into_element()
     };
@@ -258,7 +260,8 @@ fn lines(d: Desk, work: &Work, pull: &PullWork) -> Vec<AnyElement> {
                 }))
                 .into_element(),
         );
-        if seen.status == PullStatus::Open {
+        // What was in the way before an answer that never came says nothing now.
+        if seen.status == PullStatus::Open && last.pending.is_none() {
             let is_older = !is_ours && last.placed.as_ref() == Some(&seen.head);
             if is_older || !is_of_version(work, last) {
                 lines.push(warns(tr("pull.older"), tr("pull.olderHint")));
@@ -275,6 +278,13 @@ fn lines(d: Desk, work: &Work, pull: &PullWork) -> Vec<AnyElement> {
             }
         }
     }
+    lines
+}
+
+/// Asks GitHub again, and the way out while nothing is known.
+fn looks(d: Desk, work: &Work, pull: &PullWork) -> Option<impl IntoElement> {
+    let last = pull.last.as_ref();
+    let last = last.filter(|_| !pull.working && !pull.unreadable)?;
     let task = work.basis.task.clone();
     let check = quiet_btn(
         "task-pull-check",
@@ -300,8 +310,7 @@ fn lines(d: Desk, work: &Work, pull: &PullWork) -> Vec<AnyElement> {
             },
         ));
     }
-    lines.push(all.into_element());
-    lines
+    Some(all)
 }
 
 /// What is in the way, and what helps.
