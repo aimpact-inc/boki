@@ -575,6 +575,7 @@ impl Controller {
                 // The core forgets only terminals that have finished, after a day. One that it
                 // does not list any more, or never made, cannot be at work.
                 None => {
+                    self.unused(run).await?;
                     if let Some(receipt) = &mut run.receipt {
                         receipt.finished = true;
                     }
@@ -588,9 +589,6 @@ impl Controller {
                 ));
             }
             return Ok(());
-        }
-        if run.launch.is_some() {
-            self.unused(run).await?;
         }
         let Some(last) = tv.thread.last() else {
             if run.launch.is_some() && run.report.phase == Phase::Stopping {
@@ -621,8 +619,8 @@ impl Controller {
         Ok(())
     }
 
-    /// The end of a turn does not prove that its processes have left the working copy. This asks
-    /// nothing of the copy itself, which Git may not be able to read.
+    /// The end of a turn does not prove that its processes have left the working copy. Where a
+    /// terminal says that its worker has ended, only the version still asks this.
     async fn unused(&self, run: &Run) -> Result<(), TaskError> {
         let dir = PathBuf::from(&run.report.checkout);
         blocking(move || checkout::idle(&dir)).await
@@ -707,10 +705,15 @@ impl Controller {
                 let git = checkout::git(&tools, &project, Some(copy.report.checkout.as_ref()))?;
                 candidate::unfinished(&git, &copy)
             });
-            let Ok(diff) = diff.await else { return };
+            let diff = diff.await;
             let _guard = this.gate.lock().await;
             if let Ok(Some(mut now)) = this.again(&run, run.report.phase).await {
-                now.report.diff = diff;
+                match diff {
+                    Ok(diff) => now.report.diff = diff,
+                    Err(why) => {
+                        now.report.summary = format!("Cannot read the working copy. {why}");
+                    }
+                }
                 let _ = this.save(&mut now, None).await;
             }
         });
