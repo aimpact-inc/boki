@@ -542,7 +542,7 @@ impl Record {
     }
 
     /// Everyone who worked on it, also in the attempts before.
-    pub(super) fn implementers(&self, candidate: &str) -> Vec<&By> {
+    pub(crate) fn implementers(&self, candidate: &str) -> Vec<&By> {
         let until = self.candidates().rev();
         let until = until.skip_while(|known| known.id != candidate);
         until.flat_map(|known| &known.implementers).collect()

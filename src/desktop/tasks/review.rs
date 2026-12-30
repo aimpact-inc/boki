@@ -154,8 +154,31 @@ pub(super) fn panel(d: Desk, work: &Work) -> Option<impl IntoElement> {
     if implementer_unknown {
         body = body.child(label(move || tr("work.missingImplementerModel")));
     }
+    if let Some(candidate) = &verdict.candidate {
+        for by in work.basis.record.implementers(&candidate.id) {
+            if let By::Agent(agent) = by
+                && let Some(model) = agent.model.clone()
+            {
+                body = body.child(caption(move || {
+                    trf!("work.implementedWith", model = model.clone())
+                }));
+            }
+        }
+    }
     if can_ask {
-        body = body.child(caption(move || tr("work.reviewsSent")));
+        let profiles = work
+            .basis
+            .rules
+            .as_ref()
+            .map(|rules| &rules.review_profiles);
+        if let Some(profiles) = profiles.filter(|profiles| !profiles.is_empty()) {
+            let profiles = profiles.join(", ");
+            body = body.child(caption(move || {
+                trf!("work.reviewsSentToProfiles", profiles = profiles.clone())
+            }));
+        } else {
+            body = body.child(caption(move || tr("work.reviewsSent")));
+        }
     }
     let here = verdict.candidate.as_ref().map(|it| &it.id);
     let elsewhere = work.reviewing.as_ref();
@@ -217,6 +240,15 @@ pub(super) fn line(d: Desk, work: &Work, id: &str, evidence: &Evidence) -> impl 
         By::User => tr("work.you"),
         By::Boki => tr("code.boki"),
     });
+    let reviewer = match &evidence.by {
+        By::Agent(agent) if agent.model.is_some() => format!(
+            "{} · {}",
+            reviewer,
+            agent.model.as_deref().unwrap_or_default()
+        )
+        .into(),
+        _ => reviewer,
+    };
     let counts = worth == Worth::Counts;
     let look = match &opinion {
         Opinion::Passes { .. } if counts => StatusLook::GOOD,

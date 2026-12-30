@@ -210,8 +210,7 @@ async fn a_version_has_the_files_as_they_are_and_names_what_it_leaves_out() {
         format!("refs/boki/candidates/{}/{}", task.id, made.commit)
     );
     assert_eq!(shop.tip(), base);
-    let agent =
-        |by: &By| matches!(by, By::Agent(agent) if agent.id == "boki" && agent.model.is_none());
+    let agent = |by: &By| matches!(by, By::Agent(agent) if agent.id == "boki" && agent.model.as_deref() == Some("test"));
     assert!(made.implementers.len() == 1 && agent(&made.implementers[0]));
 
     // The same again is nothing new.

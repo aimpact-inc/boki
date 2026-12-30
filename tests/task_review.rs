@@ -124,7 +124,7 @@ fn files(folder: &Path) -> Vec<PathBuf> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_bot_with_one_model_gets_a_review_from_text_alone() {
-    let shop = Shop::new().await;
+    let shop = Shop::reporting(None).await;
     let host = shop.open().await;
     let Ready { task, made, .. } = ready(&host, &shop, 1, &[makes("a.txt", "the new line")]).await;
     let before = host.snapshot().await.unwrap();
@@ -827,8 +827,116 @@ async fn a_review_that_only_a_newer_boki_can_end_is_not_said_to_have_stopped() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_distinct_reported_models_can_pass_across_a_restart() {
+    for (response, expected) in [
+        (Some("served-c"), Stage::ToAccept),
+        (Some("served-a"), Stage::InReview),
+        (Some("served-b"), Stage::InReview),
+        (None, Stage::InReview),
+    ] {
+        let shop = Shop::reporting(Some("served-a")).await;
+        let host = shop.open().await;
+        let Ready {
+            project,
+            task,
+            made,
+        } = ready(&host, &shop, 2, &[makes("a.txt", "one")]).await;
+        assert!(
+            matches!(&made.implementers[..], [By::Agent(agent)] if agent.model.as_deref()==Some("served-a"))
+        );
+        let first = common::model::Model::default();
+        let second = common::model::Model::default();
+        let first_url = first.serve_reporting(Some("served-b")).await;
+        host.save_provider(
+            "review-b",
+            "openai-chat",
+            &first_url,
+            "requested-alias",
+            KEY,
+        )
+        .unwrap();
+        let mut rules = host.project_rules(&project).await.unwrap().unwrap();
+        rules.reviews = Some(Reviews::Needed {
+            count: 2,
+            other_model: true,
+        });
+        rules.review_profiles = vec!["review-b".into(), "review-c".into()];
+        let action = TaskAction::Rules {
+            project,
+            revision: 1,
+            rules,
+        };
+        command(&host, "switch-review", action).await.unwrap();
+        // Resolve every selected profile before sending the diff to any of them.
+        assert!(ask(&host, &task, &made).await.is_err());
+        assert_eq!(look(&host, &task).await.basis.record.rounds().count(), 0);
+        assert!(first.requests().is_empty() && shop.model.questions().is_empty());
+        let second_url = second.serve_reporting(response).await;
+        host.save_provider(
+            "review-c",
+            "openai-chat",
+            &second_url,
+            "requested-alias",
+            KEY,
+        )
+        .unwrap();
+        first.say_after(4096, PASS);
+        second.say_after(4096, PASS);
+        ask(&host, &task, &made).await.unwrap();
+        let work = over(&host, &task).await;
+        assert_eq!(work.verdict.stage, expected, "{work:#?}");
+        assert_eq!(
+            work.verdict.allows(Step::Accept),
+            expected == Stage::ToAccept
+        );
+        assert!(shop.model.questions().is_empty());
+        for service in [&first, &second] {
+            let queries = service.questions();
+            assert_eq!(queries.len(), 1);
+            assert_eq!(queries[0]["model"], "requested-alias");
+        }
+        let mut models = reviews(&work)
+            .into_iter()
+            .map(|(_, e, _)| match e.by {
+                By::Agent(a) => a.model,
+                _ => panic!("missing review"),
+            })
+            .collect::<Vec<_>>();
+        models.sort();
+        let mut reported = vec![Some("served-b".to_owned()), response.map(str::to_owned)];
+        reported.sort();
+        assert_eq!(models, reported);
+        host.shutdown().await;
+        drop(host);
+        let host = shop.open().await;
+        let after = look(&host, &task).await;
+        assert_eq!(after.verdict.stage, expected);
+        assert_eq!(after.verdict.candidate.as_ref(), Some(&made));
+        let decision = host
+            .work(
+                &task.id,
+                WorkAction::Accept {
+                    request: "accept-reviewed".into(),
+                    candidate: made.id,
+                    shown: after.shown(),
+                    merge: None,
+                },
+            )
+            .await;
+        if expected == Stage::ToAccept {
+            assert_eq!(decision.unwrap().verdict.stage, Stage::Finished);
+        } else {
+            assert!(decision.is_err());
+            assert_eq!(look(&host, &task).await.verdict.stage, Stage::InReview);
+        }
+        assert_eq!(first.questions().len() + second.questions().len(), 2);
+        host.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn nobody_is_asked_where_another_model_is_wanted() {
-    let shop = Shop::new().await;
+    let shop = Shop::reporting(None).await;
     let host = shop.open().await;
     let Ready {
         project,
@@ -860,7 +968,7 @@ async fn nobody_is_asked_where_another_model_is_wanted() {
             .contains(&Missing::ReviewerModelUnknown)
     );
     let why = refused(ask(&host, &task, &made).await);
-    assert!(why.contains("reports which model answered"), "{why}");
+    assert!(why.contains("profile for each reviewer"), "{why}");
     assert_eq!(shop.model.questions().len(), 1);
     host.shutdown().await;
 }

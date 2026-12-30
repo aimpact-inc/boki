@@ -26,6 +26,9 @@ pub struct Rules {
     pub checks: Vec<Check>,
     /// None: the user hasn't said, so nothing can be accepted.
     pub reviews: Option<Reviews>,
+    /// In seat order, chosen by the owner. A profile is permission to ask, not an identity.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub review_profiles: Vec<String>,
     /// Exact local branches this project permits Boki to fast-forward.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub local_delivery: Vec<String>,
@@ -95,6 +98,26 @@ impl Rules {
             }
             _ => {}
         }
+        if !self.review_profiles.is_empty() {
+            let names: BTreeSet<_> = self.review_profiles.iter().collect();
+            if !matches!(
+                self.reviews,
+                Some(Reviews::Needed {
+                    other_model: true,
+                    ..
+                })
+            ) || names.len() != self.review_profiles.len()
+                || names.len() > usize::from(REVIEWS_MAX)
+                || names.iter().any(|s| {
+                    s.is_empty()
+                        || s.len() > super::ID_MAX
+                        || s.trim() != *s
+                        || s.contains(char::is_control)
+                })
+            {
+                return refused("Choose distinct provider profiles for cross-model review.");
+            }
+        }
         if self.valid_ms == Some(0) {
             return refused("Choose how long a result counts.");
         }
@@ -145,6 +168,7 @@ impl Rules {
         Policy {
             checks: self.checks.iter().map(rule).collect(),
             reviews: self.reviews.clone(),
+            review_profiles: self.review_profiles.clone(),
             valid_ms: self.valid_ms,
             incremental_review: self.incremental_review,
             unclear: vec![],
@@ -175,8 +199,8 @@ impl Basis {
             },
             tip,
             delivered: Delivered::No,
-            // The pinned BYOK runtime doesn't report the model that served each response.
-            attests_reviewer_model: false,
+            // Pi can now report a response identity. Each answer must still prove its own.
+            attests_reviewer_model: true,
             now,
         })
     }

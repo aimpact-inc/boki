@@ -173,7 +173,7 @@ impl Reviews {
 }
 
 /// So many as are still missing. One who ended without an answer can be asked again.
-fn reviewers(record: &Record, verdict: &Verdict) -> Vec<String> {
+fn reviewers(record: &Record, verdict: &Verdict) -> Vec<(usize, String)> {
     let mut busy: Vec<&str> = vec![];
     let mut wanted = 0;
     for missing in &verdict.missing {
@@ -194,8 +194,10 @@ fn reviewers(record: &Record, verdict: &Verdict) -> Vec<String> {
             _ => None,
         },
     ));
-    let free = (1..).map(|number| format!("{REVIEWER}{number}"));
-    let free = free.filter(|id| !busy.contains(&id.as_str()));
+    let free = (1..)
+        .map(|number| format!("{REVIEWER}{number}"))
+        .enumerate();
+    let free = free.filter(|(_, id)| !busy.contains(&id.as_str()));
     free.take(wanted.saturating_sub(busy.len())).collect()
 }
 
@@ -227,13 +229,30 @@ impl Controller {
         let version = version.ok_or(TaskError::Stale)?;
         if verdict.missing.contains(&Missing::ReviewerModelUnknown) {
             return Err(TaskError::Refused(
-                "A cross-model review needs a runtime that reports which model answered.",
+                "Select an available provider profile for each reviewer.",
             ));
         }
         if !verdict.allows(Step::AskReview) {
             return Err(not_now);
         }
-        let model = host.code_model().await?;
+        let wanted = reviewers(&basis.record, &verdict);
+        let profiles = basis
+            .rules
+            .as_ref()
+            .ok_or(TaskError::Stale)?
+            .review_profiles
+            .as_slice();
+        let mut models = Vec::with_capacity(wanted.len());
+        if profiles.is_empty() {
+            models.resize(wanted.len(), host.code_model(None).await?);
+        } else {
+            for (index, _) in &wanted {
+                let profile = profiles.get(*index).ok_or(TaskError::Refused(
+                    "Select an available provider profile for each reviewer.",
+                ))?;
+                models.push(host.code_model(Some(profile)).await?);
+            }
+        }
         let seen = basis.checks()?;
         let input = {
             let (tools, basis) = (self.tools(), basis.clone());
@@ -244,7 +263,7 @@ impl Controller {
             })
             .await?
         };
-        if !model.has_room_for(&input) {
+        if models.iter().any(|model| !model.has_room_for(&input)) {
             return Err(TaskError::Refused(
                 "This change is too large to be reviewed at once. Split the task into smaller ones.",
             ));
@@ -259,7 +278,7 @@ impl Controller {
         let kept = serde_json::to_vec(&input).map_err(error)?;
         let fingerprint = sha256_hex(&kept);
         let mut all = vec![];
-        for reviewer in reviewers(&basis.record, &verdict) {
+        for (_, reviewer) in wanted {
             let mut token = [0u8; 16];
             getrandom::fill(&mut token).map_err(error)?;
             all.push(Asked {
@@ -296,7 +315,7 @@ impl Controller {
             since: input.since.clone(),
             seats: seats.collect(),
         };
-        let request = format!("ask-{}", all.first().ok_or(not_now)?.seat);
+        let request = format!("ask-{}", all.first().ok_or(TaskError::Stale)?.seat);
         let asked = async {
             let name = format!("{fingerprint}.json");
             self.keep(INPUTS, &name, kept).await?;
@@ -315,10 +334,10 @@ impl Controller {
         let this = self.clone();
         tokio::spawn(async move {
             let _turn = turn;
-            for pair in all.chunks_mut(2) {
+            for (pair, models) in all.chunks_mut(2).zip(models.chunks(2)) {
                 // Recheck the next pair after both replies are durable. Never abandon a live
                 // sibling if the other answer cannot be recorded.
-                if this.review_pair(pair, &model, &input, &stop).await.is_err() {
+                if this.review_pair(pair, models, &input, &stop).await.is_err() {
                     return;
                 }
             }
@@ -329,7 +348,7 @@ impl Controller {
     async fn review_pair(
         &self,
         pair: &mut [Asked],
-        model: &Model,
+        models: &[Model],
         input: &Input,
         stop: &watch::Receiver<bool>,
     ) -> Result<(), TaskError> {
@@ -359,21 +378,24 @@ impl Controller {
                 });
             }
         });
-        let calls = pair.iter_mut().map(|asked| async move {
-            let folder = self.root.join(WORK).join(&asked.seat);
-            let reply = model.ask(input, &folder, stop.clone()).await;
-            self.reviews.with(|now| {
-                if let Some(active) = now
-                    && let Some(working) = &mut active.working
-                {
-                    working.reading.remove(&asked.seat);
-                    if working.reading.is_empty() {
-                        active.working = None;
+        let calls = pair
+            .iter_mut()
+            .zip(models)
+            .map(|(asked, model)| async move {
+                let folder = self.root.join(WORK).join(&asked.seat);
+                let reply = model.ask(input, &folder, stop.clone()).await;
+                self.reviews.with(|now| {
+                    if let Some(active) = now
+                        && let Some(working) = &mut active.working
+                    {
+                        working.reading.remove(&asked.seat);
+                        if working.reading.is_empty() {
+                            active.working = None;
+                        }
                     }
-                }
+                });
+                self.file(asked, reply).await
             });
-            self.file(asked, reply).await
-        });
         join_all(calls).await.into_iter().collect()
     }
 
@@ -482,7 +504,7 @@ impl Controller {
                 _ => By::Agent(Agent {
                     id: asked.reviewer.clone(),
                     run: asked.seat.clone(),
-                    model: None,
+                    model: reply.model.clone(),
                 }),
             },
             fact: Fact::Review {
@@ -544,11 +566,13 @@ impl Controller {
                 answer,
                 limits: asked.unkept.take().map_or(vec![], |it| it.limits),
                 full_input: false,
+                model: None,
             },
             Some(answer) => Reply {
                 answer: Some(answer),
                 limits: vec!["Boki ended while this answer was put on record.".to_owned()],
                 full_input: false,
+                model: None,
             },
             None if asked.begun => Reply::none(
                 "Boki ended while this reviewer worked. It is not known whether the model answered.",

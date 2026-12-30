@@ -23,6 +23,8 @@ pub struct Policy {
     pub checks: Vec<CheckRule>,
     /// None: the project does not say.
     pub reviews: Option<Reviews>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub review_profiles: Vec<String>,
     /// How long a pass is good for. None: for as long as nothing else changes.
     pub valid_ms: Option<u64>,
     #[serde(default)]
@@ -69,12 +71,17 @@ impl Policy {
             Some(Reviews::Needed { count, other_model }) => ("needed", *count, *other_model, ""),
             Some(Reviews::Waived { ground }) => ("waived", 0, false, ground.trim()),
         };
-        digest(&(
+        let policy = (
             "policy-1",
             sorted(checks),
             reviews,
             sorted(self.unclear.iter()),
-        ))
+        );
+        if self.review_profiles.is_empty() {
+            digest(&policy)
+        } else {
+            digest(&("review-profiles-1", policy, &self.review_profiles))
+        }
     }
 
     /// An incremental review can only reuse coverage given under the same rules and lifetime.

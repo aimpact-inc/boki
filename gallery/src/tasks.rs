@@ -73,6 +73,7 @@ fn rules(id: &str) -> Rules {
         local_delivery: vec!["main".into()],
         high_risk_paths: vec![],
         incremental_review: false,
+        review_profiles: vec![],
         revision: 1,
     }
 }

@@ -22,6 +22,7 @@ pub(super) struct Form {
     /// How many, [`NONE`], or nothing chosen yet.
     reviews: Signal<SharedString>,
     other_model: Signal<bool>,
+    profiles: [Signal<SharedString>; 5],
     local_delivery: Signal<SharedString>,
     high_risk_paths: Signal<SharedString>,
     incremental_review: Signal<bool>,
@@ -69,12 +70,22 @@ impl Form {
             checks: signal(vec![]),
             reviews: field(),
             other_model: signal(false),
+            profiles: std::array::from_fn(|_| field()),
             local_delivery: field(),
             high_risk_paths: field(),
             incremental_review: signal(false),
             ground: field(),
             valid: signal(NONE.into()),
             from: signal(None),
+        }
+    }
+
+    fn seat_count(self) -> usize {
+        let count = self.reviews.get().parse::<usize>().unwrap_or_default();
+        if self.high_risk_paths.get().trim().is_empty() {
+            count
+        } else {
+            count.max(2)
         }
     }
 
@@ -88,6 +99,16 @@ impl Form {
         };
         self.reviews.set(reviews.into());
         self.other_model.set(other_model);
+        for (index, field) in self.profiles.iter().enumerate() {
+            field.set(
+                rules
+                    .review_profiles
+                    .get(index)
+                    .cloned()
+                    .unwrap_or_default()
+                    .into(),
+            );
+        }
         self.local_delivery
             .set(rules.local_delivery.join("\n").into());
         self.high_risk_paths
@@ -125,9 +146,26 @@ impl Form {
                     .collect()
             })
         };
+        let mut review_profiles = vec![];
+        if matches!(
+            reviews,
+            Some(Reviews::Needed {
+                other_model: true,
+                ..
+            })
+        ) {
+            for field in &self.profiles[..self.seat_count()] {
+                let profile = field.get();
+                if profile.is_empty() || review_profiles.contains(&profile.to_string()) {
+                    return None;
+                }
+                review_profiles.push(profile.to_string());
+            }
+        }
         Some(Rules {
             checks: checks?,
             reviews,
+            review_profiles,
             local_delivery: lines(self.local_delivery),
             high_risk_paths: lines(self.high_risk_paths),
             valid_ms: self
@@ -211,7 +249,7 @@ pub(super) fn page(d: Desk, project: Project) -> impl IntoElement {
                                 .children(lines.collect::<Vec<_>>())
                         })),
                 ))
-                .child(section("rules.reviews", reviews(form)))
+                .child(section("rules.reviews", reviews(d, form)))
                 .child(section(
                     "rules.delivery",
                     panel("rules-delivery-panel")
@@ -318,7 +356,51 @@ fn check(d: Desk, at: usize, line: Line) -> impl IntoElement {
         ))
 }
 
-fn reviews(form: Form) -> impl IntoElement {
+fn reviewer_profiles(d: Desk, form: Form) -> impl IntoElement {
+    const IDS: [&str; 5] = [
+        "review-profile-1",
+        "review-profile-2",
+        "review-profile-3",
+        "review-profile-4",
+        "review-profile-5",
+    ];
+    dynamic(move || {
+        let choices = d.store.read(|s| {
+            s.providers
+                .iter()
+                .filter(|p| p.enabled && p.key_state != crate::store::ProviderKeyState::Missing)
+                .map(|p| {
+                    (
+                        p.name.clone(),
+                        SharedString::from(format!("{} · {}", p.name, p.model)),
+                    )
+                })
+                .collect::<Vec<_>>()
+        });
+        let mut panel = view().app_class("gap-2");
+        for (index, id) in IDS.iter().enumerate().take(form.seat_count()) {
+            let field = form.profiles[index];
+            let mut options = vec![(SharedString::default(), tr("rules.chooseReviewer"))];
+            options.extend(choices.iter().cloned());
+            let current = field.get();
+            if !current.is_empty() && !choices.iter().any(|(name, _)| *name == current) {
+                options.push((
+                    current.clone(),
+                    trf!("rules.missingProfile", name = current),
+                ));
+            }
+            let number = index + 1;
+            panel = panel
+                .child(crate::ui::label(move || {
+                    trf!("rules.reviewSeat", number = number)
+                }))
+                .child(choice_input(id, "rules.reviewProfile", options, field));
+        }
+        panel.child(caption(move || tr("rules.reviewProfileHint")))
+    })
+}
+
+fn reviews(d: Desk, form: Form) -> impl IntoElement {
     let mut choices = vec![
         (SharedString::default(), tr("rules.reviewsUnset")),
         (NONE.into(), tr("rules.reviewsNone")),
@@ -354,6 +436,10 @@ fn reviews(form: Form) -> impl IntoElement {
                             )),
                     )
                     .child(caption(move || tr("rules.otherModelHint")))
+                    .child(when(
+                        move || form.other_model.get(),
+                        move || reviewer_profiles(d, form),
+                    ))
                     .child(
                         view()
                             .app_class("flex-row items-center justify-between gap-3")

@@ -1379,6 +1379,7 @@ async fn an_acceptance_under_another_policy_does_not_go_out() {
         reviews: Some(other_models(2)),
         valid_ms: Some(10),
         incremental_review: false,
+        review_profiles: vec![],
         unclear: vec!["Is this risky?".into()],
     };
     let expected = "34055c29250407689bc39549236a12ad821bf6b05586b95a16fe55049b90f8f2";

@@ -19,7 +19,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, PoisonError};
 use tokio::sync::{Mutex, MutexGuard};
 
-const AREA: &str = "boki.code_run";
+pub(super) const AREA: &str = "boki.code_run";
 const ARCHIVE: &str = "boki.code_previous";
 const ACTIVE: &str = "active";
 const THREAD: &str = "thread";
@@ -68,7 +68,7 @@ pub(super) struct Content {
 }
 
 impl Run {
-    pub fn makers(&self, bot: &str) -> Vec<By> {
+    pub fn makers(&self, bot: &str, model: Option<String>) -> Vec<By> {
         let mut makers = self
             .given
             .as_ref()
@@ -77,8 +77,7 @@ impl Run {
             By::Agent(Agent {
                 id: bot.to_owned(),
                 run: launch.attempt.clone(),
-                // Nobody tells which one really ran.
-                model: None,
+                model,
             })
         }));
         makers
@@ -446,9 +445,10 @@ impl Controller {
             return Err(TaskError::Refused("This can’t be done with this task now."));
         }
         let base = self.base(&current, &project, github).await?;
-        let given = previous
-            .as_ref()
-            .and_then(|old| old.content(&basis, &self.bot));
+        let given = match &previous {
+            Some(old) => old.content(&basis, &self.bot, self.response_model(old).await?),
+            None => None,
+        };
         let begins_at = match &given {
             Some(given) if given.base == base => given.commit.clone(),
             _ => base.clone(),
