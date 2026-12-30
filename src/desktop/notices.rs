@@ -78,7 +78,7 @@ pub fn install(store: BokiStore) {
 
     spawn(async move {
         loop {
-            pressed.set(Some(next_notification_press().await));
+            pressed.set(Some(next_notification_press().await.id));
             window.focus();
         }
     });

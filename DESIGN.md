@@ -1,6 +1,6 @@
 # Boki 设计系统
 
-桌面端与移动端共用这一套。底座是 NSH `0.11.1` 和 [`nsh-design`](https://github.com/aimpact-inc/nsh-design)（`Cargo.toml` 锁定 rev），Boki 自己的部分在 [`src/ui/`](src/ui)。
+桌面端与移动端共用这一套。底座是 NSH `0.12.0` 和 [`nsh-design`](https://github.com/aimpact-inc/nsh-design)（`Cargo.toml` 锁定 rev），Boki 自己的部分在 [`src/ui/`](src/ui)。
 
 - 品牌素材：[`brand/boki/`](brand/boki/README.md)，字体：[`brand/fonts/`](brand/fonts)
 - 色值：[`theme.json`](theme.json)，文案：[`locales/`](locales)
@@ -205,6 +205,7 @@ Code 侧栏底部用一行写同样的事，点开的内容与「账号」页相
 ## 6. 动效与两种尺寸
 
 - 悬停变色 100 ms，按下 150 ms 并轻微缩小。弹窗和菜单用 `nsh-design` 自带的进出场。
+- 悬停按钮、标签、菜单行和侧栏的去处时，里面的图标动一次；不能按的、行首和表示状态的图标不动。
 - 工具列表展开和收起由 `nsh-design` 的 `collapsible` 带动，箭头一起转；开关滑动；在查时转圈。标签页切换、行的状态变化、用量的数字和变旧都直接换，不加动效。
 - 系统要求减弱动效时全部静止，任务动效显示 `static.png`，场景贴纸显示同名 PNG。
 
@@ -273,7 +274,7 @@ Code 侧栏底部用一行写同样的事，点开的内容与「账号」页相
 
 统一规则：仅在默认 Boki 的对话顶栏展示（**`48–64` 逻辑像素**，`128 × 128` 透明画布，straight alpha），桌面端其他 Bot 的顶栏和右侧面板里的对话不播放，状态由图形和文字表达，前者带它自己的安静头像，侧栏与列表用同风格的头像；波奇采用白色贴纸边、蜜桃粉内耳和白鼻梁，保留原画朝向；装饰性动效对读屏隐藏逐帧变化（`accessibilityElementsHidden`），依赖邻近文字播报状态；单调时钟按 **`floor(elapsed_ms / 50)`** 计算帧号并跳过过期帧；离开界面或切换任务立即停播并释放计时器；**任何解码失败回退同目录 `static.png`**。
 
-| 柯基状态 | 素材路径（相对 `brand/boki/`） | 精灵图网格 | 帧率 / 时长 / 模式 | 触发条件与精确约束 | Reduced Motion 回退 |
+| 柯基状态 | 素材路径（相对 `assets/brand/boki/`） | 精灵图网格（相对 `brand/boki/`） | 帧率 / 时长 / 模式 | 触发条件与精确约束 | Reduced Motion 回退 |
 | --- | --- | --- | --- | --- | --- |
 | **`idle`** | `product/idle/loop.webp` | `sprites/idle.png`（`9 × 9`） | `20 fps`（`50 ms`/帧），`80` 帧（`000–079`），`4000 ms`，**`loop`** | 已连接且无待办的欢迎页或空闲区；离线/错误/阻塞不得播放 | `product/idle/static.png`（帧 `000`），不起计时器 |
 | **`working`** | `product/working/loop.webp` | `sprites/working.png`（`4 × 4`） | `20 fps`（`50 ms`/帧），`16` 帧（`000–015`），`800 ms`，**`loop`** | 当前打开任务进入 `working` 且真正开始执行；**明确排除 `waiting`**（排队/等委派不小跑） | `product/working/static.png`（帧 `000`），不起计时器 |
@@ -293,5 +294,5 @@ Code 侧栏底部用一行写同样的事，点开的内容与「账号」页相
 - 文案三种语言都有，占位符一致；屏幕上没有写死的文字。
 - 浅色、深色、840 × 560 和 390 × 844 都看过。`nsh run gallery` 用假数据显示每个画面：F2 换画面，F3 换深浅，F4 换语言，F6 换 `hc` 和 GitHub 的状态，窗口拖窄就是手机。
 - 只用键盘能走完；`Escape` 关弹窗；每个按钮、输入框和开关都有读屏名称。
-- 图标只用 `nsh-design` 图标集里有的，缺的加到上游。
+- 图标是 [Kubai Icons](https://icons.kubai.design/) 的线条款，由 `nsh-design` 的 `kubai` 功能画出。名称只用 `nsh-design` 图标集里有的，缺的加到上游。
 - 逐字输入（地址、代码、密钥）关闭自动纠正。

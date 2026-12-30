@@ -3,14 +3,14 @@ name = "boki-app"
 version = "0.1.0"
 edition = "2024"
 publish = false
-description = "Boki personal AI agent desktop and mobile client built with pure Rust NSH 0.11.1"
+description = "Boki personal AI agent desktop and mobile client built with pure Rust NSH 0.12.0"
 
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 getrandom = "0.4"
-nsh-core = "0.11.1"
-nsh-base = { version = "0.11.1", default-features = false, features = ["rich-editor"] }
-nsh-design = { git = "https://github.com/aimpact-inc/nsh-design", rev = "5305dd4c6e81d33c62e35c67e28f4c9174ff022b" }
+nsh-core = "0.12.0"
+nsh-base = { version = "0.12.0", default-features = false, features = ["rich-editor"] }
+nsh-design = { git = "https://github.com/aimpact-inc/nsh-design", rev = "29083233e3aa17da718c07be90164c94fa7a80c4", features = ["kubai"] }
 byok-remote = { git = "https://github.com/aimpact-inc/byok-rust", rev = "20959eccccd75f6f2f919147f32c91c171069330" }
 byok-wire = { git = "https://github.com/aimpact-inc/byok-rust", rev = "20959eccccd75f6f2f919147f32c91c171069330" }
 qrcodegen = "1.8"
@@ -19,9 +19,9 @@ tokio = { version = "1", features = ["macros", "sync", "time"] }
 
 [target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
 boki-remote = { path = "crates/boki-remote" }
-gen-ui-nsh = "=0.8.0"
-gen-ui-host = "=0.8.0"
-gen-ui-core = "=0.8.0"
+gen-ui-nsh = "=0.10.0"
+gen-ui-host = "=0.10.0"
+gen-ui-core = "=0.10.0"
 csv = "1.4"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
@@ -32,8 +32,8 @@ uuid = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 subtle = { version = "2.6", default-features = false }
 base64 = "0.22"
-nsh-updater = "=0.11.1"
-nsh-extra = { version = "=0.11.1", default-features = false, features = ["speech"] }
+nsh-updater = "=0.12.0"
+nsh-extra = { version = "=0.12.0", default-features = false, features = ["speech"] }
 tempfile = "3"
 url = "2"
 serde = { version = "1", features = ["derive"] }
@@ -61,8 +61,8 @@ url = "2"
 [dev-dependencies]
 ed25519-dalek="3"
 sha2 = "0.11"
-nsh-engine = { version = "0.11.1", default-features = false }
-nsh-testing = { version = "0.11.1", default-features = false }
+nsh-engine = { version = "0.12.0", default-features = false }
+nsh-testing = { version = "0.12.0", default-features = false }
 p256 = { version = "0.14", default-features = false, features = ["ecdh", "ecdsa"] }
 tempfile = "3"
 
@@ -72,7 +72,7 @@ boki-relay = { path = "crates/boki-relay" }
 byok-relay-wire = { git = "https://github.com/aimpact-inc/byok-rust", rev = "20959eccccd75f6f2f919147f32c91c171069330" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-nsh-base = { version = "0.11.1", default-features = false, features = ["term"] }
+nsh-base = { version = "0.12.0", default-features = false, features = ["term"] }
 security-framework = "3.7"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
 

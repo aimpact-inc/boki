@@ -10,74 +10,16 @@ use nsh_base::{
 };
 use nsh_core::prelude::*;
 
-/// Writes out `CSI n b`, which repeats the character before it: Claude Code draws its lines with it,
-/// and the emulator of nsh-base 0.11.1 leaves it out. Remove once that one knows it.
-#[derive(Default)]
-struct Repeats {
-    /// The character printed last.
-    last: Vec<u8>,
-    /// A control sequence that has not ended.
-    open: Vec<u8>,
-    /// Inside a title or another text that is not shown.
-    unseen: bool,
-}
-
-impl Repeats {
-    /// More than any screen is wide.
-    const MOST: usize = 4096;
-
-    fn write_out(&mut self, bytes: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(bytes.len());
-        for &byte in bytes {
-            match self.open.as_slice() {
-                [] if byte == 0x1b => self.open.push(byte),
-                [] => {
-                    if self.unseen {
-                        self.unseen = byte != 0x07;
-                    } else if byte & 0xc0 == 0x80 {
-                        self.last.push(byte);
-                    } else if byte >= 0x20 {
-                        self.last = vec![byte];
-                    }
-                    out.push(byte);
-                }
-                [_] => {
-                    self.open.push(byte);
-                    self.unseen = matches!(byte, b']' | b'P' | b'X' | b'^' | b'_');
-                    if byte != b'[' {
-                        out.append(&mut self.open);
-                    }
-                }
-                [_, _, count @ ..] => {
-                    if byte == b'b' && count.iter().all(u8::is_ascii_digit) {
-                        let count = std::str::from_utf8(count).unwrap_or_default();
-                        let count = count.parse().unwrap_or(1).clamp(1, Self::MOST);
-                        out.extend(self.last.repeat(count));
-                        self.open.clear();
-                        continue;
-                    }
-                    self.open.push(byte);
-                    if !(0x20..0x40).contains(&byte) {
-                        out.append(&mut self.open);
-                    }
-                }
-            }
-        }
-        out
-    }
-}
-
 /// NSH's emulator, whose answers to the program leave by a way of their own: the component would
 /// hand them over as something the user typed.
 struct Emulator {
     inner: VtEmulator,
-    repeats: Repeats,
     answer: Rc<dyn Fn(Vec<u8>)>,
 }
 
 impl TerminalEmulator for Emulator {
     fn feed(&mut self, bytes: &[u8]) {
-        self.inner.feed(&self.repeats.write_out(bytes));
+        self.inner.feed(bytes);
     }
     fn resize(&mut self, size: TerminalSize) {
         self.inner.resize(size);
@@ -131,7 +73,6 @@ pub fn terminal_screen(
     provide_context(TerminalEmulatorFactory::new(move |size, scrollback| {
         Box::new(Emulator {
             inner: VtEmulator::new(size, scrollback),
-            repeats: Repeats::default(),
             answer: answer.clone(),
         })
     }));

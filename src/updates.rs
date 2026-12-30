@@ -436,7 +436,7 @@ impl Prepared {
     fn commit(
         self,
         state: &Path,
-        swap: impl FnOnce(Staged) -> Result<PathBuf, nsh_updater::Error>,
+        swap: impl FnOnce(&Staged) -> Result<PathBuf, nsh_updater::Error>,
     ) -> io::Result<Outcome> {
         let Self {
             staged,
@@ -448,7 +448,7 @@ impl Prepared {
         let holds = |version: &str, digest: &str| {
             identity(root, version).is_ok_and(|found| found == digest)
         };
-        let swapped = save(&journal, &updates, state).and_then(|()| swap(staged).map_err(bad));
+        let swapped = save(&journal, &updates, state).and_then(|()| swap(&staged).map_err(bad));
         let outcome = match swapped {
             Ok(program)
                 if program == executable(root) && holds(&journal.target, &journal.replacement) =>
