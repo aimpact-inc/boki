@@ -402,6 +402,9 @@ struct Version<'a> {
     makers: usize,
     rounds: Vec<&'a Round>,
     answers: Vec<&'a Evidence>,
+    /// What was said about the same change on the base before, see [`super::Carried`], and the
+    /// round that asked for it.
+    carried: Vec<(&'a Round, &'a Evidence)>,
 }
 
 #[derive(Clone, Copy)]
@@ -429,18 +432,24 @@ impl<'a> Version<'a> {
         seats.filter(|seat| self.answers.iter().all(|e| !e.answers(&seat.id)))
     }
 
+    /// What was asked for last.
+    fn asks(&self) -> Option<Asks<'a>> {
+        let carried = self.carried.last().map(|(round, _)| *round);
+        self.rounds.last().copied().or(carried).map(Asks::of)
+    }
+
     /// As many independent reviewers as asked for have answered in a round that asked for the same,
     /// and no one is left.
     fn is_read(&self, asks: Asks, makers: &[&By]) -> bool {
-        let same = self.rounds.iter();
-        let same: Vec<_> = same.filter(|round| Asks::of(round) == asks).collect();
+        let own = self.answers.iter().filter_map(|evidence| {
+            let asked = |round: &&&Round| round.seats.iter().any(|it| evidence.answers(&it.id));
+            Some((*self.rounds.iter().find(asked)?, *evidence))
+        });
         let mut independent = vec![];
-        for evidence in &self.answers {
+        for (round, evidence) in self.carried.iter().copied().chain(own) {
             if let By::Agent(agent) = &evidence.by
                 && !evidence.ended()
-                && same
-                    .iter()
-                    .any(|round| round.seats.iter().any(|seat| evidence.answers(&seat.id)))
+                && Asks::of(round) == asks
                 && Relation::of(agent, &makers[..self.makers]).counts(asks.other_model)
             {
                 add(&mut independent, agent, asks.other_model);
@@ -451,17 +460,14 @@ impl<'a> Version<'a> {
 
     /// Its reviews are over, and found nothing.
     fn passed(&self, makers: &[&By]) -> bool {
-        self.rounds
-            .last()
-            .is_some_and(|last| self.is_read(Asks::of(last), makers))
+        self.asks().is_some_and(|last| self.is_read(last, makers))
             && !self.answers.iter().any(|evidence| evidence.blocks())
     }
 
     /// The number of a round that would be asked for now. What passed was right for what was asked
     /// for then. When something else is asked for, the count begins again.
     fn number_for(&self, asks: Asks, makers: &[&By]) -> u8 {
-        let last = self.rounds.last().map(|round| Asks::of(round));
-        if last.is_some_and(|last| last != asks) && self.passed(makers) {
+        if self.asks().is_some_and(|last| last != asks) && self.passed(makers) {
             1
         } else {
             self.number
@@ -492,7 +498,7 @@ impl<'a> Rounds<'a> {
                         rounds.hand_over();
                     }
                     working = false;
-                    rounds.put_up(candidate);
+                    rounds.put_up(record, candidate);
                 }
                 Entry::SentBack { .. } => {
                     rounds.hand_over();
@@ -528,12 +534,20 @@ impl<'a> Rounds<'a> {
         }
     }
 
-    fn put_up(&mut self, candidate: &'a Candidate) {
+    fn put_up(&mut self, record: &'a Record, candidate: &'a Candidate) {
         self.makers.extend(&candidate.implementers);
         let before = self.versions.iter().position(|v| v.id == candidate.id);
         let (rounds, answers) = before
             .map(|before| self.versions.remove(before))
             .map_or_else(Default::default, |known| (known.rounds, known.answers));
+        let carried = record.evidence().filter_map(|(id, evidence)| {
+            let Fact::Review { review, .. } = &evidence.fact else {
+                return None;
+            };
+            let (round, _) = record.seat(review)?;
+            let is_in = candidate.carried().iter().any(|it| it == id);
+            is_in.then_some((round, evidence))
+        });
         self.versions.push(Version {
             id: &candidate.id,
             base: &candidate.base,
@@ -541,6 +555,7 @@ impl<'a> Rounds<'a> {
             makers: self.makers.len(),
             rounds,
             answers,
+            carried: carried.collect(),
         });
     }
 
@@ -722,6 +737,10 @@ impl<'a> Case<'a> {
                 if !relation.counts(other_model) {
                     return Worth::NotOtherModel;
                 }
+                // What it wanted was handed over, so it doesn't stop this version. It is no pass.
+                if evidence.blocks() {
+                    return Worth::HandedOver;
+                }
                 if add(counted, reviewer, other_model) {
                     Worth::Counts
                 } else {
@@ -737,10 +756,6 @@ impl<'a> Case<'a> {
         evidence: &Evidence,
         (check, definition): (&str, &str),
         outcome: Outcome,
-                // What it wanted was handed over, so it doesn't stop this version. It is no pass.
-                if evidence.blocks() {
-                    return Worth::HandedOver;
-                }
     ) -> Worth {
         let rules = self.facts.policy.iter().flat_map(|policy| &policy.checks);
         let mut rules = rules.filter(|rule| rule.check == check).peekable();

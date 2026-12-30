@@ -1279,6 +1279,49 @@ async fn a_new_base_puts_no_finding_right() {
 }
 
 #[tokio::test]
+async fn a_version_that_passed_with_a_review_from_before_uses_up_no_round() {
+    let mut desk = Desk::new(Some("main")).await;
+    desk.facts.policy.as_mut().unwrap().reviews = Some(needed(2));
+    desk.carry(true);
+    let one = desk.verified(FIRST).await;
+    desk.review(&one, "r1", blocks("Wrong currency")).await;
+    desk.send_back(&one).await.unwrap();
+    // In round 2 one passes, and one is gone without an answer.
+    let two = desk.verified(SECOND).await;
+    let both = vec![seat("r2", reader()), seat("r3", second_reader())];
+    desk.ask(&two, both).await.unwrap();
+    desk.report(answer(&two, reader(), "r2", passes())).await;
+    desk.report(evidence(
+        &two,
+        By::Boki,
+        100,
+        Fact::Review {
+            review: "r3".into(),
+            opinion: Opinion::Ended,
+        },
+    ))
+    .await;
+    assert_eq!(desk.verdict().await.round, Some(2));
+    // The other one reads it on the new base.
+    let three = desk.rebase(&two, MOVED, THIRD, true).await.unwrap().id;
+    desk.report(check(&three, 100, Outcome::Passed)).await;
+    let fresh = vec![seat("r4", second_reader())];
+    desk.ask(&three, fresh).await.unwrap();
+    let fresh = answer(&three, second_reader(), "r4", passes());
+    desk.report(fresh).await;
+    assert_eq!(desk.stage().await, Stage::ToAccept);
+
+    // Everybody has passed it, so another change begins with round 1 and all of the work.
+    let four = desk.rebase(&three, AGAIN, FOURTH, false).await.unwrap().id;
+    desk.report(check(&four, 100, Outcome::Passed)).await;
+    desk.review(&four, "r5", blocks("Rounded wrong")).await;
+    let verdict = desk.verdict().await;
+    assert_eq!((verdict.stage, verdict.round), (Stage::InReview, Some(1)));
+    assert_eq!(verdict.steps, [Step::SendBack]);
+    assert_eq!(desk.scopes().await.last(), Some(&None));
+}
+
+#[tokio::test]
 async fn a_review_is_carried_over_only_for_the_same_change_and_where_the_project_allows_it() {
     let mut desk = Desk::new(Some("main")).await;
     let one = desk.verified(FIRST).await;
