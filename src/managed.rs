@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::tasks::{Basis, Seen, Verdict};
+use crate::tasks::{Basis, By, Evidence, Missing, Record, Seen, Verdict, Worth};
 
 /// Task id, task revision and execution generation. No project data is needed to stop.
 pub type Active = (String, u64, u64);
@@ -238,6 +238,37 @@ pub struct UnkeptReview {
 pub const REVIEWER: &str = "boki/reviewer-";
 
 use advance::Automation;
+/// So many as are still missing. One who ended without an answer can be asked again.
+pub(crate) fn reviewers(record: &Record, verdict: &Verdict) -> Vec<(usize, String)> {
+    let mut busy: Vec<&str> = vec![];
+    let mut wanted = 0;
+    for missing in &verdict.missing {
+        match missing {
+            Missing::OpenReview(seat) => busy.push(&seat.reviewer),
+            Missing::Reviews { needed, .. } => wanted = usize::from(*needed),
+            _ => {}
+        }
+    }
+    let judged = record.evidence().zip(&verdict.evidence);
+    let version = verdict.candidate.as_ref();
+    let its = |id: &str, evidence: &Evidence| {
+        version.is_some_and(|it| {
+            it.id == evidence.candidate || it.carried().iter().any(|carried| carried == id)
+        })
+    };
+    busy.extend(judged.filter_map(
+        |((id, evidence), judged)| match (&evidence.by, judged.worth) {
+            (By::Agent(agent), Worth::Counts) if its(id, evidence) => Some(agent.id.as_str()),
+            _ => None,
+        },
+    ));
+    let free = (1..)
+        .map(|number| format!("{REVIEWER}{number}"))
+        .enumerate();
+    let free = free.filter(|(_, id)| !busy.contains(&id.as_str()));
+    free.take(wanted.saturating_sub(busy.len())).collect()
+}
+
 #[cfg(target_os = "macos")]
 pub use deliver::{Handover, Leftover, Merge, Shown};
 
@@ -260,6 +291,8 @@ mod deliver;
 pub(crate) mod device;
 #[cfg(target_os = "macos")]
 mod fence;
+#[cfg(target_os = "macos")]
+pub(crate) mod identity;
 #[cfg(target_os = "macos")]
 mod judge;
 #[cfg(target_os = "macos")]

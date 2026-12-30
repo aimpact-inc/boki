@@ -21,7 +21,7 @@ pub use evidence::{
     Seat, Seen, Sender, Submission, UserStep,
 };
 pub(crate) use evidence::{RECORD_FULL, SAME_AGAIN};
-pub use rules::{Basis, Check, Rules, StoredRules};
+pub use rules::{Basis, Check, ReviewProfile, Rules, StoredRules};
 pub use storage::TaskStore;
 pub(crate) use verdict::carries;
 pub use verdict::{

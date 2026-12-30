@@ -1082,7 +1082,7 @@ async fn rules_that_only_another_boki_can_read_stay() {
         };
         command(&stage.host, request, action).await
     };
-    for format in [2, 5] {
+    for format in [2, 4, 7] {
         body["format"] = json!(format);
         put(&stage.store(), RULES, &stage.project, &body, &[]).await;
         assert_eq!(stage.board().await.tasks.len(), 1);
@@ -1111,9 +1111,12 @@ async fn rules_that_only_another_boki_can_read_stay() {
         }
         assert_eq!(stage.row(RULES, &stage.project).await, body);
     }
-    body["format"] = json!(4);
-    put(&stage.store(), RULES, &stage.project, &body, &[]).await;
-    assert_eq!(stage.look(&task).await.verdict.stage, Stage::ToAccept);
+    // The older one that has no say about carrying reviews, and the one of this build.
+    for format in [5, 6] {
+        body["format"] = json!(format);
+        put(&stage.store(), RULES, &stage.project, &body, &[]).await;
+        assert_eq!(stage.look(&task).await.verdict.stage, Stage::ToAccept);
+    }
     stage.end().await;
 }
 

@@ -308,6 +308,14 @@ impl Controller {
                     .push("Boki could not verify the high-risk paths for this version.".into()),
             }
         }
+        if let Some(policy) = &facts.policy
+            && let Some(Reviews::Needed {
+                count,
+                other_model: true,
+            }) = policy.reviews
+        {
+            facts.attests_reviewer_model = policy.review_profiles.len() >= usize::from(count);
+        }
         if accepted(&basis.record).is_some_and(|(_, it)| it.candidate == version.id) {
             facts.delivered = self.past(basis).await?.state();
         }

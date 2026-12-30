@@ -39,7 +39,7 @@ fn part(words: &str, max: usize) -> String {
 
 impl Run {
     /// What the run after this one goes on from.
-    pub fn content(&self, basis: &Basis, bot: &str) -> Option<Content> {
+    pub fn content(&self, basis: &Basis, bot: &str, model: Option<String>) -> Option<Content> {
         let Some(made) = &self.made else {
             return self.given.clone();
         };
@@ -60,7 +60,11 @@ impl Run {
         Some(Content {
             commit: made.commit.clone(),
             base: self.report.base.clone(),
-            makers: if told { vec![] } else { self.makers(bot) },
+            makers: if told {
+                vec![]
+            } else {
+                self.makers(bot, model)
+            },
         })
     }
 }
@@ -279,7 +283,7 @@ impl Controller {
             base: run.report.base.clone(),
             commit: made.commit,
             told: run.told,
-            implementers: run.makers(&self.bot),
+            implementers: run.makers(&self.bot, self.response_model(run).await?),
             limits: made.limits,
         };
         let facts = self.facts(&basis).await?;

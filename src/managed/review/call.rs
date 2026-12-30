@@ -42,6 +42,7 @@ pub(super) struct Reply {
     pub limits: Vec<String>,
     /// The runtime accounted for a full textual diff supplied by the Host.
     pub full_input: bool,
+    pub model: Option<String>,
 }
 
 impl Reply {
@@ -50,6 +51,7 @@ impl Reply {
             answer: None,
             limits: vec![why.to_owned()],
             full_input: false,
+            model: None,
         }
     }
 }
@@ -191,8 +193,13 @@ impl Model {
 
     async fn read(&self, events: &mut Receiver<Event>, input: &Input) -> Reply {
         let (mut answer, mut used) = (String::new(), None);
+        let mut model = None;
         loop {
-            match events.recv().await {
+            let event = events.recv().await;
+            if model.is_some() && !matches!(event, Some(Event::TurnEnded(_))) {
+                return Reply::none("The runtime did not return a unique final model identity.");
+            }
+            match event {
                 Some(Event::Text { delta }) => {
                     answer.push_str(&delta);
                     if answer.len() > ANSWER_MAX {
@@ -223,6 +230,9 @@ impl Model {
                         .map(|input| (input, output_tokens.unwrap_or(0)));
                 }
                 Some(Event::RateLimits(_)) => {}
+                Some(Event::ResponseModel(actual)) => {
+                    model = Some(actual.as_str().to_owned());
+                }
                 Some(Event::TurnEnded(TurnEnd::Completed)) => break,
                 Some(Event::TurnEnded(TurnEnd::Failed { class, .. })) => {
                     return Reply::none(reason(&class));
@@ -253,6 +263,7 @@ impl Model {
             answer: Some(answer),
             limits,
             full_input,
+            model,
         }
     }
 }

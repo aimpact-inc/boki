@@ -215,6 +215,7 @@ pub struct AccountRecord {
 /// Desktop model provider entry (never holds raw API keys).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderRecord {
+    pub profile_hash: SharedString,
     pub id: SharedString,
     pub name: SharedString,
     pub protocol: SharedString,

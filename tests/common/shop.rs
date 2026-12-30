@@ -140,6 +140,10 @@ pub fn alive(pid: &str) -> bool {
 
 impl Shop {
     pub async fn new() -> Self {
+        Self::reporting(Some("test")).await
+    }
+
+    pub async fn reporting(served: Option<&'static str>) -> Self {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let repo = root.join("shop");
@@ -152,7 +156,7 @@ impl Shop {
         code.connect(&repo, "sample/shop");
         code.set_sha(&base);
         let model = Model::default();
-        let url = model.serve().await;
+        let url = model.serve_reporting(served).await;
         Self {
             code,
             model,
