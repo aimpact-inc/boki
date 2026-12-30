@@ -55,7 +55,8 @@ pub(super) fn worth_words(worth: Worth) -> &'static str {
         | Worth::NotOtherModel
         | Worth::SameReviewer
         | Worth::NoAnswer
-        | Worth::NotCarried => review::worth(worth),
+        | Worth::NotCarried
+        | Worth::HandedOver => review::worth(worth),
     }
 }
 

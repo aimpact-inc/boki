@@ -615,6 +615,17 @@ impl Record {
         })
     }
 
+    /// Those of earlier attempts. None of them can be put up again.
+    pub(crate) fn sent_back(&self) -> impl Iterator<Item = &Candidate> {
+        let back = |filed: &Filed| matches!(filed.entry, Entry::SentBack { .. });
+        let until = self.entries.iter().rposition(back).unwrap_or(0);
+        let before = self.entries[..until].iter();
+        before.filter_map(|filed| match &filed.entry {
+            Entry::Candidate(candidate) => Some(candidate),
+            _ => None,
+        })
+    }
+
     pub fn rounds(&self) -> impl DoubleEndedIterator<Item = &Round> {
         self.entries.iter().filter_map(|filed| match &filed.entry {
             Entry::Asked(round) => Some(round),
@@ -689,6 +700,11 @@ fn next(record: &Record, asked: &Asked, facts: &Facts) -> Result<Next, TaskError
         Some(current) if current.id == candidate => Ok(()),
         _ => Err(TaskError::Stale),
     };
+    // Not even for another target: what was said about it would be lost.
+    let not_sent_back = |commit: &str| match record.sent_back().any(|old| old.commit == commit) {
+        true => Err(TaskError::Refused(SAME_AGAIN)),
+        false => Ok(()),
+    };
     let entry = match asked {
         Asked::Host(HostStep::Report(evidence)) => return report(record, evidence, facts.now),
         Asked::Host(HostStep::Submit(submission)) => {
@@ -719,15 +735,7 @@ fn next(record: &Record, asked: &Asked, facts: &Facts) -> Result<Next, TaskError
             if news.iter().any(|filed| filed.entry.blocks()) {
                 return Err(TaskError::Stale);
             }
-            // Not even for another target: what was said about it would be lost.
-            let back = |filed: &Filed| matches!(filed.entry, Entry::SentBack { .. });
-            let before = record.entries.iter().rposition(back).unwrap_or(0);
-            let mut before = record.entries[..before].iter();
-            if before.any(
-                |filed| matches!(&filed.entry, Entry::Candidate(old) if old.commit == made.commit),
-            ) {
-                return Err(TaskError::Refused(SAME_AGAIN));
-            }
+            not_sent_back(&made.commit)?;
             allowed(Step::Submit)?;
             Entry::Candidate(made)
         }
@@ -741,6 +749,7 @@ fn next(record: &Record, asked: &Asked, facts: &Facts) -> Result<Next, TaskError
             if facts.tip.as_ref() != Some(&rebase.base) {
                 return Err(TaskError::Refused(MOVED_AGAIN));
             }
+            not_sent_back(&rebase.commit)?;
             allowed(Step::Rebase)?;
             let carried = rebase.same_patch.as_ref().and_then(|patch| {
                 let reviews = carries(record, facts, now);

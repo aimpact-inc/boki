@@ -277,6 +277,8 @@ pub enum Worth {
     SameReviewer,
     /// The review ended without an answer.
     NoAnswer,
+    /// It asked for a change, and whoever worked on it since was told. It never counts as a pass.
+    HandedOver,
     /// It is about the version before Boki put it on this base, and the project wants one that has
     /// seen it.
     NotCarried,
@@ -735,6 +737,10 @@ impl<'a> Case<'a> {
         evidence: &Evidence,
         (check, definition): (&str, &str),
         outcome: Outcome,
+                // What it wanted was handed over, so it doesn't stop this version. It is no pass.
+                if evidence.blocks() {
+                    return Worth::HandedOver;
+                }
     ) -> Worth {
         let rules = self.facts.policy.iter().flat_map(|policy| &policy.checks);
         let mut rules = rules.filter(|rule| rule.check == check).peekable();

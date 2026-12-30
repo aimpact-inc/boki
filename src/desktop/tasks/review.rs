@@ -42,6 +42,7 @@ pub(super) fn worth(worth: Worth) -> &'static str {
         Worth::NotOtherModel => "work.worthNotOtherModel",
         Worth::SameReviewer => "work.worthSameReviewer",
         Worth::NotCarried => "work.worthNotCarried",
+        Worth::HandedOver => "work.worthHandedOver",
         _ => "work.worthNoAnswer",
     }
 }

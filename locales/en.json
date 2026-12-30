@@ -1069,6 +1069,7 @@
   "rebase.carriedShort": "Kept on the new base",
   "rebase.carried": "This answer is about version %{commit}. The change here is exactly the same, and this project lets such reviews count. The reviewer has not seen the new base.",
   "work.worthNotCarried": "From before the new base",
+  "work.worthHandedOver": "Handed over with an earlier version",
   "rules.carry": "Keep reviews on a new base",
   "rules.carryHint": "When Boki puts exactly the same change on a new base, its reviews go on counting, although the reviewers haven’t seen that base. Checks always run again.",
   "said.rebaseOldGit": "Boki needs Git 2.41 or newer to put this change on the new base.",

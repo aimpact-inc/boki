@@ -605,6 +605,48 @@ async fn after_a_new_base_the_next_attempt_goes_on_from_there() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_was_sent_back_does_not_come_back_with_an_old_base() {
+    // Whatever the review of the first version said.
+    for blocked in [true, false] {
+        let stage = Bench::new(1, true).await;
+        let start = stage.shop.tip();
+        let task = stage.ready("Task", EDIT).await;
+        let work = if blocked {
+            let findings = [finding(true, "Too short")];
+            stage.shop.model.say(says("block", &findings));
+            let one = now(&stage.look(&task).await);
+            ask(&stage.host, &task, &one).await.unwrap();
+            over(&stage.host, &task).await
+        } else {
+            stage.passes(&task).await
+        };
+        let one = now(&work);
+        send_back(&stage.host, &task, "back", "").await;
+        // The next run brings the change over as it was, and then the branch is put back.
+        stage.move_on(|repo| write(&repo.join("other.txt"), "1\n"));
+        let again = Action::Retry(inspect(&stage.host, &task).await.generation);
+        let two = version(&stage.host, &task, again).await;
+        git(&stage.shop.repo, &["reset", "-q", "--hard", &start]);
+
+        let same = "Nothing has changed since this was sent back.";
+        assert_eq!(cant(&stage.look(&task).await), same);
+        let before = stage.everything();
+        let refused = stage.rebase(&task, &two).await;
+        assert!(
+            matches!(refused, Err(TaskError::Refused(why)) if why == same),
+            "{refused:?}"
+        );
+        assert_eq!(stage.everything(), before);
+        let work = stage.look(&task).await;
+        assert_eq!((now(&work), versions(&work)), (two, 2));
+        assert_ne!(now(&work).id, one.id);
+        // The way on is another attempt.
+        assert!(work.verdict.allows(Step::SendBack) && !work.verdict.allows(Step::Accept));
+        stage.end().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_version_that_boki_sent_back_is_not_put_into_the_mouth_of_the_user() {
     let stage = Bench::new(0, false).await;
     let task = stage.ready("Task", "echo more >>a.txt").await;

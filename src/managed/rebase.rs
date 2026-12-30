@@ -14,7 +14,8 @@ use crate::board::sha256_hex;
 use crate::command::{Fault, Git, Merged};
 use crate::delivery::inspect::{attribute, sharing_a_name};
 use crate::tasks::{
-    Basis, Candidate, Facts, HostStep, Rebase, Step, TaskError, Verdict, carries, decide,
+    Basis, Candidate, Facts, HostStep, Rebase, SAME_AGAIN, Step, TaskError, Verdict, carries,
+    decide,
 };
 
 /// How many files an [`OnNewBase`] names.
@@ -63,8 +64,15 @@ impl Plans {
     }
 }
 
-/// It only writes objects, which Git deletes by itself when nothing comes of them.
-fn plan(git: &Git, root: &Path, of: &Candidate, onto: &str) -> Result<Plan, TaskError> {
+/// It only writes objects, which Git deletes by itself when nothing comes of them. `back` are the
+/// versions that were sent back.
+fn plan(
+    git: &Git,
+    root: &Path,
+    of: &Candidate,
+    onto: &str,
+    back: &[Candidate],
+) -> Result<Plan, TaskError> {
     let tree = match git.merge(root, &of.base, onto, &of.commit)? {
         Merged::Tree(tree) => tree,
         Merged::Conflict(names) => {
@@ -80,6 +88,12 @@ fn plan(git: &Git, root: &Path, of: &Candidate, onto: &str) -> Result<Plan, Task
     };
     if tree == tree_of(git, root, onto)? {
         return Ok(Plan::There);
+    }
+    // It would be one of them again, see [`candidate::keep`].
+    for old in back.iter().filter(|old| old.base == onto) {
+        if tree_of(git, root, &old.commit)? == tree {
+            return Err(TaskError::Refused(SAME_AGAIN));
+        }
     }
     if !sharing_a_name(git, root, onto, &tree)?.is_empty() {
         return Err(TaskError::Refused(SAME_NAME));
@@ -204,9 +218,10 @@ impl Controller {
             None => {
                 let (tools, project) = (self.tools(), basis.project.clone());
                 let (of, to) = (version.clone(), onto.clone());
+                let back: Vec<_> = basis.record.sent_back().cloned().collect();
                 let planned = blocking(move || {
                     let git = checkout::git(&tools, &project, None)?;
-                    plan(&git, Path::new(&project.root), &of, &to)
+                    plan(&git, Path::new(&project.root), &of, &to, &back)
                 });
                 match planned.await {
                     Ok(plan) => {
@@ -259,11 +274,12 @@ impl Controller {
 
         let (tools, project) = (self.tools(), basis.project.clone());
         let known: Vec<_> = basis.record.candidates().cloned().collect();
+        let back: Vec<_> = basis.record.sent_back().cloned().collect();
         let (id, of, to) = (task.to_owned(), version.clone(), onto.clone());
         let (plan, commit) = blocking(move || {
             let git = checkout::git(&tools, &project, None)?;
             let root = Path::new(&project.root);
-            let plan = plan(&git, root, &of, &to)?;
+            let plan = plan(&git, root, &of, &to, &back)?;
             let made = match &plan {
                 Plan::Fits { tree, .. } => Some(commit(&git, root, &id, &of, (&to, tree), &known)?),
                 Plan::Conflict { .. } | Plan::There => None,

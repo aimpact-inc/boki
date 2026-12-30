@@ -1199,6 +1199,36 @@ async fn a_version_that_passed_can_be_put_on_a_new_base_again_and_again() {
 }
 
 #[tokio::test]
+async fn a_version_that_was_sent_back_is_not_put_up_again() {
+    for opinion in [blocks("Wrong currency"), passes()] {
+        let blocked = matches!(opinion, Opinion::Blocks { .. });
+        let mut desk = Desk::new(Some("main")).await;
+        let one = desk.verified(FIRST).await;
+        let said = desk.review(&one, "r1", opinion).await;
+        desk.send_back(&one).await.unwrap();
+        desk.facts.tip = Some(MOVED.into());
+        let submission = desk.submission(MOVED, SECOND, dev()).await;
+        let two = desk.host(HostStep::Submit(submission)).await.unwrap().id;
+        let again = desk.rebase(&two, BASE, FIRST, true).await;
+        let same = "Nothing has changed since this was sent back.";
+        assert!(
+            matches!(again, Err(TaskError::Refused(why)) if why == same),
+            "{again:?}"
+        );
+        if !blocked {
+            continue;
+        }
+        // Even if it were there again, a finding never counts as a pass.
+        let mut record = desk.kept.record(&desk.facts.task.id).await.unwrap();
+        record.entries.push(record.entries[0].clone());
+        let verdict = decide(&record, &desk.facts);
+        assert_eq!(verdict.candidate.as_ref().unwrap().id, one);
+        assert_eq!(worth(&verdict, &said), Worth::HandedOver);
+        assert!(!verdict.allows(Step::Accept) && verdict.allows(Step::AskReview));
+    }
+}
+
+#[tokio::test]
 async fn whoever_made_it_is_no_reviewer_on_a_new_base_either() {
     let mut desk = Desk::new(Some("main")).await;
     let one = desk.verified(FIRST).await;

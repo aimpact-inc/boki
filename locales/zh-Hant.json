@@ -1069,6 +1069,7 @@
   "rebase.carriedShort": "換基線後沿用",
   "rebase.carried": "這份答覆針對版本 %{commit}。這裡的改動內容完全一樣，專案允許這樣的複核繼續有效。複核者沒有看過新基線。",
   "work.worthNotCarried": "來自換基線之前",
+  "work.worthHandedOver": "已隨先前的版本交代",
   "rules.carry": "換基線後沿用複核",
   "rules.carryHint": "Boki 把完全一樣的改動接到新基線時，已有的複核繼續有效，雖然複核者沒有看過新基線。檢查總是重新執行。",
   "said.rebaseOldGit": "把改動接到新基線需要 Git 2.41 或更新的版本。",
