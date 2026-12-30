@@ -194,8 +194,15 @@ enum DesktopUpdate {
     AlwaysAllowEnabled,
 }
 
+/// The data directory of an installed Boki. A test of `nsh test` has one of its own too, in the
+/// temporary directory: such a Boki must not open the person's keychain or their `hc`.
+pub(crate) fn installed_data_dir() -> Option<PathBuf> {
+    let temporary = std::path::absolute(std::env::temp_dir()).ok()?;
+    data_dir().filter(|dir| !dir.starts_with(temporary))
+}
+
 fn allocate_storage_root() -> (PathBuf, Option<TempRootGuard>, bool) {
-    if let Some(dir) = data_dir() {
+    if let Some(dir) = installed_data_dir() {
         let path = dir.join("personal-host");
         let _ = std::fs::create_dir_all(&path);
         let canonical = path.canonicalize().unwrap_or(path);

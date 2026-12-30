@@ -16,5 +16,5 @@ module.exports = async function exportIcon(root) {
   await sharp(Buffer.from(sticker(art(scale))))
     .resize(128)
     .png()
-    .toFile(path.join(root, 'product/tray.png'))
+    .toFile(path.join(root, '../../assets/brand/boki/product/tray.png'))
 }

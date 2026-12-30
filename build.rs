@@ -107,8 +107,11 @@ fn main() {
     }
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR must be set"));
     write_ui_assets(&source_root, &out_dir);
-    write_images(&source_root, &out_dir, "boki", "corgi");
-    write_images(&source_root, &out_dir, "bots", "bot");
+    // `nsh` looks for the images of a crate only when it has an `assets` directory: without it
+    // `nsh run` and `nsh package` leave them out and say nothing.
+    let assets = source_root.join("assets");
+    write_images(&assets, &out_dir, "boki", "corgi");
+    write_images(&assets, &out_dir, "bots", "bot");
 }
 
 fn write_images(source_root: &Path, out_dir: &Path, folder: &str, key: &str) {
