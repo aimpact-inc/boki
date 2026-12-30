@@ -926,6 +926,38 @@ async fn quitting_boki_is_not_a_stop_of_the_user() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_broke_off_is_settled_before_the_next_check() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let (project, task, _) = made(&shop, &host, "task").await;
+    set(&host, &project, 0, vec![check("first", "true")]).await;
+    switch_on(&host, &project).await;
+    ends(&shop, &task, 1).await;
+    // As after an end that could not be kept.
+    let store = SqliteStore::open(&shop.root.join("state/host/byok.sqlite")).unwrap();
+    let first = look(&host, &task).await.automatic.begun[0].request.clone();
+    let mut open = row_of(&store, "boki.check_run", &first).await.unwrap();
+    open["request"] = json!("check-lost");
+    open["check"]["name"] = json!("lost");
+    put(
+        &store,
+        "boki.check_run",
+        "check-lost",
+        &open,
+        &[("open", "")],
+    )
+    .await;
+    set(&host, &project, 1, vec![check("next", "true")]).await;
+    let expected = [
+        ("first".to_owned(), Outcome::Passed),
+        ("lost".to_owned(), Outcome::Unfinished),
+        ("next".to_owned(), Outcome::Passed),
+    ];
+    assert_eq!(ends(&shop, &task, 3).await, expected);
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_check_that_never_finishes_uses_up_its_attempts_for_good() {
     let shop = Shop::new().await;
     let host = shop.open().await;

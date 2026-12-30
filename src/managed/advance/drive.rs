@@ -241,11 +241,6 @@ impl Controller {
         if !self.checks.is_free() {
             return Ok(watch);
         }
-        if !self.open_checks().await?.is_empty()
-            && let Some(_turn) = self.checks.enter(ALL, Who::Boki)
-        {
-            self.recover_checks().await?;
-        }
         if let Some((task, candidate)) = asked {
             *retry = self.begin_asked(&task, &candidate, admission).await;
             return Ok(watch);
@@ -420,6 +415,7 @@ impl Controller {
         let Some((turn, stop)) = self.checks.enter(task, Who::Boki) else {
             return Ok(false);
         };
+        self.recover_checks().await?;
         let mut begun = Err(StoreError::Conflict.into());
         for _ in 0..MAX_CAS_RETRIES {
             begun = self.begin_intent(task).await;
