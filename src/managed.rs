@@ -1,6 +1,8 @@
 //! Local managed development. Only desktop commands can reach this module.
 use serde::{Deserialize, Serialize};
 
+use crate::tasks::{Basis, Seen, Verdict};
+
 /// Task id, task revision and execution generation. No project data is needed to stop.
 pub type Active = (String, u64, u64);
 
@@ -9,8 +11,11 @@ pub enum Action {
     Start,
     Stop(u64),
     Retry(u64),
+    /// Makes the version of a run that is [`Phase::Held`], from its working copy as it is now.
+    Collect(u64),
     Inspect,
 }
+/// Only how the run stands. What its result is worth is for [`crate::tasks::decide`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Phase {
     Preparing,
@@ -19,8 +24,30 @@ pub enum Phase {
     Stopped,
     Failed,
     Uncertain,
-    Review,
+    /// It ended well, and Boki makes a version of what it left.
+    Collecting,
+    /// It ended well, and something keeps Boki from making the version. It tries again
+    /// with [`Action::Collect`].
+    Held,
+    /// Its version is made.
+    Ended,
 }
+
+impl Phase {
+    /// It uses the place of the device for a background task.
+    pub fn is_active(self) -> bool {
+        matches!(
+            self,
+            Self::Preparing | Self::Running | Self::Stopping | Self::Uncertain
+        )
+    }
+
+    /// It goes on by itself.
+    pub fn is_open(self) -> bool {
+        self.is_active() || self == Self::Collecting
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Report {
     pub generation: u64,
@@ -29,17 +56,172 @@ pub struct Report {
     pub checkout: String,
     pub base: String,
     pub diff: String,
-    pub check: String,
     pub terminal: Option<String>,
     pub thread: String,
 }
 
+/// Only identifies the live batch. A replacement batch of the same task has another id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewHandle {
+    pub task: String,
+    pub batch: uuid::Uuid,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReviewRecovery {
+    Current,
+    Stop(ReviewHandle),
+}
+
+/// What the user at this computer does with the version of a task. It has no `Deserialize`, so that
+/// no message, tool or phone can be read as one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorkAction {
+    /// Only look.
+    Look,
+    /// Every check of the project that is missing, one after the other. They run the code of this
+    /// version with the rights of the user.
+    RunChecks { candidate: String },
+    /// Ends the check that runs, and starts no other.
+    StopChecks,
+    /// All reviewers who are missing. The goal and the change of this version go to the service of
+    /// the model that is chosen for tasks.
+    AskReviews { candidate: String },
+    /// Ends the reviewer who works, and asks no other.
+    StopReviews,
+    /// The next run goes on from the content of this version.
+    SendBack {
+        request: String,
+        candidate: String,
+        reason: String,
+        seen: Seen,
+    },
+    /// Only bytes selected in the desktop picker, never a path.
+    #[cfg(target_os = "macos")]
+    AttachScreenshot {
+        request: String,
+        candidate: String,
+        seen: Seen,
+        picture: Screenshot,
+    },
+    /// Takes this version. With `merge` it also goes into its branch, and stays accepted when that
+    /// fails.
+    #[cfg(target_os = "macos")]
+    Accept {
+        request: String,
+        candidate: String,
+        shown: Shown,
+        merge: Option<Merge>,
+    },
+    /// Brings the version that was accepted into its branch.
+    #[cfg(target_os = "macos")]
+    Merge {
+        candidate: String,
+        shown: Shown,
+        merge: Merge,
+    },
+    /// Looks again what came of a delivery that broke off. It writes nothing to the repository.
+    #[cfg(target_os = "macos")]
+    Settle { request: String },
+    /// Gives up on finding that out.
+    #[cfg(target_os = "macos")]
+    GiveUp { request: String },
+    /// Removes the working copy of a version that was delivered, if nothing would be lost.
+    #[cfg(target_os = "macos")]
+    ClearCopy,
+}
+
+/// Everything about the work on a task but its run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Work {
+    pub basis: Basis,
+    pub verdict: Verdict,
+    pub checking: Option<Checking>,
+    pub reviewing: Option<Reviewing>,
+    /// Seats that this process brings to an end. Nobody works on an open one that is not here.
+    pub seats_held: Vec<String>,
+    /// Why the result of its last check could not be kept, until another check begins.
+    pub unkept: Option<String>,
+    pub unkept_reviews: Vec<UnkeptReview>,
+    /// None: there is no version, or it goes nowhere.
+    #[cfg(target_os = "macos")]
+    pub handover: Option<Handover>,
+}
+
+impl Work {
+    /// What a decision of the user about this has to name.
+    pub fn seen(&self) -> Seen {
+        Seen {
+            task: self.basis.task.revision,
+            record: self.basis.record.revision(),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn shown(&self) -> Shown {
+        Shown {
+            seen: self.seen(),
+            project: self.basis.project.revision,
+            rules: self.basis.rules.as_ref().map_or(0, |it| it.revision),
+        }
+    }
+}
+
+/// A check that runs now, of any version of the task.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Checking {
+    pub candidate: String,
+    pub check: String,
+    pub since: u64,
+}
+
+/// The reviewers reading a version of this task. The others wait, see
+/// [`Missing::OpenReview`](crate::tasks::Missing).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reviewing {
+    pub candidate: String,
+    /// When each [`Seat::id`](crate::tasks::Seat) started reading.
+    pub reading: std::collections::BTreeMap<String, u64>,
+}
+
+/// A reviewer who came to an end, and Boki could not put that on record. What there is of an answer
+/// can be read like that of any other. Boki tries again at its next start, and when the user stops
+/// the reviews.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnkeptReview {
+    pub seat: String,
+    pub why: String,
+}
+
+/// What the ids of Boki's own reviewers begin with, before their number. No id of a bot has such a
+/// letter in it.
+pub const REVIEWER: &str = "boki/reviewer-";
+
+#[cfg(target_os = "macos")]
+pub use deliver::{Handover, Leftover, Merge, Shown};
+
+#[cfg(target_os = "macos")]
+mod screenshot;
+#[cfg(target_os = "macos")]
+pub use screenshot::{Picture, Screenshot};
+#[cfg(target_os = "macos")]
+mod candidate;
 #[cfg(target_os = "macos")]
 mod checkout;
 #[cfg(target_os = "macos")]
+mod checks;
+#[cfg(target_os = "macos")]
 mod controller;
 #[cfg(target_os = "macos")]
+mod deliver;
+#[cfg(target_os = "macos")]
 pub(crate) mod device;
+#[cfg(target_os = "macos")]
+mod fence;
+#[cfg(target_os = "macos")]
+mod judge;
+#[cfg(target_os = "macos")]
+pub(crate) mod review;
 #[cfg(target_os = "macos")]
 pub(crate) use controller::Controller;
 

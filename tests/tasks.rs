@@ -419,6 +419,7 @@ async fn totals_count_every_task_and_the_pages_show_each_one_once() {
         review: 0,
         paused: 60,
         cancelled: 30,
+        done: 0,
     };
     let mut query = TaskQuery {
         state: Some(TaskState::Todo),

@@ -7,13 +7,19 @@ use nsh_core::prelude::*;
 use nsh_design::{ButtonVariant, spinner, toast_error, toast_info};
 use tokio::sync::oneshot;
 
+mod delivery;
+mod pictures;
+mod review;
+mod rules;
+mod work;
+
 use super::nav::{Nav, new_id, sidebar_btn};
 use crate::code::CodeStore;
-use crate::managed::{Action, Phase, Report};
+use crate::managed::{Action, Phase, Report, Work, WorkAction};
 use crate::store::{BokiStore, DesktopTab};
 use crate::tasks::{
-    Answer, Brief, Project, Source, Task, TaskAction, TaskChange, TaskCommand, TaskQuery,
-    TaskState, TaskView,
+    Answer, Brief, Column, Project, Source, Step, Task, TaskAction, TaskChange, TaskCommand,
+    TaskQuery, TaskState, TaskView,
 };
 use crate::trf;
 use crate::ui::{
@@ -30,6 +36,17 @@ enum Screen {
     Project,
     Write,
     Detail(Box<Task>),
+    Rules(Box<Project>),
+}
+
+impl Screen {
+    /// The task may have changed in between.
+    fn is_same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Detail(a), Self::Detail(b)) => a.id == b.id,
+            (a, b) => a == b,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -53,6 +70,8 @@ struct Registration {
     resume: Signal<bool>,
 }
 
+type Printed = Result<SharedString, SharedString>;
+
 #[derive(Clone, Copy)]
 pub struct Desk {
     pub open: Signal<bool>,
@@ -66,6 +85,15 @@ pub struct Desk {
     pending: Signal<bool>,
     failure: Signal<Option<SharedString>>,
     run: Signal<Option<Report>>,
+    work: Signal<Option<Work>>,
+    /// The version that the user is about to send back, as it was then.
+    back: Signal<Option<Box<Work>>>,
+    reason: Signal<SharedString>,
+    /// What Boki wrote into it. The user has not touched it while they are the same.
+    offered: Stored<SharedString>,
+    /// The result that is open, and what its check printed once that is read.
+    opened: Signal<Option<(String, Option<Printed>)>>,
+    rules: rules::Form,
     active: Signal<Option<(String, u64, u64)>>,
     inspected: Signal<bool>,
     generation: Stored<u64>,
@@ -124,6 +152,12 @@ impl Desk {
             pending: signal(false),
             failure: signal(None),
             run: signal(None),
+            work: signal(None),
+            back: signal(None),
+            reason: field(),
+            offered: stored(SharedString::default()),
+            opened: signal(None),
+            rules: rules::Form::new(),
             active: signal(None),
             inspected: signal(false),
             generation: stored(0),
@@ -230,6 +264,11 @@ impl Desk {
         self.failure.set(None);
         self.inspected.set(false);
         self.run.set(None);
+        self.work.set(None);
+        self.back.set(None);
+        self.reason.set(SharedString::default());
+        self.offered.replace(SharedString::default());
+        self.opened.set(None);
         self.screen.set(screen);
     }
 
@@ -262,6 +301,8 @@ impl Desk {
                             view.tasks = old.tasks;
                             old.phases.append(&mut view.phases);
                             view.phases = old.phases;
+                            old.stages.append(&mut view.stages);
+                            view.stages = old.stages;
                         }
                         self.active.set(view.active.clone());
                         self.board.set(Some(view));
@@ -289,6 +330,7 @@ impl Desk {
             toast_error(tr("code.hostGone"));
             return;
         };
+        let rules = matches!(action, TaskAction::Rules { .. });
         let registration = matches!(
             action,
             TaskAction::Confirm { .. } | TaskAction::Rebind { .. }
@@ -300,6 +342,13 @@ impl Desk {
                 let result = ask(|answer| self.store.task_command(command, answer)).await;
                 self.pending.set(false);
                 match result {
+                    Ok(_) if rules => match self.rules.from.get_untracked() {
+                        Some(task) => self.look_at(task),
+                        None => {
+                            self.go(Screen::Board);
+                            self.load(false);
+                        }
+                    },
                     Ok(receipt) => {
                         if registration && self.register.resume.get_untracked() {
                             self.draft.project.set(Some(receipt.id));
@@ -365,7 +414,94 @@ impl Desk {
 
     fn running(self) -> bool {
         self.run
-            .with(|r| r.as_ref().is_some_and(|r| is_active(r.phase)))
+            .with(|r| r.as_ref().is_some_and(|r| r.phase.is_open()))
+    }
+
+    /// Something goes on beside the run: a check, a reviewer, a merge or the end of a working copy.
+    fn verifying(self) -> bool {
+        self.work.with(|work| {
+            work.as_ref().is_some_and(|work| {
+                work.checking.is_some() || review::is_open(work) || delivery::is_busy(work)
+            })
+        })
+    }
+
+    /// The findings are there to start from, unless the user has written something.
+    fn open_back(self) {
+        let work = self.work.get_untracked();
+        if self.reason.get_untracked() == self.offered.get() {
+            let reason = work.as_ref().map(review::reason).unwrap_or_default();
+            self.offered.replace(reason.clone());
+            self.reason.set(reason);
+        }
+        self.back.set(work.map(Box::new));
+    }
+
+    /// Without the findings above it. Boki hands them over itself, as the words of the reviewers.
+    fn own_reason(self) -> String {
+        let (reason, offered) = (self.reason.get_untracked(), self.offered.get());
+        let rest = reason.trim().strip_prefix(offered.trim());
+        let rest = rest.filter(|rest| rest.is_empty() || rest.starts_with('\n'));
+        rest.unwrap_or(&reason).trim().to_owned()
+    }
+
+    fn look_at(self, task: Task) {
+        self.go(Screen::Detail(Box::new(task.clone())));
+        self.manage(task, Action::Inspect);
+    }
+
+    /// Does it, and goes on looking.
+    fn act(self, task: &Task, action: WorkAction) {
+        if self.pending.get_untracked() {
+            return;
+        }
+        let generation = self.generation.get() + 1;
+        self.generation.replace(generation);
+        self.failure.set(None);
+        self.pending.set(true);
+        let (task, clears) = (task.clone(), matches!(action, WorkAction::SendBack { .. }));
+        self.owner.run(|| {
+            spawn(async move {
+                let id = task.id.clone();
+                let done = ask(|answer| self.store.work(id, action, answer)).await;
+                if self.generation.get() != generation {
+                    return;
+                }
+                self.pending.set(false);
+                self.back.set(None);
+                let refused = match done {
+                    Ok(work) => {
+                        if clears {
+                            self.reason.set(SharedString::default());
+                            self.offered.replace(SharedString::default());
+                        }
+                        self.work.set(Some(work));
+                        None
+                    }
+                    Err(error) => Some(error),
+                };
+                self.follow(task.id, task.revision, Action::Inspect, refused);
+            })
+        });
+    }
+
+    fn open_output(self, task: &str, evidence: Option<String>) {
+        self.opened.set(evidence.clone().map(|id| (id, None)));
+        let (Some(evidence), task) = (evidence, task.to_owned()) else {
+            return;
+        };
+        self.owner.run(|| {
+            spawn(async move {
+                let id = evidence.clone();
+                let read = ask(|answer| self.store.check_output(task, id, answer)).await;
+                let read = read.map(SharedString::from);
+                self.opened.update(|open| {
+                    if let Some((_, printed)) = open.as_mut().filter(|(of, _)| *of == evidence) {
+                        *printed = Some(read);
+                    }
+                });
+            })
+        });
     }
 
     fn manage(self, task: Task, action: Action) {
@@ -373,13 +509,19 @@ impl Desk {
     }
 
     fn run_action(self, id: String, revision: u64, action: Action) {
+        self.follow(id, revision, action, None);
+    }
+
+    /// Does it, and looks for as long as something runs. `refused` is why the last press did nothing.
+    /// It stays on the page until the next one.
+    fn follow(self, id: String, revision: u64, action: Action, mut refused: Option<SharedString>) {
         if self.pending.get_untracked() {
             return;
         }
         let stopping = matches!(action, Action::Stop(_));
         let generation = self.generation.get() + 1;
         self.generation.replace(generation);
-        self.failure.set(None);
+        self.failure.set(refused.clone());
         self.pending.set(action != Action::Inspect);
         self.owner.run(|| {
             spawn(async move {
@@ -391,38 +533,73 @@ impl Desk {
                         return;
                     }
                     self.pending.set(false);
-                    let (active, is_stopping) = match result {
+                    let phase;
+                    let mut trouble = None;
+                    let on_page = || {
+                        self.screen.with_untracked(
+                            |page| matches!(page, Screen::Detail(task) if task.id == id),
+                        )
+                    };
+                    match result {
                         Ok(report) => {
-                            let active = report.as_ref().is_some_and(|r| is_active(r.phase));
-                            let is_stopping =
-                                report.as_ref().is_some_and(|r| r.phase == Phase::Stopping);
-                            if let Some(r) = report.as_ref().filter(|_| active) {
+                            phase = report.as_ref().map(|r| r.phase);
+                            if let Some(r) = report.as_ref().filter(|r| r.phase.is_open()) {
                                 self.active.set(Some((id.clone(), revision, r.generation)));
                             } else if self.active.with_untracked(|current| {
                                 current.as_ref().is_some_and(|(at, _, _)| *at == id)
                             }) {
                                 self.active.set(None);
                             }
-                            let current = self.screen.with_untracked(
-                                |page| matches!(page, Screen::Detail(task) if task.id == id),
-                            );
-                            if current {
-                                self.run.set(report);
-                                self.inspected.set(true);
+                            if on_page() {
+                                if self.run.with_untracked(|run| *run != report) {
+                                    self.run.set(report);
+                                }
+                                let task = id.clone();
+                                let look = |answer| self.store.work(task, WorkAction::Look, answer);
+                                let work = ask(look).await;
+                                if self.generation.get() != generation {
+                                    return;
+                                }
+                                match work {
+                                    // The page stands still while nothing happens.
+                                    Ok(work) => {
+                                        if self
+                                            .work
+                                            .with_untracked(|old| old.as_ref() != Some(&work))
+                                        {
+                                            self.work.set(Some(work));
+                                        }
+                                        self.inspected.set(true);
+                                    }
+                                    Err(error) => trouble = Some(error),
+                                }
                             } else if !stopping {
                                 return;
                             }
-                            (active, is_stopping)
                         }
-                        Err(error) => {
-                            self.failure.set(Some(error));
-                            return;
+                        // The page may be behind: that can be why.
+                        Err(error) if next != Action::Inspect => {
+                            self.failure.set(Some(error.clone()));
+                            refused = Some(error);
+                            next = Action::Inspect;
+                            continue;
                         }
+                        // The last phase is no reason to go on asking.
+                        Err(error) => (phase, trouble) = (None, Some(error)),
+                    }
+                    let shown = refused.clone().or(trouble);
+                    if self.failure.with_untracked(|old| *old != shown) {
+                        self.failure.set(shown);
+                    }
+                    let goes_on = if on_page() {
+                        untracked(|| self.running() || self.verifying())
+                    } else {
+                        phase.is_some_and(|phase| phase.is_active())
                     };
-                    if !active {
+                    if !goes_on {
                         return;
                     }
-                    let delay = if is_stopping {
+                    let delay = if phase == Some(Phase::Stopping) {
                         Duration::from_millis(250)
                     } else {
                         Duration::from_secs(2)
@@ -646,6 +823,53 @@ impl Desk {
         });
     }
 
+    /// The unavailable page has no project data. The Host can still stop its live batch,
+    /// including after the user navigates away from the task that requested it.
+    pub(super) fn safe_review_stop(self) -> impl IntoElement {
+        use crate::managed::ReviewRecovery;
+        let active = signal(None);
+        let busy = signal(false);
+        spawn(async move {
+            if let Ok(handle) =
+                ask(|answer| self.store.review_recovery(ReviewRecovery::Current, answer)).await
+            {
+                active.set(handle);
+            }
+        });
+        dynamic(move || {
+            let Some(handle) = active.get() else {
+                return view().into_element();
+            };
+            quiet_btn(
+                "code-stop-reviews",
+                move || tr("work.stopReviews"),
+                busy,
+                move || {
+                    let stop = ReviewRecovery::Stop(handle.clone());
+                    busy.set(true);
+                    spawn(async move {
+                        let result = ask(|answer| self.store.review_recovery(stop, answer)).await;
+                        busy.set(false);
+                        match result {
+                            Ok(handle) => active.set(handle),
+                            Err(error) => {
+                                toast_error(error);
+                                if let Ok(handle) = ask(|answer| {
+                                    self.store.review_recovery(ReviewRecovery::Current, answer)
+                                })
+                                .await
+                                {
+                                    active.set(handle);
+                                }
+                            }
+                        }
+                    });
+                },
+            )
+            .into_element()
+        })
+    }
+
     /// Capture the displayed attempt in the button. A later attempt must never receive
     /// a click that was meant for this one.
     pub fn safe_stop(self) -> impl IntoElement {
@@ -666,6 +890,8 @@ impl Desk {
 
 pub fn page(nav: Nav) -> impl IntoElement {
     let d = nav.tasks;
+    let page = element_ref();
+    let shown = stored(d.screen.get_untracked());
     view()
         .test_id("task-board")
         .flex_1()
@@ -685,6 +911,12 @@ pub fn page(nav: Nav) -> impl IntoElement {
                                     && d.register.resume.get_untracked()
                                 {
                                     d.go(Screen::Write)
+                                } else if let Some(task) =
+                                    d.rules.from.get_untracked().filter(|_| {
+                                        matches!(d.screen.get_untracked(), Screen::Rules(_))
+                                    })
+                                {
+                                    d.look_at(task)
                                 } else {
                                     d.go(Screen::Board);
                                     d.load(false);
@@ -700,6 +932,7 @@ pub fn page(nav: Nav) -> impl IntoElement {
                         Screen::Write if d.draft.edit.with(Option::is_some) => "code.editTask",
                         Screen::Write => "code.newTask",
                         Screen::Detail(_) => "code.task",
+                        Screen::Rules(_) => "rules.title",
                     })
                 }))
                 .child(when(
@@ -729,14 +962,20 @@ pub fn page(nav: Nav) -> impl IntoElement {
         ))
         .child(dynamic(move || {
             let screen = d.screen.get();
+            // One scroll view shows them all, so another screen would begin where the last one was.
+            if !shown.replace(screen.clone()).is_same(&screen) {
+                request_animation_frame(move |_| page.scroll_to(Point::default(), false));
+            }
             untracked(move || {
                 let content = match screen {
                     Screen::Board => list(d).into_element(),
                     Screen::Project => registration(d).into_element(),
                     Screen::Write => draft(d).into_element(),
                     Screen::Detail(task) => detail(d, *task).into_element(),
+                    Screen::Rules(project) => rules::page(d, *project).into_element(),
                 };
                 scroll()
+                    .element_ref(&page)
                     .test_id("task-scroll")
                     .app_class("flex-1")
                     .child(column("gap-5 py-5").child(content))
@@ -795,7 +1034,7 @@ fn projects(d: Desk, filter: bool) -> impl IntoElement {
 }
 
 fn controls() -> View {
-    view().app_class("flex-row flex-wrap items-center gap-2")
+    view().app_class("max-w-full flex-row flex-wrap items-center gap-2")
 }
 
 fn more(d: Desk) -> impl IntoElement {
@@ -852,12 +1091,19 @@ fn list(d: Desk) -> impl IntoElement {
             for p in &board.projects {
                 if filter.as_ref() == Some(&p.id) || (filter.is_none() && p.binding.is_none()) {
                     let project = p.clone();
+                    let rules = p.clone();
                     list = list.child(
                         rows().child(
                             row()
                                 .child(row_text(
                                     project_name(p),
                                     p.target.clone().unwrap_or_default(),
+                                ))
+                                .child(quiet_btn(
+                                    "project-rules",
+                                    move || tr("rules.open"),
+                                    d.pending,
+                                    move || d.rules_of(rules.clone()),
                                 ))
                                 .child(quiet_btn(
                                     "project-change",
@@ -886,6 +1132,7 @@ fn list(d: Desk) -> impl IntoElement {
                     todo = counts.todo,
                     working = counts.working,
                     review = counts.review,
+                    done = counts.done,
                     paused = counts.paused,
                     cancelled = counts.cancelled
                 )
@@ -897,13 +1144,14 @@ fn list(d: Desk) -> impl IntoElement {
                 "status.working",
                 "code.review",
                 "code.todo",
+                "code.done",
                 "code.paused",
                 "code.cancelled",
             ] {
                 let items = board
                     .tasks
                     .iter()
-                    .filter(|t| section_of(t, board.phases.get(&t.id).copied()) == word)
+                    .filter(|t| section_of(t, &board) == word)
                     .map(|task| {
                         let t = task.clone();
                         let project = board
@@ -911,30 +1159,34 @@ fn list(d: Desk) -> impl IntoElement {
                             .iter()
                             .find(|p| p.id == t.project)
                             .map_or_else(|| tr("code.unbound"), project_name);
-                        let detail = if let Some(state) = board.phases.get(&t.id) {
-                            let status = if *state == Phase::Running
-                                && waiting_task.as_deref() == Some(t.id.as_str())
-                            {
-                                "status.needsYou"
-                            } else {
-                                phase(*state)
-                            };
-                            format!("{} · {}", tr(status), project).into()
+                        // Once there is a version, that tells more than its run.
+                        let stage = board.stages.get(&t.id).map(|it| work::stage(*it));
+                        let phase = board.phases.get(&t.id).map(|it| (*it, phase(*it)));
+                        let waits = waiting_task.as_deref() == Some(t.id.as_str());
+                        let state = match (stage, phase) {
+                            (_, Some((Phase::Running, _))) if waits => Some("status.needsYou"),
+                            (Some(stage), Some((Phase::Ended, _))) => Some(stage),
+                            (stage, phase) => phase.map(|(_, word)| word).or(stage),
+                        };
+                        let other = board.other_runs.contains(&t.id);
+                        let state = if other { Some("code.otherBoki") } else { state };
+                        let detail = if let Some(state) = state {
+                            format!("{} · {}", tr(state), project).into()
                         } else if t.pause_reason.is_empty() {
                             project
                         } else {
                             format!("{} · {}", project, t.pause_reason).into()
                         };
-                        row()
-                            .child(row_text(t.brief.title.clone(), detail))
+                        let mut line = row();
+                        if matches!(board.stages.get(&t.id), Some(crate::tasks::Stage::ToAccept)) {
+                            line = line.child(pictures::preview(d, t.id.clone(), None));
+                        }
+                        line.child(row_text(t.brief.title.clone(), detail))
                             .child(quiet_btn(
                                 "task-open",
                                 move || tr("action.open"),
                                 d.pending,
-                                move || {
-                                    d.go(Screen::Detail(Box::new(t.clone())));
-                                    d.manage(t.clone(), Action::Inspect)
-                                },
+                                move || d.look_at(t.clone()),
                             ))
                     })
                     .collect::<Vec<_>>();
@@ -1152,6 +1404,7 @@ fn detail(d: Desk, task: Task) -> impl IntoElement {
     let mut page = view()
         .app_class("gap-4")
         .child(top)
+        .child(work::panel(d, task.clone()))
         .child(run_panel(d, task.clone()));
     if task.state != TaskState::Cancelled {
         page = page.child(when(
@@ -1288,20 +1541,15 @@ fn task_actions(d: Desk, task: Task) -> impl IntoElement {
         .child(more(d))
 }
 
-fn is_active(p: Phase) -> bool {
-    matches!(
-        p,
-        Phase::Preparing | Phase::Running | Phase::Stopping | Phase::Uncertain
-    )
-}
-
-fn section_of(t: &Task, p: Option<Phase>) -> &'static str {
-    match t.state {
-        TaskState::Cancelled => "code.cancelled",
-        TaskState::Paused => "code.paused",
-        TaskState::Todo if p.is_some_and(is_active) => "status.working",
-        TaskState::Todo if p == Some(Phase::Review) => "code.review",
-        TaskState::Todo => "code.todo",
+fn section_of(t: &Task, board: &TaskView) -> &'static str {
+    let (phase, stage) = (board.phases.get(&t.id), board.stages.get(&t.id));
+    match Column::of(t.state, phase.copied(), stage.copied()) {
+        Column::Working => "status.working",
+        Column::Review => "code.review",
+        Column::Todo => "code.todo",
+        Column::Done => "code.done",
+        Column::Paused => "code.paused",
+        Column::Cancelled => "code.cancelled",
     }
 }
 
@@ -1313,42 +1561,84 @@ fn phase(p: Phase) -> &'static str {
         Phase::Stopped => "status.blocked",
         Phase::Failed => "status.failed",
         Phase::Uncertain => "code.uncertain",
-        Phase::Review => "code.review",
+        Phase::Collecting => "code.collecting",
+        Phase::Held => "code.held",
+        Phase::Ended => "code.runEnded",
     }
+}
+
+fn may_run(work: &Work) -> bool {
+    work.verdict.candidate.is_none() && work.verdict.steps.contains(&Step::Submit)
 }
 
 fn run_panel(d: Desk, task: Task) -> impl IntoElement {
     let inspect = task.clone();
     let run = task.clone();
+    let again = task.clone();
     let available = task.state == TaskState::Todo && task.dependencies.is_empty();
     let report = computed(move || d.run.get());
+    // A version is sent back first.
+    let is_free = computed(move || {
+        available
+            && d.inspected.get()
+            && !d.running()
+            && !d.active.with(Option::is_some)
+            && d.work.with(|it| it.as_ref().is_some_and(may_run))
+    });
+    let next = computed(move || {
+        is_free.get().then(|| {
+            d.run.with(|r| match r {
+                Some(r) if r.phase == Phase::Held => {
+                    (Action::Collect(r.generation), "code.collectAgain")
+                }
+                Some(r) => (Action::Retry(r.generation), "code.retryRun"),
+                None => (Action::Start, "code.startRun"),
+            })
+        })
+    });
+    // Another run is a way out when Boki can't take what the last one left.
+    let held = computed(move || match next.get() {
+        Some((Action::Collect(generation), _)) => Some(generation),
+        _ => None,
+    });
+    let gone = computed(move || {
+        d.work
+            .with(|it| it.as_ref().is_some_and(delivery::copy_is_gone))
+    });
     let thread =
         computed(move || report.with(|r| r.as_ref().map(|r| r.thread.clone()).unwrap_or_default()));
     view()
         .app_class("gap-3")
         .child(
             controls()
-                .child(dynamic(move || {
-                    if !available
-                        || !d.inspected.get()
-                        || d.running()
-                        || d.active.with(Option::is_some)
-                    {
-                        return view().into_element();
-                    }
-                    let task = run.clone();
-                    let (action, word) = d.run.with(|r| match r {
-                        Some(previous) => (Action::Retry(previous.generation), "code.retryRun"),
-                        None => (Action::Start, "code.startRun"),
-                    });
-                    primary_btn(
-                        "task-start",
-                        move || tr(word),
-                        d.pending,
-                        move || d.manage(task.clone(), action),
-                    )
-                    .into_element()
-                }))
+                .child(when(
+                    move || next.get().is_some(),
+                    move || {
+                        let word = move || tr(next.get().map_or("code.startRun", |it| it.1));
+                        let task = run.clone();
+                        primary_btn("task-start", word, d.pending, move || {
+                            if let Some((action, _)) = next.get_untracked() {
+                                d.manage(task.clone(), action)
+                            }
+                        })
+                    },
+                ))
+                .child(when(
+                    move || held.get().is_some(),
+                    move || {
+                        let task = again.clone();
+                        quiet_btn(
+                            "task-again",
+                            move || tr("code.retryRun"),
+                            d.pending,
+                            move || {
+                                if let Some(generation) = held.get_untracked() {
+                                    d.manage(task.clone(), Action::Retry(generation))
+                                }
+                            },
+                        )
+                    },
+                ))
                 .child(when(move || d.running(), move || d.safe_stop()))
                 .child(quiet_btn(
                     "task-inspect",
@@ -1369,18 +1659,12 @@ fn run_panel(d: Desk, task: Task) -> impl IntoElement {
             if !r.summary.is_empty() {
                 body = body.child(label(say(&r.summary)));
             }
-            if !r.checkout.is_empty() {
+            if !r.checkout.is_empty() && !gone.get() {
                 body = body.child(mono(r.checkout));
             }
             if !r.base.is_empty() {
                 let short: String = r.base.chars().take(12).collect();
                 body = body.child(mono(short));
-            }
-            if !r.check.is_empty() {
-                body = body.child(section("code.checks", mono(r.check)));
-            }
-            if r.phase == Phase::Review {
-                body = body.child(caption(move || tr("code.reviewScope")));
             }
             if !r.diff.is_empty() {
                 body = body.child(section("code.changes", mono(r.diff)));

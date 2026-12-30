@@ -1,7 +1,10 @@
 //! Local Code tasks bound to a GitHub repository and a checkout. See ADR-0006 and ADR-0007.
 
 mod deps;
+mod evidence;
+mod rules;
 mod storage;
+mod verdict;
 
 use std::collections::BTreeSet;
 
@@ -10,7 +13,17 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
 pub use deps::{CodeAccess, CoreSocket, Dependencies, DependencyError, Ready, Settle};
+pub use evidence::{
+    Acceptance, Agent, By, Candidate, Entry, Evidence, EvidenceStore, Fact, Filed, Finding,
+    HostStep, Kept, Opinion, Outcome, Record, Repository, Round, Seat, Seen, Submission, UserStep,
+};
+pub(crate) use evidence::{RECORD_FULL, SAME_AGAIN};
+pub use rules::{Basis, Check, Rules};
 pub use storage::TaskStore;
+pub use verdict::{
+    Accepted, CheckGap, CheckRule, Delivered, Facts, Fix, Judged, Lapse, Missing, Policy,
+    ROUNDS_MAX, Relation, Reviews, Stage, Step, Verdict, Worth, decide,
+};
 
 /// The most tasks of one [`TaskView`].
 pub const PAGE_MAX: usize = 200;
@@ -141,6 +154,13 @@ pub enum TaskAction {
         revision: u64,
         change: TaskChange,
     },
+    /// What the project asks of a change from now on, all of it.
+    Rules {
+        project: String,
+        /// The [`Rules::revision`] that the user saw.
+        revision: u64,
+        rules: Rules,
+    },
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -163,7 +183,7 @@ pub enum TaskChange {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskDone {
-    /// The project of [`TaskAction::Register`], otherwise the task.
+    /// The project of [`TaskAction::Register`] and [`TaskAction::Rules`], otherwise the task.
     pub id: String,
     pub revision: u64,
     /// False when the project, or a task of this source, was there before, and for a change.
@@ -189,7 +209,10 @@ pub struct TaskCursor {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskView {
+    /// How the last run of a task stands.
     pub phases: std::collections::BTreeMap<String, crate::managed::Phase>,
+    /// Of the tasks that have had a version to judge.
+    pub stages: std::collections::BTreeMap<String, Stage>,
     pub active: Option<(String, u64, u64)>,
     /// All of them, the oldest first.
     pub projects: Vec<Project>,
@@ -201,6 +224,9 @@ pub struct TaskView {
     /// Ids of what only a newer Boki can read. They are in no other field.
     pub newer_projects: Vec<String>,
     pub newer_tasks: Vec<String>,
+    /// Ids of the tasks whose last run only another version of Boki can read, a newer or an older
+    /// one. They have no phase here.
+    pub other_runs: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -210,6 +236,43 @@ pub struct TaskTotals {
     pub cancelled: usize,
     pub working: usize,
     pub review: usize,
+    pub done: usize,
+}
+
+/// Where a task is on the board.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Column {
+    Todo,
+    Working,
+    /// The user decides what comes next.
+    Review,
+    Done,
+    Paused,
+    Cancelled,
+}
+
+impl Column {
+    /// Once there is a version the stage tells, and the phase is only that of the run.
+    pub fn of(
+        state: TaskState,
+        phase: Option<crate::managed::Phase>,
+        stage: Option<Stage>,
+    ) -> Self {
+        match state {
+            TaskState::Paused => return Self::Paused,
+            TaskState::Cancelled => return Self::Cancelled,
+            TaskState::Todo if phase.is_some_and(crate::managed::Phase::is_open) => {
+                return Self::Working;
+            }
+            TaskState::Todo => {}
+        }
+        match stage {
+            Some(Stage::Verifying | Stage::InReview) => Self::Working,
+            Some(Stage::ToAccept | Stage::ToDeliver | Stage::Blocked) => Self::Review,
+            Some(Stage::Finished) => Self::Done,
+            Some(Stage::Working) | None => Self::Todo,
+        }
+    }
 }
 
 /// Hears what became of a command or a query. It is dropped when the Host has stopped.
@@ -233,6 +296,8 @@ pub enum TaskError {
     Updating,
     #[error("This was saved by a newer Boki. Update Boki to change it.")]
     NeedsNewerBoki,
+    #[error("Another version of Boki ran this task last. Use that one to go on with it.")]
+    OtherBoki,
     #[error("This task has changed since you opened it. Check it, then try again.")]
     Stale,
     #[error("This request was already used for something else.")]
@@ -307,6 +372,11 @@ fn text(text: &str) -> Result<String, TaskError> {
         return Err(TaskError::Refused("Make the text shorter."));
     }
     Ok(text.to_owned())
+}
+
+/// Whether a check can be called this, in the rules and in the evidence.
+fn names_a_check(name: &str) -> bool {
+    !name.trim().is_empty() && name.chars().count() <= NAME_MAX && !name.contains(char::is_control)
 }
 
 /// Only its shape. Whether it exists is for whoever uses it.

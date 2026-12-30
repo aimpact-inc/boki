@@ -17,15 +17,14 @@ use boki_app::bridge::{PersonalHostConfig, RuntimeSource};
 use boki_app::code::CodeStore;
 use boki_app::code::install::{Env, Found, HcStore, Setup};
 use boki_app::desktop::desktop_shell;
-use boki_app::managed::{Action, Phase, Report};
+use boki_app::managed::{
+    Action, Checking, Phase, REVIEWER, Report, ReviewHandle, ReviewRecovery, Work, WorkAction,
+};
 use boki_app::store::{
     ApprovalChoice, ApprovalTier, BokiState, BokiStore, DesktopTab, NeedsYouReason,
     PendingApproval, ThreadKind, ThreadStatus, ThreadSummary, TurnId,
 };
-use boki_app::tasks::{
-    Answer, CoreSocket, DependencyError, GitHubBinding, Project, Task, TaskAction, TaskCommand,
-    TaskDone, TaskQuery, TaskState, TaskTotals, TaskView,
-};
+use boki_app::tasks::{CoreSocket, DependencyError};
 use boki_app::ui::ensure_boki_theme;
 use byok_kernel::TenantId;
 use common::code::CodeFixture;
@@ -34,7 +33,7 @@ use nsh_core::geometry::{Points, Size};
 use nsh_core::platform::Os;
 use nsh_core::prelude::*;
 use nsh_engine::{EngineConfig, Environment, Root};
-use nsh_testing::Headless;
+use nsh_testing::{DialogAnswer, Headless};
 use serde_json::{Value, json};
 
 const DATA: u8 = 0;
@@ -252,12 +251,16 @@ fn Window() -> impl IntoElement {
     });
     let socket = SOCKET.lock().unwrap().clone();
     let cold = socket.as_ref().is_some_and(|(_, cold)| *cold);
-    store.attach_backend(std::rc::Rc::new(BoardFixture {
+    let board = BoardFixture {
         store,
         cold,
         active: std::cell::Cell::new(cold),
         ..Default::default()
-    }));
+    };
+    if let Some(prepare) = BOARD.lock().unwrap().take() {
+        prepare(&board);
+    }
+    store.attach_backend(std::rc::Rc::new(board));
     provide_context(store);
     let (access, events) = tokio::sync::watch::channel(cold.then_some(DependencyError::GhOffline));
     *ACCESS.lock().unwrap() = Some(access);
@@ -319,6 +322,17 @@ fn start() -> Headless {
 
 const SOON: Duration = Duration::from_secs(5);
 
+impl Test {
+    /// Nothing is listed until `hc` has answered.
+    fn enter_code(&mut self) -> Result<(), String> {
+        self.app.press("id:mode-code")?;
+        self.app.wait_until("an answer of hc", SOON, |screen| {
+            let mut texts = screen.texts().into_iter();
+            !texts.any(|it| it.contains("Checking coding terminals"))
+        })
+    }
+}
+
 fn rows(app: &Headless) -> usize {
     app.screen().count("id:code-session").expect("a selector")
 }
@@ -337,7 +351,7 @@ fn only_the_agents_of_this_computer_are_listed() -> Result<(), String> {
         ],
         |_| {},
     );
-    t.app.press("id:mode-code")?;
+    t.enter_code()?;
     t.app.wait_for("Fix the build")?;
     t.app.wait_for("Claude Code · Working")?;
     t.app.wait_for("Pi · Quiet")?;
@@ -353,7 +367,7 @@ fn an_agent_that_asks_is_counted() -> Result<(), String> {
         vec![terminal("t1", Some("claude-code"), "working", "Fix")],
         |_| {},
     );
-    t.app.press("id:mode-code")?;
+    t.enter_code()?;
     t.app.wait_for("Claude Code · Working")?;
     assert!(
         !t.app
@@ -395,7 +409,7 @@ fn what_waits_for_the_user_stands_on_top() -> Result<(), String> {
         vec![terminal("t1", Some("claude-code"), "idle", "Rests"), asks],
         |_| {},
     );
-    t.app.press("id:mode-code")?;
+    t.enter_code()?;
     // It is away from its project, so it names it.
     t.app.wait_for("Codex · Needs you · beta")?;
     assert!(order(&t.app, "Asks") < order(&t.app, "Rests"));
@@ -445,7 +459,7 @@ fn the_inbox_shows_what_waits_in_many_projects() -> Result<(), String> {
         core.shows.push(frame(4, DATA, b"Results on screen"));
     });
     t.app.wait_for(FIVE)?;
-    t.app.press("id:mode-code")?;
+    t.enter_code()?;
     t.app.wait_for("id:code-inbox-page")?;
     let counts = |app: &Headless| {
         (
@@ -521,7 +535,7 @@ fn the_inbox_keeps_a_result_if_its_terminal_never_opens() -> Result<(), String> 
         vec![terminal("t1", Some("codex"), "done", "Unseen")],
         |_| {},
     );
-    t.app.press("id:mode-code")?;
+    t.enter_code()?;
     t.app.wait_for("id:code-inbox-row >> text:Unseen")?;
     assert_eq!(inbox(&t.app, "Ready for you"), 1);
     // The subscription lives, but new connections fail.
@@ -544,7 +558,7 @@ fn what_waits_in_a_folded_project_is_found_answered_and_gone() -> Result<(), Str
         ],
         |_| {},
     );
-    t.app.press("id:mode-code")?;
+    t.enter_code()?;
     t.app.wait_for("Nothing needs you")?;
     t.app.press("id:code-group >> nth=1")?;
     t.app.wait_for_gone("id:code-sessions >> text:Asks", SOON)?;
@@ -583,7 +597,7 @@ fn without_a_connection_nobody_says_that_nothing_waits() -> Result<(), String> {
         vec![terminal("t1", Some("claude-code"), "blocked", "Asks")],
         |_| {},
     );
-    t.app.press("id:mode-code")?;
+    t.enter_code()?;
     t.app.wait_for("label:1 waiting for you")?;
     t.core.lock().away = true;
     t.core.hang_up();
@@ -607,7 +621,7 @@ fn a_state_that_boki_does_not_know_is_not_all_clear() -> Result<(), String> {
         ],
         |_| {},
     );
-    t.app.press("id:mode-code")?;
+    t.enter_code()?;
     t.app.wait_for("1 in progress")?;
     assert_eq!(inbox(&t.app, "Status unknown"), 1);
     t.app.wait_for("1 may need you")?;
@@ -624,7 +638,7 @@ fn a_state_that_boki_does_not_know_is_not_all_clear() -> Result<(), String> {
 #[test]
 fn another_terminal_at_the_same_address_is_not_opened() -> Result<(), String> {
     let mut t = open(vec![terminal("t1", Some("codex"), "idle", "First")], |_| {});
-    t.app.press("id:mode-code")?;
+    t.enter_code()?;
     t.app.press("id:code-session")?;
     let core = t.core.clone();
     t.app
@@ -651,7 +665,7 @@ fn the_way_back_leads_to_the_same_line() -> Result<(), String> {
         )
     });
     let mut t = open(terminals.collect(), |_| {});
-    t.app.press("id:mode-code")?;
+    t.enter_code()?;
     t.app.wait_for("id:code-inbox-page")?;
     t.app.scroll("id:code-inbox-page", Points(10_000.0))?;
     let at = |app: &Headless| {
@@ -713,7 +727,7 @@ fn a_connection_that_returns_leaves_the_keyboard_to_the_search() -> Result<(), S
         ],
         |_| {},
     );
-    t.app.press("id:mode-code")?;
+    t.enter_code()?;
     t.app.press("id:code-inbox-row >> nth=0")?;
     let core = t.core.clone();
     t.app
@@ -745,7 +759,7 @@ fn the_way_back_leads_to_the_same_project() -> Result<(), String> {
         ],
         |_| {},
     );
-    t.app.press("id:mode-code")?;
+    t.enter_code()?;
     t.app.press("id:code-projects >> text:alpha")?;
     t.app.wait_for("Inbox · alpha")?;
     t.app.press("id:code-inbox-row")?;
@@ -813,7 +827,7 @@ fn a_repository_is_one_project_and_a_shared_worktree_one_row() -> Result<(), Str
         ],
         |_| {},
     );
-    t.app.press("id:mode-code")?;
+    t.enter_code()?;
     t.app.wait_for("Codex · Quiet · shop-prices")?;
     let projects = t.app.screen().texts();
     assert_eq!(projects.iter().filter(|text| **text == "shop").count(), 1);
@@ -841,7 +855,7 @@ fn the_list_is_built_anew_when_the_connection_returns() -> Result<(), String> {
         vec![terminal("t1", Some("claude-code"), "idle", "First")],
         |_| {},
     );
-    t.app.press("id:mode-code")?;
+    t.enter_code()?;
     t.app.wait_for("First")?;
     t.core
         .lock()
@@ -859,7 +873,7 @@ fn a_core_that_lacks_something_is_not_used() -> Result<(), String> {
         vec![terminal("t1", Some("codex"), "idle", "Hidden")],
         |core| core.features.retain(|f| *f != "automatic_input"),
     );
-    t.app.press("id:mode-code")?;
+    t.enter_code()?;
     t.app
         .wait_for("Update your coding terminals to continue.")?;
     assert_eq!(rows(&t.app), 0);
@@ -884,7 +898,7 @@ fn a_terminal_shows_every_byte_and_tells_typing_from_answers() -> Result<(), Str
         vec![terminal("t1", Some("claude-code"), "idle", "Talk")],
         |core| core.shows = vec![first, rest, both, line, on],
     );
-    t.app.press("id:mode-code")?;
+    t.enter_code()?;
     t.app.wait_for("Talk")?;
     t.app.press("Talk")?;
     t.app.wait_for("three")?;
@@ -928,7 +942,7 @@ fn each_side_is_found_as_it_was_left() -> Result<(), String> {
         vec![terminal("t1", Some("claude-code"), "idle", "Talk")],
         |_| {},
     );
-    t.app.press("id:mode-code")?;
+    t.enter_code()?;
     t.app.wait_for("Talk")?;
     t.app.press("Talk")?;
     t.app.wait_for("id:terminal")?;
@@ -1625,6 +1639,18 @@ fn without_github_the_sessions_work_and_the_board_tells_why() -> Result<(), Stri
     Ok(())
 }
 
+use boki_app::delivery::{
+    Aim, Blocked, Change, Delivery, FolderNow, Kind, Outcome as CameOfIt, Place, Preview, Unclear,
+    Verdict as Merges,
+};
+use boki_app::managed::{Handover, Leftover, Merge};
+use boki_app::tasks::{
+    Acceptance, Agent, Answer, Basis, Brief, By, Candidate, Check, Delivered, Entry, Evidence,
+    Fact, Finding, GitHubBinding, Opinion, Outcome, Project, Record, Repository, Reviews, Round,
+    Rules, Seat, Task, TaskAction, TaskCommand, TaskDone, TaskError, TaskQuery, TaskState,
+    TaskTotals, TaskView, decide,
+};
+
 #[derive(Default)]
 struct BoardFixture {
     store: BokiStore,
@@ -1633,9 +1659,335 @@ struct BoardFixture {
     cold: bool,
     active: std::cell::Cell<bool>,
     stopping: std::cell::Cell<bool>,
+    record: std::cell::RefCell<Vec<Entry>>,
+    checking: std::cell::Cell<bool>,
+    refused: std::cell::Cell<bool>,
+    /// The seat of who is asked, before they read.
+    seat: std::cell::RefCell<Option<String>>,
+    rules: std::cell::RefCell<Option<Rules>>,
+    handover: std::cell::RefCell<Option<Handover>>,
+    looked: std::cell::Cell<bool>,
+    /// The ids of the presses that accept or merge.
+    pressed: std::cell::RefCell<Vec<String>>,
+}
+
+/// Given to the next window that opens.
+static BOARD: Mutex<Option<fn(&BoardFixture)>> = Mutex::new(None);
+
+const BASE: &str = "ace123";
+
+fn place() -> Place {
+    Place {
+        folder: "/work/widgets".into(),
+        linked: false,
+    }
+}
+
+fn delivery(outcome: CameOfIt) -> Delivery {
+    Delivery {
+        request: "merge-1".into(),
+        kind: Kind::LocalFastForward,
+        task: "task1".into(),
+        acceptance: "accept-1".into(),
+        repository: boki_app::delivery::Repository {
+            host: "github.com".into(),
+            id: 12,
+        },
+        aim: Aim {
+            root: "/work/widgets".into(),
+            common_dir: "/work/widgets/.git".into(),
+            target: "refs/heads/main".into(),
+            expected: BASE.into(),
+            candidate: "beef42".into(),
+        },
+        place: Some(place()),
+        checkout: None,
+        outcome,
+        created_at: 5,
+        settled_at: Some(5),
+        running: false,
+    }
+}
+
+/// A version that passed, and what a merge of it would do.
+fn to_accept(board: &BoardFixture, verdict: Merges) {
+    board.put_up();
+    board.rules.borrow_mut().as_mut().unwrap().reviews = Some(Reviews::Waived {
+        ground: "Small".into(),
+    });
+    if let Entry::Candidate(version) = &mut board.record.borrow_mut()[0] {
+        version.target = Some("main".into());
+    }
+    board.tasks.borrow_mut()[0].brief.delivery = Some("main".into());
+    let blocked = matches!(verdict, Merges::Blocked(_));
+    board.handover.replace(Some(Handover {
+        preview: Some(Preview {
+            verdict,
+            branch: "main".into(),
+            now: Some(BASE.into()),
+            place: Some(place()),
+            change: Some(Change {
+                commits: 2,
+                files: 3,
+                added_lines: 40,
+                removed_lines: 5,
+                binary_files: 0,
+            }),
+            skips_hook: false,
+            files: blocked.then(|| "export.rs".into()).into_iter().collect(),
+            file_count: usize::from(blocked),
+        }),
+        ..Handover::default()
+    }));
+}
+
+impl BoardFixture {
+    fn accept(&self) {
+        let facts = self.look().basis.facts(None, 10).unwrap();
+        self.record.borrow_mut().push(Entry::Accepted(Acceptance {
+            candidate: "v1".into(),
+            policy: facts.policy.as_ref().unwrap().fingerprint(),
+            brief: facts.brief(),
+        }));
+    }
+
+    fn merged(&self, leftover: Leftover) {
+        self.handover.replace(Some(Handover {
+            last: Some(delivery(CameOfIt::Delivered {
+                folder: FolderNow::Candidate,
+                found: false,
+            })),
+            leftover: Some(leftover),
+            ..Handover::default()
+        }));
+    }
+
+    /// A merge that runs, and then the look at its copy, end between two looks of the page.
+    fn go_on(&self) {
+        let now = self.handover.borrow().clone().unwrap_or_default();
+        if !(now.merging || now.leftover == Some(Leftover::Checking)) {
+            return;
+        }
+        if self.looked.replace(true) {
+            self.looked.set(false);
+            self.merged(if now.merging {
+                Leftover::Checking
+            } else {
+                Leftover::Removed
+            });
+        }
+    }
+
+    fn saw(&self, look: &Work, merge: &Merge) {
+        let preview = look.handover.as_ref().unwrap().preview.as_ref().unwrap();
+        assert_eq!(merge.expected, *preview.now.as_ref().unwrap());
+        assert_eq!(merge.place, preview.place);
+    }
+
+    fn end_check(&self) {
+        assert!(self.checking.replace(false));
+        let check = self.rules.borrow().as_ref().unwrap().checks[0].clone();
+        let fact = Fact::Check {
+            check: check.name.clone(),
+            definition: check.definition(),
+            outcome: Outcome::Unfinished,
+        };
+        let limits = "It was stopped before it was done.";
+        let stopped = evidence(fact, By::Boki, limits);
+        self.record.borrow_mut().push(stopped);
+    }
+
+    fn look(&self) -> Work {
+        let mut record = Record::default();
+        let kept = self.record.borrow();
+        let entries = kept.iter().zip(0..).map(|(entry, n)| {
+            let filed = json!({"request": format!("e{n}"), "input": "", "at": 5, "entry": entry});
+            serde_json::from_value(filed).unwrap()
+        });
+        record.entries = entries.collect();
+        let basis = Basis {
+            task: self.tasks.borrow()[0].clone(),
+            project: self.project.borrow().clone().unwrap(),
+            rules: self.rules.borrow().clone(),
+            record,
+        };
+        let handover = self.handover.borrow().clone();
+        let mut facts = basis.facts(handover.as_ref().map(|_| BASE.into()), 10);
+        let facts = facts.as_mut().unwrap();
+        let last = handover.as_ref().and_then(|it| it.last.as_ref());
+        if last.is_some_and(|it| matches!(it.outcome, CameOfIt::Delivered { .. })) {
+            facts.delivered = Delivered::Yes;
+        } else if handover.as_ref().is_some_and(|it| it.merging) {
+            facts.delivered = Delivered::Unsettled;
+        }
+        let verdict = decide(&basis.record, facts);
+        let checking = self.checking.get().then(|| Checking {
+            candidate: "v1".into(),
+            check: "Tests".into(),
+            since: 1,
+        });
+        Work {
+            basis,
+            verdict,
+            checking,
+            reviewing: None,
+            seats_held: self.seat.borrow().iter().cloned().collect(),
+            unkept: None,
+            unkept_reviews: vec![],
+            handover,
+        }
+    }
+
+    /// A version that only lacks a review.
+    fn put_up(&self) {
+        let check = Check {
+            name: "Tests".into(),
+            command: "make test".into(),
+            limit_s: 60,
+        };
+        self.rules.replace(Some(Rules {
+            checks: vec![check.clone()],
+            reviews: Some(Reviews::Needed {
+                count: 1,
+                other_model: false,
+            }),
+            ..Rules::default()
+        }));
+        self.project
+            .replace(Some(verified("/tmp/widgets", None, None)));
+        let brief = Brief {
+            title: "Export dates".into(),
+            ..Brief::default()
+        };
+        self.tasks
+            .replace(vec![new_task("test-project".into(), brief)]);
+        let passed = Fact::Check {
+            check: check.name.clone(),
+            definition: check.definition(),
+            outcome: Outcome::Passed,
+        };
+        self.record
+            .replace(vec![first_version(), evidence(passed, By::Boki, "")]);
+    }
+
+    fn ask(&self) {
+        let work = self.look();
+        let facts = work.basis.facts(None, 10).unwrap();
+        let seat = format!("seat{}", self.record.borrow().len());
+        self.record.borrow_mut().push(Entry::Asked(Round {
+            candidate: "v1".into(),
+            since: None,
+            policy: facts.policy.as_ref().unwrap().fingerprint(),
+            brief: facts.brief(),
+            count: 1,
+            other_model: false,
+            seats: vec![Seat {
+                id: seat.clone(),
+                reviewer: format!("{REVIEWER}1"),
+                model: None,
+                input: "all".into(),
+            }],
+        }));
+        self.seat.replace(Some(seat));
+    }
+
+    fn answer(&self, opinion: Opinion) {
+        let review = self.seat.take().unwrap();
+        let by = match opinion {
+            Opinion::Ended => By::Boki,
+            _ => By::Agent(Agent {
+                id: format!("{REVIEWER}1"),
+                run: review.clone(),
+                model: None,
+            }),
+        };
+        let fact = Fact::Review { review, opinion };
+        let limits = "The reviewer had no tools. Files that didn’t change and the output of the checks were not given.";
+        self.record.borrow_mut().push(evidence(fact, by, limits));
+    }
+}
+
+fn first_version() -> Entry {
+    Entry::Candidate(Candidate {
+        id: "v1".into(),
+        repository: Repository {
+            host: "github.com".into(),
+            id: 12,
+        },
+        base: BASE.into(),
+        commit: "beef42".into(),
+        target: None,
+        implementers: vec![],
+        limits: String::new(),
+    })
+}
+
+fn evidence(fact: Fact, by: By, limits: &str) -> Entry {
+    Entry::Evidence(Evidence {
+        candidate: "v1".into(),
+        fact,
+        by,
+        covers: "make test".into(),
+        limits: limits.into(),
+        at: 5,
+        artifact: "/work/output.log".into(),
+    })
+}
+
+fn new_task(project: String, brief: Brief) -> Task {
+    Task {
+        id: "task1".into(),
+        project,
+        brief,
+        source: None,
+        parent: None,
+        dependencies: Default::default(),
+        order: 1,
+        state: TaskState::Todo,
+        pause_reason: String::new(),
+        created_at: 1,
+        updated_at: 1,
+        revision: 1,
+    }
+}
+
+fn verified(folder: &str, remote: Option<String>, target: Option<String>) -> Project {
+    Project {
+        id: "test-project".into(),
+        common_dir: format!("{folder}/.git"),
+        core_id: Some("fixture".into()),
+        root: folder.into(),
+        binding: Some(GitHubBinding {
+            host: "github.com".into(),
+            account_id: 1,
+            repository_id: 12,
+            full_name: "smith/widgets".into(),
+            remote: remote.unwrap_or_else(|| "origin".into()),
+            base_sha: BASE.into(),
+        }),
+        target: Some(target.unwrap_or_else(|| "main".into())),
+        created_at: 1,
+        revision: 1,
+    }
 }
 
 impl boki_app::store::StoreBackend for BoardFixture {
+    fn review_recovery(&self, action: ReviewRecovery, answer: Answer<Option<ReviewHandle>>) {
+        let current = self.seat.borrow().as_ref().map(|_| ReviewHandle {
+            task: "task1".into(),
+            batch: uuid::Uuid::nil(),
+        });
+        let value = match action {
+            ReviewRecovery::Current => current,
+            ReviewRecovery::Stop(handle) => {
+                assert_eq!(current, Some(handle));
+                self.answer(Opinion::Ended);
+                None
+            }
+        };
+        let _ = answer.send(Ok(value));
+    }
+
     fn active_code_task(&self, answer: Answer<Option<(String, u64, u64)>>) {
         let _ = answer.send(Ok(self.active.get().then(|| ("task1".into(), 1, 7))));
     }
@@ -1670,6 +2022,19 @@ impl boki_app::store::StoreBackend for BoardFixture {
             .into_iter()
             .collect();
         let _ = answer.send(Ok(TaskView {
+            stages: if self
+                .record
+                .borrow()
+                .iter()
+                .any(|e| matches!(e,Entry::Evidence(shot) if shot.fact==Fact::Screenshot))
+            {
+                std::collections::BTreeMap::from([(
+                    "task1".into(),
+                    boki_app::tasks::Stage::ToAccept,
+                )])
+            } else {
+                Default::default()
+            },
             active: self.active.get().then(|| ("task1".into(), 1, 7)),
             phases,
             projects,
@@ -1678,6 +2043,7 @@ impl boki_app::store::StoreBackend for BoardFixture {
             totals,
             newer_projects: vec![],
             newer_tasks: vec![],
+            other_runs: vec![],
         }));
     }
 
@@ -1691,6 +2057,7 @@ impl boki_app::store::StoreBackend for BoardFixture {
                 Phase::Stopped
             }
             Action::Inspect if self.active.get() => Phase::Running,
+            Action::Collect(_) => panic!("nothing is held"),
             Action::Inspect => {
                 let _ = answer.send(Ok(None));
                 return;
@@ -1760,20 +2127,159 @@ impl boki_app::store::StoreBackend for BoardFixture {
             Action::Retry(generation) => {
                 assert_eq!(generation, 7);
                 assert!(!self.active.get());
-                Phase::Review
+                let mut record = self.record.borrow_mut();
+                if record.is_empty() {
+                    record.push(first_version());
+                }
+                Phase::Ended
             }
         };
         let _ = answer.send(Ok(Some(Report {
-            generation: if phase == Phase::Review { 8 } else { 7 },
+            generation: if phase == Phase::Ended { 8 } else { 7 },
             phase,
             summary: format!("Fixture {phase:?}"),
             checkout: "/work/fixture".into(),
             base: "ace123".into(),
             diff: String::new(),
-            check: String::new(),
             terminal: Some("t23".into()),
             thread: "code-123".into(),
         })));
+    }
+
+    fn work(&self, id: String, action: WorkAction, answer: Answer<Work>) {
+        assert_eq!(id, "task1");
+        match action {
+            WorkAction::Look => self.go_on(),
+            WorkAction::AskReviews { candidate } => {
+                assert_eq!(candidate, "v1");
+                // Whoever is asked again answers before anybody looks.
+                let again = self
+                    .record
+                    .borrow()
+                    .iter()
+                    .any(|it| matches!(it, Entry::Asked(_)));
+                self.ask();
+                if again {
+                    let finding = Finding {
+                        problem: "It loses the time zone.".into(),
+                        advice: "Store the offset.".into(),
+                        evidence: "src/export.rs:14".into(),
+                    };
+                    self.answer(Opinion::Blocks {
+                        findings: vec![finding],
+                    });
+                }
+            }
+            WorkAction::StopReviews => self.answer(Opinion::Ended),
+            WorkAction::RunChecks { candidate } => {
+                assert_eq!(candidate, "v1");
+                self.checking.set(true);
+            }
+            WorkAction::StopChecks => self.end_check(),
+            WorkAction::SendBack {
+                candidate,
+                reason,
+                seen,
+                ..
+            } => {
+                let mut entries = self.record.borrow().clone().into_iter();
+                // Only what the user wrote. The findings that were offered are not their words.
+                let again = self.refused.replace(true);
+                let expected = match entries.any(|it| matches!(it, Entry::Asked(_))) {
+                    true if again => "Test it too",
+                    true => "",
+                    false => "Finish them",
+                };
+                assert_eq!(reason, expected);
+                if expected.is_empty() {
+                    let _ = answer.send(Err(TaskError::Stale));
+                    return;
+                }
+                if self.checking.get() {
+                    // It ended just now, and nobody but the page can find that out.
+                    self.end_check();
+                    let _ = answer.send(Err(TaskError::Stale));
+                    return;
+                }
+                assert_eq!(seen, self.look().seen());
+                self.record.borrow_mut().push(Entry::SentBack {
+                    candidate,
+                    reason,
+                    by: By::User,
+                });
+            }
+            WorkAction::Accept {
+                request,
+                shown,
+                merge,
+                ..
+            } => {
+                let look = self.look();
+                assert_eq!(shown, look.shown());
+                let merge = merge.expect("one press for both");
+                self.saw(&look, &merge);
+                self.pressed.borrow_mut().extend([request, merge.request]);
+                self.accept();
+                let why = "Accepted, but not merged. Something changed since this was accepted. \
+                           Check it, then try again.";
+                let _ = answer.send(Err(TaskError::Execution(why.into())));
+                return;
+            }
+            WorkAction::Merge { merge, .. } => {
+                self.saw(&self.look(), &merge);
+                self.pressed.borrow_mut().push(merge.request);
+                let pressed = self.pressed.borrow();
+                let ids: std::collections::BTreeSet<_> = pressed.iter().collect();
+                assert_eq!(ids.len(), 3, "every press has an id of its own");
+                self.merged(Leftover::Removed);
+            }
+            WorkAction::Settle { request } => self.pressed.borrow_mut().push(request),
+            WorkAction::GiveUp { request } => {
+                assert_eq!(*self.pressed.borrow(), ["merge-1"], "only looked at so far");
+                assert_eq!(request, "merge-1");
+                self.handover.replace(Some(Handover {
+                    last: Some(delivery(CameOfIt::Closed {
+                        why: Unclear::Locked,
+                    })),
+                    ..Handover::default()
+                }));
+            }
+            _ => panic!("the owner did not press this"),
+        }
+        let _ = answer.send(Ok(self.look()));
+    }
+
+    fn screenshot(
+        &self,
+        task: String,
+        evidence: Option<String>,
+        original: bool,
+        answer: Answer<Option<boki_app::managed::Picture>>,
+    ) {
+        assert_eq!(task, "task1");
+        if original {
+            assert_eq!(evidence.as_deref(), Some("picture"));
+        }
+        let _ = answer.send(Ok(Some(boki_app::managed::Picture {
+            evidence: "picture".into(),
+            commit: "c".repeat(40),
+            width: 2,
+            height: 1,
+            rgba: vec![255; 8].into(),
+        })));
+    }
+
+    fn check_output(&self, task: String, evidence: String, answer: Answer<String>) {
+        assert_eq!(task, "task1");
+        let _ = answer.send(Ok(match evidence.as_str() {
+            "e1" => "half of the tests".into(),
+            _ => "all that was said".into(),
+        }));
+    }
+
+    fn project_rules(&self, project: String, answer: Answer<Option<Rules>>) {
+        assert_eq!(project, "test-project");
+        let _ = answer.send(Ok(self.rules.borrow().clone()));
     }
 
     fn preview_project(
@@ -1783,23 +2289,7 @@ impl boki_app::store::StoreBackend for BoardFixture {
         target: Option<String>,
         answer: Answer<Project>,
     ) {
-        let _ = answer.send(Ok(Project {
-            id: "test-project".into(),
-            common_dir: format!("{folder}/.git"),
-            root: folder,
-            core_id: Some("fixture".into()),
-            binding: Some(GitHubBinding {
-                host: "github.com".into(),
-                account_id: 1,
-                repository_id: 12,
-                full_name: "smith/widgets".into(),
-                remote: remote.unwrap_or_else(|| "origin".into()),
-                base_sha: "ace123".into(),
-            }),
-            target: Some(target.unwrap_or_else(|| "main".into())),
-            created_at: 1,
-            revision: 1,
-        }));
+        let _ = answer.send(Ok(verified(&folder, remote, target)));
     }
 
     fn task_command(&self, command: TaskCommand, answer: Answer<TaskDone>) {
@@ -1819,23 +2309,21 @@ impl boki_app::store::StoreBackend for BoardFixture {
                     source.is_none(),
                     "an external terminal must have no persistent session reference"
                 );
-                assert_eq!(project, "test-project");
-                let id = String::from("task1");
-                self.tasks.borrow_mut().push(Task {
-                    id: id.clone(),
-                    project,
-                    brief,
-                    source,
-                    parent,
-                    dependencies: Default::default(),
-                    order: 1,
-                    state: TaskState::Todo,
-                    pause_reason: String::new(),
-                    created_at: 1,
-                    updated_at: 1,
+                assert_eq!((project.as_str(), &parent), ("test-project", &None));
+                self.tasks.borrow_mut().push(new_task(project, brief));
+                "task1".into()
+            }
+            TaskAction::Rules {
+                project,
+                revision,
+                rules,
+            } => {
+                assert_eq!(revision, 0);
+                self.rules.replace(Some(Rules {
                     revision: 1,
-                });
-                id
+                    ..rules
+                }));
+                project
             }
             _ => panic!("the owner did not request this command"),
         };
@@ -1853,7 +2341,7 @@ fn a_session_becomes_a_task_only_after_the_owner_confirms_a_project() -> Result<
         vec![terminal("t1", Some("codex"), "working", "Export dates")],
         |_| {},
     );
-    t.app.press("id:mode-code")?;
+    t.enter_code()?;
     t.app.press("id:code-board")?;
     t.app.wait_for("id:task-board")?;
     assert!(t.app.screen().id("task-open").is_err());
@@ -1869,7 +2357,7 @@ fn a_session_becomes_a_task_only_after_the_owner_confirms_a_project() -> Result<
     t.app.press("id:task-save")?;
     t.app.wait_for("id:task-open")?;
     t.app
-        .wait_for("1 to do · 0 working · 0 awaiting review · 0 paused · 0 cancelled")?;
+        .wait_for("1 to do · 0 working · 0 awaiting review · 0 done · 0 paused · 0 cancelled")?;
     t.app.press("id:task-open")?;
     t.app.wait_for("id:task-start")?;
     t.app.press("id:task-start")?;
@@ -1887,8 +2375,293 @@ fn a_session_becomes_a_task_only_after_the_owner_confirms_a_project() -> Result<
     access.send_replace(None);
     t.app.wait_for("Fixture Stopped")?;
     t.app.press("id:task-start")?;
-    t.app.wait_for("Fixture Review")?;
+    t.app.wait_for("Fixture Ended")?;
     assert!(t.core.heard(DATA).is_empty());
+
+    // There is a version, and nobody has said what the project asks for.
+    t.app.wait_for("Set what this project asks of a change.")?;
+    for step in ["id:task-start", "id:task-checks-run"] {
+        assert!(!t.app.screen().matches(step)?, "{step}");
+    }
+    t.app.press("id:task-rules")?;
+    t.app.wait_for("id:rules-rights")?;
+    t.app.press("id:rules-add")?;
+    t.app.type_text("id:rules-name", "Tests")?;
+    assert!(!t.app.screen().enabled("id:rules-save")?);
+    t.app.type_text("id:rules-command", "make test")?;
+    assert!(t.app.screen().enabled("id:rules-save")?);
+    t.app.press("id:rules-save")?;
+
+    // Back at the task there is something to run. Only the verdict offers a step.
+    t.app.wait_for("Not run yet")?;
+    t.app.wait_for("Say how many reviews the project needs.")?;
+    t.app.press("id:task-checks-run")?;
+    t.app.press("id:task-checks-stop")?;
+    t.app.wait_for("id:check-open")?;
+    t.app.press("id:check-open")?;
+    t.app.wait_for("half of the tests")?;
+    t.app.wait_for("make test")?;
+    t.app.wait_for("It was stopped before it was done.")?;
+
+    // A refused step leaves the page neither behind nor without what the user wrote.
+    t.app.press("id:check-open")?;
+    t.app.press("id:task-checks-run")?;
+    t.app.wait_for("id:task-checks-stop")?;
+    t.app.press("id:task-send-back")?;
+    t.app.type_text("id:send-back-reason", "Finish them")?;
+    t.app.press("id:send-back-confirm")?;
+    let refused = "This task has changed since you opened it. Check it, then try again.";
+    t.app.wait_for(refused)?;
+    t.app.wait_for("id:task-checks-run")?;
+    assert!(t.app.shows(refused));
+    t.app.press("id:task-send-back")?;
+    t.app.press("id:send-back-confirm")?;
+    t.app.wait_for("id:task-start")?;
+    t.app.wait_for("No version to check yet")?;
+    assert!(!t.app.shows(refused));
+    assert!(!t.app.screen().matches("id:task-send-back")?);
+    // What it had shows on, and says why it doesn't count.
+    t.app.wait_for("No longer counts")?;
+    Ok(())
+}
+
+#[test]
+fn one_press_accepts_and_merges_and_what_failed_can_be_done_again() -> Result<(), String> {
+    let mut t = open(vec![], |_| {
+        *BOARD.lock().unwrap() = Some(|board| to_accept(board, Merges::Ready));
+    });
+    t.enter_code()?;
+    t.app.press("id:code-board")?;
+    t.app.press("id:task-open")?;
+    t.app.wait_for("Accept and merge into main")?;
+    t.app.wait_for("Accept only")?;
+    t.app.wait_for("Commits: 2 · files: 3 · lines: +40 −5")?;
+    t.app
+        .wait_for("Changes files in /work/widgets, where main is checked out")?;
+
+    // The acceptance is kept. Why it wasn't merged stays on the page, with a way on.
+    t.app.press("id:task-accept-merge")?;
+    t.app.wait_for("Merge into main")?;
+    t.app
+        .wait_for("Accepted, but not merged. Something changed since this was accepted. Check it, then try again.")?;
+    for gone in ["id:task-accept-merge", "id:task-accept"] {
+        assert!(!t.app.screen().matches(gone)?, "{gone}");
+    }
+
+    t.app.press("id:task-merge")?;
+    t.app.wait_for("Merged into local main")?;
+    t.app.wait_for("The working copy was removed")?;
+    let screen = t.app.screen();
+    assert!(screen.matches("text:/Nothing was pushed to GitHub/")?);
+    for gone in [
+        "id:task-merge",
+        "id:task-send-back",
+        "text:/Accepted, but not merged/",
+    ] {
+        assert!(!screen.matches(gone)?, "{gone}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_merge_that_runs_is_followed_until_its_copy_is_gone() -> Result<(), String> {
+    let mut t = open(vec![], |_| {
+        *BOARD.lock().unwrap() = Some(|board| {
+            to_accept(board, Merges::Ready);
+            board.accept();
+            board.handover.replace(Some(Handover {
+                merging: true,
+                ..Handover::default()
+            }));
+        });
+    });
+    t.enter_code()?;
+    t.app.press("id:code-board")?;
+    t.app.press("id:task-open")?;
+    t.app.wait_for("Merging into main…")?;
+    for gone in ["id:task-merge", "id:task-send-back"] {
+        assert!(!t.app.screen().matches(gone)?, "{gone}");
+    }
+    // Nobody presses anything.
+    t.app.wait_for("Merged into local main")?;
+    t.app.wait_for("The working copy was removed")?;
+    Ok(())
+}
+
+#[test]
+fn a_version_that_cant_be_merged_can_still_be_accepted() -> Result<(), String> {
+    let mut t = open(vec![], |_| {
+        *BOARD.lock().unwrap() = Some(|board| to_accept(board, Merges::Blocked(Blocked::Dirty)));
+    });
+    t.enter_code()?;
+    t.app.press("id:code-board")?;
+    t.app.press("id:task-open")?;
+    t.app.wait_for("Can’t be merged into main yet")?;
+    t.app
+        .wait_for("That folder has changes that aren’t committed. Commit or stash them first.")?;
+    t.app.wait_for("export.rs")?;
+    let screen = t.app.screen();
+    assert!(screen.enabled("id:task-accept")?);
+    assert!(!screen.matches("id:task-accept-merge")?);
+    Ok(())
+}
+
+#[test]
+fn an_unknown_merge_is_looked_at_again_or_given_up_only_after_a_yes() -> Result<(), String> {
+    let mut t = open(vec![], |_| {
+        *BOARD.lock().unwrap() = Some(|board| {
+            to_accept(board, Merges::Ready);
+            board.accept();
+            board.handover.replace(Some(Handover {
+                last: Some(delivery(CameOfIt::Unknown {
+                    why: Unclear::Locked,
+                })),
+                ..Handover::default()
+            }));
+        });
+    });
+    t.app.answer_dialogs_myself();
+    t.enter_code()?;
+    t.app.press("id:code-board")?;
+    t.app.press("id:task-open")?;
+    t.app.wait_for("Unclear if main has it")?;
+    t.app.wait_for("Accepted, merge not settled")?;
+    t.app.press("id:task-merge-settle")?;
+    t.app.press("id:task-merge-give-up")?;
+    assert_eq!(
+        t.app.pending_dialog().unwrap().title.as_deref(),
+        Some("Stop looking?")
+    );
+    t.app.answer_dialog(DialogAnswer::Press("Cancel".into()))?;
+    assert!(t.app.pending_dialog().is_none());
+    t.app.wait_for("Unclear if main has it")?;
+    t.app.press("id:task-merge-give-up")?;
+    t.app
+        .answer_dialog(DialogAnswer::Press("Stop looking".into()))?;
+    t.app
+        .wait_for("You stopped looking at an earlier merge into main")?;
+    assert!(!t.app.screen().matches("id:task-merge-give-up")?);
+    Ok(())
+}
+
+#[test]
+fn an_earlier_merge_names_its_own_branch_and_only_what_boki_knows() -> Result<(), String> {
+    let mut t = open(vec![], |_| {
+        *BOARD.lock().unwrap() = Some(|board| {
+            to_accept(board, Merges::Ready);
+            // The task goes into `main` by now.
+            let mut last = delivery(CameOfIt::Delivered {
+                folder: FolderNow::Candidate,
+                found: true,
+            });
+            last.aim.target = "refs/heads/release/2".into();
+            board.handover.replace(Some(Handover {
+                last: Some(last),
+                leftover: Some(Leftover::Kept {
+                    folder: "/work/copy".into(),
+                    reasons: vec![],
+                }),
+                ..Handover::default()
+            }));
+        });
+    });
+    t.enter_code()?;
+    t.app.press("id:code-board")?;
+    t.app.press("id:task-open")?;
+    t.app.wait_for("Found in local release/2")?;
+    let screen = t.app.screen();
+    assert!(screen.matches("text:/Boki pushed nothing to GitHub/")?);
+    assert!(!screen.matches("text:/Nothing was pushed/")?);
+    // Git didn't remove the copy, and there is nothing in it that explains it.
+    assert!(screen.matches("text:/Nothing in it would be lost/")?);
+    Ok(())
+}
+
+#[test]
+fn a_version_that_is_there_in_part_says_so() -> Result<(), String> {
+    let mut t = open(vec![], |_| {
+        *BOARD.lock().unwrap() = Some(|board| {
+            to_accept(board, Merges::UpToDate);
+            board.accept();
+            board.handover.borrow_mut().as_mut().unwrap().changed_later = true;
+        });
+    });
+    t.enter_code()?;
+    t.app.press("id:code-board")?;
+    t.app.press("id:task-open")?;
+    t.app.wait_for("Mark as merged")?;
+    t.app
+        .wait_for("text:/A part of it was changed there later/")?;
+    Ok(())
+}
+
+#[test]
+fn an_offline_review_can_be_stopped_after_leaving_its_page() -> Result<(), String> {
+    let mut t = open(vec![], |_| {
+        *BOARD.lock().unwrap() = Some(BoardFixture::put_up)
+    });
+    let access = ACCESS.lock().unwrap().take().unwrap();
+    t.app.press("id:mode-code")?;
+    t.app.wait_for("id:code-board")?;
+    t.app.press("id:code-board")?;
+    t.app.press("id:task-open")?;
+    t.app.press("id:task-reviews-ask")?;
+    t.app.wait_for("id:task-reviews-stop")?;
+    t.app.press("id:board-back")?;
+    t.app.wait_for("id:task-open")?;
+    access.send_replace(Some(DependencyError::GhOffline));
+    t.app.wait_for("id:code-stop-reviews")?;
+    assert!(t.app.screen().id("task-board").is_err());
+    assert!(!t.app.shows("Export dates") && !t.app.shows("Reviewer 1"));
+    t.app.press("id:code-stop-reviews")?;
+    t.app.wait_for_gone("id:code-stop-reviews", SOON)?;
+    access.send_replace(None);
+    t.app.wait_for("id:task-open")?;
+    t.app.press("id:task-open")?;
+    t.app.wait_for("id:task-reviews-ask")?;
+    assert_eq!(t.app.screen().count("id:review-open")?, 1);
+    Ok(())
+}
+
+#[test]
+fn a_review_is_asked_for_read_and_sent_back() -> Result<(), String> {
+    let mut t = open(vec![], |_| {
+        *BOARD.lock().unwrap() = Some(BoardFixture::put_up)
+    });
+    t.enter_code()?;
+    t.app.press("id:code-board")?;
+    t.app.press("id:task-open")?;
+    // What leaves this computer, and whose allowance it takes, is said before the press.
+    t.app.wait_for("The title, goal, conditions, delivery branch, the project’s checks with their commands and results, all changes and earlier findings go as text to the service of the model chosen for tasks: once for each reviewer, and again if a request fails. This uses that account’s allowance. Reviewers have no tools and can’t reach your files.")?;
+    t.app.press("id:task-reviews-ask")?;
+    t.app.wait_for("Reviewer 1")?;
+    t.app.wait_for("Waiting for its turn")?;
+    t.app.wait_for("id:task-reviews-stop")?;
+    assert!(!t.app.screen().matches("id:task-reviews-ask")?);
+    t.app.press("id:task-reviews-stop")?;
+    t.app.wait_for("id:task-reviews-ask")?;
+    assert_eq!(t.app.screen().count("id:review-open")?, 1);
+
+    // One row for each reviewer. What came of the first try no longer counts.
+    t.app.press("id:task-reviews-ask")?;
+    t.app
+        .wait_for("It loses the time zone. — Store the offset.")?;
+    t.app.wait_for("No longer counts")?;
+    assert_eq!(t.app.screen().count("id:review-open")?, 2);
+    t.app.press("id:review-open >> nth=0")?;
+    t.app.wait_for("Has to change")?;
+    t.app.wait_for("src/export.rs:14")?;
+    t.app.wait_for("Advice: Store the offset.")?;
+    t.app.wait_for("all that was said")?;
+    t.app.press("id:task-send-back")?;
+    t.app.wait_for("- It loses the time zone.")?;
+    t.app.press("id:send-back-confirm")?;
+    t.app
+        .wait_for("This task has changed since you opened it. Check it, then try again.")?;
+    t.app.press("id:task-send-back")?;
+    t.app.type_text("id:send-back-reason", "Test it too")?;
+    t.app.press("id:send-back-confirm")?;
+    t.app.wait_for("No version to check yet")?;
     Ok(())
 }
 
@@ -1930,5 +2703,26 @@ fn a_managed_task_approval_waits_in_code_inbox_and_stays_out_of_boki_chats() -> 
     t.app.wait_for("id:task-detail")?;
     t.app.wait_for("id:side-approval-bar")?;
     assert!(t.app.screen().enabled("id:side-approve-once")?);
+    Ok(())
+}
+
+#[test]
+fn the_board_opens_the_original_screenshot_with_its_commit() -> Result<(), String> {
+    let mut t = open(vec![], |_| {
+        *BOARD.lock().unwrap() = Some(|board| {
+            to_accept(board, Merges::Ready);
+            board
+                .record
+                .borrow_mut()
+                .push(evidence(Fact::Screenshot, By::User, ""));
+        });
+    });
+    t.enter_code()?;
+    t.app.press("id:code-board")?;
+    t.app.press("id:task-screenshot")?;
+    t.app.wait_for(&format!("2 × 1 · {}", "c".repeat(40)))?;
+    t.app.press("id:task-screenshot-close")?;
+    t.app.press("id:task-open")?;
+    t.app.wait_for("id:task-add-screenshot")?;
     Ok(())
 }

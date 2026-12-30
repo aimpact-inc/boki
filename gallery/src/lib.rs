@@ -2,11 +2,16 @@
 //!
 //! `nsh run gallery` from the repository root. F2 shows the next scene (Shift+F2 the one before),
 //! F3 turns light to dark and back, F4 goes through the languages, F6 through what can be the matter
-//! with `hc` (Settings → General, and the last scene). Drag the window narrow for the phone.
+//! with `hc` (Settings → General, and the last scene) and with GitHub (the Code scene). Drag the window
+//! narrow for the phone. The board of the Code scene has a task in every state.
 
 use std::collections::HashMap;
 
 mod board;
+#[cfg(target_os = "macos")]
+mod delivery;
+#[cfg(target_os = "macos")]
+mod tasks;
 mod usage;
 
 #[cfg(target_os = "macos")]
@@ -191,6 +196,7 @@ pub fn Gallery() -> impl IntoElement {
                     provide_context(store);
                     #[cfg(target_os = "macos")]
                     {
+                        store.attach_backend(std::rc::Rc::new(tasks::Tasks));
                         let last = at + 1 == SCENES.len();
                         provide_context(
                             coding(if last && link == Link::Ready {

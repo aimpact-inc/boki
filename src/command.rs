@@ -1,0 +1,437 @@
+//! Runs `git` and `gh` for Boki. Neither may come from a repository, where an agent can have written
+//! it, and nothing of the environment may aim them at another one.
+
+use std::collections::BTreeSet;
+use std::env;
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File};
+use std::io::{Read as _, Write as _};
+use std::os::unix::ffi::OsStringExt as _;
+use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::process::CommandExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+const READ_WITHIN: Duration = Duration::from_secs(30);
+/// Time to end after a signal.
+const END_WITHIN: Duration = Duration::from_secs(10);
+const OUTPUT_MAX: u64 = 64 << 20;
+const LSOF: &str = "/usr/sbin/lsof";
+const PROCESSES_WITHIN: Duration = Duration::from_secs(20);
+
+/// No answer: it didn't start, took too long, failed or said too much. The text of Git is left out,
+/// because it names files.
+#[derive(Debug)]
+pub(crate) struct Fault;
+
+/// The user's environment, before it is known which repository is worked on.
+pub(crate) struct Tools {
+    environment: Vec<(OsString, OsString)>,
+    /// The folders of `PATH` that are absolute and exist, without links. An empty one or `.` would
+    /// be whatever folder a command runs in.
+    folders: Vec<PathBuf>,
+}
+
+/// Runs `git` with the user's settings, and with nothing of a repository around Boki itself.
+pub(crate) struct Git {
+    program: PathBuf,
+    environment: Vec<(OsString, OsString)>,
+}
+
+pub(crate) struct Answer {
+    pub code: Option<i32>,
+    pub out: Vec<u8>,
+}
+
+/// What is for Boki and its parts alone. It can be a secret.
+pub(crate) fn is_ours(name: &OsStr) -> bool {
+    let name = name.to_string_lossy().to_ascii_uppercase();
+    ["BOKI_", "BYOK_", "HC_"]
+        .iter()
+        .any(|start| name.starts_with(start))
+}
+
+impl Tools {
+    pub fn new(environment: impl IntoIterator<Item = (OsString, OsString)>) -> Self {
+        // `GIT_DIR`, `GIT_INDEX_FILE` and their like would aim a command at another repository.
+        // These only say where the user's settings are.
+        const KEPT: [&str; 3] = [
+            "GIT_CONFIG_GLOBAL",
+            "GIT_CONFIG_SYSTEM",
+            "GIT_CONFIG_NOSYSTEM",
+        ];
+        let mut environment: Vec<_> = environment
+            .into_iter()
+            .filter(|(name, _)| !is_ours(name))
+            .filter(|(name, _)| {
+                let name = name.to_string_lossy();
+                !name.starts_with("GIT_") || KEPT.contains(&&*name)
+            })
+            .collect();
+        for (name, value) in [
+            ("LC_ALL", "C"),
+            ("GIT_TERMINAL_PROMPT", "0"),
+            // A partial clone would fetch what is missing. The second also stops an older Git.
+            ("GIT_NO_LAZY_FETCH", "1"),
+            ("GIT_ALLOW_PROTOCOL", "none"),
+            // Either could make another history look like a fast-forward.
+            ("GIT_NO_REPLACE_OBJECTS", "1"),
+            ("GIT_GRAFT_FILE", "/dev/null"),
+        ] {
+            environment.retain(|(known, _)| known != name);
+            environment.push((name.into(), value.into()));
+        }
+        let is_path = |(name, _): &(OsString, OsString)| name == "PATH";
+        let path = environment.iter().find(|it| is_path(it));
+        let folders = path.map_or_else(Vec::new, |(_, path)| {
+            env::split_paths(path)
+                .filter(|folder| folder.is_absolute())
+                .filter_map(|folder| fs::canonicalize(folder).ok())
+                .collect()
+        });
+        environment.retain(|it| !is_path(it));
+        Self {
+            environment,
+            folders,
+        }
+    }
+
+    /// The first `git` that isn't in one of the folders of the repository, for which the common
+    /// Git directory and `more` are looked at too. An agent can have written what is in there.
+    pub fn outside(&self, root: &str, common_dir: &str, more: &[&str]) -> Result<Git, Fault> {
+        let mut inside = folders_of(root, common_dir)?;
+        inside.extend(more.iter().map(PathBuf::from));
+        let (program, folders) = self.find(OsStr::new("git"), &inside).ok_or(Fault)?;
+        let mut environment = self.environment.clone();
+        let path = env::join_paths(folders).map_err(|_| Fault)?;
+        environment.push(("PATH".into(), path));
+        Ok(Git {
+            program,
+            environment,
+        })
+    }
+
+    /// `gh` as it was set, or the first one that isn't in the repository at `root`, if that is about
+    /// one. It works in no repository.
+    pub fn gh(&self, gh: &Path, repository: Option<(&str, &str)>) -> Result<Command, Fault> {
+        let inside = match repository {
+            Some((root, common_dir)) => folders_of(root, common_dir)?,
+            None => vec![],
+        };
+        let (program, folders) = self.find(gh.as_os_str(), &inside).ok_or(Fault)?;
+        let path = env::join_paths(folders).map_err(|_| Fault)?;
+        let mut command = Command::new(program);
+        command
+            .env_clear()
+            .envs(self.environment.iter().map(|(name, value)| (name, value)))
+            .env("PATH", path)
+            .current_dir("/")
+            .process_group(0);
+        Ok(command)
+    }
+
+    /// The program, and the folders of `PATH` that it can be given.
+    fn find(&self, program: &OsStr, inside: &[PathBuf]) -> Option<(PathBuf, Vec<&PathBuf>)> {
+        let inside: Vec<_> = inside
+            .iter()
+            .filter_map(|folder| fs::canonicalize(folder).ok())
+            .collect();
+        let is_outside = |path: &Path| !inside.iter().any(|folder| path.starts_with(folder));
+        let folders: Vec<_> = self.folders.iter().filter(|it| is_outside(it)).collect();
+        // The link itself is run, because some tools go by the name.
+        let runs = |file: &PathBuf| {
+            fs::canonicalize(file).is_ok_and(|real| is_outside(&real))
+                && fs::metadata(file)
+                    .is_ok_and(|it| it.is_file() && it.permissions().mode() & 0o111 != 0)
+        };
+        let found = if Path::new(program).is_absolute() {
+            Some(PathBuf::from(program)).filter(runs)
+        } else {
+            folders.iter().map(|it| it.join(program)).find(runs)
+        };
+        Some((found?, folders))
+    }
+}
+
+/// All worktrees of a repository, and its Git directory.
+fn folders_of(root: &str, common_dir: &str) -> Result<Vec<PathBuf>, Fault> {
+    let mut folders: Vec<_> = [root, common_dir].map(PathBuf::from).into();
+    let worktrees = Path::new(common_dir).join("worktrees");
+    for worktree in fs::read_dir(worktrees).into_iter().flatten() {
+        let git_dir = worktree.map_err(|_| Fault)?.path();
+        let link = fs::read_to_string(git_dir.join("gitdir")).unwrap_or_default();
+        folders.extend(git_dir.join(link.trim_end()).parent().map(Path::to_owned));
+    }
+    Ok(folders)
+}
+
+impl Git {
+    /// One that runs no filter, whatever a file in `folder` asks for, and none of the hooks in the
+    /// settings, which `core.hooksPath` doesn't stop. And whether any filter is set up. An agent can
+    /// write the settings of the repository and then touch a file, and Git would run the program to
+    /// compare that file.
+    pub fn without_filters(&self, folder: &Path) -> Result<(Self, bool), Fault> {
+        let programs = r"^(filter\..*\.(clean|smudge|process)|hook\..*\.(command|event))$";
+        let question = ["config", "-z", "--name-only", "--get-regexp", programs];
+        let answer = self.ask(folder, &question, &[])?;
+        let names = match answer.code {
+            Some(0) => String::from_utf8(answer.out).map_err(|_| Fault)?,
+            Some(1) => String::new(),
+            _ => return Err(Fault),
+        };
+        let names: BTreeSet<_> = names.split('\0').filter(|name| !name.is_empty()).collect();
+        let mut environment = self.environment.clone();
+        let (mut count, mut filters) = (0, false);
+        for name in &names {
+            let Some((program, _)) = name.rsplit_once('.') else {
+                continue;
+            };
+            let off = if program.starts_with("hook.") {
+                vec![(format!("{program}.enabled"), "false")]
+            } else {
+                filters = true;
+                vec![
+                    ((*name).into(), ""),
+                    (format!("{program}.required"), "false"),
+                ]
+            };
+            for (key, value) in off {
+                environment.push((format!("GIT_CONFIG_KEY_{count}").into(), key.into()));
+                environment.push((format!("GIT_CONFIG_VALUE_{count}").into(), value.into()));
+                count += 1;
+            }
+        }
+        environment.push(("GIT_CONFIG_COUNT".into(), count.to_string().into()));
+        let git = Self {
+            program: self.program.clone(),
+            environment,
+        };
+        Ok((git, filters))
+    }
+
+    /// Without hooks: one that is tracked, as in `.husky`, would be code of the candidate.
+    pub fn command(&self, folder: &Path) -> Command {
+        let mut command = self.with_hooks(folder);
+        command.args(["-c", "core.hooksPath=/dev/null"]);
+        command
+    }
+
+    /// Only for asking about hooks.
+    fn with_hooks(&self, folder: &Path) -> Command {
+        let mut command = self.plain(&self.program, folder);
+        command.args([
+            // It may name a program, or start a daemon.
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "submodule.recurse=false",
+        ]);
+        command
+    }
+
+    /// `program` is an absolute path.
+    pub fn plain(&self, program: &Path, folder: &Path) -> Command {
+        let mut command = Command::new(program);
+        command
+            .env_clear()
+            .envs(self.environment.iter().map(|(name, value)| (name, value)))
+            .current_dir(folder)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            // Its helpers get the same signals, and a Ctrl-C for Boki isn't one for it.
+            .process_group(0);
+        command
+    }
+
+    /// For a command that changes nothing. It gets no lock, not even to refresh an index.
+    pub fn ask(&self, folder: &Path, arguments: &[&str], input: &[u8]) -> Result<Answer, Fault> {
+        let mut command = self.command(folder);
+        command.arg("--no-optional-locks").args(arguments);
+        run(command, input, READ_WITHIN, "KILL")
+    }
+
+    /// The output of an [`Self::ask`] that has to succeed.
+    pub fn read(&self, folder: &Path, arguments: &[&str]) -> Result<Vec<u8>, Fault> {
+        self.ask(folder, arguments, &[])?.success()
+    }
+
+    /// The answer of a command that says yes with 0 and no with 1.
+    pub fn yes(&self, folder: &Path, arguments: &[&str]) -> Result<bool, Fault> {
+        match self.ask(folder, arguments, &[])?.code {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => Err(Fault),
+        }
+    }
+
+    pub fn about_hooks(&self, folder: &Path, arguments: &[&str]) -> Result<Answer, Fault> {
+        let mut command = self.with_hooks(folder);
+        command.args(arguments);
+        run(command, &[], READ_WITHIN, "KILL")
+    }
+
+    /// For a command that writes. Past its time it is asked to end, which lets it remove its lock,
+    /// and is never killed. It holds `turn` for as long as it lives, also without Boki.
+    pub fn write(
+        &self,
+        folder: &Path,
+        arguments: &[&str],
+        input: &[u8],
+        within: Duration,
+        turn: &File,
+    ) -> Result<Answer, Fault> {
+        let mut command = self.command(folder);
+        command.args(arguments);
+        hold(&mut command, turn)?;
+        run(command, input, within, "TERM")
+    }
+}
+
+/// The command keeps `turn` for as long as it lives. Its messages there are lost.
+pub(crate) fn hold(command: &mut Command, turn: &File) -> Result<(), Fault> {
+    command.stderr(turn.try_clone().map_err(|_| Fault)?);
+    Ok(())
+}
+
+impl Answer {
+    pub fn success(self) -> Result<Vec<u8>, Fault> {
+        if self.code == Some(0) {
+            Ok(self.out)
+        } else {
+            Err(Fault)
+        }
+    }
+}
+
+pub(crate) fn run(
+    mut command: Command,
+    input: &[u8],
+    within: Duration,
+    signal: &str,
+) -> Result<Answer, Fault> {
+    let until = Instant::now() + within;
+    if !input.is_empty() {
+        command.stdin(Stdio::piped());
+    }
+    let mut child = command.spawn().map_err(|_| Fault)?;
+    let (tell, heard) = mpsc::channel();
+    if let Some(output) = child.stdout.take() {
+        thread::spawn(move || {
+            let mut out = vec![];
+            let read = output.take(OUTPUT_MAX + 1).read_to_end(&mut out);
+            let _ = tell.send(read.map(|_| out));
+        });
+    }
+    let stdin = child.stdin.take();
+    let out = thread::scope(|scope| {
+        if let Some(mut stdin) = stdin {
+            // It stops reading when it fails, and then the answer says so.
+            scope.spawn(move || stdin.write_all(input));
+        }
+        let out = heard.recv_timeout(within);
+        let whole = matches!(&out, Ok(Ok(out)) if out.len() as u64 <= OUTPUT_MAX);
+        if !whole {
+            // This also frees the thread that writes.
+            stop(&child, signal);
+        }
+        out.ok().and_then(Result::ok).filter(|_| whole)
+    });
+    let left = until.saturating_duration_since(Instant::now());
+    let ended = match wait(&mut child, left.max(Duration::from_millis(50))) {
+        None => {
+            stop(&child, signal);
+            wait(&mut child, END_WITHIN)
+        }
+        ended => ended,
+    };
+    let (Some(out), Some(status)) = (out, ended) else {
+        return Err(Fault);
+    };
+    Ok(Answer {
+        code: status.code(),
+        out,
+    })
+}
+
+/// It and its helpers.
+fn stop(child: &Child, signal: &str) {
+    let group = format!("-{}", child.id());
+    let _ = Command::new("/bin/kill")
+        .args([&format!("-{signal}"), "--", &group])
+        .stderr(Stdio::null())
+        .status();
+}
+
+pub(crate) fn wait(child: &mut Child, within: Duration) -> Option<ExitStatus> {
+    let until = Instant::now() + within;
+    let mut pause = Duration::from_millis(1);
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            return Some(status);
+        }
+        if Instant::now() >= until {
+            return None;
+        }
+        thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(20));
+    }
+}
+
+/// The processes of this user whose working folder is in there. One that only has a file open, or
+/// left for another folder, isn't seen.
+pub(crate) fn working_in(folder: &Path) -> Result<Vec<u32>, Fault> {
+    let mut command = Command::new(LSOF);
+    command
+        .env_clear()
+        .env("LC_ALL", "C")
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0);
+    command.args(["-w", "-n", "-P", "-a", "-d", "cwd", "-Fpn"]);
+    // Its exit code is 1 also when it only couldn't read some process.
+    let answer = run(command, &[], PROCESSES_WITHIN, "KILL")?.out;
+    let (mut found, mut process, mut seen) = (vec![], 0, false);
+    for line in answer.split(|b| *b == b'\n') {
+        match line.split_first() {
+            Some((b'p', id)) => {
+                process = std::str::from_utf8(id)
+                    .ok()
+                    .and_then(|id| id.parse().ok())
+                    .ok_or(Fault)?;
+                // It always sees Boki itself, unless it didn't work.
+                seen |= process == std::process::id();
+            }
+            Some((b'n', name)) if plain(name).starts_with(folder) => found.push(process),
+            _ => {}
+        }
+    }
+    if seen { Ok(found) } else { Err(Fault) }
+}
+
+/// `lsof` writes a byte that isn't printable ASCII as `\xe6`, and a backslash as two.
+fn plain(name: &[u8]) -> PathBuf {
+    let mut out = vec![];
+    let mut rest = name;
+    while let [first, after @ ..] = rest {
+        rest = after;
+        let hex = |bytes: &[u8]| u8::from_str_radix(std::str::from_utf8(bytes).ok()?, 16).ok();
+        match (first, after) {
+            (b'\\', [b'x', high, low, after @ ..]) if hex(&[*high, *low]).is_some() => {
+                out.extend(hex(&[*high, *low]));
+                rest = after;
+            }
+            (b'\\', [b'\\', after @ ..]) => {
+                out.push(b'\\');
+                rest = after;
+            }
+            _ => out.push(*first),
+        }
+    }
+    OsString::from_vec(out).into()
+}

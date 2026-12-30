@@ -52,12 +52,30 @@ enum DesktopCmd {
     TaskCommand(TaskCommand, Answer<TaskDone>),
     Tasks(TaskQuery, Answer<TaskView>),
     CodeRecovery(Answer<Option<crate::managed::Active>>),
+    ReviewRecovery(
+        crate::managed::ReviewRecovery,
+        Answer<Option<crate::managed::ReviewHandle>>,
+    ),
     Manage(
         String,
         u64,
         crate::managed::Action,
         Answer<Option<crate::managed::Report>>,
     ),
+    Work(
+        String,
+        crate::managed::WorkAction,
+        Answer<crate::managed::Work>,
+    ),
+    #[cfg(target_os = "macos")]
+    Screenshot(
+        String,
+        Option<String>,
+        bool,
+        Answer<Option<crate::managed::Picture>>,
+    ),
+    CheckOutput(String, String, Answer<String>),
+    ProjectRules(String, Answer<Option<crate::tasks::Rules>>),
     PreviewProject(
         String,
         Option<String>,
@@ -616,6 +634,13 @@ impl StoreBackend for DesktopHostBackend {
     fn active_code_task(&self, answer: Answer<Option<crate::managed::Active>>) {
         let _ = self.tx.send(DesktopCmd::CodeRecovery(answer));
     }
+    fn review_recovery(
+        &self,
+        action: crate::managed::ReviewRecovery,
+        answer: Answer<Option<crate::managed::ReviewHandle>>,
+    ) {
+        let _ = self.tx.send(DesktopCmd::ReviewRecovery(action, answer));
+    }
     fn manage(
         &self,
         task: String,
@@ -626,6 +651,34 @@ impl StoreBackend for DesktopHostBackend {
         let _ = self
             .tx
             .send(DesktopCmd::Manage(task, revision, action, answer));
+    }
+    fn work(
+        &self,
+        task: String,
+        action: crate::managed::WorkAction,
+        answer: Answer<crate::managed::Work>,
+    ) {
+        let _ = self.tx.send(DesktopCmd::Work(task, action, answer));
+    }
+    #[cfg(target_os = "macos")]
+    fn screenshot(
+        &self,
+        task: String,
+        evidence: Option<String>,
+        original: bool,
+        answer: Answer<Option<crate::managed::Picture>>,
+    ) {
+        let _ = self
+            .tx
+            .send(DesktopCmd::Screenshot(task, evidence, original, answer));
+    }
+    fn check_output(&self, task: String, evidence: String, answer: Answer<String>) {
+        let _ = self
+            .tx
+            .send(DesktopCmd::CheckOutput(task, evidence, answer));
+    }
+    fn project_rules(&self, project: String, answer: Answer<Option<crate::tasks::Rules>>) {
+        let _ = self.tx.send(DesktopCmd::ProjectRules(project, answer));
     }
     fn task_command(&self, command: TaskCommand, answer: Answer<TaskDone>) {
         let _ = self.tx.send(DesktopCmd::TaskCommand(command, answer));
@@ -1230,11 +1283,32 @@ fn attach_backend(store: BokiStore, ask: bool) {
                                     let _=answer.send(Err(TaskError::Updating));
                                     continue;
                                 }
+                                DesktopCmd::ReviewRecovery(_,answer)=>{
+                                    let _=answer.send(Err(TaskError::Updating));
+                                    continue;
+                                }
                                 DesktopCmd::CodeRecovery(answer)=>{
                                     let _=answer.send(Err(TaskError::Updating));
                                     continue;
                                 }
                                 DesktopCmd::Manage(_,_,_,answer)=>{
+                                    let _=answer.send(Err(TaskError::Updating));
+                                    continue;
+                                }
+                                DesktopCmd::Work(_,_,answer)=>{
+                                    let _=answer.send(Err(TaskError::Updating));
+                                    continue;
+                                }
+                                #[cfg(target_os="macos")]
+                                DesktopCmd::Screenshot(_,_,_,answer)=>{
+                                    let _=answer.send(Err(TaskError::Updating));
+                                    continue;
+                                }
+                                DesktopCmd::CheckOutput(_,_,answer)=>{
+                                    let _=answer.send(Err(TaskError::Updating));
+                                    continue;
+                                }
+                                DesktopCmd::ProjectRules(_,answer)=>{
                                     let _=answer.send(Err(TaskError::Updating));
                                     continue;
                                 }
@@ -1730,6 +1804,10 @@ fn attach_backend(store: BokiStore, ask: bool) {
                                 });
                                 continue;
                             }
+                            DesktopCmd::ReviewRecovery(action,answer) => {
+                                let _=answer.send(bridge.review_recovery(action));
+                                continue;
+                            }
                             DesktopCmd::CodeRecovery(answer) => {
                                 let bridge=Arc::clone(&bridge);
                                 tokio::spawn(async move{
@@ -1741,6 +1819,35 @@ fn attach_backend(store: BokiStore, ask: bool) {
                                 let bridge = Arc::clone(&bridge);
                                 tokio::spawn(async move {
                                     let _=answer.send(bridge.manage(&task,revision,action).await);
+                                });
+                                continue;
+                            }
+                            DesktopCmd::Work(task, action, answer) => {
+                                let bridge = Arc::clone(&bridge);
+                                tokio::spawn(async move {
+                                    let _ = answer.send(bridge.work(&task, action).await);
+                                });
+                                continue;
+                            }
+                            #[cfg(target_os="macos")]
+                            DesktopCmd::Screenshot(task,evidence,original,answer)=>{
+                                let bridge=Arc::clone(&bridge);
+                                tokio::spawn(async move{
+                                    let _=answer.send(bridge.screenshot(&task,evidence.as_deref(),original).await);
+                                });
+                                continue;
+                            }
+                            DesktopCmd::CheckOutput(task, evidence, answer) => {
+                                let bridge = Arc::clone(&bridge);
+                                tokio::spawn(async move {
+                                    let _ = answer.send(bridge.check_output(&task, &evidence).await);
+                                });
+                                continue;
+                            }
+                            DesktopCmd::ProjectRules(project, answer) => {
+                                let bridge = Arc::clone(&bridge);
+                                tokio::spawn(async move {
+                                    let _ = answer.send(bridge.project_rules(&project).await);
                                 });
                                 continue;
                             }

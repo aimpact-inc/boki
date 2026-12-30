@@ -780,7 +780,8 @@ pub fn code_page(nav: Nav, code: CodeStore) -> impl IntoElement {
                     view()
                         .app_class("flex-1 items-center justify-center px-8 gap-4")
                         .child(content)
-                        .child(nav.tasks.safe_stop()),
+                        .child(nav.tasks.safe_stop())
+                        .child(nav.tasks.safe_review_stop()),
                 )
                 .into_element()
         })

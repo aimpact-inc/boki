@@ -104,7 +104,7 @@ pub fn section_with(
         .app_class("gap-2")
         .child(
             view()
-                .app_class("min-h-8 flex-row items-center justify-between gap-2")
+                .app_class("min-h-8 flex-row flex-wrap items-center justify-between gap-2")
                 .child(heading(move || tr(title)))
                 .child(trailing),
         )
@@ -119,7 +119,7 @@ pub fn rows() -> View {
 /// One thing and what can be done with it. Rows part with a hairline.
 pub fn row() -> View {
     view().app_class(
-        "min-h-14 flex-row flex-wrap items-center gap-3 border-t border-border px-4 py-3 first:border-t-0",
+        "min-h-14 flex-row flex-wrap content-center items-center gap-3 border-t border-border px-4 py-3 first:border-t-0",
     )
 }
 

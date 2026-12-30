@@ -1,0 +1,321 @@
+//! What a project asks of every change, set by the user at this computer.
+
+use nsh_core::prelude::*;
+
+use super::{Desk, Screen, ask, controls, field};
+use crate::tasks::{Check, Project, Reviews, Rules, Task, TaskAction};
+use crate::trf;
+use crate::ui::{
+    caption, choice_input, form_field, icon_btn, notice, panel, primary_btn, quiet_btn, section,
+    section_with, text_area, text_input, toggle, tr,
+};
+
+const MINUTE_S: u64 = 60;
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+const NONE: &str = "none";
+
+#[derive(Clone, Copy)]
+pub(super) struct Form {
+    /// None: they are still being read.
+    revision: Signal<Option<u64>>,
+    checks: Signal<Vec<Line>>,
+    /// How many, [`NONE`], or nothing chosen yet.
+    reviews: Signal<SharedString>,
+    other_model: Signal<bool>,
+    ground: Signal<SharedString>,
+    /// Days, or [`NONE`].
+    valid: Signal<SharedString>,
+    /// The task to go back to.
+    pub from: Signal<Option<Task>>,
+}
+
+/// One check as it is typed.
+#[derive(Clone, Copy, PartialEq)]
+struct Line {
+    name: Signal<SharedString>,
+    command: Signal<SharedString>,
+    minutes: Signal<SharedString>,
+}
+
+impl Line {
+    fn new(check: &Check) -> Self {
+        let minutes = check.limit_s.div_ceil(MINUTE_S).to_string();
+        Self {
+            name: signal(check.name.clone().into()),
+            command: signal(check.command.clone().into()),
+            minutes: signal(minutes.into()),
+        }
+    }
+
+    /// None: it can't be saved like this.
+    fn read(self) -> Option<Check> {
+        let minutes: u64 = self.minutes.with(|it| it.trim().parse().ok())?;
+        let check = Check {
+            name: self.name.get().trim().to_owned(),
+            command: self.command.get().trim().to_owned(),
+            limit_s: minutes.checked_mul(MINUTE_S)?,
+        };
+        (minutes > 0 && !check.name.is_empty() && !check.command.is_empty()).then_some(check)
+    }
+}
+
+impl Form {
+    pub fn new() -> Self {
+        Self {
+            revision: signal(None),
+            checks: signal(vec![]),
+            reviews: field(),
+            other_model: signal(false),
+            ground: field(),
+            valid: signal(NONE.into()),
+            from: signal(None),
+        }
+    }
+
+    fn show(self, rules: &Rules) {
+        self.checks
+            .set(rules.checks.iter().map(Line::new).collect());
+        let (reviews, other_model, ground) = match &rules.reviews {
+            None => (String::new(), false, ""),
+            Some(Reviews::Waived { ground }) => (NONE.to_owned(), false, ground.as_str()),
+            Some(Reviews::Needed { count, other_model }) => (count.to_string(), *other_model, ""),
+        };
+        self.reviews.set(reviews.into());
+        self.other_model.set(other_model);
+        self.ground.set(ground.to_owned().into());
+        let days = rules.valid_ms.map(|ms| ms.div_ceil(DAY_MS).to_string());
+        self.valid.set(days.unwrap_or_else(|| NONE.into()).into());
+        self.revision.set(Some(rules.revision));
+    }
+
+    /// None: something in it is missing.
+    fn read(self) -> Option<Rules> {
+        let checks: Option<Vec<_>> = self.checks.get().into_iter().map(Line::read).collect();
+        let reviews = self.reviews.get();
+        let reviews = if reviews.is_empty() {
+            None
+        } else if reviews == NONE {
+            let ground = self.ground.get().trim().to_owned();
+            Some(Reviews::Waived {
+                ground: (!ground.is_empty()).then_some(ground)?,
+            })
+        } else {
+            Some(Reviews::Needed {
+                count: reviews.parse().ok()?,
+                other_model: self.other_model.get(),
+            })
+        };
+        Some(Rules {
+            checks: checks?,
+            reviews,
+            valid_ms: self
+                .valid
+                .get()
+                .parse::<u64>()
+                .ok()
+                .map(|days| days * DAY_MS),
+            revision: self.revision.get()?,
+        })
+    }
+}
+
+impl Desk {
+    /// Opens the rules of a project, from the board or from a task.
+    pub(super) fn rules_of(self, project: Project) {
+        let from = self.screen.with_untracked(|screen| match screen {
+            Screen::Detail(task) => Some((**task).clone()),
+            _ => None,
+        });
+        let id = project.id.clone();
+        self.rules.from.set(from);
+        self.rules.revision.set(None);
+        self.go(Screen::Rules(Box::new(project)));
+        let generation = self.generation.get();
+        self.owner.run(|| {
+            spawn(async move {
+                let rules = ask(|answer| self.store.project_rules(id, answer)).await;
+                if self.generation.get() != generation {
+                    return;
+                }
+                match rules {
+                    Ok(rules) => self
+                        .owner
+                        .run(|| self.rules.show(&rules.unwrap_or_default())),
+                    Err(error) => self.failure.set(Some(error)),
+                }
+            })
+        });
+    }
+}
+
+pub(super) fn page(d: Desk, project: Project) -> impl IntoElement {
+    let form = d.rules;
+    let name = super::project_name(&project);
+    let id = project.id;
+    let add = move || {
+        let check = Check {
+            name: String::new(),
+            command: String::new(),
+            limit_s: 10 * MINUTE_S,
+        };
+        d.owner
+            .run(|| form.checks.update(|all| all.push(Line::new(&check))));
+    };
+    view().app_class("gap-5").child(caption(name)).child(when(
+        move || form.revision.with(Option::is_some),
+        move || {
+            let id = id.clone();
+            view()
+                .test_id("project-rules")
+                .app_class("gap-5")
+                .child(section_with(
+                    "code.checks",
+                    quiet_btn("rules-add", move || tr("rules.add"), d.pending, add),
+                    view()
+                        .app_class("gap-3")
+                        .child(notice(
+                            "rules-rights",
+                            "circle-alert",
+                            true,
+                            move || tr("rules.rights"),
+                            view(),
+                        ))
+                        .child(dynamic(move || {
+                            let lines = form.checks.get().into_iter().enumerate();
+                            let lines = lines.map(|(at, line)| check(d, at, line).into_element());
+                            view()
+                                .app_class("gap-3")
+                                .children(lines.collect::<Vec<_>>())
+                        })),
+                ))
+                .child(section("rules.reviews", reviews(form)))
+                .child(section(
+                    "rules.valid",
+                    panel("rules-valid-panel").child(choice_input(
+                        "rules-valid",
+                        "rules.valid",
+                        [
+                            (NONE, "rules.validAlways"),
+                            ("1", "rules.valid1"),
+                            ("7", "rules.valid7"),
+                            ("30", "rules.valid30"),
+                        ]
+                        .map(|(id, word)| (id.into(), tr(word)))
+                        .into(),
+                        form.valid,
+                    )),
+                ))
+                .child(controls().child(primary_btn(
+                    "rules-save",
+                    move || tr("action.save"),
+                    move || d.pending.get() || form.read().is_none(),
+                    move || {
+                        if let Some(rules) = untracked(|| form.read()) {
+                            d.submit(TaskAction::Rules {
+                                project: id.clone(),
+                                revision: rules.revision,
+                                rules,
+                            });
+                        }
+                    },
+                )))
+        },
+    ))
+}
+
+fn check(d: Desk, at: usize, line: Line) -> impl IntoElement {
+    panel("rules-check")
+        .child(
+            view()
+                .app_class("flex-row items-end gap-3")
+                .child(view().app_class("min-w-0 flex-1").child(form_field(
+                    "rules.name",
+                    text_input(
+                        "rules-name",
+                        "rules.name",
+                        "rules.nameHint",
+                        false,
+                        line.name,
+                    ),
+                )))
+                .child(view().app_class("w-32").child(form_field(
+                    "rules.minutes",
+                    text_input("rules-minutes", "rules.minutes", "", true, line.minutes),
+                )))
+                .child(icon_btn(
+                    "rules-remove",
+                    "trash-2",
+                    "action.remove",
+                    d.pending,
+                    move || {
+                        d.rules.checks.update(|all| {
+                            all.remove(at);
+                        });
+                    },
+                )),
+        )
+        .child(form_field(
+            "rules.command",
+            text_area(
+                "rules-command",
+                "rules.command",
+                "rules.commandHint",
+                line.command,
+            )
+            .auto_correct(false),
+        ))
+}
+
+fn reviews(form: Form) -> impl IntoElement {
+    let mut choices = vec![
+        (SharedString::default(), tr("rules.reviewsUnset")),
+        (NONE.into(), tr("rules.reviewsNone")),
+    ];
+    choices.extend((1..=5).map(|count: usize| {
+        let words = trf!("rules.reviewsCount", count = count);
+        (count.to_string().into(), words)
+    }));
+    let is_needed = computed(move || form.reviews.with(|it| it.parse::<u8>().is_ok()));
+    let is_waived = computed(move || form.reviews.with(|it| it == NONE));
+    panel("rules-reviews-panel")
+        .child(choice_input(
+            "rules-reviews",
+            "rules.reviews",
+            choices,
+            form.reviews,
+        ))
+        .child(when(
+            move || is_needed.get(),
+            move || {
+                view()
+                    .app_class("gap-1.5")
+                    .child(
+                        view()
+                            .app_class("flex-row items-center justify-between gap-3")
+                            .child(crate::ui::label(move || tr("rules.otherModel")))
+                            .child(toggle(
+                                "rules-other-model",
+                                "rules.otherModel",
+                                form.other_model,
+                                false,
+                                move |on| form.other_model.set(on),
+                            )),
+                    )
+                    .child(caption(move || tr("rules.otherModelHint")))
+            },
+        ))
+        .child(when(
+            move || is_waived.get(),
+            move || {
+                form_field(
+                    "rules.ground",
+                    text_area(
+                        "rules-ground",
+                        "rules.ground",
+                        "rules.groundHint",
+                        form.ground,
+                    ),
+                )
+            },
+        ))
+}
