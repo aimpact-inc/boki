@@ -1174,7 +1174,7 @@ async fn a_version_that_reviewers_let_pass_is_accepted_and_merged_in_one_press()
     assert_eq!(work.verdict.stage, Stage::InReview);
     let second = work.verdict.candidate.clone().unwrap();
     assert_ne!(second.commit, first.commit);
-    shop.model.say(PASS);
+    shop.model.say_after(4096, PASS);
     ask(&host, &task, &second).await.unwrap();
     let work = over(&host, &task).await;
     assert_eq!(
@@ -1205,7 +1205,7 @@ async fn a_version_that_reviewers_let_pass_is_accepted_and_merged_in_one_press()
     let work = checked(&host, &other).await;
     let third = work.verdict.candidate.clone().unwrap();
     assert_eq!(third.base, second.commit);
-    shop.model.say(PASS);
+    shop.model.say_after(4096, PASS);
     ask(&host, &other, &third).await.unwrap();
     let work = over(&host, &other).await;
     let done = press(&host, &other, accept_and_merge(&work, 2))
@@ -1249,7 +1249,7 @@ async fn while_a_review_is_open_nothing_is_accepted_or_merged() {
     set(&host, &project, 2, rules()).await;
     let work = look(&host, &task).await;
     refused(press(&host, &task, accept(&work, "accept-1", None)).await);
-    shop.model.say(PASS);
+    shop.model.say_after(4096, PASS);
     let work = over(&host, &task).await;
     let accepted = press(&host, &task, accept(&work, "accept-1", None))
         .await
@@ -1278,8 +1278,8 @@ async fn while_a_review_is_open_nothing_is_accepted_or_merged() {
     };
     refused(press(&host, &task, early).await);
     assert_eq!((acceptances(&work), shop.tip()), (1, base));
-    shop.model.say(PASS);
-    shop.model.say(PASS);
+    shop.model.say_after(4096, PASS);
+    shop.model.say_after(4096, PASS);
     let work = over(&host, &task).await;
     let done = press(&host, &task, only_merge(&work, "merge-2"))
         .await
