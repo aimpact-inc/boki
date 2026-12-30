@@ -2324,17 +2324,20 @@ async fn two_agents_work_at_a_time_and_every_project_has_its_turn() {
     assert!(matches!(next, Next::Waits(_, Waits::Agent)), "{next:?}");
 
     // The place of one is enough for the next.
-    let run = row_of(&store, "boki.code_run", &tasks[0].id).await.unwrap();
-    let thread = run["report"]["thread"].as_str().unwrap();
-    until("the third task has the place", async || {
-        for ask in host.snapshot().await.unwrap().pending_approvals {
-            if ask.thread_id == thread {
-                let decided =
-                    host.decide_thread_approval(thread, &ask.approval_id, true, "Approve");
-                decided.await.unwrap();
-            }
+    let thread_of = async |task: &TaskDone| {
+        let run = row_of(&store, "boki.code_run", &task.id).await?;
+        Some(run["report"]["thread"].as_str()?.to_owned())
+    };
+    let thread = thread_of(&tasks[0]).await.unwrap();
+    until("the agents of the other two ask", async || {
+        let asks = host.snapshot().await.unwrap().pending_approvals;
+        for ask in asks.iter().filter(|it| it.thread_id == thread) {
+            let decided = host.decide_thread_approval(&thread, &ask.approval_id, true, "Approve");
+            decided.await.unwrap();
         }
-        (runs_of(&store, &tasks[1]).await == 1).then_some(())
+        let asks_in = |thread: &str| asks.iter().any(|it| it.thread_id == thread);
+        let (second, third) = (thread_of(&tasks[2]).await?, thread_of(&tasks[1]).await?);
+        (asks_in(&second) && asks_in(&third)).then_some(())
     })
     .await;
     assert_eq!(record(&shop, &tasks[2]).await.candidate(), None);

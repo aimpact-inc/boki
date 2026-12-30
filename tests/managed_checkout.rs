@@ -814,12 +814,13 @@ async fn one_bot_works_in_two_checkouts_and_a_third_task_waits_for_the_device() 
     until("the task works", || root.join("a/holding").exists()).await;
     let look = json!([["bash", {"command": "pwd -P"}]]);
     let second = stage.order(&other_bot, "Stay", hold()).await;
-    let running = async |thread: &str| {
+    let state = async |thread: &str| {
         let id = ThreadId::new(thread).unwrap();
         let tenant = stage.host.tenant_id();
         let thread = stage.host.turns().bots().thread(tenant, &id).await.unwrap();
-        thread.unwrap().running().is_some()
+        thread.unwrap()
     };
+    let running = async |thread: &str| state(thread).await.running().is_some();
     let begun = tokio::time::timeout(Duration::from_secs(30), async {
         while !running(&other_bot).await {
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -833,7 +834,10 @@ async fn one_bot_works_in_two_checkouts_and_a_third_task_waits_for_the_device() 
     let now = stage.host.app().environment.now();
     let round = stage.host.turns().advance(now).await.unwrap();
     assert!(round.failed.is_empty(), "{round:?}");
-    assert!(!running(&same_bot).await && running(&other_bot).await);
+    let waits = state(&same_bot).await;
+    assert!(waits.running().is_none());
+    assert_eq!(waits.next().unwrap().turn.as_str(), &*third);
+    assert!(running(&other_bot).await);
     assert!(living_in(&root.join("c")).is_empty());
     stage.host.cancel_turn(&task, &first).await.unwrap();
     let there = format!("{}\n", root.join("c").display());

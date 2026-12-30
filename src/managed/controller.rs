@@ -306,7 +306,7 @@ impl Controller {
         let mut active = self.pending().await?;
         for run in &mut active {
             // Whoever stopped it may only ever ask this again.
-            if matches!(run.report.phase, Phase::Stopping | Phase::Uncertain) {
+            if run.report.phase == Phase::Stopping {
                 self.reconcile(run).await?;
             }
         }
@@ -599,7 +599,12 @@ impl Controller {
             let before = run.report.clone();
             let original = run.receipt.clone();
             if let Err(e) = self.observe(run).await {
-                run.set(Phase::Uncertain, e.to_string());
+                // What the user has stopped stays so until it is known to have ended.
+                let phase = match run.report.phase {
+                    Phase::Stopping => Phase::Stopping,
+                    _ => Phase::Uncertain,
+                };
+                run.set(phase, e.to_string());
             }
             if run.report != before || run.receipt != original {
                 self.save(run, None).await?

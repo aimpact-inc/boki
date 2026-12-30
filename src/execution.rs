@@ -226,14 +226,6 @@ impl Managed {
         proxy_pid: i32,
         turn: MutexGuard<'_, ()>,
     ) -> Result<Receipt, OpenError> {
-        if let Some(prior) = inspect(&self.launch).await.map_err(failed)? {
-            let reason = "This attempt already has a managed terminal.";
-            return Err(if prior.finished {
-                failed(reason)
-            } else {
-                StillRunning(reason.into()).into()
-            });
-        }
         let params = json!({
             "argv": [self.program, "--hc-worker", dir, proxy_pid.to_string()],
             "cwd": self.launch.checkout,
@@ -292,9 +284,22 @@ impl Runtime for Managed {
         launch
             .env
             .insert("BYOK_BOKI_RENDEZVOUS".into(), dir.path().as_os_str().into());
+        if let Some(prior) = inspect(&self.launch).await.map_err(failed)? {
+            let reason = "This attempt already has a managed terminal.";
+            return Err(if prior.finished {
+                failed(reason)
+            } else {
+                StillRunning(reason.into()).into()
+            });
+        }
         // The worker waits only so long for its terminal, and the start of another task can take
         // longer than that. So this waits for its turn before there is a worker.
-        let turn = self.owner.turn().await;
+        let mut stopped = cancelled.clone();
+        let turn = tokio::select! {
+            biased;
+            _ = stopped.wait_for(|it| *it) => return Err(failed("The start was cancelled.")),
+            turn = self.owner.turn() => turn,
+        };
         let mut started = std::pin::pin!(self.inner.start_unless(launch, cancelled.clone()));
         let mut proxy = tokio::select! {
             incoming = timeout(Duration::from_secs(15), listener.accept()) => {

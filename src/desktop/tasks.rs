@@ -1944,12 +1944,12 @@ fn run_panel(d: Desk, task: Task) -> impl IntoElement {
         available
             && d.inspected.get()
             && !d.running()
-            && before_is_done(d)
             && d.work.with(|it| it.as_ref().is_some_and(may_run))
     });
-    let has_room = computed(move || {
-        d.work
-            .with(|it| it.as_ref().is_some_and(|it| it.automatic.has_room))
+    let may_start = computed(move || {
+        before_is_done(d)
+            && d.work
+                .with(|it| it.as_ref().is_some_and(|it| it.automatic.has_room))
     });
     // Only what is in the way of a start that nothing else is in the way of.
     let is_full = computed(move || {
@@ -1969,18 +1969,18 @@ fn run_panel(d: Desk, task: Task) -> impl IntoElement {
             return None;
         }
         d.run.with(|r| match r {
-            // It needs no agent.
+            // It needs no agent, nor what comes before the task.
             Some(r) if r.phase == Phase::Held => {
                 Some((Action::Collect(r.generation), "code.collectAgain"))
             }
-            _ if !has_room.get() => None,
+            _ if !may_start.get() => None,
             Some(r) => Some((Action::Retry(r.generation), "code.retryRun")),
             None => Some((Action::Start, "code.startRun")),
         })
     });
     // Another run is a way out when Boki can't take what the last one left.
     let held = computed(move || match next.get() {
-        Some((Action::Collect(generation), _)) if has_room.get() => Some(generation),
+        Some((Action::Collect(generation), _)) if may_start.get() => Some(generation),
         _ => None,
     });
     let gone = computed(move || {
