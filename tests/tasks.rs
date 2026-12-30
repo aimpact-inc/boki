@@ -231,6 +231,25 @@ async fn a_repository_is_one_project_and_a_clone_another() {
     let roots: Vec<_> = view.projects.iter().map(|p| Path::new(&p.root)).collect();
     assert_eq!(roots, [&shop, &clone]);
 
+    let occupied = host
+        .preview_project(clone.to_str().unwrap(), Some("origin"), None)
+        .await
+        .unwrap();
+    let moved = run(
+        &host,
+        TaskAction::Rebind {
+            project: first.id.clone(),
+            revision: first.revision,
+            confirmed: occupied,
+        },
+    )
+    .await;
+    assert!(
+        matches!(moved, Err(TaskError::BindingChanged)),
+        "must not return the other project's receipt: {moved:?}"
+    );
+    assert_eq!(all(&host).await.projects, view.projects);
+
     // The same message for both. Within a project it makes one task.
     let here = run(&host, from_message(&first, "Here", "m7")).await;
     let there = run(&host, from_message(&second, "There", "m7")).await;

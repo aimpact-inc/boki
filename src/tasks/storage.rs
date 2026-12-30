@@ -394,17 +394,7 @@ impl TaskStore {
             return Err(TaskError::NeedsNewerBoki);
         }
         let known: Vec<_> = known.into_iter().map(project).collect();
-        if let Some(existing) = known.iter().find(|p| p.common_dir == preview.common_dir)
-            && !rebind.is_some_and(|(id, _)| id == existing.id)
-        {
-            if !same_binding(existing, &preview) || existing.target != preview.target {
-                return Err(TaskError::BindingChanged);
-            }
-            return Ok(Decision::there_already(
-                existing.id.clone(),
-                existing.revision,
-            ));
-        }
+        let occupant = known.iter().find(|p| p.common_dir == preview.common_dir);
         let before = if let Some((id, revision)) = rebind {
             let old = known
                 .iter()
@@ -414,16 +404,25 @@ impl TaskStore {
                 return Err(TaskError::Stale);
             }
             let after = preview.binding.as_ref().ok_or(TaskError::BindingChanged)?;
-            if old
-                .binding
-                .as_ref()
-                .is_some_and(|b| b.host != after.host || b.repository_id != after.repository_id)
+            if occupant.is_some_and(|project| project.id != old.id)
+                || old
+                    .binding
+                    .as_ref()
+                    .is_some_and(|b| b.host != after.host || b.repository_id != after.repository_id)
             {
                 return Err(TaskError::BindingChanged);
             }
             preview.id = old.id.clone();
             preview.created_at = old.created_at;
             Some(revision)
+        } else if let Some(existing) = occupant {
+            if !same_binding(existing, &preview) || existing.target != preview.target {
+                return Err(TaskError::BindingChanged);
+            }
+            return Ok(Decision::there_already(
+                existing.id.clone(),
+                existing.revision,
+            ));
         } else {
             preview.id = format!("project-{}", &sha256_hex(request.as_bytes())[..32]);
             preview.created_at = now;
