@@ -240,6 +240,7 @@ impl Controller {
             on: known.automatic.on,
             queue: known.queued.on.then_some(queue),
             fixes: known.starts.fixes.then_some(queue),
+            asked: self.checks.waits(&basis.task.id).is_some(),
             paused: known.pause.on,
             stop: known.stopped.as_ref().map(|(_, stop)| stop),
             place,

@@ -444,6 +444,8 @@ impl Controller {
         });
         let open = done.is_err();
         self.save_reviews(std::slice::from_mut(asked), open).await?;
+        // A repair can have waited for it.
+        self.driver.nudge();
         done
     }
 

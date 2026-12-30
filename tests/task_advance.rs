@@ -44,6 +44,7 @@ struct Case {
     queue: Option<(u32, Vec<Before>, bool)>,
     /// The same, for a repair.
     fixes: Option<(u32, Vec<Before>, bool)>,
+    asked: bool,
     paused: bool,
     /// The version, or the run, that the user stopped.
     stop: Option<Stop>,
@@ -165,6 +166,7 @@ impl Case {
             on: true,
             queue: None,
             fixes: None,
+            asked: false,
             paused: false,
             stop: None,
             place: Place::Free,
@@ -296,6 +298,7 @@ impl Case {
             on: self.on,
             queue: self.queue.as_ref().map(queue),
             fixes: self.fixes.as_ref().map(queue),
+            asked: self.asked,
             paused: self.paused,
             stop: self.stop.as_ref(),
             thread: self.phase.map(|_| "run"),
@@ -725,6 +728,7 @@ fn a_repair_needs_a_clear_failure_and_the_second_one_that_it_gets_better() {
     let both = |version: &str, one, two| [of(&tests(), version, one), of(&style(), version, two)];
     let may = |case: Case| case.having(|it| it.fixes = Some((1, vec![], true)));
     let failed = || may(Case::new().with(both("v1", bad, good)));
+    let (docs, named) = (check("docs", "make docs"), check("unit", "make test"));
     // The second version, after a repair because of `before`.
     let again = |before: &[&Check], one, two| {
         let case = Case::new().with([back("v1", before), moved("v2", Some("run"))]);
@@ -777,6 +781,32 @@ fn a_repair_needs_a_clear_failure_and_the_second_one_that_it_gets_better() {
             Nothing(Idle::Reviewing),
         ),
         (
+            "a reviewer still reads the version before Boki put it on another base",
+            may(Case::new().asked(None))
+                .with([moved("v2", None)])
+                .with(both("v2", bad, good)),
+            Nothing(Idle::Reviewing),
+        ),
+        (
+            "the user has asked for the checks again",
+            failed().having(|it| it.asked = true),
+            Nothing(Idle::Checking),
+        ),
+        (
+            "the pass of another check is too old",
+            failed().having(|it| it.rules.as_mut().unwrap().valid_ms = Some(5)),
+            NeedsYou(None, Need::Expired),
+        ),
+        (
+            "there is no room for another version",
+            failed().with((0..895).map(|_| of(&style(), "v1", bad)).chain([of(
+                &style(),
+                "v1",
+                good,
+            )])),
+            NeedsYou(None, Need::RecordFull),
+        ),
+        (
             "no start is left",
             failed().having(|it| it.fixes = Some((0, vec![], true))),
             needs(Need::Starts),
@@ -819,6 +849,18 @@ fn a_repair_needs_a_clear_failure_and_the_second_one_that_it_gets_better() {
         (
             "more errors",
             again(&[&tests()], bad, bad),
+            needs(Need::NoBetter),
+        ),
+        (
+            "the old error is gone, and two others show",
+            again(&[&tests()], good, bad)
+                .with([of(&docs, "v2", bad)])
+                .having(|it| it.rules.as_mut().unwrap().checks.push(docs.clone())),
+            needs(Need::NoBetter),
+        ),
+        (
+            "the check that failed has another name now",
+            again(&[&named], bad, good),
             needs(Need::NoBetter),
         ),
         (
@@ -2856,6 +2898,36 @@ async fn a_repair_after_which_the_same_check_fails_is_the_last() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_version_that_is_not_in_the_folder_stays_and_costs_nothing() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let project = shop.project(&host).await;
+    let store = SqliteStore::open(&shop.root.join("state/host/byok.sqlite")).unwrap();
+    set(&host, &project, 0, vec![check("never", "false")]).await;
+    let task = adds_a_line(&host, &project).await;
+    let version = version(&host, &task, Action::Start).await;
+    checked(&host, &task, &version).await;
+    let folder = shop.root.join("moved");
+    let from = shop.repo.to_str().unwrap();
+    // Otherwise Git takes over all objects, whether a branch leads to them or not.
+    let clone = ["clone", "-q", "--no-local", from, folder.to_str().unwrap()];
+    git(&shop.root, &clone);
+    shop.code.connect(&folder, "sample/shop");
+    move_to(&host, &project, &folder).await;
+    switch_on(&host, &project).await;
+    allow_with(&host, &project, 1, true).await;
+    let why = until("it could not begin", async || {
+        look(&host, &task).await.automatic.failed
+    })
+    .await;
+    assert!(why.contains("not in the project folder"), "{why}");
+    assert_eq!(record(&shop, &task).await.candidate(), Some(&version));
+    assert_eq!(runs_of(&store, &task).await, 1);
+    assert_eq!(board(&host).await.starts[&project].left, 1);
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn taking_the_starts_back_calls_off_a_repair_at_every_moment() {
     let shop = Shop::new().await;
     stands_still(&shop);
@@ -2869,6 +2941,8 @@ async fn taking_the_starts_back_calls_off_a_repair_at_every_moment() {
     pause(&host, 0, true).await;
     switch_on(&host, &project).await;
     let held = shop.root.join("held");
+    let begun = look(&host, &task).await.automatic.begun;
+    let asked = shop.model.requests().len();
     let mut moments = 0;
     for at in 1.. {
         allow_with(&host, &project, 5, true).await;
@@ -2895,6 +2969,8 @@ async fn taking_the_starts_back_calls_off_a_repair_at_every_moment() {
         let now = record(&shop, &task).await;
         assert_eq!(now.candidate(), Some(&version), "at call {at} of Git");
         assert_eq!(runs_of(&store, &task).await, 1);
+        assert_eq!(look(&host, &task).await.automatic.begun, begun);
+        assert_eq!(shop.model.requests().len(), asked);
         pause(&host, 2 * at as u64, true).await;
         std::fs::remove_file(shop.root.join("at")).unwrap();
         moments += 1;

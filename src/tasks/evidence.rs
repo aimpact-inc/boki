@@ -632,6 +632,17 @@ impl Record {
         })?
     }
 
+    /// Whether a reviewer who was asked has not answered yet, whichever version that was about.
+    pub fn is_being_read(&self) -> bool {
+        let mut seats = self.rounds().flat_map(|round| &round.seats);
+        seats.any(|seat| !self.evidence().any(|(_, it)| it.answers(&seat.id)))
+    }
+
+    /// Whether the present version can be sent back and another one put up.
+    pub fn has_room_for_another(&self) -> bool {
+        self.entries.len() + 1 < ENTRIES_MAX - ENTRIES_KEPT
+    }
+
     /// What Boki has sent back by itself, the newest last.
     pub fn fixes(&self) -> impl DoubleEndedIterator<Item = &[FailedCheck]> {
         self.entries.iter().filter_map(|filed| match &filed.entry {

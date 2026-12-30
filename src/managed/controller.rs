@@ -492,9 +492,11 @@ impl Controller {
         getrandom::fill(&mut token).map_err(error)?;
         let thread = format!("code-{:032x}", u128::from_le_bytes(token));
         let facts = basis.facts(None, super::judge::now())?;
+        let mut repaired = None;
         if let Some(grant) = &mut grant
             && grant.intent.step == AutoStep::SendBack
         {
+            repaired = basis.record.candidate().cloned();
             if basis.record.revision() != grant.intent.record {
                 return Err(TaskError::Stale);
             }
@@ -519,6 +521,24 @@ impl Controller {
             Some(given) if given.base == base => given.commit.clone(),
             _ => base.clone(),
         };
+        // Nobody has decided about another base, or to begin without the work so far.
+        if let Some(version) = repaired {
+            if version.target.is_some() && version.base != base {
+                return Err(TaskError::Stale);
+            }
+            let (tools, project) = (self.tools(), project.clone());
+            let is_there = blocking(move || {
+                let git = checkout::git(&tools, &project, None)?;
+                let commit = format!("{}^{{commit}}", version.commit);
+                let look = ["cat-file", "-e", commit.as_str()];
+                Ok(git.read(project.root.as_ref(), &look).is_ok())
+            });
+            if given.is_none() || !is_there.await? {
+                return Err(TaskError::Refused(
+                    "This version is not in the project folder, so it can’t be repaired there.",
+                ));
+            }
+        }
         let more = self
             .instructions(&basis, &verdict, given.as_ref(), &project, &base)
             .await?;

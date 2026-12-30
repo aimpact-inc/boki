@@ -771,6 +771,7 @@ fn work(id: &str) -> Work {
             has_room: true,
         }),
         fixes: None,
+        asked: false,
         paused: PAUSED.with(|it| it.get().on),
         stop: (id == "auto-stopped").then_some(&stop),
         thread: None,

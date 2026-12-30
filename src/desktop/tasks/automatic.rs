@@ -306,13 +306,16 @@ pub(super) fn starts(d: Desk, project: Project) -> impl IntoElement {
                                 let count = count.get_untracked().parse().ok();
                                 let seen = (now.get_untracked(), untracked(chosen), count);
                                 if let (Some(now), Some(service), Some(count)) = seen {
+                                    let with_fixes = fixes.get_untracked();
+                                    // The next number is another decision.
+                                    fixes.set(false);
                                     d.switch(TaskAction::AllowStarts {
                                         project: id.clone(),
                                         revision: now.revision,
                                         allow: Some(Starts {
                                             count,
                                             service,
-                                            fixes: fixes.get_untracked(),
+                                            fixes: with_fixes,
                                             project: revision,
                                         }),
                                     });

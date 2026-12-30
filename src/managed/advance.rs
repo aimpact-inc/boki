@@ -127,6 +127,8 @@ pub struct Snapshot<'a> {
     pub on: bool,
     /// None: the user has not queued it as it is now.
     pub queue: Option<Queue<'a>>,
+    /// They wait for checks of it.
+    pub asked: bool,
     /// None: the user has not allowed Boki to put right what fails.
     pub fixes: Option<Queue<'a>>,
     /// See [`TaskAction::PauseAll`](crate::tasks::TaskAction).
@@ -305,22 +307,41 @@ fn start(it: &Snapshot, queue: Queue) -> Next {
 }
 
 /// What a version still needs whose checks have failed.
-fn fix(it: &Snapshot, failed: &[&str]) -> Next {
+fn fix(it: &Snapshot, failed: &[&str], expired: bool) -> Next {
     let needs = |why| Next::NeedsYou(Some(AutoStep::SendBack), why);
     let Some(queue) = it.fixes else {
         return needs(Need::CostsModel);
     };
+    if it.asked {
+        return Next::Nothing(Idle::Checking);
+    }
+    let record = &it.basis.record;
+    // What they find is for the same repair, also about the version before this one was rebased.
+    if record.is_being_read() {
+        return Next::Nothing(Idle::Reviewing);
+    }
+    if expired {
+        return Next::NeedsYou(None, Need::Expired);
+    }
     if !it.verdict.allows(Step::SendBack) {
         return Next::NeedsYou(None, Need::Look);
     }
-    let fixes = || it.basis.record.fixes();
+    if !record.has_room_for_another() {
+        return Next::NeedsYou(None, Need::RecordFull);
+    }
+    let fixes = || record.fixes();
     let times = fixes().count();
     if times >= FIXES_MAX {
         return needs(Need::Fixes);
     }
     if let Some(before) = fixes().next_back() {
-        let is_still = |known: &FailedCheck| failed.contains(&known.check.as_str());
-        if failed.len() > before.len() || before.iter().all(is_still) {
+        // Every check has a result here. One that is gone, or is another one now, tells nothing.
+        let passes = |known: &FailedCheck| {
+            let mut rules = it.basis.rules.get().into_iter().flat_map(|it| &it.checks);
+            let same = rules.any(|it| it.name == known.check && known.errors == [it.definition()]);
+            same && !failed.contains(&known.check.as_str())
+        };
+        if failed.len() > before.len() || !before.iter().any(passes) {
             return needs(Need::NoBetter);
         }
     }
@@ -522,11 +543,7 @@ pub fn next(it: &Snapshot) -> Next {
         if is_stopped {
             return NeedsYou(Some(AutoStep::SendBack), Need::Stopped);
         }
-        // What they find is for the same repair.
-        if is_missing(|it| matches!(it, Missing::OpenReview(_))) {
-            return Nothing(Idle::Reviewing);
-        }
-        return fix(it, &failed);
+        return fix(it, &failed, expired);
     }
     if expired {
         return NeedsYou(None, Need::Expired);
