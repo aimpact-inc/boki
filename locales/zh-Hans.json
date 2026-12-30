@@ -736,6 +736,7 @@
   "said.codeStoppingWorker": "正在停止执行",
   "said.codeStoppedBefore": "已在执行前停止。",
   "said.codeVerifyCopyFailed": "无法核对工作副本，请刷新或重试。%{value}",
+  "said.codeCopyUnread": "读不出工作副本。%{value}",
   "said.codeCopyChanged": "核对后工作副本发生了改动，原有检查结果已失效。",
   "said.codeNoPackagedWorker": "未找到内置执行器。",
   "said.codeNoCheckout": "当前执行不再持有该工作副本。",
