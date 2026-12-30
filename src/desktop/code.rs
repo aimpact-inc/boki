@@ -660,6 +660,7 @@ pub fn code_page(nav: Nav, code: CodeStore) -> impl IntoElement {
         let (reason, board) = gate.get();
         untracked(move || {
             if let Some(why) = reason {
+                nav.tasks.recover_active(code);
                 view()
                     .test_id("code-unavailable")
                     .flex_1()
