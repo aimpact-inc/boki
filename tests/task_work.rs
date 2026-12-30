@@ -803,6 +803,9 @@ async fn a_version_that_waits_is_made_of_the_files_as_they_are_then() {
         here.exists().then_some(())
     })
     .await;
+    // It has given the place of the device back, also in the eyes of a window without GitHub.
+    assert_eq!(inspect(&host, &task).await.phase, Phase::Collecting);
+    assert_eq!(host.active_code_task().await.unwrap(), None);
     shop.code.state("offline");
     write(&go, "");
     let held = until("it waits", async || {
