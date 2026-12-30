@@ -49,6 +49,7 @@ const TAIL_MAX: usize = 1 << 20;
 const SHOWN_MAX: u64 = 32 * 1024;
 const OUTPUT: &str = "check-output";
 
+const STOPPED: &str = "It was stopped before it was done.";
 const NOT_NOW: &str = "This can’t be done with this task now.";
 
 pub(crate) type Environment = BTreeMap<OsString, OsString>;
@@ -798,6 +799,10 @@ fn in_copy(started: &Started, trees: &Path, environment: Environment, stop: &Ato
     let Ok(mut output) = Output::create(&started.output) else {
         return Ended::unfinished("There was no place for its output.");
     };
+    // The copy takes a while, and the user can have stopped it since.
+    if stop.load(Ordering::SeqCst) {
+        return Ended::unfinished(STOPPED);
+    }
     let spawned = ProcessTrees::open(trees).map_err(|_| ()).and_then(|trees| {
         // Else a line that fails would count for nothing when the last one ends well.
         let command = format!("set -e\n{}", started.check.command);
@@ -834,7 +839,7 @@ fn in_copy(started: &Started, trees: &Path, environment: Environment, stop: &Ato
             Err(_) => break Ended::unfinished("Boki lost sight of it."),
         }
         if stop.load(Ordering::SeqCst) {
-            break Ended::unfinished("It was stopped before it was done.");
+            break Ended::unfinished(STOPPED);
         }
         if Instant::now() >= until {
             break Ended::unfinished("It took longer than its time limit.");

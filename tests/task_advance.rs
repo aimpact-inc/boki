@@ -1580,8 +1580,14 @@ async fn a_stop_holds_at_every_moment_of_a_press(waits: bool, on: bool) {
     };
     let (project, task, version) = another(&shop, &host, 2).await;
     let ran = shop.root.join("ran");
+    let begun = shop.root.join("begun");
     // Long enough that a stop always ends it, also on a busy computer.
-    let slow = check("slow", &format!("sleep 5; echo >>{}", ran.display()));
+    let line = format!(
+        "touch {}; sleep 5; echo >>{}",
+        begun.display(),
+        ran.display()
+    );
+    let slow = check("slow", &line);
     command(&host, "rules", rules_of(vec![slow], &project))
         .await
         .unwrap();
@@ -1646,6 +1652,9 @@ async fn a_stop_holds_at_every_moment_of_a_press(waits: bool, on: bool) {
             (revision > before && is_stop).then_some(())
         })
         .await;
+        // It is told to the check right after that.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let had_begun = begun.exists();
         write(&shop.root.join("go"), "");
         stopping.await.unwrap().unwrap();
         if let Some(pressing) = pressing {
@@ -1660,6 +1669,9 @@ async fn a_stop_holds_at_every_moment_of_a_press(waits: bool, on: bool) {
         .await;
         tokio::time::sleep(Duration::from_millis(700)).await;
         assert_eq!(lines(&ran), 0, "{what}, at call {at}");
+        // The command doesn't even begin when it had not.
+        assert_eq!(begun.exists(), had_begun, "{what}, at call {at}");
+        let _ = std::fs::remove_file(&begun);
         let work = look(&host, &task).await;
         assert_eq!(work.automatic.begun, [], "{what}, at call {at}");
         assert!(stop_row().await.unwrap().1, "{what}, at call {at}");

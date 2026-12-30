@@ -13,8 +13,8 @@ use boki_app::bridge::PersonalHostBridge;
 use boki_app::delivery::Keep;
 use boki_app::managed::{Action, Leftover, OnNewBase, Phase, Screenshot, Work, WorkAction};
 use boki_app::tasks::{
-    By, Candidate, Lapse, Missing, Origin, Reviews, Rules, Stage, Step, StoredRules, TaskAction,
-    TaskDone, TaskError, TaskQuery, TaskView, Worth,
+    By, Candidate, Consent, Lapse, Missing, Origin, Reviews, Rules, Stage, Step, StoredRules,
+    TaskAction, TaskDone, TaskError, TaskQuery, TaskView, Worth,
 };
 use byok_store::SqliteStore;
 use byok_store::runs::{Place, RowChange, RunStore as _, write_rows};
@@ -913,6 +913,17 @@ async fn older_rules_can_be_replaced_and_newer_ones_stay() {
         assert_eq!(work.basis.rules, stored);
         assert!(work.verdict.missing.contains(&Missing::NoPolicy));
         assert!(!work.verdict.allows(Step::Accept));
+        // Nobody can have read them.
+        let on = TaskAction::Automatic {
+            project: stage.project.clone(),
+            revision: 0,
+            on: Some(Consent {
+                project: work.basis.project.revision,
+                rules: rules.revision(),
+            }),
+        };
+        let on = command(&stage.host, &format!("on-{format}"), on).await;
+        assert!(on.is_err(), "{on:?}");
         // As if there were none.
         assert!(set(&format!("none-{format}"), 0).await.is_err());
         assert_eq!(stage.row(RULES, &stage.project).await, body);

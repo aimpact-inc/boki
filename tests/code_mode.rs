@@ -2162,8 +2162,13 @@ fn rules_of_another_version_of_boki_are_set_again() -> Result<(), String> {
         .wait_for("Another version of Boki saved the rules of this project. Set them again.")?;
     t.app.press("id:task-rules")?;
     t.app.wait_for("id:rules-older")?;
-    // Nothing of them is made up.
+    // Nothing of them is made up, and nobody agrees to what is not shown.
     assert!(!t.app.screen().matches("id:rules-name")?);
+    let state = t
+        .app
+        .screen()
+        .accessibility_state("id:project-automatic-switch")?;
+    assert!(state.disabled);
     t.app.press("id:rules-save")?;
     t.app.wait_for("The project has no checks.")?;
     Ok(())
