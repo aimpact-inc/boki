@@ -118,6 +118,8 @@ impl Controller {
         seats_held.extend(self.reviews.held(task));
         let facts = self.facts(&basis).await?;
         let verdict = decide(&basis.record, &facts);
+        // Right after the facts: they are two looks at one delivery, which can settle meanwhile.
+        let handover = self.handover(&basis, &facts, &verdict).await?;
         let automatic = self.automation(&basis, &verdict).await?;
         Ok(Work {
             automatic,
@@ -127,7 +129,7 @@ impl Controller {
             seats_held,
             unkept: self.checks.unkept(task),
             unkept_reviews,
-            handover: self.handover(&basis, &facts, &verdict).await?,
+            handover,
             basis,
             verdict,
         })
