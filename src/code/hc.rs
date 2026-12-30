@@ -82,6 +82,7 @@ pub struct Event {
 }
 
 struct Connection {
+    core_id: String,
     from: BufReader<OwnedReadHalf>,
     to: OwnedWriteHalf,
 }
@@ -94,7 +95,12 @@ struct Reply {
 impl Connection {
     async fn open(socket: &Path, framed: bool) -> Result<Self, Fault> {
         #[derive(Deserialize)]
+        struct Core {
+            id: String,
+        }
+        #[derive(Deserialize)]
         struct Hello {
+            core: Core,
             generation: u64,
             #[serde(default)]
             framed: bool,
@@ -102,6 +108,7 @@ impl Connection {
         }
         let (from, to) = UnixStream::connect(socket).await?.into_split();
         let mut connection = Self {
+            core_id: String::new(),
             from: BufReader::new(from),
             to,
         };
@@ -115,9 +122,14 @@ impl Connection {
         let enough = NEEDED
             .iter()
             .all(|need| hello.features.iter().any(|has| has == need));
-        if hello.generation != GENERATION || hello.framed != framed || !enough {
+        if hello.generation != GENERATION
+            || hello.framed != framed
+            || !enough
+            || hello.core.id.is_empty()
+        {
             return Err(Fault::Outdated);
         }
+        connection.core_id = hello.core.id;
         Ok(connection)
     }
 
@@ -155,6 +167,10 @@ async fn within<T>(work: impl Future<Output = Result<T, Fault>>) -> Result<T, Fa
 pub struct Events(Connection);
 
 impl Events {
+    pub fn core_id(&self) -> &str {
+        &self.0.core_id
+    }
+
     pub async fn next(&mut self) -> Result<Event, Fault> {
         #[derive(Deserialize)]
         #[serde(tag = "method", content = "params", rename_all = "lowercase")]
@@ -229,7 +245,12 @@ pub async fn attach(socket: &Path, address: &str, viewer: &Viewer) -> Result<Str
         #[serde(default)]
         automatic_input: bool,
     }
-    let (Connection { mut from, mut to }, channel) = within(async {
+    let (
+        Connection {
+            mut from, mut to, ..
+        },
+        channel,
+    ) = within(async {
         let mut connection = Connection::open(socket, true).await?;
         let asked = request(
             "terminal.attach",

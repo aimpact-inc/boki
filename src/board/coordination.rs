@@ -318,7 +318,13 @@ impl Work {
                     at: self.post,
                 }),
         );
-        json_change(WORK, self.post.to_string(), revision, self, places)
+        Ok(json_change(
+            WORK,
+            self.post.to_string(),
+            revision,
+            self,
+            places,
+        )?)
     }
 }
 

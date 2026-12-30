@@ -3428,7 +3428,6 @@ async fn macos_app_bundle_sidecars_discovered_by_auto_worker_without_env_or_cach
 #[tokio::test]
 #[cfg(unix)]
 async fn m4_13_interactive_account_login_and_quota_probe_end_to_end() {
-    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
     use boki_app::bridge::{HostAccountLoginSnapshot, PersonalHostBridge};
@@ -3518,7 +3517,10 @@ async fn m4_13_interactive_account_login_and_quota_probe_end_to_end() {
 
     let tmp = TempDir::new().expect("tempdir");
     let root = tmp.path().canonicalize().expect("canonicalize tempdir");
-    let cli_path = root.join("fake-demo-cli.sh");
+    // macOS can take longer to validate a newly generated executable than
+    // the login challenge deadline. Keep timing the interaction, using the system shell.
+    let cli_path = PathBuf::from("/bin/sh");
+    let script_path = root.join("fake-demo-cli.sh");
     let script = r#"#!/bin/sh
 set -eu
 if [ "${1:-}" = "auth" ] && [ "${2:-}" = "login" ]; then
@@ -3544,10 +3546,7 @@ if [ "${1:-}" = "auth" ] && [ "${2:-}" = "login" ]; then
 fi
 exit 1
 "#;
-    std::fs::write(&cli_path, script).expect("write fake cli");
-    let mut perms = std::fs::metadata(&cli_path).expect("stat").permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&cli_path, perms).expect("chmod 0755");
+    std::fs::write(&script_path, script).expect("write fake cli");
 
     let descriptor = Descriptor {
         id: Executor::new("demo-rt").expect("executor"),
@@ -3570,7 +3569,11 @@ exit 1
         accounts: Some(AccountConfig {
             config_dir_env: "DEMO_RT_HOME".to_owned(),
             keychain_service_prefix: None,
-            login_args: vec!["auth".to_owned(), "login".to_owned()],
+            login_args: vec![
+                script_path.to_str().unwrap().to_owned(),
+                "auth".to_owned(),
+                "login".to_owned(),
+            ],
             login_origins: vec!["https://auth.demo.example".to_owned()],
             usage_probe: true,
         }),

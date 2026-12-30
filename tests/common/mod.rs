@@ -1,5 +1,7 @@
 //! Shared deterministic `byok_runtime::Runtime` fixture for integration tests.
 
+#[cfg(target_os = "macos")]
+pub mod code;
 pub mod host;
 
 use std::sync::atomic::{AtomicBool, Ordering};

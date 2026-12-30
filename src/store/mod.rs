@@ -57,6 +57,9 @@ use std::rc::Rc;
 
 use nsh_core::prelude::*;
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+use crate::tasks::{Answer, TaskCommand, TaskDone, TaskQuery, TaskView};
+
 pub use identities::{
     HostReceipt, MessageKey, PendingRequest, PendingRequestStatus, RETRY_WATCHDOG_MS, ReceiptReply,
     RequestKey, TurnId,
@@ -99,6 +102,10 @@ pub trait StoreBackend: 'static {
     fn keep_files(&self, _thread: String, _files: Vec<PathBuf>, _kept: KeptFiles) {}
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     fn board_action(&self, _action: crate::board::BoardAction) {}
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    fn task_command(&self, _command: TaskCommand, _answer: Answer<TaskDone>) {}
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    fn tasks(&self, _query: TaskQuery, _answer: Answer<TaskView>) {}
     /// The owner has these chats in front of them.
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     fn read_chats(&self, _threads: Vec<String>) {}
@@ -748,6 +755,20 @@ impl BokiStore {
             backend.board_action(action)
         }
     }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    pub fn task_command(&self, command: TaskCommand, answer: Answer<TaskDone>) {
+        if let Some(backend) = self.backend.with(|b| b.clone()) {
+            backend.task_command(command, answer);
+        }
+    }
+
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    pub fn tasks(&self, query: TaskQuery, answer: Answer<TaskView>) {
+        if let Some(backend) = self.backend.with(|b| b.clone()) {
+            backend.tasks(query, answer);
+        }
+    }
+
     /// Not a [`Self::board_action`]: it answers nobody, and holds no button back meanwhile.
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     pub fn read_chats(&self, threads: Vec<String>) {
