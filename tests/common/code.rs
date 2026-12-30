@@ -106,6 +106,49 @@ fn answer(terminals: &mut Vec<Terminal>, method: &str, params: &Value) -> Value 
     }
 }
 
+fn serve(
+    mut stream: UnixStream,
+    core: &str,
+    terminals: &Mutex<Vec<Terminal>>,
+    launches: &AtomicUsize,
+    launch: &Mutex<Launched>,
+) {
+    let mut input = BufReader::new(stream.try_clone().unwrap());
+    let mut line = String::new();
+    for step in 0..2 {
+        line.clear();
+        if input.read_line(&mut line).unwrap_or_default() == 0 {
+            break;
+        }
+        let message: Value = serde_json::from_str(&line).unwrap();
+        let method = message["method"].as_str().unwrap();
+        let launch = *launch.lock().unwrap();
+        if method == "terminal.run" {
+            launches.fetch_add(1, Ordering::SeqCst);
+        }
+        if method == "terminal.run" && launch == Launched::Refused {
+            let error = json!({"code":-32000,"message":"launch refused"});
+            let error = json!({"jsonrpc":"2.0","id":1,"error":error});
+            let _ = writeln!(stream, "{error}");
+            break;
+        }
+        let result = if step == 0 {
+            assert_eq!(method, "hello");
+            json!({
+                "generation":1, "framed":false, "core":{"id":core},
+                "features":["framed","attach","events","status","automatic_input"]
+            })
+        } else {
+            answer(&mut terminals.lock().unwrap(), method, &message["params"])
+        };
+        if method == "terminal.run" && launch == Launched::Lost {
+            break;
+        }
+        let reply = json!({"jsonrpc":"2.0","id":1, "result":result});
+        let _ = writeln!(stream, "{reply}");
+    }
+}
+
 impl CodeFixture {
     pub fn new() -> Self {
         Self::on_core("fixture")
@@ -125,47 +168,17 @@ impl CodeFixture {
         let socket = UnixListener::bind(fixture.socket()).unwrap();
         let done = fixture.done.clone();
         std::thread::spawn(move || {
-            let mut terminals = vec![];
-            for mut stream in socket.incoming().flatten() {
+            let terminals = Arc::new(Mutex::new(vec![]));
+            // Each on its own, as with `hc`: one that waits must not keep the others from an answer.
+            for stream in socket.incoming().flatten() {
                 if done.load(Ordering::SeqCst) {
                     break;
                 }
-                let mut input = BufReader::new(stream.try_clone().unwrap());
-                let mut line = String::new();
-                for step in 0..2 {
-                    line.clear();
-                    if input.read_line(&mut line).unwrap_or_default() == 0 {
-                        break;
-                    }
-                    let message: Value = serde_json::from_str(&line).unwrap();
-                    let method = message["method"].as_str().unwrap();
-                    let launch = *launch.lock().unwrap();
-                    if method == "terminal.run" {
-                        launches.fetch_add(1, Ordering::SeqCst);
-                    }
-                    if method == "terminal.run" && launch == Launched::Refused {
-                        let error = json!({"code":-32000,"message":"launch refused"});
-                        let error = json!({"jsonrpc":"2.0","id":1,"error":error});
-                        let _ = writeln!(stream, "{error}");
-                        break;
-                    }
-                    let result = if step == 0 {
-                        assert_eq!(method, "hello");
-                        json!({
-                            "generation":1, "framed":false, "core":{"id":core},
-                            "features":["framed","attach","events","status","automatic_input"]
-                        })
-                    } else {
-                        answer(&mut terminals, method, &message["params"])
-                    };
-                    if method == "terminal.run" && launch == Launched::Lost {
-                        break;
-                    }
-                    let reply = json!({"jsonrpc":"2.0","id":1, "result":result});
-                    let _ = writeln!(stream, "{reply}");
-                }
+                let (terminals, launches) = (terminals.clone(), launches.clone());
+                let launch = launch.clone();
+                std::thread::spawn(move || serve(stream, core, &terminals, &launches, &launch));
             }
-            for mut terminal in terminals {
+            for terminal in terminals.lock().unwrap().iter_mut() {
                 let _ = terminal.child.kill();
                 let _ = terminal.child.wait();
             }

@@ -984,7 +984,7 @@
   "said.taskSendFirst": "請先退回這個版本。",
   "said.taskNotNow": "這個任務現在不能這樣做。",
   "said.taskStale": "打開之後任務有變化。請看一下再重試。",
-  "said.taskBinding": "繼續之前，請檢查專案資料夾、GitHub 帳號和儲存庫。",
+  "said.taskBinding": "請核對電腦、GitHub 帳號和儲存庫，並選擇未綁定其他專案的資料夾。",
   "said.checkBusy": "另一個檢查還在執行。",
   "said.checkTime": "超過了時間限制。",
   "said.checkStopped": "沒跑完就被停止了。",
