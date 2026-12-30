@@ -1422,17 +1422,47 @@ fn detail(d: Desk, task: Task) -> impl IntoElement {
         .child(work::panel(d, task.clone()))
         .child(run_panel(d, task.clone()));
     if task.state != TaskState::Cancelled {
-        page = page.child(when(
-            move || d.inspected.get() && !d.running(),
-            move || task_actions(d, task.clone()),
-        ));
+        let running = task.clone();
+        page = page
+            .child(when(
+                move || {
+                    d.inspected.get()
+                        && d.run
+                            .with(|run| run.as_ref().is_some_and(|r| r.phase == Phase::Running))
+                },
+                move || pause_button(d, running.clone()),
+            ))
+            .child(when(
+                move || d.inspected.get() && !d.running(),
+                move || task_actions(d, task.clone()),
+            ));
     }
     page
 }
 
+fn pause_button(d: Desk, pause: Task) -> impl IntoElement {
+    let paused = pause.state == TaskState::Paused;
+    quiet_btn(
+        "task-pause",
+        move || tr(if paused { "code.resume" } else { "code.pause" }),
+        d.pending,
+        move || {
+            d.change(
+                &pause,
+                if paused {
+                    TaskChange::Resume
+                } else {
+                    TaskChange::Pause {
+                        reason: String::new(),
+                    }
+                },
+            )
+        },
+    )
+}
+
 fn task_actions(d: Desk, task: Task) -> impl IntoElement {
     let edit = task.clone();
-    let paused = task.state == TaskState::Paused;
     let pause = task.clone();
     let cancel = task.clone();
     let peers = task.clone();
@@ -1473,23 +1503,7 @@ fn task_actions(d: Desk, task: Task) -> impl IntoElement {
                         )
                     },
                 ))
-                .child(quiet_btn(
-                    "task-pause",
-                    move || tr(if paused { "code.resume" } else { "code.pause" }),
-                    d.pending,
-                    move || {
-                        d.change(
-                            &pause,
-                            if paused {
-                                TaskChange::Resume
-                            } else {
-                                TaskChange::Pause {
-                                    reason: String::new(),
-                                }
-                            },
-                        )
-                    },
-                ))
+                .child(pause_button(d, pause))
                 .child(dynamic(move || {
                     let first = ordering.clone();
                     let mut picks = vec![Pick::link("code.first", move || {

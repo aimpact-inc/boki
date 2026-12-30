@@ -197,10 +197,12 @@ pub(super) fn make<'a>(
             commit = Some(known.commit.clone());
         }
     }
+    super::checkout::original(run)?;
     let commit = match commit {
         Some(commit) => commit,
         None => write(git, dir, run, &tree, title)?,
     };
+    super::checkout::original(run)?;
     // Without a ref Git would delete it one day.
     let name = format!("refs/boki/candidates/{}/{commit}", run.task);
     work(
