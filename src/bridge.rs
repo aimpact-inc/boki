@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env::consts::EXE_SUFFIX;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::future::Future;
 use std::io::{self, ErrorKind, Read as _, Write as _};
@@ -760,6 +760,7 @@ pub enum RuntimeSource {
 pub struct PersonalHostConfig {
     code_socket: Option<PathBuf>,
     github_cli: PathBuf,
+    user_environment: Option<BTreeMap<OsString, OsString>>,
     pub storage_root: PathBuf,
     pub product_id: String,
     pub tenant_id: TenantId,
@@ -784,6 +785,7 @@ impl PersonalHostConfig {
         Self {
             code_socket: None,
             github_cli: PathBuf::from("gh"),
+            user_environment: None,
             storage_root: storage_root.into(),
             product_id: product_id.into(),
             tenant_id,
@@ -812,6 +814,13 @@ impl PersonalHostConfig {
 
     pub fn with_github_cli(mut self, executable: PathBuf) -> Self {
         self.github_cli = executable;
+        self
+    }
+
+    /// What `git`, `gh` and the checks of a project see of the user. Without it, the first two see the
+    /// environment of this process, and the checks the one of the login shell.
+    pub fn with_user_environment(mut self, environment: BTreeMap<OsString, OsString>) -> Self {
+        self.user_environment = Some(environment);
         self
     }
 
@@ -3223,15 +3232,20 @@ impl PersonalHostBridge {
             config.code_socket.clone(),
             config.github_cli.clone(),
         );
+        #[cfg(target_os = "macos")]
+        let tasks = match &config.user_environment {
+            Some(environment) => tasks.with_environment(environment.clone()),
+            None => tasks,
+        };
         Ok(Self {
             #[cfg(target_os = "macos")]
             managed: Arc::new(crate::managed::Controller::new(
                 tasks.clone(),
-                store.clone(),
-                config.tenant_id.clone(),
                 views.clone(),
                 owner_id.clone(),
+                bot_id.to_string(),
                 config.storage_root.clone(),
+                config.user_environment.clone(),
             )),
             tasks,
             messaging_keys: shared_secrets,
@@ -3466,6 +3480,15 @@ impl PersonalHostBridge {
             .archive_stale(now_ms)
             .await
             .map_err(|e| BridgeError::Bootstrap(e.to_string()))?;
+        #[cfg(target_os = "macos")]
+        {
+            let managed = self.managed.clone();
+            tokio::spawn(async move {
+                if managed.recover().await.is_err() {
+                    log::warn!("The work on Code tasks that broke off was not looked at");
+                }
+            });
+        }
         // 3. Embedded in-process `byok-device` runner unless disabled or auto-worker absent.
         let device = self.start_embedded_device().await?;
         match device {
@@ -3945,6 +3968,8 @@ impl PersonalHostBridge {
     /// embedded `byok-device` runner, stops active executions (bounded to 10s), and briefly
     /// flushes the device mailbox (bounded to 1s).
     pub async fn shutdown(&self) {
+        #[cfg(target_os = "macos")]
+        self.managed.close().await;
         let in_flight_login = self
             .active_login
             .lock()
@@ -5501,6 +5526,48 @@ impl PersonalHostBridge {
         }
     }
 
+    /// What the work on a task is worth and what is missing. For the window of this computer alone.
+    pub async fn work(
+        &self,
+        task: &str,
+        action: crate::managed::WorkAction,
+    ) -> Result<crate::managed::Work, TaskError> {
+        #[cfg(target_os = "macos")]
+        {
+            let _permit = self
+                .remote_handler
+                .admission
+                .try_read()
+                .map_err(|_| TaskError::Updating)?;
+            self.managed.work(task, action).await
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (task, action);
+            Err(TaskError::Refused("Managed Code needs hc on macOS."))
+        }
+    }
+
+    /// The end of what a check of the task printed. For the window of this computer alone.
+    pub async fn check_output(&self, task: &str, evidence: &str) -> Result<String, TaskError> {
+        #[cfg(target_os = "macos")]
+        return self.managed.output(task, evidence).await;
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (task, evidence);
+            Err(TaskError::Refused("Managed Code needs hc on macOS."))
+        }
+    }
+
+    /// What the user has set for a project. For the window of this computer alone.
+    pub async fn project_rules(
+        &self,
+        project: &str,
+    ) -> Result<Option<crate::tasks::Rules>, TaskError> {
+        self.tasks.dependencies().readable().await?;
+        self.tasks.rules(project).await
+    }
+
     /// For the window of this computer alone.
     pub async fn task_command(&self, command: TaskCommand) -> Result<TaskDone, TaskError> {
         let _permit = self
@@ -6550,6 +6617,7 @@ impl PersonalHostBridge {
         &self,
         id: &str,
         task: &crate::tasks::Task,
+        more: &str,
     ) -> Result<(), TaskError> {
         let now = self.app.environment.now();
         let call = BotCall::of_host(Intent::OpenThread {
@@ -6567,7 +6635,7 @@ impl PersonalHostBridge {
             .map_err(|e| TaskError::Execution(e.to_string()))?;
         let b = &task.brief;
         let prompt = format!(
-            "Work only in this task's checkout. Do not commit, push or publish. Report checks and remaining issues.\n{}\n{}\n{}",
+            "Work only in this task's checkout. Do not commit, push or publish. Report checks and remaining issues.\n{}\n{}\n{}{more}",
             b.title,
             b.goal,
             b.criteria.join("\n")

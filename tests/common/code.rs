@@ -1,6 +1,9 @@
-//! An isolated hc subscription plus a read-only GitHub CLI test double.
+//! An isolated `hc` that really runs programs, without a terminal, plus a read-only GitHub CLI test
+//! double.
 #![allow(dead_code)]
 
+use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -12,21 +15,155 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-/// What the core does with a launch, and the one terminal it knows.
-#[derive(Default)]
-enum Core {
-    #[default]
-    Refuses,
-    /// It takes the request and answers nothing.
-    Silent,
-    Runs(Option<(Child, Value)>),
+/// Nothing of whoever runs the test, above all not their Git settings.
+pub fn environment(home: &Path) -> BTreeMap<OsString, OsString> {
+    let home = home.as_os_str();
+    [
+        ("HOME", home),
+        ("XDG_CONFIG_HOME", home),
+        ("GIT_CONFIG_GLOBAL", "/dev/null".as_ref()),
+        ("GIT_CONFIG_SYSTEM", "/dev/null".as_ref()),
+        ("PATH", "/usr/bin:/bin:/usr/sbin:/sbin".as_ref()),
+    ]
+    .map(|(name, value)| (name.into(), value.to_owned()))
+    .into()
 }
 
 pub struct CodeFixture {
     root: TempDir,
     done: Arc<AtomicBool>,
-    refused: Arc<AtomicUsize>,
-    core: Arc<Mutex<Core>>,
+    launches: Arc<AtomicUsize>,
+    launch: Arc<Mutex<Launched>>,
+    terminals: Arc<Mutex<Vec<Terminal>>>,
+}
+
+/// What becomes of `terminal.run`.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Launched {
+    Answered,
+    Refused,
+    /// Nothing runs, and there is no answer.
+    Silent,
+    /// It runs, and there is no answer.
+    Lost,
+}
+
+struct Terminal {
+    child: Child,
+    facts: Value,
+}
+
+impl Terminal {
+    /// As `hc` tells it now.
+    fn now(&mut self) -> Value {
+        if let Some(status) = self.child.try_wait().unwrap() {
+            self.facts["state"] = json!("finished");
+            self.facts["exit_code"] = json!(status.code());
+        }
+        self.facts.clone()
+    }
+}
+
+/// None: there is no such terminal.
+fn answer(
+    terminals: &mut Vec<Terminal>,
+    launch: usize,
+    method: &str,
+    params: &Value,
+) -> Option<Value> {
+    let mut named = terminals
+        .iter_mut()
+        .filter(|it| it.facts["address"] == params["terminal"]);
+    Some(match method {
+        "events.subscribe" => json!({"terminals":[]}),
+        "terminal.run" => {
+            let argv: Vec<_> = params["argv"].as_array().unwrap().iter().collect();
+            let word = |at: usize| argv[at].as_str().unwrap();
+            let child = Command::new(word(0))
+                .args((1..argv.len()).map(word))
+                .current_dir(params["cwd"].as_str().unwrap())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let facts = json!({
+                "address": format!("t{launch}"), "created_ms": launch,
+                "pid": child.id(), "name": params["name"], "labels": params["labels"],
+                "cwd": params["cwd"], "state": "live", "exit_code": null,
+            });
+            terminals.push(Terminal { child, facts });
+            terminals.last_mut().unwrap().now()
+        }
+        "terminal.list" => {
+            let labels = params["labels"].as_object().unwrap();
+            let all = terminals.iter_mut().map(Terminal::now);
+            let same = |it: &Value| {
+                labels
+                    .iter()
+                    .all(|(name, value)| it["labels"][name] == *value)
+            };
+            json!({"terminals": all.filter(same).collect::<Vec<_>>()})
+        }
+        "terminal.get" => named.next()?.now(),
+        "terminal.kill" => {
+            let terminal = named.next()?;
+            let _ = terminal.child.kill();
+            let _ = terminal.child.wait();
+            terminal.now()
+        }
+        other => panic!("{other}"),
+    })
+}
+
+fn serve(
+    mut stream: UnixStream,
+    core: &str,
+    terminals: &Mutex<Vec<Terminal>>,
+    launches: &AtomicUsize,
+    launch: &Mutex<Launched>,
+) {
+    let mut input = BufReader::new(stream.try_clone().unwrap());
+    let mut line = String::new();
+    for step in 0..2 {
+        line.clear();
+        if input.read_line(&mut line).unwrap_or_default() == 0 {
+            break;
+        }
+        let message: Value = serde_json::from_str(&line).unwrap();
+        let method = message["method"].as_str().unwrap();
+        let launch = *launch.lock().unwrap();
+        let run = method == "terminal.run";
+        if run {
+            launches.fetch_add(1, Ordering::SeqCst);
+        }
+        let result = if step == 0 {
+            assert_eq!(method, "hello");
+            Some(json!({
+                "generation":1, "framed":false, "core":{"id":core},
+                "features":["framed","attach","events","status","automatic_input"]
+            }))
+        } else if run && launch == Launched::Silent {
+            break;
+        } else if run && launch == Launched::Refused {
+            None
+        } else {
+            let mut terminals = terminals.lock().unwrap();
+            let count = launches.load(Ordering::SeqCst);
+            answer(&mut terminals, count, method, &message["params"])
+        };
+        if run && launch == Launched::Lost {
+            break;
+        }
+        let Some(result) = result else {
+            let error = json!({"code":-32000,"message":"refused"});
+            let error = json!({"jsonrpc":"2.0","id":1,"error":error});
+            let _ = writeln!(stream, "{error}");
+            break;
+        };
+        let reply = json!({"jsonrpc":"2.0","id":1, "result":result});
+        let _ = writeln!(stream, "{reply}");
+    }
 }
 
 impl CodeFixture {
@@ -37,105 +174,27 @@ impl CodeFixture {
     pub fn on_core(core: &'static str) -> Self {
         let root = tempfile::tempdir_in("/tmp").unwrap();
         let done = Arc::new(AtomicBool::new(false));
-        let refused = Arc::new(AtomicUsize::new(0));
-        let state = Arc::new(Mutex::new(Core::default()));
+        let launches = Arc::new(AtomicUsize::new(0));
         let fixture = Self {
             root,
             done,
-            refused: refused.clone(),
-            core: state.clone(),
+            launches: launches.clone(),
+            launch: Arc::new(Mutex::new(Launched::Answered)),
+            terminals: Arc::default(),
         };
+        let terminals = fixture.terminals.clone();
+        let launch = fixture.launch.clone();
         let socket = UnixListener::bind(fixture.socket()).unwrap();
         let done = fixture.done.clone();
         std::thread::spawn(move || {
-            for mut stream in socket.incoming().flatten() {
+            // Each on its own, as with `hc`: one that waits must not keep the others from an answer.
+            for stream in socket.incoming().flatten() {
                 if done.load(Ordering::SeqCst) {
                     break;
                 }
-                let mut input = BufReader::new(stream.try_clone().unwrap());
-                let mut line = String::new();
-                for (method, result) in [
-                    (
-                        "hello",
-                        json!({
-                            "generation":1, "framed":false, "core":{"id":core},
-                            "features":["framed","attach","events","status","automatic_input"]
-                        }),
-                    ),
-                    ("events.subscribe", json!({"terminals":[]})),
-                ] {
-                    line.clear();
-                    if input.read_line(&mut line).unwrap_or_default() == 0 {
-                        break;
-                    }
-                    let message: Value = serde_json::from_str(&line).unwrap();
-                    if method == "events.subscribe" {
-                        let mut state = state.lock().unwrap();
-                        if let Core::Runs(Some((child, facts))) = &mut *state
-                            && facts["state"] == "live"
-                            && let Some(status) = child.try_wait().unwrap()
-                        {
-                            facts["state"] = json!("finished");
-                            facts["exit_code"] = json!(status.code());
-                        }
-                        let known = match (&mut *state, message["method"].as_str()) {
-                            (Core::Runs(known), Some("terminal.run")) => {
-                                let asked = &message["params"];
-                                let argv: Vec<_> =
-                                    asked["argv"].as_array().unwrap().iter().collect();
-                                let argv: Vec<_> =
-                                    argv.iter().map(|a| a.as_str().unwrap()).collect();
-                                let child = Command::new(argv[0])
-                                    .args(&argv[1..])
-                                    .current_dir(asked["cwd"].as_str().unwrap())
-                                    .stdin(Stdio::null())
-                                    .stdout(Stdio::null())
-                                    .stderr(Stdio::null())
-                                    .spawn()
-                                    .unwrap();
-                                let facts = json!({
-                                    "address":"t0", "created_ms":1, "pid":child.id(),
-                                    "name":asked["name"], "labels":asked["labels"],
-                                    "cwd":asked["cwd"], "state":"live", "exit_code":null,
-                                });
-                                *known = Some((child, facts.clone()));
-                                Some(facts)
-                            }
-                            (Core::Runs(Some((_, known))), Some("terminal.list")) => {
-                                Some(json!({"terminals":[known]}))
-                            }
-                            (Core::Runs(Some((_, known))), Some("terminal.get")) => {
-                                Some(known.clone())
-                            }
-                            (Core::Silent, Some("terminal.run")) => break,
-                            _ => None,
-                        };
-                        if let Some(known) = known {
-                            let reply = json!({"jsonrpc":"2.0","id":1, "result":known});
-                            let _ = writeln!(stream, "{reply}");
-                            break;
-                        }
-                        match message["method"].as_str() {
-                            Some("terminal.list") => {}
-                            Some("terminal.get" | "terminal.kill") => {
-                                let error = json!({"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"no such terminal"}});
-                                let _ = writeln!(stream, "{error}");
-                                break;
-                            }
-                            Some("terminal.run") => {
-                                refused.fetch_add(1, Ordering::SeqCst);
-                                let error = json!({"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"launch refused"}});
-                                let _ = writeln!(stream, "{error}");
-                                break;
-                            }
-                            _ => assert_eq!(message["method"], method),
-                        }
-                    } else {
-                        assert_eq!(message["method"], method);
-                    }
-                    let reply = json!({"jsonrpc":"2.0","id":1, "result":result});
-                    let _ = writeln!(stream, "{reply}");
-                }
+                let (terminals, launches) = (terminals.clone(), launches.clone());
+                let launch = launch.clone();
+                std::thread::spawn(move || serve(stream, core, &terminals, &launches, &launch));
             }
         });
         // A freshly generated executable can spend longer in macOS startup than the
@@ -158,26 +217,26 @@ impl CodeFixture {
         fixture
     }
 
-    pub fn refusals(&self) -> usize {
-        self.refused.load(Ordering::SeqCst)
+    pub fn launch(&self, launched: Launched) {
+        *self.launch.lock().unwrap() = launched;
     }
 
-    pub fn answer_no_launch(&self) {
-        *self.core.lock().unwrap() = Core::Silent;
-    }
-
-    /// Also forgets the terminal of an earlier launch, as a core does a day after it finished.
-    pub fn run_launches(&self) {
-        *self.core.lock().unwrap() = Core::Runs(None);
+    pub fn launches(&self) -> usize {
+        self.launches.load(Ordering::SeqCst)
     }
 
     /// As when the computer shuts down.
-    pub fn end_terminal(&self) {
-        if let Core::Runs(Some((child, facts))) = &mut *self.core.lock().unwrap() {
-            let _ = child.kill();
-            let _ = child.wait();
-            facts["state"] = json!("finished");
+    pub fn end_terminals(&self) {
+        for terminal in self.terminals.lock().unwrap().iter_mut() {
+            let _ = terminal.child.kill();
+            let _ = terminal.child.wait();
         }
+    }
+
+    /// As a core does a day after they have finished.
+    pub fn forget_terminals(&self) {
+        self.end_terminals();
+        self.terminals.lock().unwrap().clear();
     }
 
     pub fn socket(&self) -> PathBuf {
@@ -190,6 +249,11 @@ impl CodeFixture {
 
     pub fn state(&self, status: &str) {
         fs::write(self.root.path().join("state"), status).unwrap();
+    }
+
+    /// Whether anybody has asked while the state was `offline`.
+    pub fn was_missed(&self) -> bool {
+        self.root.path().join("refused").exists()
     }
 
     pub fn set_sha(&self, sha: &str) {
@@ -213,7 +277,7 @@ impl CodeFixture {
 
 impl Drop for CodeFixture {
     fn drop(&mut self) {
-        self.end_terminal();
+        self.end_terminals();
         self.done.store(true, Ordering::SeqCst);
         let _ = UnixStream::connect(self.socket());
     }

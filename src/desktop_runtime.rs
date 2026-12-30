@@ -58,6 +58,13 @@ enum DesktopCmd {
         crate::managed::Action,
         Answer<Option<crate::managed::Report>>,
     ),
+    Work(
+        String,
+        crate::managed::WorkAction,
+        Answer<crate::managed::Work>,
+    ),
+    CheckOutput(String, String, Answer<String>),
+    ProjectRules(String, Answer<Option<crate::tasks::Rules>>),
     PreviewProject(
         String,
         Option<String>,
@@ -626,6 +633,22 @@ impl StoreBackend for DesktopHostBackend {
         let _ = self
             .tx
             .send(DesktopCmd::Manage(task, revision, action, answer));
+    }
+    fn work(
+        &self,
+        task: String,
+        action: crate::managed::WorkAction,
+        answer: Answer<crate::managed::Work>,
+    ) {
+        let _ = self.tx.send(DesktopCmd::Work(task, action, answer));
+    }
+    fn check_output(&self, task: String, evidence: String, answer: Answer<String>) {
+        let _ = self
+            .tx
+            .send(DesktopCmd::CheckOutput(task, evidence, answer));
+    }
+    fn project_rules(&self, project: String, answer: Answer<Option<crate::tasks::Rules>>) {
+        let _ = self.tx.send(DesktopCmd::ProjectRules(project, answer));
     }
     fn task_command(&self, command: TaskCommand, answer: Answer<TaskDone>) {
         let _ = self.tx.send(DesktopCmd::TaskCommand(command, answer));
@@ -1230,6 +1253,18 @@ fn attach_backend(store: BokiStore, ask: bool) {
                                     let _=answer.send(Err(TaskError::Updating));
                                     continue;
                                 }
+                                DesktopCmd::Work(_,_,answer)=>{
+                                    let _=answer.send(Err(TaskError::Updating));
+                                    continue;
+                                }
+                                DesktopCmd::CheckOutput(_,_,answer)=>{
+                                    let _=answer.send(Err(TaskError::Updating));
+                                    continue;
+                                }
+                                DesktopCmd::ProjectRules(_,answer)=>{
+                                    let _=answer.send(Err(TaskError::Updating));
+                                    continue;
+                                }
                                 DesktopCmd::TaskCommand(_,answer)=>{
                                     let _=answer.send(Err(TaskError::Updating));
                                     continue;
@@ -1733,6 +1768,27 @@ fn attach_backend(store: BokiStore, ask: bool) {
                                 let bridge = Arc::clone(&bridge);
                                 tokio::spawn(async move {
                                     let _=answer.send(bridge.manage(&task,revision,action).await);
+                                });
+                                continue;
+                            }
+                            DesktopCmd::Work(task, action, answer) => {
+                                let bridge = Arc::clone(&bridge);
+                                tokio::spawn(async move {
+                                    let _ = answer.send(bridge.work(&task, action).await);
+                                });
+                                continue;
+                            }
+                            DesktopCmd::CheckOutput(task, evidence, answer) => {
+                                let bridge = Arc::clone(&bridge);
+                                tokio::spawn(async move {
+                                    let _ = answer.send(bridge.check_output(&task, &evidence).await);
+                                });
+                                continue;
+                            }
+                            DesktopCmd::ProjectRules(project, answer) => {
+                                let bridge = Arc::clone(&bridge);
+                                tokio::spawn(async move {
+                                    let _ = answer.send(bridge.project_rules(&project).await);
                                 });
                                 continue;
                             }

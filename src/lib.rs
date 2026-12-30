@@ -10,10 +10,14 @@ pub mod board;
 pub mod bridge;
 #[cfg(target_os = "macos")]
 pub mod code;
+#[cfg(target_os = "macos")]
+pub(crate) mod command;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod connectors;
 pub mod conversation;
 pub mod corgi;
+#[cfg(target_os = "macos")]
+pub mod delivery;
 pub mod desktop;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod desktop_runtime;

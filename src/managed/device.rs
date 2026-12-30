@@ -1,5 +1,5 @@
 use super::Phase;
-use super::{checkout, controller::Controller, owns};
+use super::{controller::Controller, owns};
 use crate::execution::{self, Launch};
 use async_trait::async_trait;
 use byok_bot_collaboration::views::Known;
@@ -58,14 +58,6 @@ impl Admission for ProjectAdmission {
             attempt: offer.attempt.to_string(),
             checkout: PathBuf::from(&run.report.checkout),
         };
-        let copy = run.clone();
-        tokio::task::spawn_blocking(move || {
-            checkout::verify(&copy)?;
-            checkout::idle(copy.report.checkout.as_ref())
-        })
-        .await
-        .map_err(refused)?
-        .map_err(refused)?;
         // Only the execution gets a different cwd and file root. The original Device home
         // continues to own memory, scratch, reader leases and session bookkeeping.
         let mut scope = place.clone();

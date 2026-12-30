@@ -11,6 +11,9 @@ use std::time::{Duration, Instant};
 use tokio::process::Command;
 use tokio::sync::{Mutex, watch};
 
+#[cfg(target_os = "macos")]
+use crate::command::Tools;
+
 const HOST: &str = "github.com";
 const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -66,29 +69,19 @@ impl DependencyError {
 pub struct Dependencies {
     socket: Option<PathBuf>,
     gh: PathBuf,
+    #[cfg(target_os = "macos")]
+    pub(crate) tools: Arc<Tools>,
     state: watch::Sender<CodeAccess>,
     checked: Arc<Mutex<Option<Instant>>>,
 }
 
 impl Dependencies {
     pub fn new(socket: Option<PathBuf>, gh: PathBuf) -> Self {
-        // Finder does not include Homebrew in PATH.
-        #[cfg(target_os = "macos")]
-        let gh = if gh == Path::new("gh")
-            && !std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-                .any(|p| p.join("gh").is_file())
-        {
-            ["/opt/homebrew/bin/gh", "/usr/local/bin/gh"]
-                .map(PathBuf::from)
-                .into_iter()
-                .find(|p| p.is_file())
-                .unwrap_or(gh)
-        } else {
-            gh
-        };
         Self {
             socket,
             gh,
+            #[cfg(target_os = "macos")]
+            tools: Arc::new(Tools::new(std::env::vars_os())),
             state: watch::channel(CodeAccess::Checking).0,
             checked: Arc::default(),
         }
@@ -153,7 +146,7 @@ impl Dependencies {
             id: u64,
             login: String,
         }
-        let user: Viewer = self.github(&["user"]).await?;
+        let user: Viewer = self.github(&["user"], None).await?;
         if user.id == 0 || user.login.trim().is_empty() {
             return Err(DependencyError::GhLogin);
         }
@@ -165,9 +158,37 @@ impl Dependencies {
         })
     }
 
-    async fn github<T: DeserializeOwned>(&self, args: &[&str]) -> Result<T, DependencyError> {
+    /// Not the one of the repository, for a question about one.
+    #[cfg(target_os = "macos")]
+    fn gh(&self, repository: Option<(&str, &str)>) -> Result<Command, DependencyError> {
+        let mut places = vec![self.gh.as_path()];
+        if self.gh == Path::new("gh") {
+            // Finder does not include Homebrew in PATH.
+            places.extend(["/opt/homebrew/bin/gh", "/usr/local/bin/gh"].map(Path::new));
+        }
+        let mut found = places
+            .iter()
+            .filter_map(|gh| self.tools.gh(gh, repository).ok());
+        found
+            .next()
+            .map(Command::from)
+            .ok_or(DependencyError::GhMissing)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn gh(&self, _: Option<(&str, &str)>) -> Result<Command, DependencyError> {
+        Ok(Command::new(&self.gh))
+    }
+
+    /// `repository` is its main folder and its common Git directory.
+    async fn github<T: DeserializeOwned>(
+        &self,
+        args: &[&str],
+        repository: Option<(&str, &str)>,
+    ) -> Result<T, DependencyError> {
         use DependencyError::*;
-        let output = Command::new(&self.gh)
+        let output = self
+            .gh(repository)?
             .args(["api", "--hostname", HOST, "--include"])
             .args(args)
             .env("GH_PROMPT_DISABLED", "1")
@@ -216,25 +237,28 @@ impl Dependencies {
     pub(crate) async fn repository(
         &self,
         ready: &Ready,
-        root: &str,
+        (root, common_dir): (&str, &str),
         remote: Option<&str>,
         target: Option<&str>,
     ) -> Result<(GitHubBinding, String), TaskError> {
-        let (remote, owner, name) = remote_name(root, remote).await?;
+        let (remote, owner, name) = self.remote_name((root, common_dir), remote).await?;
         let branch = target.map(|s| git_ref(s.to_owned())).transpose()?;
         let requested = branch.as_deref().unwrap_or_default();
         let result = self
-            .github::<Graph>(&[
-                "graphql",
-                "-f",
-                QUERY,
-                "-f",
-                &format!("owner={owner}"),
-                "-f",
-                &format!("name={name}"),
-                "-f",
-                &format!("branch=refs/heads/{requested}"),
-            ])
+            .github::<Graph>(
+                &[
+                    "graphql",
+                    "-f",
+                    QUERY,
+                    "-f",
+                    &format!("owner={owner}"),
+                    "-f",
+                    &format!("name={name}"),
+                    "-f",
+                    &format!("branch=refs/heads/{requested}"),
+                ],
+                Some((root, common_dir)),
+            )
             .await;
         let graph = match result {
             Ok(graph) => graph.data,
@@ -339,67 +363,83 @@ struct Target {
     oid: String,
 }
 
-async fn git(root: &str, args: &[&str]) -> Result<String, TaskError> {
-    let refused = || TaskError::Refused("Check the project’s Git remotes.");
-    let result = Command::new("git")
-        .args(args)
-        .current_dir(root)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_COMMON_DIR")
-        .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .output();
-    let output = tokio::time::timeout(TIMEOUT, result)
-        .await
-        .map_err(|_| refused())?
-        .map_err(|_| refused())?;
-    if !output.status.success() {
-        return Err(refused());
+impl Dependencies {
+    #[cfg(target_os = "macos")]
+    async fn git(
+        &self,
+        (root, common_dir): (&str, &str),
+        args: &'static [&'static str],
+        name: &str,
+    ) -> Result<String, TaskError> {
+        let tools = self.tools.clone();
+        let (root, common, name) = (root.to_owned(), common_dir.to_owned(), name.to_owned());
+        let asked = tokio::task::spawn_blocking(move || {
+            let git = tools.outside(&root, &common, &[])?;
+            let name = Some(name.as_str()).filter(|name| !name.is_empty());
+            let args: Vec<_> = args.iter().copied().chain(name).collect();
+            git.read(Path::new(&root), &args)
+        });
+        let answer = asked.await.ok().and_then(Result::ok);
+        answer
+            .and_then(|answer| String::from_utf8(answer).ok())
+            .ok_or(TaskError::Refused("Check the project’s Git remotes."))
     }
-    String::from_utf8(output.stdout).map_err(|_| refused())
-}
 
-/// Resolve the fetch URL as Git sees it. A fork with multiple remotes needs an explicit choice.
-async fn remote_name(
-    root: &str,
-    selected: Option<&str>,
-) -> Result<(String, String, String), TaskError> {
-    let missing = || TaskError::Refused("Choose a GitHub remote for this project.");
-    let remotes = git(root, &["remote"]).await?;
-    let name = match selected {
-        Some(name) if remotes.lines().any(|remote| remote == name) => name,
-        None if remotes.lines().count() == 1 => remotes.trim(),
-        _ => return Err(missing()),
-    };
-    let urls = git(root, &["remote", "get-url", "--all", "--", name]).await?;
-    let mut urls = urls.lines();
-    let url = urls.next().ok_or_else(missing)?;
-    if urls.next().is_some() {
-        return Err(missing());
+    /// Without a core nobody gets here.
+    #[cfg(not(target_os = "macos"))]
+    async fn git(
+        &self,
+        _: (&str, &str),
+        _: &'static [&'static str],
+        _: &str,
+    ) -> Result<String, TaskError> {
+        Err(DependencyError::CoreMissing.into())
     }
-    let path = [
-        "git@github.com:",
-        "https://github.com/",
-        "ssh://git@github.com/",
-    ]
-    .iter()
-    .find_map(|prefix| url.strip_prefix(prefix))
-    .ok_or_else(missing)?;
-    let path = path.trim_end_matches('/');
-    let (owner, repo) = path
-        .strip_suffix(".git")
-        .unwrap_or(path)
-        .split_once('/')
+
+    /// Resolve the fetch URL as Git sees it. A fork with multiple remotes needs an explicit choice.
+    async fn remote_name(
+        &self,
+        repository: (&str, &str),
+        selected: Option<&str>,
+    ) -> Result<(String, String, String), TaskError> {
+        let missing = || TaskError::Refused("Choose a GitHub remote for this project.");
+        let remotes = self.git(repository, &["remote"], "").await?;
+        let name = match selected {
+            Some(name) if remotes.lines().any(|remote| remote == name) => name,
+            None if remotes.lines().count() == 1 => remotes.trim(),
+            _ => return Err(missing()),
+        };
+        let urls = self
+            .git(repository, &["remote", "get-url", "--all", "--"], name)
+            .await?;
+        let mut urls = urls.lines();
+        let url = urls.next().ok_or_else(missing)?;
+        if urls.next().is_some() {
+            return Err(missing());
+        }
+        let path = [
+            "git@github.com:",
+            "https://github.com/",
+            "ssh://git@github.com/",
+        ]
+        .iter()
+        .find_map(|prefix| url.strip_prefix(prefix))
         .ok_or_else(missing)?;
-    if [owner, repo].iter().any(|s| {
-        s.is_empty()
-            || matches!(*s, "." | "..")
-            || !s
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
-    }) {
-        return Err(missing());
+        let path = path.trim_end_matches('/');
+        let (owner, repo) = path
+            .strip_suffix(".git")
+            .unwrap_or(path)
+            .split_once('/')
+            .ok_or_else(missing)?;
+        if [owner, repo].iter().any(|s| {
+            s.is_empty()
+                || matches!(*s, "." | "..")
+                || !s
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
+        }) {
+            return Err(missing());
+        }
+        Ok((name.to_owned(), owner.to_owned(), repo.to_owned()))
     }
-    Ok((name.to_owned(), owner.to_owned(), repo.to_owned()))
 }

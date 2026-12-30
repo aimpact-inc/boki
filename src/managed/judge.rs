@@ -1,0 +1,268 @@
+//! What the work on a task is worth now, and what the user does about it. [`decide`] judges; this
+//! brings it the facts.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use byok_host::http::Environment as _;
+
+use super::candidate::{self, Made};
+use super::checkout;
+use super::controller::{Content, Controller, Run, blocking};
+use super::{Work, WorkAction};
+use crate::bridge::HostClock;
+use crate::tasks::{
+    Basis, By, Entry, Fact, Facts, HostStep, Missing, Outcome, Project, Stage, Submission,
+    TaskError, UserStep, Verdict, decide,
+};
+
+/// Bytes of what the next run is told. Only the earlier changes give way to it: the findings count
+/// as told, see [`Submission::told`].
+const TOLD_MAX: usize = 20 * 1024;
+
+pub(super) const OTHER_BRIEF: &str =
+    "The task was edited after this run. Start it again with the new goal.";
+
+pub(super) fn now() -> u64 {
+    HostClock.now()
+}
+
+/// The start of it, up to a whole letter.
+fn part(words: &str, max: usize) -> String {
+    if words.len() <= max {
+        return words.to_owned();
+    }
+    format!("{}\n[…]", &words[..words.floor_char_boundary(max)])
+}
+
+impl Run {
+    /// What the run after this one goes on from.
+    pub fn content(&self, basis: &Basis, bot: &str) -> Option<Content> {
+        let Some(made) = &self.made else {
+            return self.given.clone();
+        };
+        let told = basis
+            .record
+            .candidates()
+            .any(|known| known.commit == made.commit);
+        Some(Content {
+            commit: made.commit.clone(),
+            base: self.report.base.clone(),
+            makers: if told { vec![] } else { self.makers(bot) },
+        })
+    }
+}
+
+impl Controller {
+    /// `task` is as it is stored. The branch is read where the delivery will write.
+    pub(super) async fn facts(&self, basis: &Basis) -> Result<Facts, TaskError> {
+        let tip = match &basis.task.brief.delivery {
+            Some(branch) => self.tip(&basis.project, branch).await,
+            None => None,
+        };
+        basis.facts(tip, now())
+    }
+
+    /// None: it can't be read now.
+    async fn tip(&self, project: &Project, branch: &str) -> Option<String> {
+        let (tools, project, branch) = (self.tools(), project.clone(), branch.to_owned());
+        let tip = blocking(move || {
+            let git = checkout::git(&tools, &project, None)?;
+            Ok(checkout::tip(&git, &project, &branch))
+        });
+        tip.await.ok().flatten()
+    }
+
+    pub(super) async fn stages(
+        &self,
+        tasks: impl Iterator<Item = &String>,
+    ) -> Result<BTreeMap<String, Stage>, TaskError> {
+        let mut tips = BTreeMap::new();
+        let mut stages = BTreeMap::new();
+        for id in tasks {
+            let basis = match self.tasks.basis(id).await {
+                Ok(basis) => basis,
+                // The board shows the task as one for a newer Boki.
+                Err(TaskError::NeedsNewerBoki) => continue,
+                Err(error) => return Err(error),
+            };
+            if basis.record.candidates().next().is_none() || basis.project.binding.is_none() {
+                continue;
+            }
+            let tip = match &basis.task.brief.delivery {
+                None => None,
+                Some(branch) => {
+                    let key = (basis.project.id.clone(), branch.clone());
+                    if !tips.contains_key(&key) {
+                        let tip = self.tip(&basis.project, branch).await;
+                        tips.insert(key.clone(), tip);
+                    }
+                    tips[&key].clone()
+                }
+            };
+            let facts = basis.facts(tip, now())?;
+            stages.insert(id.clone(), decide(&basis.record, &facts).stage);
+        }
+        Ok(stages)
+    }
+
+    pub(super) async fn look(&self, task: &str) -> Result<Work, TaskError> {
+        // First, so that a check that ends meanwhile is never gone from both this and the record.
+        let checking = self.checks.checking(task);
+        let basis = self.tasks.basis(task).await?;
+        let verdict = decide(&basis.record, &self.facts(&basis).await?);
+        Ok(Work {
+            checking,
+            unkept: self.checks.unkept(task),
+            basis,
+            verdict,
+        })
+    }
+
+    /// Looking needs an answer of `hc` and GitHub from a moment ago, and deciding a new one. Ending a
+    /// check needs neither.
+    pub(crate) async fn work(
+        self: &Arc<Self>,
+        task: &str,
+        action: WorkAction,
+    ) -> Result<Work, TaskError> {
+        match action {
+            WorkAction::Look => _ = self.tasks.dependencies().readable().await?,
+            WorkAction::StopChecks => self.checks.stop(task),
+            WorkAction::RunChecks { candidate } => self.run_checks(task, &candidate).await?,
+            WorkAction::SendBack {
+                request,
+                candidate,
+                reason,
+                seen,
+            } => {
+                self.tasks.verified_task(task).await?;
+                let _guard = self.gate.lock().await;
+                let basis = self.tasks.basis(task).await?;
+                let facts = self.facts(&basis).await?;
+                let step = UserStep::SendBack { candidate, reason };
+                let store = self.tasks.evidence();
+                store.user(&request, step, seen, &facts).await?;
+            }
+        }
+        self.look(task).await
+    }
+
+    /// Puts up what a run made, once.
+    pub(super) async fn put_up(&self, run: &Run, made: Made) -> Result<(), TaskError> {
+        let request = format!("made-{}", run.report.thread);
+        let basis = self.tasks.basis(&run.task).await?;
+        if basis.record.entries.iter().any(|it| it.request == request) {
+            return Ok(());
+        }
+        let submission = Submission {
+            attempt: run.attempt,
+            replaces: run.replaces.clone(),
+            base: run.report.base.clone(),
+            commit: made.commit,
+            told: run.told,
+            implementers: run.makers(&self.bot),
+            limits: made.limits,
+        };
+        let facts = self.facts(&basis).await?;
+        // Its content is kept for the next run.
+        if facts.brief() != run.brief {
+            return Err(TaskError::Refused(OTHER_BRIEF));
+        }
+        let step = HostStep::Submit(submission);
+        self.tasks.evidence().host(&request, step, &facts).await?;
+        Ok(())
+    }
+
+    /// What the next run is told about the earlier ones. Empty for the first.
+    pub(super) async fn instructions(
+        &self,
+        basis: &Basis,
+        verdict: &Verdict,
+        given: Option<&Content>,
+        project: &Project,
+        base: &str,
+    ) -> Result<String, TaskError> {
+        let Some(given) = given else {
+            return Ok(String::new());
+        };
+        let mut words = vec!["\nThis continues earlier work on the same task.".to_owned()];
+        let record = &basis.record;
+        let reason = record
+            .entries
+            .iter()
+            .rev()
+            .find_map(|filed| match &filed.entry {
+                Entry::SentBack { reason, .. } => Some(reason.trim()),
+                _ => None,
+            });
+        if let Some(reason) = reason.filter(|reason| !reason.is_empty()) {
+            words.push(format!("The user sent it back: {}", reason));
+        }
+        // Those that came in while there was nothing to send back are not handed over yet.
+        let waiting = verdict.missing.iter().filter_map(|missing| match missing {
+            Missing::Blocking(fix) => Some(fix),
+            _ => None,
+        });
+        let fixes = verdict.fixes.iter().chain(waiting).map(|fix| {
+            let finding = &fix.finding;
+            format!(
+                "- {}\n  {}\n  {}",
+                finding.problem, finding.advice, finding.evidence
+            )
+        });
+        let fixes: Vec<_> = fixes.collect();
+        if !fixes.is_empty() {
+            words.push(format!("Put these right:\n{}", fixes.join("\n")));
+        }
+        let failed = failed_checks(basis);
+        if !failed.is_empty() {
+            words.push(format!("These checks didn’t pass:\n{}", failed.join("\n")));
+        }
+        if given.base == base {
+            words.push(format!(
+                "Its changes are in the checkout already. All changes since {base} count as the result."
+            ));
+        } else {
+            let (tools, project) = (self.tools(), project.clone());
+            let earlier = given.clone();
+            let diff = blocking(move || {
+                let git = checkout::git(&tools, &project, None)?;
+                let root = project.root.as_ref();
+                Ok(candidate::diff(&git, root, &earlier.base, &earlier.commit))
+            });
+            let told: usize = words.iter().map(String::len).sum();
+            words.push(format!(
+                "It was made on {}, and the task now begins at {base}, where the checkout is. Its \
+                 changes are not in the checkout. Bring them over as far as they are still right. \
+                 `git show {}` prints all of them:\n{}",
+                given.base,
+                given.commit,
+                part(&diff.await?, TOLD_MAX.saturating_sub(told))
+            ));
+        }
+        Ok(words.join("\n"))
+    }
+}
+
+/// The last result of each check of the last version, if it is not a pass.
+fn failed_checks(basis: &Basis) -> Vec<String> {
+    let Some(last) = basis.record.candidates().next_back() else {
+        return vec![];
+    };
+    let mut results = BTreeMap::new();
+    for (_, evidence) in basis.record.evidence() {
+        if let Fact::Check { check, outcome, .. } = &evidence.fact
+            && evidence.candidate == last.id
+            && evidence.by == By::Boki
+        {
+            results.insert(check, (*outcome, &evidence.covers));
+        }
+    }
+    let failed = results
+        .iter()
+        .filter(|(_, (outcome, _))| *outcome != Outcome::Passed);
+    failed
+        .map(|(check, (_, covers))| format!("- {check}: {covers}"))
+        .collect()
+}

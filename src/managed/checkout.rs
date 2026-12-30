@@ -1,200 +1,150 @@
-//! Git sees an isolated index when collecting evidence, never the user's staging area.
-use super::controller::{Run, error};
-use crate::tasks::TaskError;
+//! The working copies that Boki makes. No filter, no hook and no `git` of the repository runs here:
+//! an agent can have written any of them.
+
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 
-fn git(dir: &Path) -> Command {
-    let mut cmd = Command::new("git");
-    cmd.current_dir(dir)
-        .stdin(Stdio::null())
-        .env("GIT_TERMINAL_PROMPT", "0");
-    for key in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_COMMON_DIR",
-        "GIT_OBJECT_DIRECTORY",
-    ] {
-        cmd.env_remove(key);
+use super::controller::Run;
+use crate::command::{Answer, Fault, Git, Tools, run, working_in};
+use crate::delivery::inspect::{Target, contains, is_commit, target};
+use crate::tasks::{Project, TaskError};
+
+/// For writing or reading all files of a large project.
+const FILES_WITHIN: Duration = Duration::from_secs(600);
+
+impl From<Fault> for TaskError {
+    fn from(_: Fault) -> Self {
+        Self::Refused("Git gave no usable answer. Try again.")
     }
-    cmd
 }
 
-fn checked(cmd: &mut Command) -> Result<Vec<u8>, TaskError> {
-    let Output {
-        status,
-        stdout,
-        stderr,
-    } = cmd.output().map_err(error)?;
-    if !status.success() {
-        return Err(error(
-            String::from_utf8_lossy(&stderr)
-                .chars()
-                .take(500)
-                .collect::<String>(),
-        ));
-    }
-    Ok(stdout)
+/// For the project, also inside of the copy at `copy`.
+pub(super) fn git(tools: &Tools, project: &Project, copy: Option<&Path>) -> Result<Git, TaskError> {
+    let copy_name = copy.and_then(Path::to_str);
+    let more: Vec<_> = copy_name.into_iter().collect();
+    let git = tools.outside(&project.root, &project.common_dir, &more)?;
+    let folder = copy.unwrap_or(Path::new(&project.root));
+    Ok(git.without_filters(folder)?.0)
 }
 
-fn location(dir: &Path, ref_name: &str) -> Result<PathBuf, TaskError> {
-    let bytes = checked(git(dir).args(["rev-parse", "--path-format=absolute", ref_name]))?;
-    Path::new(String::from_utf8(bytes).map_err(error)?.trim_end())
-        .canonicalize()
-        .map_err(error)
+/// For a command that writes, or goes through all files.
+pub(super) fn work(
+    git: &Git,
+    folder: &Path,
+    arguments: &[&str],
+    variables: &[(&str, &OsStr)],
+    input: &[u8],
+) -> Result<Answer, Fault> {
+    let mut command = git.command(folder);
+    command
+        // The settings of the user may leave out some of the files.
+        .args(["-c", "core.sparseCheckout=false"])
+        .args(arguments)
+        .envs(variables.iter().copied());
+    run(command, input, FILES_WITHIN, "TERM")
 }
 
-pub(super) fn verify(run: &Run) -> Result<(), TaskError> {
+pub(super) fn location(git: &Git, folder: &Path, what: &str) -> Result<PathBuf, TaskError> {
+    let answer = git.read(folder, &["rev-parse", "--path-format=absolute", what])?;
+    let path = String::from_utf8(answer).map_err(|_| Fault)?;
+    let path = Path::new(path.trim_end()).canonicalize();
+    path.map_err(|_| TaskError::BindingChanged)
+}
+
+/// Whether the copy is still the one that Boki made for this run.
+pub(super) fn verify(git: &Git, run: &Run) -> Result<(), TaskError> {
     let dir = Path::new(&run.report.checkout);
-    if dir.canonicalize().map_err(error)? != dir
-        || location(dir, "--show-toplevel")? != dir
-        || location(dir, "--git-common-dir")? != Path::new(&run.common)
-        || location(dir, "--git-dir")? != run.git_dir
+    if dir.canonicalize().map_err(|_| TaskError::BindingChanged)? != dir
+        || location(git, dir, "--show-toplevel")? != dir
+        || location(git, dir, "--git-common-dir")? != Path::new(&run.common)
+        || location(git, dir, "--git-dir")? != run.git_dir
     {
         return Err(TaskError::BindingChanged);
     }
     Ok(())
 }
 
+/// A result can come before the last process has ended, also one that the agent only started.
 pub(super) fn idle(dir: &Path) -> Result<(), TaskError> {
-    // A result can precede the last worker process exiting, including grandchildren.
-    let out = checked(Command::new("/usr/sbin/lsof").args(["-nP", "-w", "-d", "cwd", "-F", "pn"]))?;
-    let mut pid = "";
-    let text = String::from_utf8_lossy(&out);
-    for line in text.lines() {
-        if let Some(n) = line.strip_prefix('p') {
-            pid = n
-        }
-        if let Some(cwd) = line.strip_prefix('n')
-            && Path::new(cwd).starts_with(dir)
-        {
-            return Err(error(format!(
-                "The working copy is still used by process {pid}."
-            )));
-        }
+    match working_in(dir)?.first() {
+        None => Ok(()),
+        Some(process) => Err(TaskError::Execution(format!(
+            "The working copy is still used by process {process}."
+        ))),
     }
-    if pid.is_empty() {
-        return Err(error("Could not check processes in this working copy."));
-    }
-    Ok(())
 }
 
-pub(super) fn create(root: &str, run: &Run) -> Result<PathBuf, TaskError> {
-    let origin = Path::new(root);
-    let dir = Path::new(&run.report.checkout);
-    if location(origin, "--git-common-dir")? != Path::new(&run.common) {
+/// A new copy with the files of `commit`. Its own Git directory.
+pub(super) fn open(
+    tools: &Tools,
+    project: &Project,
+    dir: &Path,
+    commit: &str,
+) -> Result<PathBuf, TaskError> {
+    let root = Path::new(&project.root);
+    let main = git(tools, project, None)?;
+    if location(&main, root, "--git-common-dir")? != Path::new(&project.common_dir) {
         return Err(TaskError::BindingChanged);
     }
-    let object = format!("{}^{{commit}}", run.report.base);
-    checked(git(origin).args(["cat-file", "-e", &object]))
-        .map_err(|_| error("Fetch the GitHub target in the selected repository first."))?;
+    let moved = TaskError::Refused("The working copy destination is already in use or has moved.");
     let parent = dir.parent().ok_or(TaskError::NoRepository)?;
-    std::fs::create_dir_all(parent).map_err(error)?;
-    if parent.canonicalize().map_err(error)? != parent || dir.try_exists().map_err(error)? {
-        return Err(error(
-            "The working copy destination is already in use or has moved.",
-        ));
+    std::fs::create_dir_all(parent).map_err(|e| TaskError::Execution(e.to_string()))?;
+    if parent.canonicalize().ok().as_deref() != Some(parent) || dir.symlink_metadata().is_ok() {
+        return Err(moved);
     }
-    checked(
-        git(origin)
-            .args(["worktree", "add", "--detach"])
-            .arg(dir)
-            .arg(&run.report.base),
-    )?;
-    let mut bound = run.clone();
-    bound.git_dir = location(dir, "--git-dir")?;
-    verify(&bound)?;
-    idle(dir)?;
-    Ok(bound.git_dir)
+    let name = dir.to_str().ok_or(TaskError::NoRepository)?;
+    let add = ["worktree", "add", "--no-checkout", "--detach", name, commit];
+    work(&main, root, &add, &[], &[])?.success()?;
+    // Settings can be for this copy alone, so only now is it known which programs to leave out.
+    let own = git(tools, project, Some(dir))?;
+    if location(&own, dir, "--git-common-dir")? != Path::new(&project.common_dir) {
+        return Err(TaskError::BindingChanged);
+    }
+    work(&own, dir, &["reset", "--hard", "--quiet"], &[], &[])?.success()?;
+    location(&own, dir, "--git-dir")
 }
 
-pub(super) fn changes(run: &Run) -> Result<(String, String, bool), TaskError> {
-    verify(run)?;
-    let dir = Path::new(&run.report.checkout);
-    idle(dir)?;
-    let temp = tempfile::tempdir().map_err(error)?;
-    let isolated = || {
-        let mut cmd = git(dir);
-        cmd.env("GIT_INDEX_FILE", temp.path().join("index"));
-        cmd
-    };
-    let base = &run.report.base;
-    checked(isolated().args(["read-tree", base]))?;
-    // Include new files and deletions without staging anything in either checkout.
-    checked(isolated().args(["add", "-N", "--all", "--", "."]))?;
-    let diff = || {
-        let mut cmd = isolated();
-        cmd.args([
-            "diff",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-color",
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
-            base,
-        ]);
-        cmd
-    };
-    let mut bytes = checked(diff().args(["--stat", "--patch", "--find-renames", "--"]))?;
-    let output = diff().args(["--check", "--"]).output().map_err(error)?;
-    if !output.status.success() && output.stdout.is_empty() {
-        return Err(error(String::from_utf8_lossy(&output.stderr)));
-    }
-    let mut check = if output.status.success() {
-        "git diff --check ✓".to_owned()
-    } else {
-        format!(
-            "git diff --check ✗\n{}",
-            String::from_utf8_lossy(&output.stdout)
-                .chars()
-                .take(2048)
-                .collect::<String>()
-        )
-    };
-    let changed = !bytes.is_empty();
-    if !changed {
-        check.push_str(" · No file changes");
-    }
-    // Reconstruct the candidate against an independent base index. A valid
-    // whitespace check alone cannot establish that the patch can be applied.
-    let patch = checked(diff().args(["--binary", "--full-index", "--"]))?;
-    let digest = crate::board::sha256_hex(&patch);
-    let mut applies = false;
-    if changed {
-        let file = temp.path().join("changes.patch");
-        std::fs::write(&file, &patch).map_err(error)?;
-        checked(isolated().args(["read-tree", base]))?;
-        let result = isolated()
-            .args(["apply", "--cached", "--check", "--whitespace=nowarn"])
-            .arg(file)
-            .output()
-            .map_err(error)?;
-        applies = result.status.success();
-        if applies {
-            check.push_str("\ngit apply --cached --check ✓");
+/// Where the work on a task begins: at the local branch that it goes into, or else where GitHub is.
+pub(super) fn base(
+    git: &Git,
+    project: &Project,
+    delivery: Option<&str>,
+    github: &str,
+) -> Result<String, TaskError> {
+    let root = Path::new(&project.root);
+    let refused = |why| Err(TaskError::Refused(why));
+    let is_here = is_commit(git, root, github)?;
+    let Some(branch) = delivery else {
+        return if is_here {
+            Ok(github.to_owned())
         } else {
-            check.push_str(&format!(
-                "\ngit apply --cached --check ✗ {}",
-                String::from_utf8_lossy(&result.stderr)
-                    .chars()
-                    .take(1200)
-                    .collect::<String>()
-            ));
+            refused("Fetch the GitHub target in the selected repository first.")
+        };
+    };
+    let local = match target(git, root, &format!("refs/heads/{branch}"))? {
+        Target::At(commit) => commit,
+        Target::Missing => return refused("The delivery branch isn’t in the local repository."),
+        Target::Alias => {
+            return refused("The delivery branch only points to another one. Choose that one.");
         }
+    };
+    if !is_here || contains(git, root, github, &local)? && github != local {
+        return refused("The local delivery branch is behind GitHub. Update it first.");
     }
-    check.push_str(&format!(
-        "\nBase {base} · patch {digest}\nProject tests not verified"
-    ));
-    if bytes.len() > 128 * 1024 {
-        bytes.truncate(128 * 1024);
-        bytes.extend_from_slice(
-            b"\n[Diff truncated at 128 KiB. Open the working copy for the full change.]",
+    if !contains(git, root, &local, github)? {
+        return refused(
+            "The local delivery branch and GitHub went different ways. Join them first.",
         );
     }
-    Ok((
-        String::from_utf8_lossy(&bytes).into_owned(),
-        check,
-        output.status.success() && applies,
-    ))
+    Ok(local)
+}
+
+/// Where the local branch is now, for judging what goes into it. None: it can't be told.
+pub(super) fn tip(git: &Git, project: &Project, branch: &str) -> Option<String> {
+    let root = Path::new(&project.root);
+    match target(git, root, &format!("refs/heads/{branch}")) {
+        Ok(Target::At(commit)) => Some(commit),
+        _ => None,
+    }
 }
