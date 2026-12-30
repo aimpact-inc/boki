@@ -112,6 +112,8 @@ pub trait StoreBackend: 'static {
     ) {
     }
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    fn active_code_task(&self, _answer: Answer<Option<crate::managed::Active>>) {}
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     fn manage(
         &self,
         _task: String,
@@ -783,6 +785,12 @@ impl BokiStore {
     ) {
         if let Some(backend) = self.backend.with(|b| b.clone()) {
             backend.preview_project(folder, remote, target, answer);
+        }
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    pub fn active_code_task(&self, answer: Answer<Option<crate::managed::Active>>) {
+        if let Some(backend) = self.backend.with(|b| b.clone()) {
+            backend.active_code_task(answer);
         }
     }
     #[cfg(not(any(target_os = "ios", target_os = "android")))]

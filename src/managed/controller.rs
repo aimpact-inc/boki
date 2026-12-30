@@ -34,6 +34,8 @@ pub(super) struct Run {
     pub core: String,
     pub launch: Option<Launch>,
     pub receipt: Option<Receipt>,
+    /// Git evidence is intact. Only a transient dependency check is outstanding.
+    pending_check: Option<String>,
     #[serde(skip)]
     version: Option<u64>,
 }
@@ -155,6 +157,23 @@ impl Controller {
     async fn pending(&self) -> Result<Vec<String>, TaskError> {
         Ok(keys(&*self.db, &self.tenant, AREA, ACTIVE, "").await?)
     }
+    pub(crate) async fn active(&self) -> Result<Option<super::Active>, TaskError> {
+        let _guard = self.gate.lock().await;
+        let pending = self.pending().await?;
+        match pending.as_slice() {
+            [] => Ok(None),
+            [id] => {
+                let run = self
+                    .load(id)
+                    .await?
+                    .filter(|r| r.active())
+                    .ok_or(TaskError::Stale)?;
+                Ok(Some((run.task, run.revision, run.report.generation)))
+            }
+            _ => Err(TaskError::Stale),
+        }
+    }
+
     pub(crate) async fn before_change(
         &self,
         action: &TaskAction,
@@ -272,6 +291,7 @@ impl Controller {
             git_dir: PathBuf::new(),
             launch: None,
             receipt: None,
+            pending_check: None,
             version: previous.and_then(|r| r.version),
             report: Report {
                 generation: previous.map_or(1, |old| old.report.generation + 1),
@@ -391,14 +411,26 @@ impl Controller {
     }
 
     async fn check_candidate(&self, run: &mut Run) {
-        if run.report.phase == Phase::Review
-            && let Err(e) = self.verify_launch(run).await
-        {
-            run.set(
-                Phase::Failed,
-                format!("Recheck the original candidate before retrying. {e}"),
-            );
-            run.report.check.push_str(" · Stale candidate");
+        run.pending_check = None;
+        if run.report.phase != Phase::Review {
+            return;
+        }
+        match self.verify_launch(run).await {
+            Ok(_) => {}
+            Err(TaskError::BindingChanged | TaskError::Stale) => {
+                run.set(
+                    Phase::Failed,
+                    "The candidate no longer matches its original target.",
+                );
+                run.report.check.push_str(" · Stale candidate");
+            }
+            Err(e) => {
+                run.pending_check = Some(e.to_string());
+                run.set(
+                    Phase::Failed,
+                    format!("Verification pending. Refresh to check again. {e}"),
+                );
+            }
         }
     }
 
@@ -457,20 +489,31 @@ impl Controller {
             run.set(Phase::Stopping, "Stopping the Worker");
             self.save(&mut run, None).await?;
             let cancelled = host.stop_code_thread(&run.report.thread).await?;
-            if !cancelled {
-                if let (Some(launch), Some(receipt)) = (&run.launch, &run.receipt) {
-                    execution::stop(launch, receipt).await.map_err(error)?;
-                } else if run.launch.is_none() {
-                    run.set(Phase::Stopped, "Stopped before execution.");
-                    self.save(&mut run, None).await?;
-                }
+            // Dispatch takes this same lock and requires Running. No submitted intent
+            // means a cancelled queued turn cannot still launch, even if it has no Last.
+            if run.launch.is_none() {
+                run.set(Phase::Stopped, "Stopped before execution.");
+                self.save(&mut run, None).await?;
+            } else if !cancelled && let (Some(launch), Some(receipt)) = (&run.launch, &run.receipt)
+            {
+                execution::stop(launch, receipt).await.map_err(error)?;
             }
         }
         if run.active() {
             self.reconcile(&mut run).await?
-        } else if run.report.phase == Phase::Review {
+        } else if run.report.phase == Phase::Review || run.pending_check.is_some() {
             let old = run.report.clone();
-            self.collect(&mut run, Phase::Review).await?;
+            if let Err(e) = self.collect(&mut run, Phase::Review).await {
+                run.pending_check = Some(e.to_string());
+                run.set(
+                    Phase::Failed,
+                    format!("Cannot verify the working copy. Refresh or retry. {e}"),
+                );
+                if run.report != old {
+                    self.save(&mut run, None).await?;
+                }
+                return Ok(Some(run.report));
+            }
             if old.check != run.report.check || old.diff != run.report.diff {
                 run.set(
                     Phase::Failed,

@@ -125,7 +125,15 @@ pub(super) fn changes(run: &Run) -> Result<(String, String, bool), TaskError> {
     checked(isolated().args(["add", "-N", "--all", "--", "."]))?;
     let diff = || {
         let mut cmd = isolated();
-        cmd.args(["diff", "--no-ext-diff", "--no-textconv", "--no-color", base]);
+        cmd.args([
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            base,
+        ]);
         cmd
     };
     let mut bytes = checked(diff().args(["--stat", "--patch", "--find-renames", "--"]))?;

@@ -5471,6 +5471,14 @@ impl PersonalHostBridge {
         self.tasks.preview(folder, remote, target).await
     }
 
+    /// Desktop-only recovery handle, also available when GitHub cannot be reached.
+    pub async fn active_code_task(&self) -> Result<Option<crate::managed::Active>, TaskError> {
+        #[cfg(target_os = "macos")]
+        return self.managed.active().await;
+        #[cfg(not(target_os = "macos"))]
+        Ok(None)
+    }
+
     pub async fn manage(
         &self,
         task: &str,

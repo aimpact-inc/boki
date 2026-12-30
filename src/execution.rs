@@ -20,7 +20,8 @@ use tokio::net::UnixListener;
 use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
 
-use crate::code::hc::{Fault, call_on};
+use crate::code::hc::{CoreCall, Fault, call_on};
+use crate::managed::Controller;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Launch {
@@ -169,7 +170,13 @@ async fn ended(launch: &Launch, receipt: &Receipt) -> Result<(), StillRunning> {
 
 /// Only a scoped, approval-gated thread can use the managed path. The normal Device sets its
 /// per-attempt tool gate just before opening the runtime.
-pub fn bind(work: &mut Work, launch: &Launch, worker: &Path) -> Result<(), String> {
+pub fn bind(
+    work: &mut Work,
+    launch: &Launch,
+    worker: &Path,
+    owner: Arc<Controller>,
+    thread: &str,
+) -> Result<(), String> {
     let can = work.runtime.descriptor();
     let mut writers = work
         .launch
@@ -194,6 +201,8 @@ pub fn bind(work: &mut Work, launch: &Launch, worker: &Path) -> Result<(), Strin
         inner: work.runtime.clone(),
         launch: launch.clone(),
         program: worker.to_owned(),
+        owner,
+        thread: thread.to_owned(),
     });
     Ok(())
 }
@@ -202,6 +211,8 @@ struct Managed {
     inner: Arc<dyn Runtime>,
     launch: Launch,
     program: PathBuf,
+    owner: Arc<Controller>,
+    thread: String,
 }
 
 fn failed(reason: impl ToString) -> OpenError {
@@ -225,20 +236,20 @@ impl Managed {
             "labels": self.launch.labels(),
             "no_parent":true, "no_notify":true,
         });
-        // A lost response after submission cannot release the checkout. The Host has the intent
-        // and can look up its terminal by labels without issuing another run.
-        match call_on(
-            &self.launch.socket,
-            &self.launch.core_id,
-            "terminal.run",
-            &params,
-        )
-        .await
-        {
-            Ok(terminal) => Ok(self.launch.check(terminal).map_err(StillRunning)?),
-            Err(Fault::Refused) => Err(failed("The core refused to start the managed terminal.")),
-            Err(_) => Err(StillRunning(UNKNOWN.into()).into()),
-        }
+        let call = CoreCall::open(&self.launch.socket, &self.launch.core_id)
+            .await
+            .map_err(|_| failed("Cannot reach the original core."))?;
+        self.owner
+            .dispatch(&self.thread, &self.launch, async {
+                match call.send("terminal.run", &params).await {
+                    Ok(terminal) => Ok(self.launch.check(terminal).map_err(StillRunning)?),
+                    Err(Fault::Refused) => {
+                        Err(failed("The core refused to start the managed terminal."))
+                    }
+                    Err(_) => Err(StillRunning(UNKNOWN.into()).into()),
+                }
+            })
+            .await
     }
 }
 
