@@ -13,8 +13,8 @@ use image::{ImageFormat, ImageReader, Limits};
 
 const MAX_BYTES: u64 = 12 * 1024 * 1024;
 const SIDE: u32 = 8192;
-const PIXELS: u64 = 20_000_000;
-const BAD_IMAGE: &str = "Choose a PNG or JPEG screenshot up to 12 MB and 20 megapixels.";
+const PIXELS: u64 = 8192 * 4320;
+const BAD_IMAGE: &str = "Choose a PNG or JPEG screenshot up to 12 MB and 8192 × 4320 pixels.";
 const GONE: &str = "This screenshot is missing or has changed.";
 const PICTURES: &str = "task-screenshots";
 

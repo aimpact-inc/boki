@@ -944,8 +944,6 @@
   "work.old": "不再有效",
   "work.addScreenshot": "添加截图",
   "work.screenshotLocal": "仅保存在本机，不发送给复核者。",
-  "work.badScreenshot": "请选择 12 MB、2,000 万像素以内的 PNG 或 JPEG。",
-  "work.missingScreenshot": "截图已丢失或被修改。",
   "work.screenshot": "截图",
   "work.you": "你",
   "work.blocks": "要求修改",
@@ -1130,6 +1128,8 @@
   "said.workerNoTerminal": "执行器没有请求托管终端。",
   "said.workerCancelled": "启动已取消。",
   "said.mergeUnknown": "Boki 里没有这次合入。",
+  "said.screenshotBad": "请选择 12 MB、8192 × 4320 像素以内的 PNG 或 JPEG 截图。",
+  "said.screenshotGone": "截图已丢失或被修改。",
   "said.mergeNoId": "这次合入缺少有效标识。",
   "said.mergeNoCommit": "这不是完整的提交编号。"
 }

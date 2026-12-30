@@ -1667,7 +1667,8 @@ async fn screenshots_belong_to_the_selected_candidate_and_never_replace_acceptan
             .is_err()
     );
     let mut data = std::io::Cursor::new(Vec::new());
-    DynamicImage::new_rgba8(480, 300)
+    // A whole screen of a Pro Display XDR.
+    DynamicImage::new_luma8(6016, 3384)
         .write_to(&mut data, ImageFormat::Png)
         .unwrap();
     let attached = press(&host, &task, attach(data.into_inner()))
@@ -1685,14 +1686,14 @@ async fn screenshots_belong_to_the_selected_candidate_and_never_replace_acceptan
         .await
         .unwrap()
         .unwrap();
-    assert_eq!((preview.width, preview.height), (240, 150));
+    assert_eq!((preview.width, preview.height), (240, 135));
     assert_eq!(preview.commit, commit_of(&before));
     let full = host
         .screenshot(&task.id, Some(&preview.evidence), true)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!((full.width, full.height), (480, 300));
+    assert_eq!((full.width, full.height), (6016, 3384));
     assert!(
         host.screenshot(&task.id, Some("../path"), true)
             .await

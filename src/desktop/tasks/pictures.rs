@@ -48,7 +48,7 @@ pub(super) fn attachments(d: Desk, work: &Work) -> impl IntoElement {
                                 return;
                             }
                             let Ok(Ok(picture)) = read else {
-                                toast_error(tr("work.badScreenshot"));
+                                toast_error(tr("said.screenshotBad"));
                                 return;
                             };
                             let Ok(request) = new_id("screenshot") else {
@@ -117,7 +117,7 @@ pub(super) fn preview(d: Desk, task: String, evidence: Option<String>) -> impl I
                     match ask(|answer| d.store.screenshot(task, Some(id), true, answer)).await {
                         Ok(Some(picture)) => original.set(Some(picture)),
                         _ => {
-                            toast_error(tr("work.missingScreenshot"));
+                            toast_error(tr("said.screenshotGone"));
                         }
                     }
                 });

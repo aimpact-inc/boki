@@ -12,7 +12,7 @@ use boki_app::bridge::PersonalHostBridge;
 use boki_app::managed::{Action, Phase, Work, WorkAction};
 use boki_app::tasks::{
     By, Candidate, Fact, Missing, Opinion, Relation, Reviews, Rules, Seat, Stage, Step, TaskAction,
-    TaskDone, Worth,
+    TaskDone, TaskError, Worth,
 };
 use byok_store::SqliteStore;
 use byok_store::runs::RunStore as _;
