@@ -90,6 +90,13 @@ struct Connection {
 #[derive(Deserialize)]
 struct Reply {
     result: Option<Value>,
+    error: Option<RpcError>,
+}
+
+#[derive(Deserialize)]
+struct RpcError {
+    #[serde(rename = "code")]
+    _code: i64,
 }
 
 impl Connection {
@@ -153,7 +160,11 @@ fn request(method: &str, params: &Value) -> Vec<u8> {
 
 fn answer<T: DeserializeOwned>(line: &[u8]) -> Result<T, Fault> {
     let reply: Reply = serde_json::from_slice(line).map_err(|_| Fault::Outdated)?;
-    let result = reply.result.ok_or(Fault::Refused)?;
+    let result = match (reply.result, reply.error) {
+        (Some(value), None) => value,
+        (None, Some(_)) => return Err(Fault::Refused),
+        _ => return Err(Fault::Outdated),
+    };
     serde_json::from_value(result).map_err(|_| Fault::Outdated)
 }
 
@@ -163,22 +174,41 @@ async fn within<T>(work: impl Future<Output = Result<T, Fault>>) -> Result<T, Fa
         .unwrap_or(Err(Fault::Down))
 }
 
-/// The effect must use the exact core on which the owner saw the target.
+/// Connect and check identity before marking a launch as possibly sent.
+pub(crate) struct CoreCall(Connection);
+
+impl CoreCall {
+    pub(crate) async fn open(socket: &Path, core_id: &str) -> Result<Self, Fault> {
+        let connection = within(Connection::open(socket, false)).await?;
+        if connection.core_id != core_id {
+            return Err(Fault::Refused);
+        }
+        Ok(Self(connection))
+    }
+
+    pub(crate) async fn send<T: DeserializeOwned>(
+        mut self,
+        method: &str,
+        params: &Value,
+    ) -> Result<T, Fault> {
+        within(async {
+            self.0.to.write_all(&request(method, params)).await?;
+            answer(&self.0.line().await?)
+        })
+        .await
+    }
+}
+
 pub(crate) async fn call_on<T: DeserializeOwned>(
     socket: &Path,
     core_id: &str,
     method: &str,
     params: &Value,
 ) -> Result<T, Fault> {
-    within(async {
-        let mut connection = Connection::open(socket, false).await?;
-        if connection.core_id != core_id {
-            return Err(Fault::Refused);
-        }
-        connection.to.write_all(&request(method, params)).await?;
-        answer(&connection.line().await?)
-    })
-    .await
+    CoreCall::open(socket, core_id)
+        .await?
+        .send(method, params)
+        .await
 }
 
 /// What changes from now on.

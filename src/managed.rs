@@ -3,6 +3,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::tasks::{Basis, Seen, Verdict};
 
+/// Task id, task revision and execution generation. No project data is needed to stop.
+pub type Active = (String, u64, u64);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Start,

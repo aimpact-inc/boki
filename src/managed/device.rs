@@ -63,10 +63,50 @@ impl Admission for ProjectAdmission {
         let mut scope = place.clone();
         scope.home = launch.checkout.clone();
         let mut work = self.inner.admit(offer, content, &scope).await?;
-        execution::bind(&mut work, &launch, worker).map_err(refused)?;
+        execution::bind(&mut work, &launch, worker, c.clone(), thread).map_err(refused)?;
         run.set(Phase::Running, "Starting the Worker in hc");
-        run.launch = Some(launch);
         c.save(&mut run, None).await.map_err(refused)?;
         Ok(work)
+    }
+}
+
+impl Controller {
+    /// Only a confirmed refusal clears the intent. A timeout, invalid response or crash
+    /// after the write still requires a lookup on the original core before reuse.
+    pub(crate) async fn dispatch(
+        &self,
+        thread: &str,
+        launch: &Launch,
+        send: impl Future<Output = Result<execution::Receipt, byok_runtime::OpenError>> + Send,
+    ) -> Result<execution::Receipt, byok_runtime::OpenError> {
+        use byok_runtime::{OpenError, StillRunning};
+        let failed = |e: crate::tasks::TaskError| OpenError::Failed(e.to_string());
+        let _guard = self.gate.lock().await;
+        let mut run = self.by_thread(thread).await.map_err(failed)?;
+        if run.report.phase != Phase::Running
+            || run.launch.is_some()
+            || run.task != launch.task
+            || run.core != launch.core_id
+            || launch.checkout != std::path::Path::new(&run.report.checkout)
+        {
+            return Err(OpenError::Failed(
+                "The original attempt no longer holds this checkout.".into(),
+            ));
+        }
+        run.launch = Some(launch.clone());
+        self.save(&mut run, None).await.map_err(failed)?;
+        let result = send.await;
+        match &result {
+            Ok(receipt) => {
+                run.receipt = Some(receipt.clone());
+                run.report.terminal = Some(receipt.address.clone());
+            }
+            Err(OpenError::Failed(_)) => run.launch = None,
+            Err(_) => return result,
+        }
+        self.save(&mut run, None)
+            .await
+            .map_err(|e| StillRunning(e.to_string()))?;
+        result
     }
 }

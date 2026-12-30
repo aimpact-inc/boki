@@ -573,6 +573,24 @@ impl Desk {
         });
     }
 
+    /// Recovery belongs to the unavailable page. Do not load the board or replace a
+    /// newer attempt that reached this window while the Host was answering.
+    pub(super) fn recover_active(self, code: CodeStore) {
+        let generation = self.generation.get();
+        let previous = self.active.get_untracked();
+        spawn(async move {
+            let Ok(active) = ask(|answer| self.store.active_code_task(answer)).await else {
+                return;
+            };
+            if generation == self.generation.get()
+                && previous == self.active.get_untracked()
+                && !untracked(|| super::code::ready(code))
+            {
+                self.active.set(active);
+            }
+        });
+    }
+
     /// Capture the displayed attempt in the button. A later attempt must never receive
     /// a click that was meant for this one.
     pub fn safe_stop(self) -> impl IntoElement {

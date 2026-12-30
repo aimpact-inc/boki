@@ -51,6 +51,7 @@ enum DesktopCmd {
     Board(crate::board::BoardAction),
     TaskCommand(TaskCommand, Answer<TaskDone>),
     Tasks(TaskQuery, Answer<TaskView>),
+    CodeRecovery(Answer<Option<crate::managed::Active>>),
     Manage(
         String,
         u64,
@@ -618,6 +619,9 @@ impl StoreBackend for DesktopHostBackend {
         let _ = self
             .tx
             .send(DesktopCmd::PreviewProject(folder, remote, target, answer));
+    }
+    fn active_code_task(&self, answer: Answer<Option<crate::managed::Active>>) {
+        let _ = self.tx.send(DesktopCmd::CodeRecovery(answer));
     }
     fn manage(
         &self,
@@ -1241,6 +1245,10 @@ fn attach_backend(store: BokiStore, ask: bool) {
                                     let _=answer.send(Err(TaskError::Updating));
                                     continue;
                                 }
+                                DesktopCmd::CodeRecovery(answer)=>{
+                                    let _=answer.send(Err(TaskError::Updating));
+                                    continue;
+                                }
                                 DesktopCmd::Manage(_,_,_,answer)=>{
                                     let _=answer.send(Err(TaskError::Updating));
                                     continue;
@@ -1746,6 +1754,13 @@ fn attach_backend(store: BokiStore, ask: bool) {
                                 let bridge = Arc::clone(&bridge);
                                 tokio::spawn(async move {
                                     let _=answer.send(bridge.preview_project(&folder,remote.as_deref(),target.as_deref()).await);
+                                });
+                                continue;
+                            }
+                            DesktopCmd::CodeRecovery(answer) => {
+                                let bridge=Arc::clone(&bridge);
+                                tokio::spawn(async move{
+                                    let _=answer.send(bridge.active_code_task().await);
                                 });
                                 continue;
                             }
