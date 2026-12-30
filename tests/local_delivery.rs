@@ -209,6 +209,10 @@ impl Stage {
             }),
             checkout: Some(Checkout {
                 id: "checkout-1".into(),
+                owner: boki_app::git::WorktreeIdentity::identify(
+                    &self.task,
+                    Path::new(&self.git(&self.task, &["rev-parse", "--absolute-git-dir"])),
+                ),
                 folder: text(&self.task),
             }),
         }
@@ -1495,10 +1499,32 @@ async fn the_checkout_of_the_task_stays_and_says_why() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_receipt_without_an_identity_cannot_authorize_cleanup() {
+    let stage = Stage::with_candidate();
+    let boki = stage.open();
+    boki.deliver(stage.order("one"), vec![], NOW).await.unwrap();
+    let left = boki.left("checkout-1").await.unwrap().unwrap();
+    let mut old = serde_json::to_value(left).unwrap();
+    old["format"] = json!(1);
+    old["checkout"].as_object_mut().unwrap().remove("owner");
+    stage
+        .save(
+            "boki.checkout_cleanup",
+            "checkout-1",
+            &old.to_string(),
+            None,
+        )
+        .await;
+
+    let left = boki.cleanup("checkout-1", NOW).await.unwrap().unwrap();
+    assert_eq!(left.reasons, [Keep::NotAWorktree]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_receipt_that_could_not_be_saved_stops_the_delivery_before_the_write() {
     let stage = Stage::with_candidate();
     let base = stage.at_ref("main");
-    let newer = json!({ "format": 2 }).to_string();
+    let newer = json!({ "format": 3 }).to_string();
     stage
         .save("boki.checkout_cleanup", "checkout-1", &newer, None)
         .await;
@@ -1516,7 +1542,7 @@ async fn what_a_newer_boki_wrote_stays_and_keeps_its_branch() {
     stage.around("before", r#"case "$*" in *read-tree*) exit 128;; esac"#);
     boki.deliver(stage.order("one"), vec![], NOW).await.unwrap();
     stage.calm();
-    let body = json!({ "format": 2, "delivery": "unlike today" }).to_string();
+    let body = json!({ "format": 3, "delivery": "unlike today" }).to_string();
     stage
         .save("boki.delivery", "one", &body, Some("acceptance-1"))
         .await;

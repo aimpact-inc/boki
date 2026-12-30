@@ -882,7 +882,7 @@
   "deliver.copyRemoved": "The working copy was removed",
   "deliver.copyKept": "The working copy is still there",
   "deliver.keepNotChecked": "Boki couldn’t check all of it.",
-  "deliver.keepNotAWorktree": "Git no longer knows it as a copy of this project.",
+  "deliver.keepNotAWorktree": "Boki couldn’t verify that this is the original working copy for this task.",
   "deliver.keepInUse": "A program still works in it.",
   "deliver.keepNotInCandidate": "It has changes or commits that this version doesn’t have.",
   "deliver.keepIgnored": "It has files that Git ignores, such as a build or a .env.",

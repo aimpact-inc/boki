@@ -67,6 +67,9 @@ pub struct Repository {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Checkout {
     pub id: String,
+    /// Only the original run can establish ownership. Older records cannot authorize removal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner: Option<crate::git::WorktreeIdentity>,
     /// Canonical.
     pub folder: String,
 }
@@ -286,7 +289,7 @@ pub struct Cleanup {
 pub enum Keep {
     /// Nobody could look at all of it, or not yet. One with a submodule stays like this.
     NotChecked,
-    /// It is gone, or not a linked worktree of the project.
+    /// The original linked worktree of this task could not be verified.
     NotAWorktree,
     /// Processes work in it.
     InUse,

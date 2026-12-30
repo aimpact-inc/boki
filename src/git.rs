@@ -14,14 +14,66 @@ pub struct Repository {
     pub common: PathBuf,
 }
 
+/// The two directories of a linked worktree can be replaced independently.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WorktreeIdentity {
+    directory: (u64, u64),
+    admin: (u64, u64),
+}
+
+#[cfg(target_os = "macos")]
+impl WorktreeIdentity {
+    /// Both directions must still name this checkout before running Git there.
+    pub(crate) fn linked(copy: &Path) -> Option<(PathBuf, Self)> {
+        let link = copy.join(".git");
+        if !link.symlink_metadata().ok()?.is_file() {
+            return None;
+        }
+        let admin = linked_dir(copy)?.canonicalize().ok()?;
+        let back = fs::read_to_string(admin.join("gitdir")).ok()?;
+        if admin.join(back.trim_end()).canonicalize().ok()? != link {
+            return None;
+        }
+        let owner = Self::identify(copy, &admin)?;
+        Some((admin, owner))
+    }
+
+    pub(crate) fn matches(&self, copy: &Path) -> bool {
+        Self::linked(copy).is_some_and(|(_, found)| found == *self)
+    }
+
+    pub(crate) fn was_created_in(&self, folder: &fs::File) -> bool {
+        use std::os::unix::fs::MetadataExt as _;
+
+        folder
+            .metadata()
+            .is_ok_and(|m| (m.dev(), m.ino()) == self.directory)
+    }
+
+    pub fn identify(copy: &Path, git_dir: &Path) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let identity = |path: &Path| {
+            let meta = fs::symlink_metadata(path).ok()?;
+            (meta.is_dir() && path.canonicalize().ok()? == path).then_some((meta.dev(), meta.ino()))
+        };
+        Some(Self {
+            directory: identity(copy)?,
+            admin: identity(git_dir)?,
+        })
+    }
+}
+
+fn linked_dir(at: &Path) -> Option<PathBuf> {
+    let link = fs::read_to_string(at.join(".git")).ok()?;
+    Some(at.join(link.strip_prefix("gitdir:")?.trim()))
+}
+
 /// None outside of a repository. `folder` is canonical.
 pub fn repository(folder: &Path) -> Option<Repository> {
     let at = folder.ancestors().find(|at| at.join(".git").exists())?;
-    let link = fs::read_to_string(at.join(".git")).ok();
-    let own = link
-        .as_deref()
-        .and_then(|link| link.strip_prefix("gitdir:"))
-        .map(|own| at.join(own.trim()));
+    let own = linked_dir(at);
     // The `.git` of a submodule is a file too, but names no common directory.
     let shared = own.as_ref().and_then(|own| {
         let common = fs::read_to_string(own.join("commondir")).ok()?;
