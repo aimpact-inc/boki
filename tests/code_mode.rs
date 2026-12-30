@@ -1184,6 +1184,7 @@ impl boki_app::store::StoreBackend for BoardFixture {
             id: "test-project".into(),
             common_dir: format!("{folder}/.git"),
             root: folder,
+            core_id: Some("fixture".into()),
             binding: Some(GitHubBinding {
                 host: "github.com".into(),
                 account_id: 1,
