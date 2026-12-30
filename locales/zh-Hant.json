@@ -872,6 +872,7 @@
   "deliver.hasPartHint": "其中一部分後來在那裡改過。Boki 只記下合入，不寫入任何內容。",
   "deliver.cant": "現在還不能合入 %{branch}",
   "deliver.files": "%{files}，以及另外 %{count} 個",
+  "deliver.unverified": "請核對本機分支是否包含目前的 GitHub 目標，再試一次。",
   "deliver.unseen": "Boki 沒能查看 %{branch}。請重新整理再試。",
   "deliver.waits": "要先核對另一次向 %{branch} 的合入",
   "deliver.merging": "正在合入 %{branch}…",

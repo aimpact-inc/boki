@@ -72,6 +72,8 @@ pub struct Handover {
     pub changed_later: bool,
     /// The preview was needed, and Git gave no answer.
     pub unseen: bool,
+    /// The local target couldn't be checked against GitHub.
+    pub target_unverified: bool,
     pub leftover: Option<Leftover>,
 }
 
@@ -335,6 +337,16 @@ impl Controller {
             Ok(deliveries) => deliveries.preview(aim).await.ok(),
             Err(_) => None,
         };
+        if preview.as_ref().is_some_and(|it| {
+            matches!(
+                it.verdict,
+                delivery::Verdict::Ready | delivery::Verdict::UpToDate
+            )
+        }) && self.verified_tip(basis).await.is_err()
+        {
+            handover.target_unverified = true;
+            return Ok(Some(handover));
+        }
         if let Some(preview) = &preview
             && preview.verdict == delivery::Verdict::UpToDate
             && let Some(now) = &preview.now
@@ -406,7 +418,6 @@ impl Controller {
         if merge.is_some() {
             self.settle_left().await?;
         }
-        self.tasks.verified_task(task).await?;
         let guard = self.gate.lock().await;
         let basis = self.tasks.basis(task).await?;
         let known = accept.as_ref().is_some_and(|request| {
@@ -421,7 +432,7 @@ impl Controller {
             let step = UserStep::Accept {
                 candidate: candidate.clone(),
             };
-            let facts = self.facts(&basis).await?;
+            let facts = self.verified_facts(&basis).await?;
             let store = self.tasks.evidence();
             record = store
                 .user(request, step, shown.seen, &facts)
@@ -460,7 +471,6 @@ impl Controller {
     ) -> Result<Option<(Order, Vec<byok_store::runs::RowCheck>, Merging)>, TaskError> {
         // Again, because the acceptance is in it now.
         let basis = self.tasks.basis(task).await?;
-        let facts = self.facts(&basis).await?;
         let past = self.past(&basis).await?;
         if past.all.iter().any(|it| it.request == merge.request) {
             return Ok(None);
@@ -468,6 +478,7 @@ impl Controller {
         if !shown.is_of(&basis) || basis.record.revision() != record {
             return Err(TaskError::Stale);
         }
+        let facts = self.verified_facts(&basis).await?;
         let verdict = decide(&basis.record, &facts);
         let version = verdict.candidate.as_ref().filter(|it| it.id == candidate);
         let version = version.ok_or(TaskError::Stale)?;
@@ -529,8 +540,26 @@ impl Controller {
         let done = tokio::spawn(async move {
             let _merging = merging;
             let (request, acceptance) = (order.request.clone(), order.acceptance.clone());
+            let (host, task, expected) =
+                (this.clone(), order.task.clone(), order.aim.expected.clone());
+            let verify = async move {
+                let changed = || {
+                    DeliveryError::Refused(
+                        "Verify the local delivery branch against the current GitHub target before merging.",
+                    )
+                };
+                let basis = host.tasks.basis(&task).await.map_err(|_| changed())?;
+                if host.verified_tip(&basis).await.map_err(|_| changed())? != Some(expected) {
+                    return Err(changed());
+                }
+                Ok(())
+            };
             let delivered = match this.handing.ready().await {
-                Ok(deliveries) => deliveries.deliver(order, checks, now()).await,
+                Ok(deliveries) => {
+                    deliveries
+                        .deliver_verified(order, checks, now(), verify)
+                        .await
+                }
                 Err(error) => return Ok(Written::Not(error)),
             };
             let error = match delivered {
@@ -620,6 +649,7 @@ impl Controller {
     }
 
     pub(super) async fn clear_copy(self: &Arc<Self>, task: &str) -> Result<(), TaskError> {
+        self.tasks.verified_task(task).await?;
         let past = self.past(&self.tasks.basis(task).await?).await?;
         let done = |it: &&Delivery| matches!(it.outcome, Outcome::Delivered { .. });
         let delivery = past.all.iter().rev().find(done);
@@ -656,6 +686,10 @@ impl Controller {
         else {
             return Ok(());
         };
+        let (_, current, _, _) = self.tasks.verified_task(task).await?;
+        if current != project {
+            return Err(TaskError::BindingChanged);
+        }
         let head = head?;
         let (tools, original) = (self.tools(), checkout.clone());
         let removed = blocking(move || {

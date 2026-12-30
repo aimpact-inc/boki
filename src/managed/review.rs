@@ -224,7 +224,7 @@ impl Controller {
         let model = host.code_model().await?;
 
         let basis = self.tasks.basis(task).await?;
-        let verdict = decide(&basis.record, &self.facts(&basis).await?);
+        let verdict = decide(&basis.record, &self.verified_facts(&basis).await?);
         let version = verdict.candidate.clone().filter(|it| it.id == candidate);
         let version = version.ok_or(TaskError::Stale)?;
         if !verdict.allows(Step::AskReview) {
@@ -376,20 +376,17 @@ impl Controller {
     async fn is_wanted(&self, asked: &Asked) -> Result<(), &'static str> {
         const CHANGED: &str =
             "The task, its rules or its target changed before this reviewer was asked.";
-        if let Err(why) = self.tasks.verified_task(&asked.task).await {
-            return Err(match why {
-                TaskError::Dependency(_) => {
-                    "Your coding terminals or GitHub could not be reached, so this reviewer was not asked."
-                }
-                _ => CHANGED,
-            });
-        }
         let looked = async {
             let basis = self.tasks.basis(&asked.task).await?;
-            let facts = self.facts(&basis).await?;
+            let facts = self.verified_facts(&basis).await?;
             Ok::<_, TaskError>((decide(&basis.record, &facts), basis, facts))
         };
-        let (verdict, basis, facts) = looked.await.map_err(|_| CHANGED)?;
+        let (verdict, basis, facts) = looked.await.map_err(|why| match why {
+            TaskError::Dependency(_) => {
+                "Your coding terminals or GitHub could not be reached, so this reviewer was not asked."
+            }
+            _ => CHANGED,
+        })?;
         let mut rounds = basis.record.rounds();
         let round = rounds.find(|round| round.seats.iter().any(|seat| seat.id == asked.seat));
         let policy = facts.policy.as_ref().map(|policy| policy.fingerprint());

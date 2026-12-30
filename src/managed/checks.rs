@@ -241,9 +241,7 @@ impl Controller {
                     this.checks.lose(Some(unkept));
                     return;
                 }
-                if stop.load(Ordering::SeqCst)
-                    || this.tasks.verified_task(&started.task).await.is_err()
-                {
+                if stop.load(Ordering::SeqCst) {
                     return;
                 }
                 let begun = this.begin(&started.task, &started.candidate, &mut done);
@@ -263,7 +261,7 @@ impl Controller {
     ) -> Result<Option<(Basis, Started)>, TaskError> {
         let _guard = self.gate.lock().await;
         let basis = self.tasks.basis(task).await?;
-        let verdict = decide(&basis.record, &self.facts(&basis).await?);
+        let verdict = decide(&basis.record, &self.verified_facts(&basis).await?);
         let Some(version) = verdict.candidate.as_ref().filter(|it| it.id == candidate) else {
             return Err(TaskError::Stale);
         };

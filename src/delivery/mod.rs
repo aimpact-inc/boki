@@ -20,6 +20,7 @@ mod write;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs::{self, File};
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -390,8 +391,20 @@ impl Deliveries {
         checks: Vec<RowCheck>,
         now: u64,
     ) -> Result<Delivery, DeliveryError> {
+        self.deliver_verified(order, checks, now, async { Ok(()) })
+            .await
+    }
+
+    /// The caller rechecks its authority after any wait for the repository turn.
+    pub(crate) async fn deliver_verified(
+        &self,
+        order: Order,
+        checks: Vec<RowCheck>,
+        now: u64,
+        verify: impl Future<Output = Result<(), DeliveryError>> + Send + 'static,
+    ) -> Result<Delivery, DeliveryError> {
         let this = self.clone();
-        let done = tokio::spawn(async move { this.run(order, checks, now).await });
+        let done = tokio::spawn(async move { this.run(order, checks, now, verify).await });
         done.await.map_err(stopped)?
     }
 
@@ -400,6 +413,7 @@ impl Deliveries {
         order: Order,
         checks: Vec<RowCheck>,
         now: u64,
+        verify: impl Future<Output = Result<(), DeliveryError>>,
     ) -> Result<Delivery, DeliveryError> {
         let began = Instant::now();
         let input = records::digest(&order)?;
@@ -419,6 +433,10 @@ impl Deliveries {
                 };
             }
         };
+        if let Some(known) = self.records.known(&order.request, &input).await? {
+            return self.look(known, turn, now).await;
+        }
+        verify.await?;
         let claim = self.records.claim(&order, &input, &checks, now);
         let delivery = match claim.await? {
             Claim::Known(known) => return self.look(known, turn, now).await,

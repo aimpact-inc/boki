@@ -520,6 +520,67 @@ async fn an_accepted_version_waits_and_only_what_still_holds_is_merged() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn github_targets_that_have_not_been_joined_block_local_delivery() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let task = shop.ready(&host, "Task", "a.txt").await;
+    let work = look(&host, &task).await;
+    let (base, advance) = shop.work("remote.txt", "on GitHub");
+    let accepted = press(&host, &task, accept(&work, "accept-remote", None))
+        .await
+        .unwrap();
+    let prepared = only_merge(&accepted, "merge-remote");
+
+    for remote in [advance, "9".repeat(40)] {
+        shop.code.set_sha(&remote);
+        let shown = look(&host, &task).await;
+        assert!(handover(&shown).target_unverified && handover(&shown).preview.is_none());
+        assert!(matches!(
+            press(&host, &task, prepared.clone()).await,
+            Err(TaskError::Refused(_))
+        ));
+        assert_eq!(shop.tip(), base);
+        assert_eq!(shop.writes(), 0);
+        assert_eq!(acceptances(&look(&host, &task).await), 1);
+    }
+    // A local target can be ahead of GitHub, as long as it contains the current remote target.
+    let previous = git(&shop.repo, &["rev-parse", "HEAD^"]);
+    shop.code.set_sha(&previous);
+    let done = press(&host, &task, prepared).await.unwrap();
+    assert_eq!(shop.tip(), commit_of(&done));
+    assert_eq!(outcome(&done), DELIVERED);
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clearing_a_copy_waits_for_the_project_to_be_verified_again() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let project = project(&host, &shop).await;
+    let line = runs("echo a >a.txt; mkdir ignored; echo keep >ignored/key");
+    let task = create(&host, &project, "Task", Some("main"), &[line]).await;
+    let copy = run(&host, &task, Action::Start).await;
+    let work = checked(&host, &task).await;
+    press(&host, &task, accept_and_merge(&work, 1))
+        .await
+        .unwrap();
+    assert!(matches!(left_of(&host, &task).await, Leftover::Kept { .. }));
+    fs::remove_dir_all(copy.join("ignored")).unwrap();
+
+    shop.code.state("offline");
+    assert!(matches!(
+        press(&host, &task, WorkAction::ClearCopy).await,
+        Err(TaskError::Dependency(_))
+    ));
+    assert!(copy.is_dir());
+
+    shop.code.state("ok");
+    press(&host, &task, WorkAction::ClearCopy).await.unwrap();
+    assert_eq!(left_of(&host, &task).await, Leftover::Removed);
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_changed_since_the_page_was_drawn_stops_the_press() {
     let shop = Shop::new().await;
     let host = shop.open().await;
