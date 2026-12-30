@@ -17,13 +17,14 @@ use super::checkout;
 use super::checks::Environment;
 use super::controller::{Controller, blocking};
 use super::judge::now;
+use crate::delivery::inspect::Left;
 use crate::delivery::{
     self, Aim, Checkout, Close, Deliveries, Delivery, DeliveryError, Keep, Order, Outcome, Place,
     Preview,
 };
 use crate::tasks::{
-    Acceptance, Basis, Delivered, Entry, Facts, Record, Seen, Stage, Step, Task, TaskAction,
-    TaskChange, TaskError, TaskState, TaskStore, UserStep, Verdict, decide,
+    Acceptance, Basis, Candidate, Delivered, Entry, Facts, Record, Seen, Stage, Step, Task,
+    TaskAction, TaskChange, TaskError, TaskState, TaskStore, UserStep, Verdict, decide,
 };
 
 const NOT_KNOWN: &str =
@@ -67,6 +68,8 @@ pub struct Handover {
     pub waits_for: Option<Box<Task>>,
     /// What a merge would do now. Only while the version can be accepted or merged.
     pub preview: Option<Preview>,
+    /// The branch has the version, and some of its files are others there by now.
+    pub changed_later: bool,
     /// The preview was needed, and Git gave no answer.
     pub unseen: bool,
     pub leftover: Option<Leftover>,
@@ -267,20 +270,29 @@ impl Controller {
             && *tip != version.base
             && *tip != version.commit
         {
-            let (tools, project) = (self.tools(), basis.project.clone());
-            let (tip, commit) = (tip.clone(), version.commit.clone());
-            let base = version.base.clone();
-            let has_it = blocking(move || {
-                let git = checkout::git(&tools, &project, None)?;
-                let root = Path::new(&project.root);
-                Ok(delivery::inspect::contains(&git, root, &tip, &commit)?
-                    && !delivery::inspect::taken_back(&git, root, &base, &commit, &tip)?)
-            });
-            if has_it.await.unwrap_or(false) {
+            let left = self.left_at(basis, version, tip).await;
+            if left.is_some_and(|left| left != Left::Nothing) {
                 facts.tip = Some(version.commit.clone());
             }
         }
         Ok(facts)
+    }
+
+    /// None: the branch doesn't have the commits of the version there, or it can't be told.
+    async fn left_at(&self, basis: &Basis, version: &Candidate, tip: &str) -> Option<Left> {
+        let (tools, project) = (self.tools(), basis.project.clone());
+        let (base, commit) = (version.base.clone(), version.commit.clone());
+        let tip = tip.to_owned();
+        let left = blocking(move || {
+            let git = checkout::git(&tools, &project, None)?;
+            let root = Path::new(&project.root);
+            if !delivery::inspect::contains(&git, root, &tip, &commit)? {
+                return Ok(None);
+            }
+            let left = delivery::inspect::left(&git, root, &base, &commit, &tip)?;
+            Ok(Some(left))
+        });
+        left.await.ok().flatten()
     }
 
     pub(super) async fn handover(
@@ -323,6 +335,13 @@ impl Controller {
             Ok(deliveries) => deliveries.preview(aim).await.ok(),
             Err(_) => None,
         };
+        if let Some(preview) = &preview
+            && preview.verdict == delivery::Verdict::UpToDate
+            && let Some(now) = &preview.now
+        {
+            let left = self.left_at(basis, version, now).await;
+            handover.changed_later = left == Some(Left::Part);
+        }
         handover.unseen = preview.is_none();
         handover.preview = preview;
         Ok(Some(handover))
@@ -629,18 +648,20 @@ impl Controller {
         };
         let head = head?;
         let (tools, folder) = (self.tools(), checkout.folder.clone());
-        blocking(move || {
+        let removed = blocking(move || {
             let copy = Path::new(&folder);
             let git = checkout::git(&tools, &project, Some(copy))?;
-            let detach = ["update-ref", "--no-deref", "HEAD", &candidate, &head];
-            checkout::work(&git, copy, &detach, &[], &[])?.success()?;
+            // In this order the look understands a clean-up that broke off in between.
             let files = ["read-tree", &candidate];
             checkout::work(&git, copy, &files, &[], &[])?.success()?;
+            let detach = ["update-ref", "--no-deref", "HEAD", &candidate, &head];
+            checkout::work(&git, copy, &detach, &[], &[])?.success()?;
             let remove = ["worktree", "remove", &folder];
             checkout::work(&git, Path::new(&project.root), &remove, &[], &[])?;
             Ok(())
-        })
-        .await?;
+        });
+        // What came in meanwhile is on the page, and so is that there is nothing.
+        let _ = removed.await;
         deliveries.cleanup(&checkout.id, now()).await?;
         Ok(())
     }

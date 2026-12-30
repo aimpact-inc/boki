@@ -1040,6 +1040,35 @@ async fn what_was_merged_by_hand_and_taken_back_is_not_done() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_was_merged_by_hand_stays_so_when_a_part_changes_later() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let project = project(&host, &shop).await;
+    let line = goal("echo a >a.txt; echo b >b.txt");
+    let task = create(&host, &project, "Task", Some("main"), &line).await;
+    run(&host, &task).await;
+    let work = checked(&host, &task).await;
+    press(&host, &task, accept(&work, "accept-1", None))
+        .await
+        .unwrap();
+    git(&shop.repo, &["merge", "-q", "--ff-only", &commit_of(&work)]);
+    write(&shop.repo.join("c.txt"), "c");
+    commit(&shop.repo, "on top");
+    let work = look(&host, &task).await;
+    assert!(!handover(&work).changed_later);
+    git(&shop.repo, &["mv", "a.txt", "other.txt"]);
+    commit(&shop.repo, "another name");
+    let work = look(&host, &task).await;
+    assert_eq!(work.verdict.accepted.as_ref().unwrap().lapsed, None);
+    assert!(handover(&work).changed_later);
+    let done = press(&host, &task, only_merge(&work, "merge-1"))
+        .await
+        .unwrap();
+    assert_eq!(done.verdict.stage, Stage::Finished);
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_answer_that_is_lost_after_the_write_is_not_called_unmerged() {
     let shop = Shop::new().await;
     let host = shop.open().await;
@@ -1323,6 +1352,8 @@ async fn the_copy_of_a_run_goes_only_when_nothing_in_it_is_lost() {
             "echo a >d.txt; git add d.txt; echo b >d.txt",
             Some(Keep::NotInCandidate),
         ),
+        // Only the name is staged, and the version has the file.
+        (5, "echo e >e.txt; git add -N e.txt", None),
     ] {
         let task = create(
             &host,
@@ -1444,6 +1475,37 @@ async fn a_commit_that_was_taken_back_keeps_the_copy() {
     press(&host, &task, WorkAction::ClearCopy).await.unwrap();
     assert_eq!(left_of(&host, &task).await, Leftover::Removed);
     assert_eq!(git(&shop.repo, &["show", "rescued:c.txt"]), "a");
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_clean_up_that_broke_off_can_be_done_again() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let project = project(&host, &shop).await;
+    // Of the two commands that prepare the removal the second fails, and then the removal itself.
+    let steps = [
+        r#"case "$*" in *update-ref\ --no-deref*|*core.sparseCheckout=false\ read-tree\ [0-9a-f]*)
+            [ -z "$GIT_INDEX_FILE" ] && { [ -e "$here/one" ] && exit 1; touch "$here/one"; };; esac"#,
+        r#"case "$*" in *worktree\ remove*) exit 1;; esac"#,
+    ];
+    for (n, script) in (1..).zip(steps) {
+        let line = goal(&format!("echo a >{n}.txt"));
+        let task = create(&host, &project, &format!("Task-{n}"), Some("main"), &line).await;
+        let copy = run(&host, &task).await;
+        let work = checked(&host, &task).await;
+        shop.around("before", script);
+        press(&host, &task, accept_and_merge(&work, n))
+            .await
+            .unwrap();
+        let left = left_of(&host, &task).await;
+        let folder = copy.to_str().unwrap().to_owned();
+        let reasons = vec![];
+        assert_eq!(left, Leftover::Kept { folder, reasons }, "{script}");
+        shop.calm();
+        press(&host, &task, WorkAction::ClearCopy).await.unwrap();
+        assert_eq!(left_of(&host, &task).await, Leftover::Removed, "{script}");
+    }
     host.shutdown().await;
 }
 

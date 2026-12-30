@@ -1645,6 +1645,10 @@ fn an_earlier_merge_names_its_own_branch_and_only_what_boki_knows() -> Result<()
             last.aim.target = "refs/heads/release/2".into();
             board.handover.replace(Some(Handover {
                 last: Some(last),
+                leftover: Some(Leftover::Kept {
+                    folder: "/work/copy".into(),
+                    reasons: vec![],
+                }),
                 ..Handover::default()
             }));
         });
@@ -1656,5 +1660,25 @@ fn an_earlier_merge_names_its_own_branch_and_only_what_boki_knows() -> Result<()
     let screen = t.app.screen();
     assert!(screen.matches("text:/Boki pushed nothing to GitHub/")?);
     assert!(!screen.matches("text:/Nothing was pushed/")?);
+    // Git didn't remove the copy, and there is nothing in it that explains it.
+    assert!(screen.matches("text:/Nothing in it would be lost/")?);
+    Ok(())
+}
+
+#[test]
+fn a_version_that_is_there_in_part_says_so() -> Result<(), String> {
+    let mut t = open(vec![], |_| {
+        *BOARD.lock().unwrap() = Some(|board| {
+            to_accept(board, Merges::UpToDate);
+            board.accept();
+            board.handover.borrow_mut().as_mut().unwrap().changed_later = true;
+        });
+    });
+    t.app.press("id:mode-code")?;
+    t.app.press("id:code-board")?;
+    t.app.press("id:task-open")?;
+    t.app.wait_for("Mark as merged")?;
+    t.app
+        .wait_for("text:/A part of it was changed there later/")?;
     Ok(())
 }

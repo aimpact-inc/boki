@@ -267,8 +267,14 @@ fn would(work: &Work, preview: &Preview) -> Vec<AnyElement> {
     let mut lines = vec![];
     match preview.verdict {
         Merges::UpToDate => {
+            let changed = work.handover.as_ref().is_some_and(|it| it.changed_later);
+            let hint = if changed {
+                "deliver.hasPartHint"
+            } else {
+                "deliver.hasItHint"
+            };
             let title = trf!("deliver.hasIt", branch = name);
-            lines.push(line(StatusLook::GOOD, title, tr("deliver.hasItHint")).into_element());
+            lines.push(line(StatusLook::GOOD, title, tr(hint)).into_element());
         }
         Merges::Blocked(why) => {
             let why = match why {
@@ -462,7 +468,10 @@ fn copy(d: Desk, work: &Work, leftover: &Leftover) -> AnyElement {
             Keep::TakenBack => "deliver.keepTakenBack",
         })
     });
-    let words: Vec<_> = words.map(|it| it.to_string()).collect();
+    let mut words: Vec<_> = words.map(|it| it.to_string()).collect();
+    if words.is_empty() {
+        words.push(tr("deliver.keepNothing").to_string());
+    }
     let mut all = controls().child(copy_btn("task-copy-path", "work.copyPath", move || {
         Some(folder.clone().into())
     }));

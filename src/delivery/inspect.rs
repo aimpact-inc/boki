@@ -379,21 +379,36 @@ pub(crate) fn compare(git: &Git, folder: &Path, from: &str, to: &str) -> Result<
     Ok(paths)
 }
 
-/// Whether some file that the candidate changed is at `now` again as it was in `base`, so that a part
-/// of it was taken back. A file that somebody changed further is not.
-pub(crate) fn taken_back(
+/// How much of what the candidate changed is still so at a later commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Left {
+    All,
+    /// Some of its files are others by now.
+    Part,
+    /// Every one is again as it was in the base, so that the candidate was taken back.
+    Nothing,
+}
+
+pub(crate) fn left(
     git: &Git,
     folder: &Path,
     base: &str,
     candidate: &str,
     now: &str,
-) -> Result<bool, Fault> {
-    let changed = |to| -> Result<HashSet<PathBuf>, Fault> {
-        let paths = compare(git, folder, base, to)?;
+) -> Result<Left, Fault> {
+    let changed = |from, to| -> Result<HashSet<PathBuf>, Fault> {
+        let paths = compare(git, folder, from, to)?;
         let names = paths.added.into_iter().chain(paths.kept);
         Ok(names.chain(paths.removed).collect())
     };
-    Ok(!changed(candidate)?.is_subset(&changed(now)?))
+    let its = changed(base, candidate)?;
+    Ok(if its.is_disjoint(&changed(base, now)?) {
+        Left::Nothing
+    } else if its.is_disjoint(&changed(candidate, now)?) {
+        Left::All
+    } else {
+        Left::Part
+    })
 }
 
 /// It reads the contents, so they have to be there.

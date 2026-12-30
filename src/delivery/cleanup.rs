@@ -118,7 +118,16 @@ fn files(git: &Git, folder: &Path, candidate: &str) -> Result<(bool, bool), Faul
 /// Something that was staged there and then changed again is in no file.
 fn is_only_staged(git: &Git, folder: &Path, candidate: &str) -> Result<bool, Fault> {
     let staged = |than| -> Result<BTreeSet<Vec<u8>>, Fault> {
-        let names = ["diff-index", "--cached", "--name-only", "-z", than, "--"];
+        let names = [
+            "diff-index",
+            "--cached",
+            // After `git add -N` there is only a name, and no content that could be lost.
+            "--ita-invisible-in-index",
+            "--name-only",
+            "-z",
+            than,
+            "--",
+        ];
         let names = git.read(folder, &names)?;
         Ok(entries(&names).map(Vec::from).collect())
     };
