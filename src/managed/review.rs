@@ -170,7 +170,7 @@ impl Controller {
             return Err(TaskError::Refused("Another review is still running."));
         };
         // This process works on none, so what is open is from before.
-        self.recover_reviews().await?;
+        self.recover_reviews(Some(task)).await?;
         let not_now = TaskError::Refused("This can’t be done with this task now.");
         let model = host.code_model().await?;
 
@@ -430,26 +430,35 @@ impl Controller {
         self.report(asked, reply).await
     }
 
-    pub(super) async fn recover_reviews(&self) -> Result<(), TaskError> {
+    /// Settles what nobody works on any more. One review that can't be put on record holds up only
+    /// its own task, `of`.
+    pub(super) async fn recover_reviews(&self, of: Option<&str>) -> Result<(), TaskError> {
         for key in keys(&*self.db, &self.tenant, AREA, OPEN, "").await? {
             if self.reviews.works_on(&key) {
                 continue;
             }
-            let row = self.db.load_row(&self.tenant, AREA, &key).await?;
-            let row = row.ok_or(TaskError::Stale)?;
-            let asked: Asked =
-                serde_json::from_str(&row.value).map_err(|_| TaskError::NeedsNewerBoki)?;
-            if asked.format != FORMAT {
-                return Err(TaskError::NeedsNewerBoki);
-            }
-            let mut asked = Asked {
-                version: Some(row.revision),
-                ..asked
+            // Another version of Boki can still read its own.
+            let Some(mut asked) = self.asked(&key).await? else {
+                continue;
             };
-            self.settle(&mut asked, "Boki ended before this reviewer was asked.")
-                .await?;
+            let unasked = "Boki ended before this reviewer was asked.";
+            match self.settle(&mut asked, unasked).await {
+                Err(why) if of == Some(&asked.task) => return Err(why),
+                Err(_) => log::warn!("A review that broke off could not be put on record"),
+                Ok(()) => {}
+            }
         }
         Ok(())
+    }
+
+    async fn asked(&self, seat: &str) -> Result<Option<Asked>, TaskError> {
+        let row = self.db.load_row(&self.tenant, AREA, seat).await?;
+        let row = row.ok_or(TaskError::Stale)?;
+        let asked: Option<Asked> = serde_json::from_str(&row.value).ok();
+        Ok(asked.filter(|it| it.format == FORMAT).map(|asked| Asked {
+            version: Some(row.revision),
+            ..asked
+        }))
     }
 
     pub(super) async fn stop_reviews(&self, task: &str) -> Result<(), TaskError> {
@@ -457,7 +466,7 @@ impl Controller {
             return Ok(());
         }
         // Whoever worked on it gave up, and it would hold back the task until the next start.
-        self.recover_reviews().await
+        self.recover_reviews(Some(task)).await
     }
 
     /// Ends the reviewer who works, and waits until that is on record.

@@ -743,7 +743,7 @@ impl Controller {
     /// What a crash has left. The checks first: their processes may still be there.
     pub(crate) async fn recover(self: &Arc<Self>) -> Result<(), TaskError> {
         self.recover_checks().await?;
-        self.recover_reviews().await?;
+        self.recover_reviews(None).await?;
         let _guard = self.gate.lock().await;
         for id in self.pending().await? {
             if let Some(run) = self.load(&id).await?

@@ -14,6 +14,8 @@ use boki_app::tasks::{
     By, Candidate, Evidence, Fact, Missing, Opinion, Relation, Reviews, Rules, Seat, Stage, Step,
     TaskAction, TaskDone, TaskError, Worth,
 };
+use byok_store::SqliteStore;
+use byok_store::runs::{Place, RowChange, RunStore as _, write_rows};
 use common::model::text;
 use common::shop::*;
 use serde_json::{Value, json};
@@ -560,6 +562,25 @@ async fn a_crash_asks_nobody_twice_and_loses_no_answer() {
             std::fs::create_dir_all(&folder).unwrap();
             write(&folder.join(format!("{}.txt", seats[0].id)), PASS);
         }
+        // A newer Boki has one open, too. It is not touched and holds up nobody.
+        let newer = r#"{"format": 9}"#;
+        let store = SqliteStore::open(&shop.root.join("state/host/byok.sqlite")).unwrap();
+        let place = Place {
+            index: "open".into(),
+            group: String::new(),
+            at: 0,
+        };
+        let row = RowChange {
+            area: "boki.review_run".into(),
+            key: "review-0".into(),
+            expected: None,
+            body: newer.into(),
+            places: vec![place],
+            wake: None,
+        };
+        write_rows(&store, &tenant(), vec![], vec![row])
+            .await
+            .unwrap();
 
         let host = shop.open().await;
         let work = over(&host, &task).await;
@@ -600,6 +621,10 @@ async fn a_crash_asks_nobody_twice_and_loses_no_answer() {
         let again = if answered { 2 } else { 3 };
         assert_eq!(shop.model.questions().len(), again);
         assert_eq!(inspect(&host, &task).await.phase, Phase::Ended);
+        let row = store
+            .load_row(&tenant(), "boki.review_run", "review-0")
+            .await;
+        assert_eq!(row.unwrap().unwrap().value, newer);
         host.shutdown().await;
     }
 }
