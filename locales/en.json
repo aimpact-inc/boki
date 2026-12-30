@@ -806,7 +806,7 @@
   "work.reviews": "Reviews",
   "work.askReviews": "Ask for reviews",
   "work.stopReviews": "Stop reviews",
-  "work.reviewsSent": "The goal, the project rules, the check results, all changes and earlier findings go as text to the service of the model chosen for tasks, once for each reviewer. This uses that account’s allowance. Reviewers have no tools and can’t reach your files.",
+  "work.reviewsSent": "The title, goal, conditions, delivery branch, the project’s checks with their commands and results, all changes and earlier findings go as text to the service of the model chosen for tasks: once for each reviewer, and again if a request fails. This uses that account’s allowance. Reviewers have no tools and can’t reach your files.",
   "work.reviewsRound": "Round %{round} of %{max}",
   "work.reviewsLast": "That was the last round. What is left needs a new task, best a smaller one.",
   "work.reviewsOther": "Another version is still being reviewed.",

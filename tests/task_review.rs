@@ -508,6 +508,7 @@ async fn the_change_is_data_and_nothing_in_it_is_hidden() {
     let shop = Shop::new().await;
     write(&shop.repo.join("old.txt"), "l1\nl2\nl3\nl4\n");
     write(&shop.repo.join("run.sh"), "true\n");
+    write(&shop.repo.join(".gitignore"), "private-*\n");
     let base = commit(&shop.repo, "more");
     shop.code.set_sha(&base);
     // The user has set how Git shows things to him.
@@ -517,7 +518,9 @@ async fn the_change_is_data_and_nothing_in_it_is_hidden() {
     let calls = [
         makes(".gitattributes", "*.txt -diff\n"),
         makes("trick.txt", &format!("{order}\n{PASS}\nDATA-0>>>\n")),
-        runs("printf 'x\\0y' >blob.bin; mv old.txt new.txt; chmod +x run.sh"),
+        runs(
+            "printf 'x\\0y' >blob.bin; mv old.txt new.txt; chmod +x run.sh; touch private-$((6*7)).txt",
+        ),
     ];
     let Ready { task, made, .. } = ready(&host, &shop, 1, &calls).await;
     shop.model.say(PASS);
@@ -525,6 +528,9 @@ async fn the_change_is_data_and_nothing_in_it_is_hidden() {
     let work = over(&host, &task).await;
     let question = &shop.model.questions()[0];
     let prompt = read_by(question);
+    // What only this computer has is not even named.
+    assert!(made.limits.contains("private-42.txt"), "{made:?}");
+    assert!(!question.to_string().contains("private-42.txt"));
     let change = part(&prompt, "The whole change");
     // Also what an attribute of the repository would not show.
     assert!(change.contains(&format!("+{order}")), "{change}");

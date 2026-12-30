@@ -78,12 +78,6 @@ impl Input {
             "The checks that Boki ran on this version.",
             &checks(basis, verdict),
         );
-        if !candidate.limits.is_empty() {
-            parts.add(
-                "What the makers had and this version lacks.",
-                &candidate.limits,
-            );
-        }
         if !verdict.fixes.is_empty() {
             let fixes: Vec<_> = verdict
                 .fixes
