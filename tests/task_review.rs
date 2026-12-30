@@ -133,8 +133,9 @@ async fn one_bot_with_one_model_gets_a_review_from_text_alone() {
     shop.model.say(&said);
     ask(&host, &task, &made).await.unwrap();
     let work = over(&host, &task).await;
-    assert_eq!(work.verdict.stage, Stage::ToAccept);
-    let [(opinion, evidence, Worth::Counts)] = &reviews(&work)[..] else {
+    assert_eq!(work.verdict.stage, Stage::InReview);
+    assert!(!work.verdict.allows(Step::Accept));
+    let [(opinion, evidence, Worth::CoverageUnknown)] = &reviews(&work)[..] else {
         panic!("{work:#?}")
     };
     assert!(matches!(opinion, Opinion::Passes { remarks } if remarks.len() == 1));
@@ -567,7 +568,9 @@ async fn an_answer_that_the_record_does_not_take_is_shown_and_not_lost() {
         write(&[]).await;
         let stop = WorkAction::StopReviews;
         let work = host.work(&task.id, stop).await.unwrap();
-        assert_eq!(work.verdict.stage, Stage::ToAccept, "{work:?}");
+        // Recovered text remains inspectable, but is not proof of input coverage.
+        assert_eq!(work.verdict.stage, Stage::InReview, "{work:?}");
+        assert_eq!(reviews(&work)[0].2, Worth::CoverageUnknown);
         assert_eq!(work.unkept_reviews, vec![]);
         assert_eq!(shop.model.questions().len(), 1);
         host.shutdown().await;
@@ -705,8 +708,8 @@ async fn an_answer_stays_with_what_was_asked() {
     ask(&host, &task, &second).await.unwrap();
     asked(&shop, 6).await;
     shop.code.state("offline");
-    shop.model.say(PASS);
-    shop.model.say(PASS);
+    shop.model.say_after(4096, PASS);
+    shop.model.say_after(4096, PASS);
     until("all three are on record", async || {
         let record = shop.evidence().record(&task.id).await.unwrap();
         let answers = record.evidence();
@@ -788,7 +791,7 @@ async fn an_answer_counts_however_long_the_names_are_that_it_lacks() {
     let host = shop.open().await;
     let moves = format!("cd {folder}; for f in *.txt; do mv $f new-$f; done");
     let Ready { task, made, .. } = ready(&host, &shop, 1, &[runs(&moves)]).await;
-    shop.model.say(PASS);
+    shop.model.say_after(4096, PASS);
     ask(&host, &task, &made).await.unwrap();
     let work = over(&host, &task).await;
     assert_eq!(work.verdict.stage, Stage::ToAccept);
@@ -832,7 +835,7 @@ async fn nobody_is_asked_where_another_model_is_wanted() {
         task,
         made,
     } = ready(&host, &shop, 1, &[makes("a.txt", "a")]).await;
-    shop.model.say(PASS);
+    shop.model.say_after(4096, PASS);
     ask(&host, &task, &made).await.unwrap();
     assert_eq!(over(&host, &task).await.verdict.stage, Stage::ToAccept);
 
@@ -965,15 +968,17 @@ async fn a_crash_asks_nobody_twice_and_loses_no_answer() {
             Vec::<PathBuf>::new()
         );
 
-        // Only the user asks again, and only for what is missing.
-        for _ in 0..if answered { 2 } else { 3 } {
-            shop.model.say(PASS);
+        // A saved answer without an input receipt cannot fill a seat.
+        if answered {
+            assert_eq!(of(&seats[0]).2, Worth::CoverageUnknown);
+        }
+        for _ in 0..3 {
+            shop.model.say_after(4096, PASS);
         }
         ask(&host, &task, &made).await.unwrap();
         let work = over(&host, &task).await;
         assert_eq!(work.verdict.stage, Stage::ToAccept);
-        let again = if answered { 4 } else { 5 };
-        assert_eq!(shop.model.questions().len(), again);
+        assert_eq!(shop.model.questions().len(), 5);
         assert_eq!(inspect(&host, &task).await.phase, Phase::Ended);
         let kept = store
             .load_row(&tenant(), "boki.review_run", "review-0")
