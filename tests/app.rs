@@ -3183,7 +3183,7 @@ fn bot_with_a_plugin() -> BokiState {
         enabled: true,
         answer_limit: None,
     }];
-    let agent = |id: &str, never_asks| boki_app::store::LocalAgent {
+    let agent = |id: &str, never_asks: bool| boki_app::store::LocalAgent {
         id: id.into(),
         version: None,
         state: boki_app::store::AgentState::Ready,
@@ -3717,7 +3717,7 @@ fn desktop_grants_the_main_role_only_after_confirmation() -> Result<(), String> 
     #[component]
     fn AgentsHarness() -> impl IntoElement {
         ensure_boki_theme();
-        let agent = |id: &str, state, never_asks| LocalAgent {
+        let agent = |id: &str, state, never_asks: bool| LocalAgent {
             id: id.into(),
             version: Some("1.2.3".into()),
             state,
