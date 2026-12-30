@@ -211,7 +211,7 @@ fn read_frame(from: &mut impl std::io::Read) -> Option<(u8, Vec<u8>)> {
 }
 
 /// The window finds its socket here, so one test runs at a time.
-static SOCKET: Mutex<Option<PathBuf>> = Mutex::new(None);
+static SOCKET: Mutex<Option<(PathBuf, bool)>> = Mutex::new(None);
 static TURN: Mutex<()> = Mutex::new(());
 static ACCESS: Mutex<Option<tokio::sync::watch::Sender<Option<String>>>> = Mutex::new(None);
 
@@ -223,13 +223,17 @@ fn Window() -> impl IntoElement {
         desktop_tab: DesktopTab::Team,
         ..BokiState::default()
     });
+    let socket = SOCKET.lock().unwrap().clone();
+    let cold = socket.as_ref().is_some_and(|(_, cold)| *cold);
     store.attach_backend(std::rc::Rc::new(BoardFixture {
         store,
+        cold,
+        active: std::cell::Cell::new(cold),
         ..Default::default()
     }));
     provide_context(store);
-    if let Some(socket) = SOCKET.lock().unwrap().clone() {
-        let (access, events) = tokio::sync::watch::channel(None);
+    if let Some((socket, _)) = socket {
+        let (access, events) = tokio::sync::watch::channel(cold.then(|| "code.ghOffline".into()));
         *ACCESS.lock().unwrap() = Some(access);
         provide_context(CodeStore::follow_with_access(socket, events));
     }
@@ -246,13 +250,17 @@ struct Test {
 }
 
 fn open(terminals: Vec<Value>, prepare: impl FnOnce(&mut Core)) -> Test {
+    open_with_task(terminals, prepare, false)
+}
+
+fn open_with_task(terminals: Vec<Value>, prepare: impl FnOnce(&mut Core), cold: bool) -> Test {
     let turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
     // The path of a socket has to be short.
     let dir = tempfile::tempdir_in("/tmp").expect("a directory");
     let socket = dir.path().join("hc.sock");
     let core = Fake::start(&socket, terminals);
     prepare(&mut core.lock());
-    *SOCKET.lock().unwrap() = Some(socket);
+    *SOCKET.lock().unwrap() = Some((socket, cold));
     let mut app = start();
     app.wait_for("id:home-page").expect("a window");
     Test {
@@ -915,6 +923,19 @@ fn without_a_core_there_is_no_code_mode() -> Result<(), String> {
 }
 
 #[test]
+fn an_offline_restart_can_stop_the_attempt_without_opening_the_board() -> Result<(), String> {
+    let mut t = open_with_task(vec![], |_| {}, true);
+    t.app.press("id:mode-code")?;
+    t.app.wait_for("id:code-unavailable")?;
+    t.app.wait_for("id:task-stop")?;
+    assert!(t.app.screen().id("task-board").is_err());
+    t.app.press("id:task-stop")?;
+    t.app.wait_for_gone("id:task-stop", SOON)?;
+    assert!(t.core.opened().is_empty());
+    Ok(())
+}
+
+#[test]
 fn github_loss_hides_the_inbox_board_and_search_results() -> Result<(), String> {
     let mut t = open(
         vec![terminal("t1", Some("codex"), "blocked", "Separate project")],
@@ -949,6 +970,7 @@ struct BoardFixture {
     store: BokiStore,
     project: std::cell::RefCell<Option<Project>>,
     tasks: std::cell::RefCell<Vec<Task>>,
+    cold: bool,
     active: std::cell::Cell<bool>,
     record: std::cell::RefCell<Vec<Entry>>,
     checking: std::cell::Cell<bool>,
@@ -1005,7 +1027,12 @@ impl BoardFixture {
 }
 
 impl boki_app::store::StoreBackend for BoardFixture {
+    fn active_code_task(&self, answer: Answer<Option<(String, u64, u64)>>) {
+        let _ = answer.send(Ok(self.active.get().then(|| ("task1".into(), 1, 7))));
+    }
+
     fn tasks(&self, query: TaskQuery, answer: Answer<TaskView>) {
+        assert!(!self.cold, "recovery must not read the board");
         let projects: Vec<_> = self.project.borrow().iter().cloned().collect();
         let tasks: Vec<_> = self
             .tasks

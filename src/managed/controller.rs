@@ -250,6 +250,24 @@ impl Controller {
         }
         Ok(runs)
     }
+
+    /// The run that has the place of the device. Only this computer is asked, so that it can be
+    /// stopped while GitHub or `hc` is away.
+    pub(crate) async fn active(&self) -> Result<Option<super::Active>, TaskError> {
+        let _guard = self.gate.lock().await;
+        let mut active = self.pending().await?;
+        active.retain(|run| run.report.phase.is_active());
+        match active.as_slice() {
+            [] => Ok(None),
+            [run] => Ok(Some((
+                run.task.clone(),
+                run.revision,
+                run.report.generation,
+            ))),
+            _ => Err(TaskError::Stale),
+        }
+    }
+
     pub(crate) async fn before_change(
         &self,
         action: &TaskAction,
@@ -704,13 +722,14 @@ impl Controller {
             run.set(Phase::Stopping, "Stopping the Worker");
             self.save(&mut run, None).await?;
             let cancelled = host.stop_code_thread(&run.report.thread).await?;
-            if !cancelled {
-                if let (Some(launch), Some(receipt)) = (&run.launch, &run.receipt) {
-                    execution::stop(launch, receipt).await.map_err(error)?;
-                } else if run.launch.is_none() {
-                    run.set(Phase::Stopped, "Stopped before execution.");
-                    self.save(&mut run, None).await?;
-                }
+            // Dispatch takes this same lock and requires Running. No submitted intent
+            // means a cancelled queued turn cannot still launch, even if it has no Last.
+            if run.launch.is_none() {
+                run.set(Phase::Stopped, "Stopped before execution.");
+                self.save(&mut run, None).await?;
+            } else if !cancelled && let (Some(launch), Some(receipt)) = (&run.launch, &run.receipt)
+            {
+                execution::stop(launch, receipt).await.map_err(error)?;
             }
         }
         if matches!(action, Action::Collect(_)) && run.report.phase == Phase::Held {

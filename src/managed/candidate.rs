@@ -297,6 +297,8 @@ pub(super) fn diff(git: &Git, dir: &Path, base: &str, commit: &str) -> String {
         "--no-ext-diff",
         "--no-textconv",
         "--no-color",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
         "--stat",
         "--patch",
         "--find-renames",

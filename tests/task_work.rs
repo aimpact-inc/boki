@@ -21,7 +21,7 @@ use boki_app::tasks::{
 use byok_kernel::TenantId;
 use byok_store::SqliteStore;
 use byok_store::runs::{Place, RowChange, RunStore as _, write_rows};
-use common::code::CodeFixture;
+use common::code::{CodeFixture, Launched};
 use common::host::{find_boki_worker_binary, find_pi_runtime_binary, open_real_host};
 use common::model::Model;
 use serde_json::{Value, json};
@@ -1237,6 +1237,7 @@ async fn a_run_of_another_version_of_boki_holds_up_only_its_own_task() {
         let board = host.tasks(query).await.unwrap();
         assert_eq!(board.tasks.len(), 2);
         assert_eq!(board.other_runs, [task.id.as_str()]);
+        assert_eq!(host.active_code_task().await.unwrap(), None);
         let report = attempt(&host, &other, action).await;
         assert_eq!(report.phase, Phase::Ended, "{report:?}");
         action = Action::Retry(report.generation);
@@ -1265,6 +1266,33 @@ async fn a_run_of_another_version_of_boki_holds_up_only_its_own_task() {
         )
         .await;
     }
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_launch_without_an_answer_is_found_again_and_never_repeated() {
+    let shop = Shop::new().await;
+    shop.code.launch(Launched::Lost);
+    let host = shop.open().await;
+    let project = shop.project(&host).await;
+    let calls = [makes("a.txt", "a")];
+    let task = create(&host, &project, "Lost", None, &calls).await;
+    let begun = host.manage(&task.id, task.revision, Action::Start).await;
+    let generation = begun.unwrap().unwrap().generation;
+    let place = Some((task.id.clone(), task.revision, generation));
+    let report = until("the run is over", async || {
+        let held = host.active_code_task().await.unwrap();
+        let report = inspect(&host, &task).await;
+        assert!(held == place || !report.phase.is_active(), "{report:?}");
+        approve(&host).await;
+        (!report.phase.is_open()).then_some(report)
+    })
+    .await;
+    // Its Worker ran without Boki, so what it left is no result. The place is free again.
+    assert_eq!(report.phase, Phase::Failed, "{report:?}");
+    assert!(report.terminal.is_some(), "{report:?}");
+    assert_eq!(shop.code.launches(), 1);
+    assert_eq!(host.active_code_task().await.unwrap(), None);
     host.shutdown().await;
 }
 

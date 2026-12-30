@@ -933,16 +933,16 @@ async fn claude_writes_in_the_checkout_of_its_thread() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs an isolated hc via BOKI_HC_SOCKET and a built boki-worker"]
 async fn managed_task_runs_in_one_real_terminal_and_survives_restart() {
     use boki_app::managed::{Action, Phase, WorkAction};
     use boki_app::tasks::{Brief, Missing, Stage, TaskAction, TaskCommand, TaskQuery, TaskState};
-    let socket = PathBuf::from(std::env::var_os("BOKI_HC_SOCKET").expect("isolated socket"));
     let live = std::env::var_os("BOKI_ACCEPT_GITHUB").is_some();
     let data = tempfile::tempdir().unwrap();
     let dir = data.path().canonicalize().unwrap();
     let repo = dir.join("repository");
     let fixture = common::code::CodeFixture::new();
+    // An isolated `hc`, or a stand-in for it.
+    let socket = std::env::var_os("BOKI_HC_SOCKET").map_or_else(|| fixture.socket(), PathBuf::from);
     if live {
         git(
             &dir,
@@ -969,6 +969,7 @@ async fn managed_task_runs_in_one_real_terminal_and_survives_restart() {
     } else {
         lay_out(&dir);
         fixture.connect(&repo, "one/shop");
+        git(&repo, &["config", "diff.noprefix", "true"]);
     }
     let base = git(&repo, &["rev-parse", "HEAD"]).trim().to_string();
     fixture.set_sha(&base);
@@ -1091,7 +1092,9 @@ async fn managed_task_runs_in_one_real_terminal_and_survives_restart() {
     .await
     .unwrap();
     assert!(
-        end.terminal.is_some() && end.diff.contains("from managed checkout"),
+        end.terminal.is_some()
+            && end.diff.contains("+++ b/made.txt")
+            && end.diff.contains("from managed checkout"),
         "{end:?}"
     );
     let work = host.work(&task.id, WorkAction::Look).await.unwrap();
@@ -1140,6 +1143,28 @@ async fn managed_task_runs_in_one_real_terminal_and_survives_restart() {
     );
     if !live {
         use boki_app::tasks::TaskError;
+        // Without GitHub nothing is judged, and nothing is lost.
+        fixture.state("offline");
+        let run = WorkAction::RunChecks {
+            candidate: candidate.id.clone(),
+        };
+        for action in [run, WorkAction::Look] {
+            let missed = reopened.work(&task.id, action).await;
+            assert!(
+                matches!(missed, Err(TaskError::Dependency(_))),
+                "{missed:?}"
+            );
+        }
+        fixture.state("ok");
+        let rechecked = reopened
+            .manage(&task.id, task.revision, Action::Inspect)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rechecked, end);
+        let again = reopened.work(&task.id, WorkAction::Look).await.unwrap();
+        assert_eq!(again.verdict, work.verdict);
+        assert_eq!(model.requests().len(), n);
         write(
             &Path::new(&end.checkout).join("made.txt"),
             "after checks   \n",
@@ -1250,4 +1275,120 @@ async fn managed_task_runs_in_one_real_terminal_and_survives_restart() {
         .expect("local Stop remains available without GitHub");
     }
     reopened.shutdown().await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_launch_or_early_stop_frees_the_device_and_offline_restart_finds_the_lease() {
+    use boki_app::managed::{Action, Phase};
+    use boki_app::tasks::{Brief, TaskAction, TaskCommand, TaskQuery};
+    let (_temp, dir) = root();
+    let repo = dir.join("repository");
+    let fixture = common::code::CodeFixture::new();
+    fixture.connect(&repo, "one/shop");
+    fixture.launch(common::code::Launched::Refused);
+    fixture.set_sha(git(&repo, &["rev-parse", "HEAD"]).trim());
+    let open = || {
+        open_real_host(
+            PersonalHostConfig::new(
+                dir.join("data"),
+                "boki-desktop",
+                TenantId::new("tenant-managed").unwrap(),
+            )
+            .without_local_agent()
+            .with_code_socket(fixture.socket())
+            .with_github_cli(fixture.gh())
+            .with_runtime_source(RuntimeSource::WorkerBinary(find_boki_worker_binary()))
+            .with_runtime_executable("pi", find_pi_runtime_binary()),
+        )
+    };
+    let host = open();
+    let model = Model::default();
+    host.save_provider("local", "openai-chat", &model.serve().await, "test", KEY)
+        .unwrap();
+    host.bootstrap_host().await.unwrap();
+    let project = host
+        .task_command(TaskCommand {
+            request: "register".into(),
+            action: TaskAction::Register {
+                folder: repo.to_str().unwrap().into(),
+                target: None,
+            },
+        })
+        .await
+        .unwrap();
+    let create = |name: &str| TaskCommand {
+        request: name.into(),
+        action: TaskAction::Create {
+            project: project.id.clone(),
+            brief: Brief {
+                title: name.into(),
+                ..Brief::default()
+            },
+            source: None,
+            parent: None,
+        },
+    };
+    for name in ["refuse", "stop", "offline"] {
+        let task = host.task_command(create(name)).await.unwrap();
+        let started = host
+            .manage(&task.id, task.revision, Action::Start)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(started.phase, Phase::Preparing, "{started:?}");
+        if name == "offline" {
+            let expected = Some((task.id.clone(), task.revision, started.generation));
+            host.shutdown().await;
+            drop(host);
+            fixture.state("offline");
+            let reopened = open();
+            assert!(reopened.tasks(TaskQuery::default()).await.is_err());
+            assert_eq!(reopened.active_code_task().await.unwrap(), expected);
+            reopened
+                .manage(&task.id, task.revision, Action::Stop(started.generation))
+                .await
+                .unwrap();
+            reopened.shutdown().await;
+            break;
+        }
+        if name == "stop" {
+            host.manage(&task.id, task.revision, Action::Stop(started.generation))
+                .await
+                .unwrap();
+        }
+        let mut observed = None;
+        let end = tokio::time::timeout(Duration::from_secs(35), async {
+            loop {
+                let report = host
+                    .manage(&task.id, task.revision, Action::Inspect)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if observed.as_ref() != Some(&report) {
+                    eprintln!(
+                        "case={name} phase={:?} reason={} launches={}",
+                        report.phase,
+                        report.summary,
+                        fixture.launches()
+                    );
+                    observed = Some(report.clone());
+                }
+                if matches!(report.phase, Phase::Failed | Phase::Stopped) {
+                    return report;
+                }
+                tokio::time::sleep(Duration::from_millis(120)).await;
+            }
+        })
+        .await
+        .expect("a rejected or cancelled launch must settle");
+        if name == "refuse" {
+            assert_eq!(fixture.launches(), 1);
+            assert_eq!(end.phase, Phase::Failed);
+        } else {
+            assert_eq!(end.phase, Phase::Stopped);
+        }
+        assert_eq!(host.active_code_task().await.unwrap(), None);
+        assert!(model.requests().is_empty());
+    }
 }
