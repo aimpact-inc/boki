@@ -16,7 +16,7 @@ use crate::git;
 use crate::rows::{MAX_CAS_RETRIES, json_change, keys};
 
 const REGISTRY: &str = "boki.project_registry";
-const PROJECT_FORMAT: u32 = 2;
+const PROJECT_FORMAT: u32 = 3;
 const TASKS: &str = "boki.task";
 const SOURCES: &str = "boki.task_source";
 const REQUESTS: &str = "boki.task_request";
@@ -378,6 +378,7 @@ impl TaskStore {
             created_at: 0,
             root,
             common_dir,
+            core_id: Some(ready.core_id.clone()),
             binding: Some(binding),
             target: Some(target),
         })
@@ -452,17 +453,7 @@ impl TaskStore {
             return Err(TaskError::NeedsNewerBoki);
         }
         let known: Vec<_> = known.into_iter().map(project).collect();
-        if let Some(existing) = known.iter().find(|p| p.common_dir == preview.common_dir)
-            && !rebind.is_some_and(|(id, _)| id == existing.id)
-        {
-            if !same_binding(existing, &preview) || existing.target != preview.target {
-                return Err(TaskError::BindingChanged);
-            }
-            return Ok(Decision::there_already(
-                existing.id.clone(),
-                existing.revision,
-            ));
-        }
+        let occupant = known.iter().find(|p| p.common_dir == preview.common_dir);
         let before = if let Some((id, revision)) = rebind {
             let old = known
                 .iter()
@@ -472,16 +463,25 @@ impl TaskStore {
                 return Err(TaskError::Stale);
             }
             let after = preview.binding.as_ref().ok_or(TaskError::BindingChanged)?;
-            if old
-                .binding
-                .as_ref()
-                .is_some_and(|b| b.host != after.host || b.repository_id != after.repository_id)
+            if occupant.is_some_and(|project| project.id != old.id)
+                || old
+                    .binding
+                    .as_ref()
+                    .is_some_and(|b| b.host != after.host || b.repository_id != after.repository_id)
             {
                 return Err(TaskError::BindingChanged);
             }
             preview.id = old.id.clone();
             preview.created_at = old.created_at;
             Some(revision)
+        } else if let Some(existing) = occupant {
+            if !same_binding(existing, &preview) || existing.target != preview.target {
+                return Err(TaskError::BindingChanged);
+            }
+            return Ok(Decision::there_already(
+                existing.id.clone(),
+                existing.revision,
+            ));
         } else {
             preview.id = format!("project-{}", &sha256_hex(request.as_bytes())[..32]);
             preview.created_at = now;
@@ -774,7 +774,9 @@ fn format_for(area: &str) -> u32 {
 }
 
 fn same_binding(a: &Project, b: &Project) -> bool {
-    a.root == b.root
+    a.core_id.is_some()
+        && a.core_id == b.core_id
+        && a.root == b.root
         && a.common_dir == b.common_dir
         && a.binding
             .as_ref()

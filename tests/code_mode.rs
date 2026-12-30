@@ -1268,6 +1268,7 @@ fn verified(folder: &str, remote: Option<String>, target: Option<String>) -> Pro
     Project {
         id: "test-project".into(),
         common_dir: format!("{folder}/.git"),
+        core_id: Some("fixture".into()),
         root: folder.into(),
         binding: Some(GitHubBinding {
             host: "github.com".into(),
