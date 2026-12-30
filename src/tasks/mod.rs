@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
 pub use automatic::Switch;
+pub(crate) use deps::pull::{BranchSeen, Wanted};
+pub use deps::pull::{Gap, Method, PullSeen, PullStatus};
 pub use deps::{CodeAccess, CoreSocket, Dependencies, DependencyError, Ready, Settle};
 pub use evidence::{
     Acceptance, Agent, By, Candidate, Carried, Entry, Evidence, EvidenceStore, Fact, FailedCheck,

@@ -172,6 +172,7 @@ impl Controller {
         let verdict = decide(&basis.record, &facts);
         // Right after the facts: they are two looks at one delivery, which can settle meanwhile.
         let handover = self.handover(&basis, &facts, &verdict).await?;
+        let pull = self.pull_work(&basis, &verdict).await?;
         let on_new_base = self.on_new_base(&basis, &facts, &verdict).await;
         let rebased = self.rebased(&basis).await;
         let automatic = self.automation(&basis, &verdict).await?;
@@ -186,6 +187,7 @@ impl Controller {
             unkept: self.checks.unkept(task),
             unkept_reviews,
             handover,
+            pull,
             on_new_base,
             rebased,
             basis,
@@ -253,6 +255,21 @@ impl Controller {
             }
             WorkAction::Settle { request } => self.settle_merge(task, &request, false).await?,
             WorkAction::GiveUp { request } => self.settle_merge(task, &request, true).await?,
+            WorkAction::OpenPull {
+                candidate,
+                shown,
+                words,
+            } => self.open_pull(task, &candidate, shown, words).await?,
+            WorkAction::CheckPull => self.check_pull(task).await?,
+            WorkAction::MergePull {
+                candidate,
+                shown,
+                number,
+                method,
+            } => {
+                self.merge_pull(task, &candidate, shown, (number, method))
+                    .await?
+            }
             WorkAction::ClearCopy => self.clear_copy(task).await?,
         }
         if !is_look {

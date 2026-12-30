@@ -8,11 +8,14 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::io::AsyncWriteExt as _;
 use tokio::process::Command;
 use tokio::sync::{Mutex, watch};
 
 #[cfg(target_os = "macos")]
 use crate::command::Tools;
+
+pub(crate) mod pull;
 
 const HOST: &str = "github.com";
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -278,16 +281,42 @@ impl Dependencies {
         args: &[&str],
         repository: Option<(&str, &str)>,
     ) -> Result<T, DependencyError> {
+        match self.reply(args, None, repository).await? {
+            (200, body) => serde_json::from_str(&body).map_err(|_| DependencyError::GhOffline),
+            _ => Err(DependencyError::GhOffline),
+        }
+    }
+
+    /// The status and the body of an answer that isn't about the account.
+    async fn reply(
+        &self,
+        args: &[&str],
+        input: Option<Vec<u8>>,
+        repository: Option<(&str, &str)>,
+    ) -> Result<(u16, String), DependencyError> {
         use DependencyError::*;
-        let output = self
-            .gh(repository)?
+        let mut command = self.gh(repository)?;
+        command
             .args(["api", "--hostname", HOST, "--include"])
             .args(args)
             .env("GH_PROMPT_DISABLED", "1")
-            .stdin(Stdio::null())
-            .kill_on_drop(true)
-            .output();
-        let reply = tokio::time::timeout(TIMEOUT, output)
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let answer = async {
+            let mut child = command.spawn()?;
+            if let (Some(mut stdin), Some(input)) = (child.stdin.take(), input) {
+                // It stops reading when it fails, and then the answer says so.
+                let _ = stdin.write_all(&input).await;
+            }
+            child.wait_with_output().await
+        };
+        let reply = tokio::time::timeout(TIMEOUT, answer)
             .await
             .map_err(|_| GhOffline)?
             .map_err(|e| match e.kind() {
@@ -309,21 +338,23 @@ impl Dependencies {
             );
         };
         let status = headers.split_whitespace().nth(1);
-        if status == Some("401") {
+        let status: u16 = status.and_then(|it| it.parse().ok()).ok_or(GhOffline)?;
+        let good = reply.status.success();
+        if status == 401 {
             return Err(GhLogin);
         }
-        if status == Some("429")
+        if status == 429
             || headers
                 .lines()
                 .any(|h| h.eq_ignore_ascii_case("x-ratelimit-remaining: 0"))
-                && !reply.status.success()
+                && !good
         {
             return Err(GhLimited);
         }
-        if status != Some("200") || !reply.status.success() {
+        if good != (200..300).contains(&status) {
             return Err(GhOffline);
         }
-        serde_json::from_str(body).map_err(|_| GhOffline)
+        Ok((status, body.to_owned()))
     }
 
     // A late error from an earlier session must not clear a newer login.

@@ -310,6 +310,7 @@ impl Controller {
         }
         if accepted(&basis.record).is_some_and(|(_, it)| it.candidate == version.id) {
             facts.delivered = self.past(basis).await?.state();
+            self.at_github(basis, version, &mut facts).await?;
         }
         // Someone merged it by hand and went on from there. Its commits alone don't show that: a
         // later one can have taken them back.
@@ -376,7 +377,9 @@ impl Controller {
             return Ok(Some(handover));
         }
         if !allows_delivery(basis) {
-            handover.target_not_allowed = true;
+            let branch = basis.task.brief.delivery.as_deref().unwrap_or_default();
+            let rules = basis.rules.get();
+            handover.target_not_allowed = !rules.is_some_and(|it| it.permits_pull(branch));
             return Ok(Some(handover));
         }
         let Some(aim) = aim(basis, &version.base, &version.commit) else {
@@ -442,7 +445,9 @@ impl Controller {
             } => false,
             TaskAction::Change { task, .. } => {
                 let open = self.handing.records().unsettled().await?.deliveries;
-                self.is_merging(task) || open.iter().any(|it| it.task == *task)
+                self.is_merging(task)
+                    || open.iter().any(|it| it.task == *task)
+                    || self.is_unsettled_at_github(task).await?
             }
             TaskAction::Rebind { .. } => self.handing.count() > 0,
             _ => false,
@@ -818,7 +823,7 @@ impl Controller {
 
 impl Shown {
     /// The record is for whoever knows which entries matter.
-    fn is_of(&self, basis: &Basis) -> bool {
+    pub(super) fn is_of(&self, basis: &Basis) -> bool {
         self.seen.task == basis.task.revision
             && self.project == basis.project.revision
             && self.rules == basis.rules.revision()

@@ -133,6 +133,25 @@ pub enum WorkAction {
     /// Gives up on finding that out.
     #[cfg(target_os = "macos")]
     GiveUp { request: String },
+    /// Puts the accepted version at a branch of Boki on GitHub, and opens a pull request with these
+    /// words. The change and the words can be read by everyone who can read the repository.
+    #[cfg(target_os = "macos")]
+    OpenPull {
+        candidate: String,
+        shown: Shown,
+        words: Words,
+    },
+    /// Asks GitHub how the pull request stands. It changes nothing there.
+    #[cfg(target_os = "macos")]
+    CheckPull,
+    /// Has GitHub merge the pull request that the page has shown.
+    #[cfg(target_os = "macos")]
+    MergePull {
+        candidate: String,
+        shown: Shown,
+        number: i32,
+        method: crate::tasks::Method,
+    },
     /// Removes the working copy of a version that was delivered, if nothing would be lost.
     #[cfg(target_os = "macos")]
     ClearCopy,
@@ -159,6 +178,9 @@ pub struct Work {
     /// None: there is no version, or it goes nowhere.
     #[cfg(target_os = "macos")]
     pub handover: Option<Handover>,
+    /// None: the project wants no pull request for it, and there is none.
+    #[cfg(target_os = "macos")]
+    pub pull: Option<PullWork>,
     /// None: the target of the version has not moved, or nothing may be done about it now.
     pub on_new_base: Option<OnNewBase>,
     /// The changes of a version that Boki put on a new base. None: it is as its run left it.
@@ -262,6 +284,10 @@ pub(crate) mod device;
 mod fence;
 #[cfg(target_os = "macos")]
 mod judge;
+#[cfg(target_os = "macos")]
+mod pull;
+#[cfg(target_os = "macos")]
+pub use pull::{Failed, Pending, Pull, PullWork, Words};
 #[cfg(target_os = "macos")]
 mod rebase;
 #[cfg(target_os = "macos")]

@@ -24,6 +24,7 @@ pub(super) struct Form {
     other_model: Signal<bool>,
     carry: Signal<bool>,
     local_delivery: Signal<SharedString>,
+    pull_requests: Signal<SharedString>,
     high_risk_paths: Signal<SharedString>,
     incremental_review: Signal<bool>,
     ground: Signal<SharedString>,
@@ -72,6 +73,7 @@ impl Form {
             other_model: signal(false),
             carry: signal(false),
             local_delivery: field(),
+            pull_requests: field(),
             high_risk_paths: field(),
             incremental_review: signal(false),
             ground: field(),
@@ -95,6 +97,8 @@ impl Form {
         self.carry.set(rules.carry_reviews);
         self.local_delivery
             .set(rules.local_delivery.join("\n").into());
+        self.pull_requests
+            .set(rules.pull_requests.join("\n").into());
         self.high_risk_paths
             .set(rules.high_risk_paths.join("\n").into());
         self.incremental_review.set(rules.incremental_review);
@@ -135,6 +139,7 @@ impl Form {
             carry_reviews: self.carry.get() && matches!(reviews, Some(Reviews::Needed { .. })),
             reviews,
             local_delivery: lines(self.local_delivery),
+            pull_requests: lines(self.pull_requests),
             high_risk_paths: lines(self.high_risk_paths),
             valid_ms: self
                 .valid

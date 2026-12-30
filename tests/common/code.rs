@@ -267,6 +267,25 @@ impl CodeFixture {
         fs::write(self.root.path().join("hook"), script).unwrap();
     }
 
+    /// Where GitHub keeps the branches that Boki pushes.
+    pub fn hub(&self) -> PathBuf {
+        self.root.path().join("hub.git")
+    }
+
+    /// What GitHub says about the pull request, see the script. None: as by itself.
+    pub fn pull(&self, what: &str, says: Option<&str>) {
+        let file = self.root.path().join(format!("pull-{what}"));
+        match says {
+            Some(says) => fs::write(file, says).unwrap(),
+            None => fs::remove_file(file).unwrap(),
+        }
+    }
+
+    /// A file that the script has written.
+    pub fn got(&self, file: &str) -> String {
+        fs::read_to_string(self.root.path().join(file)).unwrap_or_default()
+    }
+
     /// Whether GitHub still has a branch. It has every one that nobody took away.
     pub fn has_branch(&self, name: &str, has: bool) {
         let gone = self.root.path().join(format!("gone-{name}"));
