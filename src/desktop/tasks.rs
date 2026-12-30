@@ -19,7 +19,7 @@ mod work;
 
 use super::nav::{Nav, new_id, sidebar_btn};
 use crate::code::CodeStore;
-use crate::managed::advance::Next;
+use crate::managed::advance::{Next, Waits};
 use crate::managed::{AGENTS_MAX, Action, Active, Phase, Report, Work, WorkAction};
 use crate::store::{BokiStore, DesktopTab};
 use crate::tasks::{
@@ -697,7 +697,7 @@ impl Desk {
                             phase = report.as_ref().map(|r| r.phase);
                             let mut active = self.active.get_untracked();
                             active.retain(|(at, ..)| *at != id);
-                            if let Some(r) = report.as_ref().filter(|r| r.phase.is_open()) {
+                            if let Some(r) = report.as_ref().filter(|r| r.phase.is_active()) {
                                 active.push((id.clone(), revision, r.generation));
                             }
                             if self.active.with_untracked(|old| *old != active) {
@@ -1072,7 +1072,7 @@ impl Desk {
         })
     }
 
-    /// Asks each of them to stop, and looks until they have. Without GitHub nobody else looks.
+    /// Asks each of them to stop, and looks until they have.
     fn stop_all(self, shown: Vec<Active>) {
         if self.pending.get_untracked() {
             return;
@@ -1082,30 +1082,23 @@ impl Desk {
         self.pending.set(true);
         self.owner.run(|| {
             spawn(async move {
-                let mut is_first = true;
-                loop {
-                    for (id, revision, attempt) in &shown {
-                        let action = match is_first {
-                            true => Action::Stop(*attempt),
-                            false => Action::Inspect,
-                        };
-                        let manage =
-                            |answer| self.store.manage(id.clone(), *revision, action, answer);
-                        let report = ask(manage).await;
-                        let on_page =
-                            |page: &Screen| matches!(page, Screen::Detail(task) if task.id == *id);
-                        match report {
-                            Ok(Some(report)) if self.screen.with_untracked(on_page) => {
-                                self.run.set(Some(report));
-                            }
-                            Err(error) if is_first => {
-                                toast_error(error);
-                            }
-                            _ => {}
+                for (id, revision, attempt) in &shown {
+                    let stop = Action::Stop(*attempt);
+                    let manage = |answer| self.store.manage(id.clone(), *revision, stop, answer);
+                    let on_page =
+                        |page: &Screen| matches!(page, Screen::Detail(task) if task.id == *id);
+                    match ask(manage).await {
+                        Ok(Some(report)) if self.screen.with_untracked(on_page) => {
+                            self.run.set(Some(report));
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            toast_error(error);
                         }
                     }
-                    is_first = false;
-                    self.pending.set(false);
+                }
+                self.pending.set(false);
+                loop {
                     let now = ask(|answer| self.store.active_code_tasks(answer)).await;
                     if self.generation.get() != generation {
                         return;
@@ -1114,6 +1107,12 @@ impl Desk {
                         let is_over = !now.iter().any(|it| shown.contains(it));
                         self.active.set(now);
                         if is_over {
+                            // The page that comes back shows how the run ended.
+                            if self.running()
+                                && let Screen::Detail(task) = self.screen.get_untracked()
+                            {
+                                self.manage(*task, Action::Inspect);
+                            }
                             return;
                         }
                     }
@@ -1946,10 +1945,11 @@ fn run_panel(d: Desk, task: Task) -> impl IntoElement {
             && d.inspected.get()
             && !d.running()
             && before_is_done(d)
-            && d.work.with(|it| {
-                it.as_ref()
-                    .is_some_and(|it| may_run(it) && it.automatic.has_room)
-            })
+            && d.work.with(|it| it.as_ref().is_some_and(may_run))
+    });
+    let has_room = computed(move || {
+        d.work
+            .with(|it| it.as_ref().is_some_and(|it| it.automatic.has_room))
     });
     // Only what is in the way of a start that nothing else is in the way of.
     let is_full = computed(move || {
@@ -1959,25 +1959,28 @@ fn run_panel(d: Desk, task: Task) -> impl IntoElement {
             && d.work.with(|it| {
                 let it = it.as_ref();
                 it.is_some_and(|it| {
-                    let automatic = &it.automatic;
-                    may_run(it) && !automatic.has_room && !automatic.queued.on
+                    let says_so = matches!(it.automatic.next, Next::Waits(_, Waits::Agent));
+                    may_run(it) && !it.automatic.has_room && !says_so
                 })
             })
     });
     let next = computed(move || {
-        is_free.get().then(|| {
-            d.run.with(|r| match r {
-                Some(r) if r.phase == Phase::Held => {
-                    (Action::Collect(r.generation), "code.collectAgain")
-                }
-                Some(r) => (Action::Retry(r.generation), "code.retryRun"),
-                None => (Action::Start, "code.startRun"),
-            })
+        if !is_free.get() {
+            return None;
+        }
+        d.run.with(|r| match r {
+            // It needs no agent.
+            Some(r) if r.phase == Phase::Held => {
+                Some((Action::Collect(r.generation), "code.collectAgain"))
+            }
+            _ if !has_room.get() => None,
+            Some(r) => Some((Action::Retry(r.generation), "code.retryRun")),
+            None => Some((Action::Start, "code.startRun")),
         })
     });
     // Another run is a way out when Boki can't take what the last one left.
     let held = computed(move || match next.get() {
-        Some((Action::Collect(generation), _)) => Some(generation),
+        Some((Action::Collect(generation), _)) if has_room.get() => Some(generation),
         _ => None,
     });
     let gone = computed(move || {

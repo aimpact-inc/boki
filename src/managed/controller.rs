@@ -301,9 +301,15 @@ impl Controller {
 
     /// The runs that have a place of the device. Only this computer is asked, so that they can be
     /// stopped while GitHub or `hc` is away.
-    pub(crate) async fn active(&self) -> Result<Vec<super::Active>, TaskError> {
+    pub(crate) async fn active(self: &Arc<Self>) -> Result<Vec<super::Active>, TaskError> {
         let _guard = self.gate.lock().await;
         let mut active = self.pending().await?;
+        for run in &mut active {
+            // Whoever stopped it may only ever ask this again.
+            if matches!(run.report.phase, Phase::Stopping | Phase::Uncertain) {
+                self.reconcile(run).await?;
+            }
+        }
         active.retain(|run| run.report.phase.is_active());
         let of = |run: Run| (run.task, run.revision, run.report.generation);
         Ok(active.into_iter().map(of).collect())

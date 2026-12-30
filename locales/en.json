@@ -1172,7 +1172,7 @@
   "said.checkOther": "The files of its copy were not those of this version.",
   "code.otherBoki": "Needs another version of Boki",
   "code.stopAllActive": "Stop %{count} active tasks",
-  "code.noRoom": "%{max} agents are working. This task can start when one of them has finished.",
+  "code.noRoom": "All %{max} places for agents are taken. This task can start when one is free.",
   "work.checksRefused": "The checks that you started were not run: %{why}",
   "work.unkept": "Boki could not keep the result of the last check: %{why}",
   "said.rulesReviews": "Choose from one to five reviews, or give a reason for none.",

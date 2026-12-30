@@ -793,7 +793,7 @@ async fn a_checkout_has_one_writer_until_its_processes_have_ended() {
 
 /// What stands in the way of two tasks is the number that `BokiSeat::place` gives, not the home.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn one_bot_works_in_two_checkouts_and_a_second_task_waits_for_the_device() {
+async fn one_bot_works_in_two_checkouts_and_a_third_task_waits_for_the_device() {
     let (_directory, root) = root();
     let model = Model::default();
     let stage = Stage::with_model(&root, &model.serve().await).await;
@@ -813,26 +813,33 @@ async fn one_bot_works_in_two_checkouts_and_a_second_task_waits_for_the_device()
     let first = stage.order(&task, "Stay", hold()).await;
     until("the task works", || root.join("a/holding").exists()).await;
     let look = json!([["bash", {"command": "pwd -P"}]]);
-    let second = stage.order(&same_bot, "Look", look.clone()).await;
-    let third = stage.order(&other_bot, "Look", look).await;
-    // Both have been tried by the time that a later message of the main thread has its place.
+    let second = stage.order(&other_bot, "Stay", hold()).await;
+    let running = async |thread: &str| {
+        let id = ThreadId::new(thread).unwrap();
+        let tenant = stage.host.tenant_id();
+        let thread = stage.host.turns().bots().thread(tenant, &id).await.unwrap();
+        thread.unwrap().running().is_some()
+    };
+    let begun = tokio::time::timeout(Duration::from_secs(30), async {
+        while !running(&other_bot).await {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    begun.await.expect("the task of the other bot works");
+    let third = stage.order(&same_bot, "Look", look).await;
+    // It has been tried by the time that a later message of the main thread has its place.
     stage.order(MAIN, "Stay", hold()).await;
     until("the main thread works", || root.join("b/holding").exists()).await;
     let now = stage.host.app().environment.now();
     let round = stage.host.turns().advance(now).await.unwrap();
     assert!(round.failed.is_empty(), "{round:?}");
-    for thread in [&same_bot, &other_bot] {
-        let id = ThreadId::new(&**thread).unwrap();
-        let tenant = stage.host.tenant_id();
-        let thread = stage.host.turns().bots().thread(tenant, &id).await.unwrap();
-        let thread = thread.unwrap();
-        assert!(thread.running().is_none() && thread.next().is_some());
-    }
+    assert!(!running(&same_bot).await && running(&other_bot).await);
     assert!(living_in(&root.join("c")).is_empty());
     stage.host.cancel_turn(&task, &first).await.unwrap();
     let there = format!("{}\n", root.join("c").display());
-    assert_eq!(stage.answer(&second).await, [there]);
-    stage.answer(&third).await;
+    assert_eq!(stage.answer(&third).await, [there]);
+    assert!(running(&other_bot).await);
+    stage.host.cancel_turn(&other_bot, &second).await.unwrap();
     stage.close().await;
 }
 

@@ -325,9 +325,7 @@ impl Controller {
     ) -> Result<Option<Duration>, TaskError> {
         let projects = self.tasks.automatic_projects().await?;
         let starting = self.tasks.starting_projects().await?;
-        // Whoever works, in any project, has the place that a queued task waits for.
-        let watched = starting.is_empty().then_some(&projects);
-        let (watch, has_ended) = self.watch(watched).await?;
+        let (watch, has_ended) = self.watch().await?;
         if projects.is_empty() && starting.is_empty() && matches!(self.checks.asked(), (None, None))
         {
             *retry = None;
@@ -435,22 +433,11 @@ impl Controller {
         }
     }
 
-    /// Follows the agents of these projects, and each that Boki has started, also while nobody has
-    /// their page open. None: those of all. Returns when to look at them again, and whether one has
-    /// ended.
-    async fn watch(
-        self: &Arc<Self>,
-        projects: Option<&BTreeSet<String>>,
-    ) -> Result<(Option<Duration>, bool), TaskError> {
+    /// Follows all agents also while nobody has their page open: each has a place that another task
+    /// can wait for. Returns when to look at them again, and whether one has ended.
+    async fn watch(self: &Arc<Self>) -> Result<(Option<Duration>, bool), TaskError> {
         let (mut again, mut has_ended) = (None::<Duration>, false);
         for run in self.pending().await? {
-            if let Some(projects) = projects {
-                let project = self.tasks.task(&run.task).await.map(|task| task.project);
-                let is_on = project.is_ok_and(|project| projects.contains(&project));
-                if !is_on && !self.has_begun(&run.report.thread).await? {
-                    continue;
-                }
-            }
             if !self.reachable().await {
                 return Ok((None, has_ended));
             }

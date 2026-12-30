@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::net::UnixListener;
-use tokio::sync::watch;
+use tokio::sync::{MutexGuard, watch};
 use tokio::time::{sleep, timeout};
 
 use crate::code::hc::{CoreCall, Fault, call_on};
@@ -220,7 +220,12 @@ fn failed(reason: impl ToString) -> OpenError {
 }
 
 impl Managed {
-    async fn start_worker(&self, dir: &Path, proxy_pid: i32) -> Result<Receipt, OpenError> {
+    async fn start_worker(
+        &self,
+        dir: &Path,
+        proxy_pid: i32,
+        turn: MutexGuard<'_, ()>,
+    ) -> Result<Receipt, OpenError> {
         if let Some(prior) = inspect(&self.launch).await.map_err(failed)? {
             let reason = "This attempt already has a managed terminal.";
             return Err(if prior.finished {
@@ -240,7 +245,7 @@ impl Managed {
             .await
             .map_err(|_| failed("Cannot reach the original core."))?;
         self.owner
-            .dispatch(&self.thread, &self.launch, async {
+            .dispatch(turn, &self.thread, &self.launch, async {
                 match call.send("terminal.run", &params).await {
                     Ok(terminal) => Ok(self.launch.check(terminal).map_err(StillRunning)?),
                     Err(Fault::Refused) => {
@@ -287,6 +292,9 @@ impl Runtime for Managed {
         launch
             .env
             .insert("BYOK_BOKI_RENDEZVOUS".into(), dir.path().as_os_str().into());
+        // The worker waits only so long for its terminal, and the start of another task can take
+        // longer than that. So this waits for its turn before there is a worker.
+        let turn = self.owner.turn().await;
         let mut started = std::pin::pin!(self.inner.start_unless(launch, cancelled.clone()));
         let mut proxy = tokio::select! {
             incoming = timeout(Duration::from_secs(15), listener.accept()) => {
@@ -306,7 +314,7 @@ impl Runtime for Managed {
         if *cancelled.borrow() {
             return Err(failed("The start was cancelled."));
         }
-        let receipt = self.start_worker(dir.path(), pid).await?;
+        let receipt = self.start_worker(dir.path(), pid, turn).await?;
         let child = receipt
             .pid
             .and_then(|p| i32::try_from(p).ok())

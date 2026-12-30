@@ -1172,7 +1172,7 @@
   "said.checkOther": "副本里的文件和这个版本不一致。",
   "code.otherBoki": "需要另一个版本的 Boki",
   "code.stopAllActive": "停止 %{count} 项进行中的任务",
-  "code.noRoom": "已有 %{max} 个代理在工作，其中一个做完后才能开始这项任务。",
+  "code.noRoom": "%{max} 个代理的位置都有任务了，有空位时才能开始这项任务。",
   "work.checksRefused": "你启动的检查没有运行：%{why}",
   "work.unkept": "无法保存最近一次检查的结果：%{why}",
   "said.rulesReviews": "请选择一到五次复核，或说明为什么不需要。",

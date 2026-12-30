@@ -1900,6 +1900,7 @@ struct BoardFixture {
     active: std::cell::Cell<bool>,
     /// Another task is at work, beside the one of this board.
     second: std::cell::Cell<bool>,
+    asked_again: std::cell::Cell<bool>,
     stopping: std::cell::Cell<bool>,
     record: std::cell::RefCell<Vec<Entry>>,
     checking: std::cell::Cell<bool>,
@@ -2339,6 +2340,11 @@ impl boki_app::store::StoreBackend for BoardFixture {
     }
 
     fn active_code_tasks(&self, answer: Answer<Vec<(String, u64, u64)>>) {
+        // A run that was asked to stop has done so by the second look.
+        if self.stopping.get() && self.asked_again.replace(true) {
+            self.stopping.set(false);
+            self.active.set(false);
+        }
         let first = self.active.get().then(|| ("task1".into(), 1, 7));
         let second = self.second.get().then(|| ("task2".into(), 3, 9));
         let _ = answer.send(Ok(first.into_iter().chain(second).collect()));
@@ -2450,7 +2456,7 @@ impl boki_app::store::StoreBackend for BoardFixture {
     fn manage(&self, id: String, revision: u64, action: Action, answer: Answer<Option<Report>>) {
         if id == "task2" {
             assert_eq!(revision, 3);
-            assert!(matches!(action, Action::Stop(9) | Action::Inspect));
+            assert_eq!(action, Action::Stop(9));
             self.second.set(false);
             let _ = answer.send(Ok(None));
             return;
