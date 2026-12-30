@@ -1373,6 +1373,8 @@ fn a_look_that_does_not_end_leaves_the_user_a_way_on() -> Result<(), String> {
     SETUP.lock().unwrap().as_mut().unwrap().0.patience = Duration::from_millis(300);
     let state = home.dir.path().join("home/.local/state/herdr-core/default");
     std::fs::create_dir_all(&state).unwrap();
+    // One is there. Whether it runs is not known, so nothing offers to start it.
+    program(&home.dir.path().join("home/.local/bin/herdr-core"), "1");
     let shell = SHELL.lock().unwrap();
     let mut app = start();
     app.wait_for("id:home-page")?;

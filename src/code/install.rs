@@ -527,7 +527,10 @@ impl HcStore {
             let work = setup.clone();
             let (place, reach) = blocking(setup.patience, move || work.first())
                 .await
-                .unwrap_or_else(|| (setup.unseen(), Reach::default()));
+                .map_or_else(
+                    || (setup.unseen(), None),
+                    |(place, reach)| (place, Some(reach)),
+                );
             settle.at(place.socket.clone());
             let seen = store.search(&setup, reach).await;
             store.step(seen.found.step());
@@ -648,13 +651,17 @@ impl HcStore {
     async fn find(self, setup: &Setup, place: &Place) -> Seen {
         let (work, place) = (setup.clone(), place.clone());
         let reach = blocking(setup.patience, move || work.again(&place)).await;
-        self.search(setup, reach.unwrap_or_default()).await
+        self.search(setup, reach).await
     }
 
-    async fn search(self, setup: &Setup, reach: Reach) -> Seen {
+    /// Without a `reach` nobody knows whether a core runs, so what is installed is not offered to start.
+    async fn search(self, setup: &Setup, reach: Option<Reach>) -> Seen {
         let (work, asked) = (setup.clone(), reach.clone());
-        let found = blocking(setup.patience, move || work.judge(&asked)).await;
-        let Reach { answers, shell, .. } = reach;
+        let found = blocking(setup.patience, move || {
+            asked.map_or(Found::Unknown, |reach| work.judge(&reach))
+        })
+        .await;
+        let Reach { answers, shell, .. } = reach.unwrap_or_default();
         let seen = Seen {
             // Not knowing is no reason to install.
             found: found.unwrap_or(if answers {
