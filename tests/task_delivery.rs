@@ -521,12 +521,96 @@ async fn an_accepted_version_waits_and_only_what_still_holds_is_merged() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn acceptance_does_not_grant_permission_to_move_a_local_branch() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let task = shop.ready(&host, "Permission", "a.txt").await;
+    let work = look(&host, &task).await;
+    let project = &work.basis.project.id;
+    let prepared = merge(&work, "not-allowed").unwrap();
+    let base = shop.tip();
+    for (revision, allowed) in [(1, vec![]), (2, vec!["main-backup".into()])] {
+        set(
+            &host,
+            project,
+            revision,
+            Rules {
+                local_delivery: allowed,
+                ..rules()
+            },
+        )
+        .await;
+        let shown = look(&host, &task).await;
+        assert!(handover(&shown).target_not_allowed);
+        assert!(handover(&shown).preview.is_none());
+        if revision == 1 {
+            assert!(shown.verdict.allows(Step::Accept));
+            press(&host, &task, accept(&shown, "accept-only", None))
+                .await
+                .unwrap();
+        }
+        let seen = look(&host, &task).await;
+        let action = WorkAction::Merge {
+            candidate: seen.verdict.candidate.as_ref().unwrap().id.clone(),
+            shown: seen.shown(),
+            merge: prepared.clone(),
+        };
+        assert!(matches!(
+            press(&host, &task, action).await,
+            Err(TaskError::Refused(_))
+        ));
+        assert_eq!(shop.tip(), base);
+        assert_eq!(acceptances(&look(&host, &task).await), 1);
+    }
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_high_risk_directory_requires_two_reviews_even_with_a_waiver() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let project = project(&host, &shop).await;
+    set(
+        &host,
+        &project,
+        1,
+        Rules {
+            high_risk_paths: vec!["billing".into()],
+            ..rules()
+        },
+    )
+    .await;
+    let line = runs("mkdir billing; echo one >billing/change.txt");
+    let task = create(&host, &project, "Risk", Some("main"), &[line]).await;
+    run(&host, &task, Action::Start).await;
+    let work = checked(&host, &task).await;
+    assert_eq!(work.verdict.stage, Stage::InReview);
+    assert!(work.verdict.missing.contains(&Missing::Reviews {
+        needed: 2,
+        have: 0,
+        other_model: false
+    }));
+    assert!(!work.verdict.allows(Step::Accept));
+    let other = shop.ready(&host, "Ordinary", "billing.txt").await;
+    assert!(look(&host, &other).await.verdict.allows(Step::Accept));
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn github_targets_that_have_not_been_joined_block_local_delivery() {
     let shop = Shop::new().await;
     let host = shop.open().await;
     let task = shop.ready(&host, "Task", "a.txt").await;
     let work = look(&host, &task).await;
     let (base, advance) = shop.work("remote.txt", "on GitHub");
+    shop.code.set_sha(&advance);
+    assert!(matches!(
+        press(&host, &task, accept_and_merge(&work, 1)).await,
+        Err(TaskError::Refused(_))
+    ));
+    assert_eq!(shop.tip(), base);
+    assert_eq!(acceptances(&look(&host, &task).await), 0);
+    shop.code.set_sha(&base);
     let accepted = press(&host, &task, accept(&work, "accept-remote", None))
         .await
         .unwrap();
