@@ -24,7 +24,7 @@ const ARCHIVE: &str = "boki.code_previous";
 const ACTIVE: &str = "active";
 const THREAD: &str = "thread";
 /// Any other shape of a [`Run`] needs the next number.
-const FORMAT: u32 = 2;
+const FORMAT: u32 = 3;
 
 pub(super) fn error(e: impl ToString) -> TaskError {
     TaskError::Execution(e.to_string())
@@ -39,6 +39,8 @@ pub(super) struct Run {
     pub report: Report,
     pub common: String,
     pub git_dir: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner: Option<crate::git::WorktreeIdentity>,
     pub core: String,
     pub launch: Option<Launch>,
     pub receipt: Option<Receipt>,
@@ -174,7 +176,11 @@ impl Controller {
             return Ok(None);
         };
         let mut run: Run = serde_json::from_str(&r.value).map_err(|_| TaskError::OtherBoki)?;
-        if run.format != FORMAT || run.task != id {
+        // The first recoverable runs have no authority to remove a checkout.
+        if !(2..=FORMAT).contains(&run.format)
+            || run.task != id
+            || (run.format < FORMAT && run.owner.is_some())
+        {
             return Err(TaskError::OtherBoki);
         }
         run.version = Some(r.revision);
@@ -450,6 +456,7 @@ impl Controller {
             revision: task.revision,
             project_revision: project.revision,
             git_dir: PathBuf::new(),
+            owner: None,
             launch: None,
             receipt: None,
             attempt: basis.record.attempt(),
@@ -489,8 +496,9 @@ impl Controller {
         };
         match opened {
             Err(e) => run.set(Phase::Failed, e.to_string()),
-            Ok(dir) => {
+            Ok((dir, owner)) => {
                 run.git_dir = dir;
+                run.owner = Some(owner);
                 run.set(Phase::Preparing, "Waiting for the Device");
                 self.save(&mut run, None).await?;
                 if let Err(e) = host

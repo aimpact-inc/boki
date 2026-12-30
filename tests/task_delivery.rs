@@ -1419,6 +1419,94 @@ async fn left_of(host: &PersonalHostBridge, task: &TaskDone) -> Leftover {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replacement_at_the_same_commit_survives_cleanup_after_restart() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let project = project(&host, &shop).await;
+    let line = runs("echo a >a.txt; mkdir ignored; echo mine >ignored/key");
+    let task = create(&host, &project, "Replace", Some("main"), &[line]).await;
+    let copy = run(&host, &task, Action::Start).await;
+    let work = checked(&host, &task).await;
+    press(&host, &task, accept_and_merge(&work, 1))
+        .await
+        .unwrap();
+    let folder = copy.to_str().unwrap();
+    let kept = |reason| Leftover::Kept {
+        folder: folder.into(),
+        reasons: vec![reason],
+    };
+    assert_eq!(left_of(&host, &task).await, kept(Keep::Ignored));
+    host.shutdown().await;
+    drop(host);
+
+    let moved = shop.root.join("original");
+    git(
+        &shop.repo,
+        &["worktree", "move", folder, moved.to_str().unwrap()],
+    );
+    git(
+        &shop.repo,
+        &[
+            "worktree",
+            "add",
+            "-qb",
+            "personal",
+            folder,
+            &commit_of(&work),
+        ],
+    );
+    let host = shop.open().await;
+    press(&host, &task, WorkAction::ClearCopy).await.unwrap();
+    assert_eq!(left_of(&host, &task).await, kept(Keep::NotAWorktree));
+    assert_eq!(git(&copy, &["branch", "--show-current"]), "personal");
+    assert_eq!(git(&copy, &["status", "--porcelain"]), "");
+    assert_eq!(read(&moved.join("ignored/key")), "mine\n");
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replacement_after_detaching_is_not_removed() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let project = project(&host, &shop).await;
+    let task = create(
+        &host,
+        &project,
+        "Swap",
+        Some("main"),
+        &[runs("echo a >a.txt")],
+    )
+    .await;
+    let copy = run(&host, &task, Action::Start).await;
+    let work = checked(&host, &task).await;
+    let folder = copy.to_str().unwrap();
+    let repo = shop.repo.display();
+    shop.around(
+        "after",
+        &format!(
+            r#"case "$*" in *update-ref\ --no-deref\ HEAD*) cd '{repo}' &&
+           /usr/bin/git worktree move '{folder}' "$here/original" &&
+           /usr/bin/git worktree add -q --detach '{folder}' HEAD &&
+           touch "$here/replaced";; esac"#
+        ),
+    );
+    press(&host, &task, accept_and_merge(&work, 1))
+        .await
+        .unwrap();
+    let left = left_of(&host, &task).await;
+    assert!(shop.root.join("replaced").exists());
+    assert_eq!(
+        left,
+        Leftover::Kept {
+            folder: folder.into(),
+            reasons: vec![Keep::NotAWorktree],
+        }
+    );
+    assert_eq!(git(&copy, &["rev-parse", "HEAD"]), commit_of(&work));
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_merge_moves_no_other_branch_that_the_copy_is_on() {
     let shop = Shop::new().await;
     let host = shop.open().await;

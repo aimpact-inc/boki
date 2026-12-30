@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
-use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -70,22 +70,8 @@ pub(super) struct Started {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct CheckCopy {
     git_dir: PathBuf,
-    directory: (u64, u64),
-    admin: (u64, u64),
-}
-
-impl CheckCopy {
-    fn identify(copy: &Path, git_dir: PathBuf) -> Option<Self> {
-        let identity = |path: &Path| {
-            let meta = fs::symlink_metadata(path).ok()?;
-            (meta.is_dir() && path.canonicalize().ok()? == path).then_some((meta.dev(), meta.ino()))
-        };
-        Some(Self {
-            directory: identity(copy)?,
-            admin: identity(&git_dir)?,
-            git_dir,
-        })
-    }
+    #[serde(flatten)]
+    owner: crate::git::WorktreeIdentity,
 }
 
 struct Ended {
@@ -342,8 +328,8 @@ impl Controller {
             started.commit.clone(),
         );
         let opened = blocking(move || {
-            let admin = checkout::open(&tools, &repo, &copy, &commit)?;
-            CheckCopy::identify(&copy, admin).ok_or(TaskError::BindingChanged)
+            let (git_dir, owner) = checkout::open(&tools, &repo, &copy, &commit)?;
+            Ok(CheckCopy { git_dir, owner })
         })
         .await;
         let Ok(owner) = opened else {
@@ -664,7 +650,8 @@ fn owned(git: &Git, project: &Project, started: &Started) -> bool {
     let Ok(admin) = checkout::location(git, copy, "--git-dir") else {
         return false;
     };
-    CheckCopy::identify(copy, admin).as_ref() == Some(expected)
+    admin == expected.git_dir
+        && crate::git::WorktreeIdentity::identify(copy, &admin).as_ref() == Some(&expected.owner)
         && checkout::location(git, copy, "--show-toplevel")
             .as_ref()
             .ok()

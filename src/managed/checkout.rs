@@ -8,6 +8,7 @@ use std::time::Duration;
 use super::controller::Run;
 use crate::command::{Answer, Fault, Git, Tools, run, working_in};
 use crate::delivery::inspect::{Target, contains, is_commit, target};
+use crate::git::WorktreeIdentity;
 use crate::tasks::{Project, TaskError};
 
 /// For writing or reading all files of a large project.
@@ -81,7 +82,7 @@ pub(super) fn open(
     project: &Project,
     dir: &Path,
     commit: &str,
-) -> Result<PathBuf, TaskError> {
+) -> Result<(PathBuf, WorktreeIdentity), TaskError> {
     let root = Path::new(&project.root);
     let main = git(tools, project, None)?;
     if location(&main, root, "--git-common-dir")? != Path::new(&project.common_dir) {
@@ -102,7 +103,9 @@ pub(super) fn open(
         return Err(TaskError::BindingChanged);
     }
     work(&own, dir, &["reset", "--hard", "--quiet"], &[], &[])?.success()?;
-    location(&own, dir, "--git-dir")
+    let admin = location(&own, dir, "--git-dir")?;
+    let owner = WorktreeIdentity::identify(dir, &admin).ok_or(TaskError::BindingChanged)?;
+    Ok((admin, owner))
 }
 
 /// Where the work on a task begins: at the local branch that it goes into, or else where GitHub is.

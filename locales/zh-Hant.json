@@ -882,7 +882,7 @@
   "deliver.copyRemoved": "工作副本已移除",
   "deliver.copyKept": "工作副本仍然保留",
   "deliver.keepNotChecked": "Boki 沒能檢查全部內容。",
-  "deliver.keepNotAWorktree": "Git 不再把它當作這個專案的副本。",
+  "deliver.keepNotAWorktree": "Boki 無法確認這是任務原來的工作副本。",
   "deliver.keepInUse": "仍有程式在裡面工作。",
   "deliver.keepNotInCandidate": "裡面有這個版本沒有的改動或提交。",
   "deliver.keepIgnored": "裡面有 Git 忽略的檔案，例如建置產物或 .env。",

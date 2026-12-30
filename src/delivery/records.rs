@@ -18,7 +18,7 @@ const UNSETTLED: &str = "unsettled";
 
 /// The format of the rows that this build writes, and the newest one that it reads. Any new field
 /// or state needs the next number, and so does a new value of any enum in them.
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 
 #[derive(Deserialize)]
 struct Format {
