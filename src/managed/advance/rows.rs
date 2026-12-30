@@ -13,10 +13,13 @@ use crate::tasks::TaskError;
 
 const INTENTS: &str = "boki.advance_step";
 const TASK: &str = "task";
-const PROJECT: &str = "project";
+pub(super) const PROJECT: &str = "project";
+pub(super) const STARTED: &str = "started";
 const STOPS: &str = "boki.advance_stop";
-/// Of both kinds of rows. Any new field or step needs the next number.
-const FORMAT: u32 = 1;
+/// Any new field, step or ground needs the next number. In 1 there was no run.
+const INTENT_FORMAT: u32 = 2;
+/// Any new field needs the next number.
+const STOP_FORMAT: u32 = 1;
 
 #[derive(Serialize)]
 struct Row<'a, T> {
@@ -25,13 +28,13 @@ struct Row<'a, T> {
     value: &'a T,
 }
 
-fn read<T: for<'a> Deserialize<'a>>(row: &str) -> Result<T, TaskError> {
+fn read<T: for<'a> Deserialize<'a>>(row: &str, newest: u32) -> Result<T, TaskError> {
     #[derive(Deserialize)]
     struct Format {
         format: u32,
     }
     let Format { format } = from_str(row).map_err(error)?;
-    if format != FORMAT {
+    if !(1..=newest).contains(&format) {
         return Err(TaskError::NeedsNewerBoki);
     }
     from_str(row).map_err(error)
@@ -41,8 +44,8 @@ fn read<T: for<'a> Deserialize<'a>>(row: &str) -> Result<T, TaskError> {
 pub(in crate::managed) type Stopped = Option<(u64, Stop)>;
 
 impl Intent {
-    /// The same step of the same task is the same intent until something new is on record. Kept for
-    /// good, so it is spelled out.
+    /// The same check of the same task is the same intent until something new is on record. Kept for
+    /// good, so it is spelled out. A run has a thread of its own instead.
     pub(super) fn request(&self) -> Result<String, TaskError> {
         let super::AutoStep::Check { check, definition } = &self.step else {
             return Err(TaskError::Refused("This can’t be done with this task now."));
@@ -57,15 +60,20 @@ impl Intent {
         Ok(format!("check-{}", &digest[..32]))
     }
 
-    pub(super) fn row(&self) -> Result<RowChange, StoreError> {
+    pub(in crate::managed) fn row(&self) -> Result<RowChange, StoreError> {
         let place = |index: &str, group: &str| Place {
             index: index.into(),
             group: group.into(),
             at: self.at,
         };
-        let places = vec![place(TASK, &self.task), place(PROJECT, &self.project)];
+        // An agent and a check don't take the turn of each other.
+        let turn = match self.step {
+            super::AutoStep::Run => STARTED,
+            _ => PROJECT,
+        };
+        let places = vec![place(TASK, &self.task), place(turn, &self.project)];
         let row = Row {
-            format: FORMAT,
+            format: INTENT_FORMAT,
             value: self,
         };
         json_change(INTENTS, self.request.clone(), None, &row, places)
@@ -79,7 +87,7 @@ impl Controller {
         for key in keys(&*self.db, &self.tenant, INTENTS, TASK, task).await? {
             let row = self.db.load_row(&self.tenant, INTENTS, &key).await?;
             let Some(row) = row else { continue };
-            let intent: Intent = read(&row.value)?;
+            let intent: Intent = read(&row.value, INTENT_FORMAT)?;
             all.push(Intent {
                 request: key,
                 ..intent
@@ -88,14 +96,26 @@ impl Controller {
         Ok(all)
     }
 
-    /// When Boki last began something by itself in a project, if that was after `since`.
-    pub(super) async fn served(&self, project: &str, since: u64) -> Result<u64, TaskError> {
+    /// Whether Boki did this by itself.
+    pub(super) async fn has_begun(&self, request: &str) -> Result<bool, TaskError> {
+        let row = self.db.load_row(&self.tenant, INTENTS, request).await?;
+        Ok(row.is_some())
+    }
+
+    /// When Boki last did so in a project, if that was after `since`: a check for [`PROJECT`], an
+    /// agent for [`STARTED`].
+    pub(super) async fn served(
+        &self,
+        turn: &str,
+        project: &str,
+        since: u64,
+    ) -> Result<u64, TaskError> {
         let (mut after, mut last) = ((since, String::new()), 0);
         loop {
             let page = self.db.places(
                 &self.tenant,
                 INTENTS,
-                PROJECT,
+                turn,
                 project,
                 Some(&after),
                 STORE_PAGE,
@@ -114,13 +134,13 @@ impl Controller {
 
     pub(in crate::managed) async fn stopped(&self, task: &str) -> Result<Stopped, TaskError> {
         let row = self.db.load_row(&self.tenant, STOPS, task).await?;
-        row.map(|row| Ok((row.revision, read(&row.value)?)))
+        row.map(|row| Ok((row.revision, read(&row.value, STOP_FORMAT)?)))
             .transpose()
     }
 
     fn stop_row(task: &str, before: Option<u64>, stop: &Stop) -> Result<RowChange, StoreError> {
         let row = Row {
-            format: FORMAT,
+            format: STOP_FORMAT,
             value: stop,
         };
         json_change(STOPS, task.to_owned(), before, &row, vec![])

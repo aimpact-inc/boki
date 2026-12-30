@@ -744,7 +744,7 @@ impl Controller {
 
     /// Ends the check and the review that run, and waits until that is on record.
     pub(crate) async fn close(&self) {
-        self.driver.close();
+        self.driver.close(3 * END_WITHIN).await;
         self.close_reviews().await;
         self.checks.closed.store(true, Ordering::SeqCst);
         let until = Instant::now() + 3 * END_WITHIN;

@@ -3,6 +3,7 @@
 mod automatic;
 mod deps;
 mod evidence;
+mod queue;
 mod rules;
 mod storage;
 mod verdict;
@@ -23,6 +24,7 @@ pub use evidence::{
     Seat, Seen, Sender, Submission, UserStep,
 };
 pub(crate) use evidence::{RECORD_FULL, SAME_AGAIN};
+pub use queue::{Allowance, STARTS_MAX};
 pub use rules::{Basis, Check, ReviewProfile, Rules, StoredRules};
 pub use storage::TaskStore;
 pub(crate) use verdict::carries;
@@ -202,6 +204,45 @@ pub enum TaskAction {
     /// Boki begins nothing by itself, in no project. What runs goes on. The revision is as in
     /// [`Self::Automatic`], and only going on again needs a certain one.
     PauseAll { revision: u64, on: bool },
+    /// How many of the queued tasks of this project Boki may start by itself from now on. It ends
+    /// when the project gets another folder or repository.
+    AllowStarts {
+        project: String,
+        /// The [`Allowance::revision`] that the user saw. Taking it back needs no certain one.
+        revision: u64,
+        /// None: no more.
+        allow: Option<Starts>,
+    },
+    /// Boki may start this task once, when its turn comes. It ends with the next run, whoever starts
+    /// that, with an edit, and when the project gets another folder or repository.
+    Queue {
+        task: String,
+        /// The [`Switch::revision`] that the user saw. Taking it out needs no certain one.
+        revision: u64,
+        /// None: take it out.
+        on: Option<Shown>,
+    },
+}
+
+/// Each start uses the service, so the user names both.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Starts {
+    /// Up to [`STARTS_MAX`].
+    pub count: u32,
+    pub service: ReviewProfile,
+    /// The [`Project::revision`].
+    pub project: u64,
+}
+
+/// The task as the page showed it when the user queued it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Shown {
+    /// The [`Task::revision`].
+    pub task: u64,
+    /// The [`Project::revision`].
+    pub project: u64,
+    /// The [`Report::generation`](crate::managed::Report) of its last run. 0: it never ran.
+    pub run: u64,
 }
 
 /// What the page showed when the user let Boki run the checks: they agree to these commands in this
@@ -234,8 +275,8 @@ pub enum TaskChange {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskDone {
-    /// The project of [`TaskAction::Register`], [`TaskAction::Rules`] and [`TaskAction::Automatic`],
-    /// otherwise the task.
+    /// The project of [`TaskAction::Register`], [`TaskAction::Rules`], [`TaskAction::Automatic`] and
+    /// [`TaskAction::AllowStarts`], otherwise the task.
     pub id: String,
     pub revision: u64,
     /// False when the project, or a task of this source, was there before, and for a change.
@@ -287,6 +328,10 @@ pub struct TaskView {
     pub automatic: std::collections::BTreeMap<String, Switch>,
     /// On: it does so in none of them.
     pub pause: Switch,
+    /// What Boki may start by itself, for each of `projects`.
+    pub starts: std::collections::BTreeMap<String, Allowance>,
+    /// Those of `tasks` that wait for Boki to start them.
+    pub queued: BTreeSet<String>,
     /// The registered task and attempt for each running managed thread, across all projects.
     pub approval_owners: std::collections::BTreeMap<String, ApprovalOwner>,
     /// All of them, the oldest first.

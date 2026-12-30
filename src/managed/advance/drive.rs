@@ -1,5 +1,5 @@
-//! Looks what is due, and begins it. It has no way to the Host: nothing here can reach a model, and
-//! an update of Boki does not wait for it.
+//! Looks what is due, and begins it. Only [`Controller::begin_run`] can reach a model. An update of
+//! Boki waits for that, and for nothing else here.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,17 +9,20 @@ use std::time::Duration;
 use byok_store::StoreError;
 use tokio::sync::{Notify, RwLock};
 
+use super::rows::{PROJECT, STARTED};
 use super::{
-    AutoStep, Automation, Ground, Intent, Next, Place, Ready, Snapshot, Waits, first, next,
+    AutoStep, Automation, Before, Ground, Intent, Next, Place, Queue, Ready, Snapshot, Waits,
+    first, next,
 };
+use crate::bridge::CodeHost;
 use crate::managed::Phase;
 use crate::managed::checks::{Asked, NOT_NOW, Started, Who};
-use crate::managed::controller::Controller;
+use crate::managed::controller::{Controller, Grant};
 use crate::managed::judge::now;
 use crate::rows::MAX_CAS_RETRIES;
 use crate::tasks::{
-    Basis, CodeAccess, Entry, Fact, Outcome, Switch, Task, TaskError, TaskState, TaskStore,
-    Verdict, Worth, decide,
+    Allowance, Basis, CodeAccess, Entry, Fact, Outcome, Stage, Switch, Task, TaskError, TaskState,
+    TaskStore, Verdict, Worth, decide,
 };
 
 /// While an agent works. Only `hc` on this computer is asked.
@@ -35,9 +38,18 @@ const ALL: &str = "";
 #[derive(Default)]
 pub(in crate::managed) struct Driver {
     pub wake: Arc<Notify>,
-    /// By task, what Boki could not begin by itself.
-    failed: Mutex<BTreeMap<String, Failed>>,
+    /// By task, what Boki could not begin by itself, and why.
+    failed: Mutex<BTreeMap<String, (Failed, String)>>,
     closed: AtomicBool,
+    /// Held while an agent is started.
+    starting: tokio::sync::Mutex<()>,
+}
+
+/// Which of the two places a step takes.
+#[derive(Clone, Copy)]
+enum Lane<'a> {
+    Checks,
+    Agent(&'a CodeHost),
 }
 
 #[derive(Clone, Copy, Default)]
@@ -65,6 +77,10 @@ impl Failed {
     }
 }
 
+fn sooner(retry: &mut Option<u64>, at: u64) {
+    *retry = Some(retry.map_or(at, |known| known.min(at)));
+}
+
 /// Whether another task would fail for the same reason.
 fn is_for_all(why: &TaskError) -> bool {
     matches!(why, TaskError::Dependency(_) | TaskError::Updating)
@@ -76,12 +92,23 @@ impl Driver {
         self.wake.notify_one();
     }
 
-    pub fn close(&self) {
-        self.closed.store(true, Ordering::SeqCst);
-        self.nudge();
+    /// Held by whoever starts an agent, taken before the gate.
+    pub async fn start(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, TaskError> {
+        let starting = self.starting.lock().await;
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(TaskError::Updating);
+        }
+        Ok(starting)
     }
 
-    fn with<T>(&self, change: impl FnOnce(&mut BTreeMap<String, Failed>) -> T) -> T {
+    /// Waits for a start that has begun, so that it is not cut off half way.
+    pub async fn close(&self, within: Duration) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.nudge();
+        let _ = tokio::time::timeout(within, self.starting.lock()).await;
+    }
+
+    fn with<T>(&self, change: impl FnOnce(&mut BTreeMap<String, (Failed, String)>) -> T) -> T {
         change(&mut self.failed.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
@@ -89,10 +116,15 @@ impl Driver {
     fn failed(&self, task: &str, why: &TaskError, now: u64) -> u64 {
         let key = if is_for_all(why) { ALL } else { task };
         self.with(|all| {
-            let known = all.entry(key.to_owned()).or_default();
+            let (known, words) = all.entry(key.to_owned()).or_default();
             *known = known.again(why, now);
+            *words = why.to_string();
             known.until
         })
+    }
+
+    fn why(&self, task: &str) -> Option<String> {
+        self.with(|all| all.get(task).or(all.get(ALL)).map(|(_, why)| why.clone()))
     }
 
     fn began(&self, task: &str) {
@@ -100,11 +132,10 @@ impl Driver {
     }
 
     fn not_before(&self, task: &str) -> u64 {
-        let until = |all: &mut BTreeMap<String, Failed>| {
-            let of = |key| all.get(key).map_or(0, |it| it.until);
+        self.with(|all| {
+            let of = |key| all.get(key).map_or(0, |(it, _)| it.until);
             of(ALL).max(of(task))
-        };
-        self.with(until)
+        })
     }
 }
 
@@ -113,7 +144,13 @@ struct Known {
     automatic: Switch,
     pause: Switch,
     stopped: super::rows::Stopped,
-    run: Option<(String, Phase)>,
+    /// The thread, the phase and the generation.
+    run: Option<(String, Phase, u64)>,
+    queued: Switch,
+    starts: Allowance,
+    before: Vec<Before>,
+    /// No agent works on any task. Only looked at for one that is queued.
+    is_free: bool,
     /// None: something of this task is of another version of Boki.
     intents: Option<Vec<Intent>>,
 }
@@ -141,23 +178,71 @@ impl Controller {
         let intents = ours(self.intents(task).await)?;
         let is_ours = run.is_some() && stopped.is_some();
         let (run, stopped) = (run.flatten(), stopped.flatten());
+        let run = run.map(|run| {
+            let report = run.report;
+            (report.thread, report.phase, report.generation)
+        });
+        let generation = run.as_ref().map_or(0, |(_, _, generation)| *generation);
+        let queued = self
+            .tasks
+            .queued(&basis.project, &basis.task, generation)
+            .await?;
+        let before = match basis.record.candidate() {
+            Some(_) => vec![],
+            None => self.before(&basis.task).await?,
+        };
 
         Ok(Known {
+            starts: self.tasks.allowance(&basis.project).await?,
+            is_free: queued.on && self.is_free().await?,
+            queued,
+            before,
+            run,
             automatic: self.tasks.automatic(&basis.project).await?,
             pause: self.tasks.paused().await?,
             stopped,
-            run: run.map(|run| (run.report.thread, run.report.phase)),
             intents: intents.filter(|_| is_ours),
         })
+    }
+
+    /// The tasks that this one still waits for.
+    pub(in crate::managed) async fn before(&self, task: &Task) -> Result<Vec<Before>, TaskError> {
+        let (stages, unread) = self.stages(task.dependencies.iter()).await?;
+        let mut before = vec![];
+        for id in &task.dependencies {
+            let task = ours(self.tasks.task(id).await)?;
+            let is_gone = unread.contains(id)
+                || task
+                    .as_ref()
+                    .is_none_or(|it| it.state == TaskState::Cancelled);
+            if !is_gone && stages.get(id) == Some(&Stage::Finished) {
+                continue;
+            }
+            before.push(Before {
+                is_gone,
+                title: task.map_or_else(|| id.clone(), |it| it.brief.title),
+            });
+        }
+        Ok(before)
+    }
+
+    async fn is_free(&self) -> Result<bool, TaskError> {
+        let all = self.pending().await?;
+        Ok(!all.iter().any(|run| run.report.phase.is_active()))
     }
 
     fn decided(&self, basis: &Basis, verdict: &Verdict, known: &Known, place: Place) -> Next {
         next(&Snapshot {
             basis,
             verdict,
-            phase: known.run.as_ref().map(|(_, phase)| *phase),
-            thread: known.run.as_ref().map(|(thread, _)| thread.as_str()),
+            phase: known.run.as_ref().map(|(_, phase, _)| *phase),
+            thread: known.run.as_ref().map(|(thread, ..)| thread.as_str()),
             on: known.automatic.on,
+            queue: known.queued.on.then_some(Queue {
+                left: known.starts.left,
+                before: &known.before,
+                is_free: known.is_free,
+            }),
             paused: known.pause.on,
             stop: known.stopped.as_ref().map(|(_, stop)| stop),
             place,
@@ -179,6 +264,10 @@ impl Controller {
         Ok(Automation {
             on: known.automatic.on,
             next: self.decided(basis, verdict, &known, place),
+            failed: self.driver.why(&basis.task.id),
+            queued: known.queued,
+            starts: known.starts,
+            before: known.before,
             begun: known.intents.unwrap_or_default(),
         })
     }
@@ -197,7 +286,7 @@ impl Controller {
     }
 
     /// Runs until [`Self::close`]. `admission` is free as long as commands may begin something.
-    pub(crate) async fn advance(self: Arc<Self>, admission: Arc<RwLock<()>>) {
+    pub(crate) async fn advance(self: Arc<Self>, host: CodeHost, admission: Arc<RwLock<()>>) {
         let mut access = self.tasks.dependencies().subscribe();
         let mut is_new = true;
         // To begin what could not begin.
@@ -205,7 +294,7 @@ impl Controller {
         while !self.driver.closed.load(Ordering::SeqCst) {
             let known = access.borrow_and_update().clone();
             is_new |= retry.is_some_and(|at| at <= now());
-            let watch = self.round(is_new, &mut retry, &admission).await;
+            let watch = self.round(is_new, &mut retry, &host, &admission).await;
             let watch = watch.unwrap_or_else(|_| {
                 log::warn!("Boki could not look what comes next for the Code tasks");
                 retry = Some(now() + RETRY_FIRST);
@@ -235,55 +324,107 @@ impl Controller {
         self: &Arc<Self>,
         is_new: bool,
         retry: &mut Option<u64>,
+        host: &CodeHost,
         admission: &RwLock<()>,
     ) -> Result<Option<Duration>, TaskError> {
         let projects = self.tasks.automatic_projects().await?;
-        if projects.is_empty() && matches!(self.checks.asked(), (None, None)) {
+        let starting = self.tasks.starting_projects().await?;
+        // Whoever works, in any project, has the place that a queued task waits for.
+        let watched = starting.is_empty().then_some(&projects);
+        let (watch, has_ended) = self.watch(watched).await?;
+        if projects.is_empty() && starting.is_empty() && matches!(self.checks.asked(), (None, None))
+        {
             *retry = None;
-            return Ok(None);
+            return Ok(watch);
         }
-        let (watch, has_ended) = self.watch(&projects).await?;
         if !(is_new || has_ended) {
             return Ok(watch);
         }
+        self.look_for_checks(&projects, retry, admission).await?;
+        self.look_for_runs(&starting, retry, host, admission)
+            .await?;
+        Ok(watch)
+    }
+
+    async fn look_for_checks(
+        self: &Arc<Self>,
+        projects: &BTreeSet<String>,
+        retry: &mut Option<u64>,
+        admission: &RwLock<()>,
+    ) -> Result<(), TaskError> {
         loop {
             let (asked, later) = self.checks.asked();
             *retry = later;
             // Its end is an event of its own.
             if !self.checks.is_free() || self.driver.closed.load(Ordering::SeqCst) {
-                return Ok(watch);
+                return Ok(());
             }
             let Some(asked) = asked else { break };
             if !self.reachable().await {
-                return Ok(watch);
+                return Ok(());
             }
             let at = self.driver.not_before(ALL);
             if at > now() {
                 *retry = Some(at);
-                return Ok(watch);
+                return Ok(());
             }
             self.begin_asked(&asked, admission).await;
         }
 
         let mut ready = vec![];
         // Every version counts, whoever made it. Not each one has a run of its own.
-        for task in self.tasks.of_projects(&projects).await? {
+        for task in self.tasks.of_projects(projects).await? {
             match self.look_ahead(task).await {
                 Ok(Some((it, Next::Now(_)))) => ready.push(it),
-                Ok(Some((_, Next::Waits(_, Waits::Until(at))))) => {
-                    *retry = Some(retry.map_or(at, |known| known.min(at)));
-                }
+                Ok(Some((_, Next::Waits(_, Waits::Until(at))))) => sooner(retry, at),
                 Ok(_) => {}
                 // One that can't be read must not hold up the others.
                 Err(_) => log::warn!("Boki could not look what comes next for one Code task"),
             }
         }
+        self.begin_one(ready, Lane::Checks, retry, admission).await;
+        Ok(())
+    }
+
+    /// The first queued task whose turn it is, if no agent works.
+    async fn look_for_runs(
+        self: &Arc<Self>,
+        projects: &BTreeSet<String>,
+        retry: &mut Option<u64>,
+        host: &CodeHost,
+        admission: &RwLock<()>,
+    ) -> Result<(), TaskError> {
+        let mut ready = vec![];
+        for task in self.tasks.of_projects(projects).await? {
+            match self.look_at_queued(task).await {
+                Ok(Some((it, Next::Now(_)))) => ready.push(it),
+                Ok(Some((_, Next::Waits(_, Waits::Until(at))))) => sooner(retry, at),
+                Ok(_) => {}
+                Err(_) => log::warn!("Boki could not look whether one Code task can start"),
+            }
+        }
+        self.begin_one(ready, Lane::Agent(host), retry, admission)
+            .await;
+        Ok(())
+    }
+
+    async fn begin_one(
+        self: &Arc<Self>,
+        mut ready: Vec<Ready>,
+        lane: Lane<'_>,
+        retry: &mut Option<u64>,
+        admission: &RwLock<()>,
+    ) {
         if ready.is_empty() || !self.reachable().await {
-            return Ok(watch);
+            return;
         }
         while let Some(at) = first(&ready) {
             let it = ready.swap_remove(at);
-            let why = match self.begin_due(&it.task, admission).await {
+            let begun = match lane {
+                Lane::Checks => self.begin_due(&it.task, admission).await,
+                Lane::Agent(host) => self.begin_run(&it.task, host, admission).await,
+            };
+            let why = match begun {
                 Ok(true) => {
                     self.driver.began(&it.task);
                     break;
@@ -291,26 +432,28 @@ impl Controller {
                 Ok(false) => continue,
                 Err(why) => why,
             };
-            let at = self.driver.failed(&it.task, &why, now());
-            *retry = Some(retry.map_or(at, |known| known.min(at)));
+            sooner(retry, self.driver.failed(&it.task, &why, now()));
             if is_for_all(&why) {
                 break;
             }
         }
-        Ok(watch)
     }
 
-    /// Follows the agents of these projects also while nobody has their page open. Returns when to
-    /// look at them again, and whether one has ended.
+    /// Follows the agents of these projects, and each that Boki has started, also while nobody has
+    /// their page open. None: those of all. Returns when to look at them again, and whether one has
+    /// ended.
     async fn watch(
         self: &Arc<Self>,
-        projects: &BTreeSet<String>,
+        projects: Option<&BTreeSet<String>>,
     ) -> Result<(Option<Duration>, bool), TaskError> {
         let (mut again, mut has_ended) = (None::<Duration>, false);
         for run in self.pending().await? {
-            let project = self.tasks.task(&run.task).await.map(|task| task.project);
-            if !project.is_ok_and(|project| projects.contains(&project)) {
-                continue;
+            if let Some(projects) = projects {
+                let project = self.tasks.task(&run.task).await.map(|task| task.project);
+                let is_on = project.is_ok_and(|project| projects.contains(&project));
+                if !is_on && !self.has_begun(&run.report.thread).await? {
+                    continue;
+                }
             }
             if !self.reachable().await {
                 return Ok((None, has_ended));
@@ -382,7 +525,7 @@ impl Controller {
         let mut put_up = put_up.filter(|it| matches!(it.entry, Entry::Candidate(_)));
         let since = put_up.next().map_or(0, |it| it.at);
         let served = self
-            .served(&task.project, now.saturating_sub(LATELY))
+            .served(PROJECT, &task.project, now.saturating_sub(LATELY))
             .await?;
         let ready = Ready {
             task: task.id,
@@ -392,6 +535,90 @@ impl Controller {
             served,
         };
         Ok(Some((ready, found.next)))
+    }
+
+    /// None: it is not queued, or this Boki can't read all of it.
+    async fn look_at_queued(&self, task: Task) -> Result<Option<(Ready, Next)>, TaskError> {
+        if task.state != TaskState::Todo {
+            return Ok(None);
+        }
+        let Some(run) = ours(self.load(&task.id).await)? else {
+            return Ok(None);
+        };
+        let generation = run.map_or(0, |run| run.report.generation);
+        let project = self.tasks.project(&task.project).await?;
+        let queued = self.tasks.queued(&project, &task, generation).await?;
+        if !queued.on {
+            return Ok(None);
+        }
+        let Some(basis) = ours(self.tasks.basis(&task.id).await)? else {
+            return Ok(None);
+        };
+        let verdict = decide(&basis.record, &self.facts_at(&basis, None).await?);
+        let next = self.automation(&basis, &verdict).await?.next;
+        let lately = now().saturating_sub(LATELY);
+        let ready = Ready {
+            served: self.served(STARTED, &task.project, lately).await?,
+            task: task.id,
+            project: task.project,
+            is_begun: false,
+            since: task.order,
+        };
+        Ok(Some((ready, next)))
+    }
+
+    /// Starts the agent of a queued task. The run, what it takes from the project and all that the
+    /// decision came from are one commit. False: it is not due any more.
+    async fn begin_run(
+        self: &Arc<Self>,
+        task: &str,
+        host: &CodeHost,
+        admission: &RwLock<()>,
+    ) -> Result<bool, TaskError> {
+        let _permit = admission.try_read().map_err(|_| TaskError::Updating)?;
+        let _starting = self.driver.start().await?;
+        let guard = self.gate.lock().await;
+        let basis = self.tasks.basis(task).await?;
+        let known = self.known(&basis).await?;
+        let verdict = decide(&basis.record, &self.facts(&basis).await?);
+        let next = self.decided(&basis, &verdict, &known, self.checks.place(task));
+        let (Next::Now(due), Some(service)) = (next, known.starts.service.clone()) else {
+            return Ok(false);
+        };
+        if due.step != AutoStep::Run {
+            return Ok(false);
+        }
+        let (mut checks, mut rows) = TaskStore::unless_paused(known.pause)?;
+        let (queued, taken) =
+            TaskStore::take_start(&basis.project, &known.starts, &basis.task, known.queued)?;
+        checks.push(queued);
+        rows.push(taken);
+        let grant = Grant {
+            service,
+            checks,
+            rows,
+            intent: Intent {
+                task: task.to_owned(),
+                project: basis.project.id.clone(),
+                candidate: None,
+                record: basis.record.revision(),
+                step: due.step,
+                ground: due.ground,
+                at: now(),
+                request: String::new(),
+            },
+        };
+        let previous = self.load(task).await?;
+        let begun = self.prepare(guard, host, &basis.task, previous, Some(grant));
+        match begun.await {
+            // The user has changed something about it, and that is looked at anew.
+            Err(TaskError::Stale | TaskError::Store(StoreError::Conflict)) => Ok(false),
+            begun => {
+                begun?;
+                self.driver.nudge();
+                Ok(true)
+            }
+        }
     }
 
     /// False: it is not due any more.

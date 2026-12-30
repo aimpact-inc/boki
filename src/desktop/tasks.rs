@@ -1,7 +1,7 @@
 //! The desktop task board. Only the owning window may submit a command. A conversation
 //! contributes a draft; choosing its project and saving it are separate user actions.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use nsh_core::prelude::*;
@@ -353,6 +353,8 @@ impl Desk {
                             view.phases = old.phases;
                             old.stages.append(&mut view.stages);
                             view.stages = old.stages;
+                            old.queued.append(&mut view.queued);
+                            view.queued = old.queued;
                         }
                         self.active.set(view.active.clone());
                         self.board.set(Some(view));
@@ -1019,6 +1021,10 @@ impl Desk {
         })
     }
 
+    pub(super) fn safe_pause(self) -> impl IntoElement {
+        automatic::safe_pause(self)
+    }
+
     /// Capture the displayed attempt in the button. A later attempt must never receive
     /// a click that was meant for this one.
     pub fn safe_stop(self) -> impl IntoElement {
@@ -1338,7 +1344,13 @@ fn list(d: Desk) -> impl IntoElement {
                             (stage, phase) => phase.map(|(_, word)| word).or(stage),
                         };
                         let other = board.other_runs.contains(&t.id);
-                        let state = if other { Some("code.otherBoki") } else { state };
+                        let state = if other {
+                            Some("code.otherBoki")
+                        } else if board.queued.contains(&t.id) {
+                            Some("queue.queued")
+                        } else {
+                            state
+                        };
                         let detail = if let Some(state) = state {
                             format!("{} · {}", tr(state), project).into()
                         } else if t.pause_reason.is_empty() {
@@ -1605,10 +1617,14 @@ fn detail(d: Desk, task: Task) -> impl IntoElement {
     }) {
         top = top.child(caption(project_name(&p)));
     }
-    if !task.dependencies.is_empty() {
-        let count = task.dependencies.len();
-        top = top.child(caption(move || trf!("code.waitsForTasks", count = count)));
-    }
+    let before = computed(move || {
+        d.work
+            .with(|it| it.as_ref().map_or(0, |it| it.automatic.before.len()))
+    });
+    top = top.child(when(
+        move || before.get() > 0,
+        move || caption(move || trf!("code.waitsForTasks", count = before.get())),
+    ));
     if !task.brief.goal.is_empty() {
         top = top.child(label(task.brief.goal.clone()));
     }
@@ -1761,16 +1777,20 @@ fn task_actions(d: Desk, task: Task) -> impl IntoElement {
                 )),
         )
         .child(dynamic(move || {
-            let peers = others.get();
+            let known = others.get().into_iter();
+            let mut peers: Vec<_> = known.map(|it| (it.id, it.brief.title)).collect();
+            // One that this Boki can't read is only known by its id, and can still be let go of.
+            let unread = task.dependencies.iter().cloned();
+            peers.extend(unread.map(|id| (id.clone(), id)));
+            let mut known = BTreeSet::new();
+            peers.retain(|(id, _)| known.insert(id.clone()));
             if peers.is_empty() {
                 return view().into_element();
             }
             let dependencies = task.dependencies.clone();
-            let rows = rows().children(peers.into_iter().map(|peer| {
-                let id = peer.id;
+            let rows = rows().children(peers.into_iter().map(|(id, title)| {
                 let current = dependencies.contains(&id);
                 let task = task.clone();
-                let title = peer.brief.title;
                 row().child(label(title.clone())).child(toggle_named(
                     "task-depend",
                     move || title.clone().into(),
@@ -1822,11 +1842,18 @@ fn may_run(work: &Work) -> bool {
     work.verdict.candidate.is_none() && work.verdict.steps.contains(&Step::Submit)
 }
 
+/// All tasks that this one waits for are finished.
+fn before_is_done(d: Desk) -> bool {
+    d.work
+        .with(|it| it.as_ref().is_some_and(|it| it.automatic.before.is_empty()))
+}
+
 fn run_panel(d: Desk, task: Task) -> impl IntoElement {
     let inspect = task.clone();
     let run = task.clone();
     let again = task.clone();
-    let available = task.state == TaskState::Todo && task.dependencies.is_empty();
+    let available = task.state == TaskState::Todo;
+    let queue = task.clone();
     let report = computed(move || d.run.get());
     // A version is sent back first.
     let is_free = computed(move || {
@@ -1834,6 +1861,7 @@ fn run_panel(d: Desk, task: Task) -> impl IntoElement {
             && d.inspected.get()
             && !d.running()
             && !d.active.with(Option::is_some)
+            && before_is_done(d)
             && d.work.with(|it| it.as_ref().is_some_and(may_run))
     });
     let next = computed(move || {
@@ -1895,6 +1923,7 @@ fn run_panel(d: Desk, task: Task) -> impl IntoElement {
                         )
                     },
                 ))
+                .child(automatic::queue_button(d, queue))
                 .child(when(move || d.running(), move || d.safe_stop()))
                 .child(quiet_btn(
                     "task-inspect",

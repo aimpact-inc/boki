@@ -1,16 +1,20 @@
-//! What Boki does by itself: the switch of a project, the pause for all of them, and on the page of
-//! a task what comes next and why, or why nothing does.
+//! What Boki does by itself: the switch of a project, how many queued tasks it may start there, the
+//! pause for all of them, and on the page of a task what comes next and why, or why nothing does.
 
 use nsh_core::prelude::*;
+use nsh_design::{toast_error, toast_info};
 
 use super::{Desk, ask, project_name};
-use crate::managed::Work;
 use crate::managed::advance::{AutoStep, Due, Ground, Idle, Intent, Need, Next, TRIES_MAX, Waits};
-use crate::tasks::{Consent, Fact, Project, Switch, TaskAction, TaskQuery, TaskView};
+use crate::managed::{Action, Phase, Work};
+use crate::tasks::{
+    Allowance, Consent, Fact, Project, ReviewProfile, STARTS_MAX, Shown, Starts, Switch, Task,
+    TaskAction, TaskQuery, TaskState, TaskView,
+};
 use crate::trf;
 use crate::ui::{
-    StatusLook, caption, inner_row, label, open_btn, panel, quiet_btn, row, row_open, row_state,
-    row_text, rows, section, toggle, tr, when_at,
+    StatusLook, caption, choice_input, form_field, inner_row, label, open_btn, panel, quiet_btn,
+    row, row_open, row_state, row_text, rows, say, section, toggle, tr, when_at,
 };
 
 /// More projects than this are a number.
@@ -28,6 +32,14 @@ impl Desk {
                         board.automatic.insert(project, Switch { on, revision });
                     }
                     TaskAction::PauseAll { on, .. } => board.pause = Switch { on, revision },
+                    TaskAction::AllowStarts { project, allow, .. } => {
+                        let now = Allowance {
+                            left: allow.as_ref().map_or(0, |it| it.count),
+                            service: allow.map(|it| it.service),
+                            revision,
+                        };
+                        board.starts.insert(project, now);
+                    }
                     _ => {}
                 }
             });
@@ -47,13 +59,16 @@ impl Desk {
             spawn(async move {
                 let result = ask(|answer| self.store.task_command(command, answer)).await;
                 match result {
-                    Ok(receipt) => done(receipt.revision),
+                    Ok(receipt) => {
+                        self.pending.set(false);
+                        done(receipt.revision);
+                    }
                     Err(error) => {
                         self.failure.set(Some(error));
                         self.look_at_switches().await;
+                        self.pending.set(false);
                     }
                 }
-                self.pending.set(false);
             })
         });
     }
@@ -68,10 +83,227 @@ impl Desk {
             self.board.update(|board| {
                 if let Some(board) = board {
                     (board.automatic, board.pause) = (now.automatic, now.pause);
+                    board.starts = now.starts;
                 }
             });
         }
     }
+}
+
+/// Whether Boki may start this task when its turn comes. None: there is nothing to start.
+fn queued(d: Desk, task: &Task) -> Option<Switch> {
+    let (now, may_run) = d.work.with(|work| {
+        let work = work.as_ref()?;
+        Some((work.automatic.queued, super::may_run(work)))
+    })?;
+    let is_held = d
+        .run
+        .with(|run| run.as_ref().is_some_and(|it| it.phase == Phase::Held));
+    let can = task.state == TaskState::Todo && may_run && d.inspected.get() && !d.running();
+    (now.on || can && !is_held).then_some(now)
+}
+
+/// Beside the button that starts the task at once.
+pub(super) fn queue_button(d: Desk, task: Task) -> impl IntoElement {
+    let of = task.clone();
+    let now = computed(move || queued(d, &of));
+    let word = move || {
+        let is_on = now.get().is_some_and(|it| it.on);
+        tr(if is_on { "queue.remove" } else { "queue.add" })
+    };
+    when(
+        move || now.get().is_some(),
+        move || {
+            let task = task.clone();
+            quiet_btn("task-queue", word, d.pending, move || {
+                let Some(now) = now.get_untracked() else {
+                    return;
+                };
+                let run = d
+                    .run
+                    .with_untracked(|run| run.as_ref().map(|it| it.generation));
+                let project = d.work.with_untracked(|work| {
+                    let work = work.as_ref();
+                    work.map_or(0, |work| work.basis.project.revision)
+                });
+                let shown = Shown {
+                    project,
+                    task: task.revision,
+                    run: run.unwrap_or(0),
+                };
+                let action = TaskAction::Queue {
+                    task: task.id.clone(),
+                    revision: now.revision,
+                    on: (!now.on).then_some(shown),
+                };
+                let task = task.clone();
+                d.command(action, move |_| d.manage(task, Action::Inspect));
+            })
+        },
+    )
+}
+
+/// On the page that has no project data: what Boki begins by itself can be held back before it finds
+/// GitHub and `hc` again.
+pub(super) fn safe_pause(d: Desk) -> impl IntoElement {
+    let held = signal(None::<Switch>);
+    let busy = signal(false);
+    let look = move || async move {
+        if let Ok(pause) = ask(|answer| d.store.may_begin(answer)).await {
+            held.set(pause);
+        }
+    };
+    spawn(look());
+    dynamic(move || {
+        let Some(pause) = held.get() else {
+            return view().into_element();
+        };
+        quiet_btn(
+            "code-pause-all",
+            move || tr("auto.pauseAllWork"),
+            busy,
+            move || {
+                let pause = TaskAction::PauseAll {
+                    revision: pause.revision,
+                    on: true,
+                };
+                let Some(command) = super::command(pause) else {
+                    return;
+                };
+                busy.set(true);
+                spawn(async move {
+                    let paused = ask(|answer| d.store.task_command(command, answer)).await;
+                    busy.set(false);
+                    match paused {
+                        Ok(receipt) => {
+                            // The board that comes back is the one from before.
+                            d.board.update(|board| {
+                                if let Some(board) = board {
+                                    let revision = receipt.revision;
+                                    board.pause = Switch { on: true, revision };
+                                }
+                            });
+                            toast_info(tr("auto.paused"))
+                        }
+                        Err(error) => toast_error(error),
+                    };
+                    look().await;
+                });
+            },
+        )
+        .into_element()
+    })
+}
+
+/// In the rules of a project: how many of its queued tasks Boki may start, and with which service.
+pub(super) fn starts(d: Desk, project: Project) -> impl IntoElement {
+    let (id, revision) = (project.id, project.revision);
+    let of = id.clone();
+    let now = computed(move || {
+        d.board
+            .with(|board| board.as_ref()?.starts.get(&of).cloned())
+    });
+    let (service, count) = (super::field(), signal(SharedString::from("1")));
+    let chosen = move || {
+        let hash = service.get();
+        d.store.read(|state| {
+            let mut all = state.providers.iter();
+            let it = all.find(|it| it.enabled && !hash.is_empty() && it.profile_hash == hash)?;
+            Some(ReviewProfile {
+                name: it.name.to_string(),
+                hash: it.profile_hash.to_string(),
+            })
+        })
+    };
+    let is_open = computed(move || now.with(|it| it.as_ref().is_some_and(|it| it.left > 0)));
+    let take_back = id.clone();
+    section(
+        "queue.title",
+        panel("project-starts")
+            .child(when(
+                move || is_open.get(),
+                move || {
+                    let id = take_back.clone();
+                    let words = move || {
+                        let now = now.get().unwrap_or_default();
+                        let name = now.service.map(|it| it.name).unwrap_or_default();
+                        trf!("queue.left", count = now.left, service = name)
+                    };
+                    view()
+                        .app_class("flex-row items-center justify-between gap-3")
+                        .child(label(words))
+                        .child(quiet_btn(
+                            "project-starts-end",
+                            move || tr("queue.end"),
+                            d.pending,
+                            move || {
+                                d.switch(TaskAction::AllowStarts {
+                                    project: id.clone(),
+                                    revision: 0,
+                                    allow: None,
+                                });
+                            },
+                        ))
+                },
+            ))
+            .child(when(
+                move || !is_open.get(),
+                move || {
+                    let id = id.clone();
+                    let counts = (1..=STARTS_MAX).map(|it| {
+                        let words = trf!("queue.count", count = it);
+                        (it.to_string().into(), words)
+                    });
+                    view()
+                        .app_class("gap-3")
+                        .child(form_field(
+                            "queue.service",
+                            dynamic(move || {
+                                let mut all =
+                                    vec![(SharedString::default(), tr("rules.chooseReviewer"))];
+                                all.extend(super::rules::services(d));
+                                choice_input(
+                                    "project-starts-service",
+                                    "queue.service",
+                                    all,
+                                    service,
+                                )
+                                .into_element()
+                            }),
+                        ))
+                        .child(form_field(
+                            "queue.howMany",
+                            choice_input(
+                                "project-starts-count",
+                                "queue.howMany",
+                                counts.collect(),
+                                count,
+                            ),
+                        ))
+                        .child(super::controls().child(quiet_btn(
+                            "project-starts-allow",
+                            move || tr("queue.allow"),
+                            move || d.pending.get() || now.get().is_none() || chosen().is_none(),
+                            move || {
+                                let count = count.get_untracked().parse().ok();
+                                let seen = (now.get_untracked(), untracked(chosen), count);
+                                if let (Some(now), Some(service), Some(count)) = seen {
+                                    d.switch(TaskAction::AllowStarts {
+                                        project: id.clone(),
+                                        revision: now.revision,
+                                        allow: Some(Starts {
+                                            count,
+                                            service,
+                                            project: revision,
+                                        }),
+                                    });
+                                }
+                            },
+                        )))
+                },
+            ))
+            .child(caption(move || tr("queue.consent"))),
+    )
 }
 
 /// In the rules of a project, apart from what is saved there. Nobody can agree to rules that are not
@@ -125,12 +357,16 @@ fn is_on(board: &TaskView, project: &str) -> bool {
 
 /// Under the name of a project on the board.
 pub(super) fn beside(board: &TaskView, project: &str, target: &str) -> SharedString {
-    if !is_on(board, project) {
-        return target.to_owned().into();
+    let mut words = vec![SharedString::from(target.to_owned())];
+    if is_on(board, project) {
+        words.push(tr("auto.projectOn"));
     }
-    let words = [target, &tr("auto.projectOn")];
-    let words: Vec<_> = words.into_iter().filter(|it| !it.is_empty()).collect();
-    words.join(" · ").into()
+    let left = board.starts.get(project).map_or(0, |it| it.left);
+    if left > 0 {
+        words.push(trf!("queue.may", count = left));
+    }
+    words.retain(|it| !it.is_empty());
+    each(&words)
 }
 
 /// On the board, for as long as anything goes on by itself or is held back.
@@ -145,10 +381,12 @@ pub(super) fn pause(d: Desk) -> impl IntoElement {
                     None => project_name(it),
                 })
                 .collect();
-            (board.pause.on || !names.is_empty()).then_some((board.pause, names))
+            let left: u32 = board.starts.values().map(|it| it.left).sum();
+            let is_on = left > 0 || !names.is_empty();
+            (board.pause.on || is_on).then_some((board.pause, names, left))
         })
     });
-    let is_paused = move || state.with(|it| it.as_ref().is_some_and(|(pause, _)| pause.on));
+    let is_paused = move || state.with(|it| it.as_ref().is_some_and(|(pause, ..)| pause.on));
     let title = move || {
         tr(if is_paused() {
             "auto.paused"
@@ -160,12 +398,19 @@ pub(super) fn pause(d: Desk) -> impl IntoElement {
         if is_paused() {
             return tr("auto.pausedHint");
         }
-        let names = state.get().map(|(_, names)| names).unwrap_or_default();
+        let Some((_, names, left)) = state.get() else {
+            return SharedString::default();
+        };
+        let mut words = vec![];
         match names.len() {
-            0 => SharedString::default(),
-            1..=NAMES_MAX => trf!("auto.onIn", projects = names.join(", ")),
-            count => trf!("auto.onCount", count = count),
+            0 => {}
+            1..=NAMES_MAX => words.push(trf!("auto.onIn", projects = names.join(", "))),
+            count => words.push(trf!("auto.onCount", count = count)),
         }
+        if left > 0 {
+            words.push(trf!("queue.may", count = left));
+        }
+        each(&words)
     };
     when(
         move || state.with(Option::is_some),
@@ -185,7 +430,7 @@ pub(super) fn pause(d: Desk) -> impl IntoElement {
                         },
                         d.pending,
                         move || {
-                            if let Some((pause, _)) = state.get_untracked() {
+                            if let Some((pause, ..)) = state.get_untracked() {
                                 d.switch(TaskAction::PauseAll {
                                     revision: pause.revision,
                                     on: !pause.on,
@@ -203,6 +448,7 @@ fn ground(ground: Ground) -> SharedString {
         Ground::NotRun => "auto.groundNotRun",
         Ground::Unfinished => "auto.groundUnfinished",
         Ground::OtherDefinition => "auto.groundOther",
+        Ground::Queued => "queue.ground",
     })
 }
 
@@ -212,6 +458,7 @@ fn because(ground: Ground) -> SharedString {
         Ground::NotRun => "auto.becauseNotRun",
         Ground::Unfinished => "auto.becauseUnfinished",
         Ground::OtherDefinition => "auto.becauseOther",
+        Ground::Queued => "queue.because",
     })
 }
 
@@ -242,6 +489,8 @@ fn need(why: Need, of: Option<&AutoStep>) -> SharedString {
         (Need::CostsModel, Some(AutoStep::AskReviews)) => tr("auto.needReviews"),
         (Need::CostsModel, Some(AutoStep::SendBack)) => tr("auto.needSendBack"),
         (Need::CostsModel, _) => tr("auto.needRun"),
+        (Need::Starts, _) => tr("queue.needStarts"),
+        (Need::Before, _) => tr("queue.needBefore"),
         (Need::Expired, _) => tr("auto.needExpired"),
         (Need::Rules, _) => tr("auto.needRules"),
         (Need::Target, _) => tr("auto.needTarget"),
@@ -254,12 +503,13 @@ fn need(why: Need, of: Option<&AutoStep>) -> SharedString {
     }
 }
 
-fn idle(why: Idle) -> SharedString {
+fn idle(why: Idle, checks: bool) -> SharedString {
     tr(match why {
         Idle::Off => "auto.idleOff",
         Idle::AllPaused => "auto.idleAllPaused",
         Idle::TaskPaused => "auto.idleTaskPaused",
         Idle::Cancelled => "auto.idleCancelled",
+        Idle::Running if !checks => "auto.idleRunningOnly",
         Idle::Running => "auto.idleRunning",
         Idle::Checking => "auto.idleChecking",
         Idle::Reviewing => "auto.idleReviewing",
@@ -279,7 +529,26 @@ fn state(work: &Work) -> (StatusLook, SharedString, SharedString) {
         None => {}
     }
     let facts = |due: &Due| [ground(due.ground), attempt(due.attempt)];
+    let until = |at: u64| {
+        let again = trf!("auto.waitsUntilHint", time = when_at(at));
+        match work.automatic.failed.as_deref() {
+            Some(why) => format!("{}\n{again}", say(why)).into(),
+            None => again,
+        }
+    };
     match &work.automatic.next {
+        Next::Now(due) if due.step == AutoStep::Run => {
+            (StatusLook::QUIET, tr("queue.next"), ground(due.ground))
+        }
+        Next::Waits(due, why) if due.step == AutoStep::Run => {
+            let (title, hint) = match why {
+                Waits::Tasks => ("queue.queued", tr("queue.waitsTasks")),
+                Waits::Agent | Waits::Turn => ("queue.queued", tr("queue.waitsAgent")),
+                Waits::Access => ("queue.queued", tr("queue.waitsAccess")),
+                Waits::Until(at) => ("queue.waitsUntil", until(*at)),
+            };
+            (StatusLook::QUIET, tr(title), hint)
+        }
         Next::Runs {
             step: now,
             attempt: at,
@@ -298,15 +567,14 @@ fn state(work: &Work) -> (StatusLook, SharedString, SharedString) {
         Next::Waits(due, why) => {
             let check = step(&due.step);
             let (title, hint) = match why {
-                Waits::Turn => (trf!("auto.waits", check = check), tr("auto.waitsHint")),
+                Waits::Turn | Waits::Agent | Waits::Tasks => {
+                    (trf!("auto.waits", check = check), tr("auto.waitsHint"))
+                }
                 Waits::Access => (
                     trf!("auto.waitsAccess", check = check),
                     tr("auto.waitsAccessHint"),
                 ),
-                Waits::Until(at) => (
-                    trf!("auto.waitsUntil", check = check),
-                    trf!("auto.waitsUntilHint", time = when_at(*at)),
-                ),
+                Waits::Until(at) => (trf!("auto.waitsUntil", check = check), until(*at)),
             };
             let [ground, attempt] = facts(due);
             (StatusLook::QUIET, title, each(&[hint, ground, attempt]))
@@ -316,14 +584,19 @@ fn state(work: &Work) -> (StatusLook, SharedString, SharedString) {
             tr("auto.needsYou"),
             need(*why, of.as_ref()),
         ),
-        Next::Nothing(why) => (StatusLook::QUIET, tr("auto.idle"), idle(*why)),
+        Next::Nothing(why) => (
+            StatusLook::QUIET,
+            tr("auto.idle"),
+            idle(*why, work.automatic.on),
+        ),
     }
 }
 
 /// None: Boki does nothing by itself here, and never has.
 pub(super) fn section_of(d: Desk, work: &Work) -> Option<impl IntoElement> {
     let automatic = &work.automatic;
-    if !automatic.on && automatic.begun.is_empty() && work.checks_wait.is_none() {
+    let is_quiet = !automatic.on && !automatic.queued.on;
+    if is_quiet && automatic.begun.is_empty() && work.checks_wait.is_none() {
         return None;
     }
     let (look, title, detail) = state(work);
@@ -350,6 +623,11 @@ pub(super) fn section_of(d: Desk, work: &Work) -> Option<impl IntoElement> {
 
 /// One thing that Boki did by itself, and what came of it.
 fn begun(work: &Work, intent: &Intent) -> impl IntoElement {
+    if intent.step == AutoStep::Run {
+        // What came of it is on the page as a run and as a version.
+        let facts = [because(intent.ground), when_at(intent.at)];
+        return inner_row().child(row_text(step(&intent.step), each(&facts)));
+    }
     let record = &work.basis.record;
     let result = record.evidence().find(|(id, _)| *id == intent.request);
     let result = match result.map(|(_, it)| &it.fact) {

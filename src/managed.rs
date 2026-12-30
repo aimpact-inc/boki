@@ -8,6 +8,11 @@ use crate::tasks::{Basis, By, Evidence, Missing, Record, Seen, Verdict, Worth};
 /// Task id, task revision and execution generation. No project data is needed to stop.
 pub type Active = (String, u64, u64);
 
+/// The user has allowed one service, and this is not it.
+#[cfg(target_os = "macos")]
+pub(crate) const OTHER_SERVICE: &str =
+    "The chosen service has changed or is not available. Choose it again.";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Start,

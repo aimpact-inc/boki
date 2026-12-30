@@ -52,7 +52,10 @@ impl TaskAction {
     pub(super) fn needs_access(&self) -> bool {
         !matches!(
             self,
-            Self::Automatic { on: None, .. } | Self::PauseAll { .. }
+            Self::Automatic { on: None, .. }
+                | Self::PauseAll { .. }
+                | Self::AllowStarts { allow: None, .. }
+                | Self::Queue { on: None, .. }
         )
     }
 
@@ -61,6 +64,15 @@ impl TaskAction {
             self,
             Self::Automatic { on: Some(_), .. } | Self::PauseAll { on: false, .. }
         )
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn check(area: &str, key: &str, switch: Switch) -> RowCheck {
+    RowCheck {
+        area: area.into(),
+        key: key.into(),
+        revision: switch.revision,
     }
 }
 
@@ -135,24 +147,34 @@ impl TaskStore {
         automatic: Switch,
         pause: Switch,
     ) -> Result<(Vec<RowCheck>, Vec<RowChange>), TaskError> {
-        let check = |area: &str, key: &str, switch: Switch| RowCheck {
-            area: area.into(),
-            key: key.into(),
-            revision: switch.revision,
-        };
-        let mut checks = vec![check(AUTOMATIC, &project.id, automatic)];
-        let mut rows = vec![];
-        if pause.revision > 0 {
-            checks.push(check(PAUSE, ALL, pause));
-        } else {
-            rows.push(row(PAUSE, ALL, None, &Pause { on: false }, vec![])?);
-        }
+        let (mut checks, rows) = Self::unless_paused(pause)?;
+        checks.push(check(AUTOMATIC, &project.id, automatic));
         Ok((checks, rows))
+    }
+
+    /// The part of it that is for all projects.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn unless_paused(
+        pause: Switch,
+    ) -> Result<(Vec<RowCheck>, Vec<RowChange>), TaskError> {
+        if pause.revision > 0 {
+            return Ok((vec![check(PAUSE, ALL, pause)], vec![]));
+        }
+        let made = row(PAUSE, ALL, None, &Pause { on: false }, vec![])?;
+        Ok((vec![], vec![made]))
     }
 
     pub(super) async fn switch(&self, action: &TaskAction) -> Result<Decision, TaskError> {
         let mut checks = vec![];
         let (id, revision, now, change) = match action {
+            TaskAction::AllowStarts {
+                project,
+                revision,
+                allow,
+            } => return self.allow_starts(project, *revision, allow.as_ref()).await,
+            TaskAction::Queue { task, revision, on } => {
+                return self.queue(task, *revision, *on).await;
+            }
             TaskAction::Automatic {
                 project,
                 revision,

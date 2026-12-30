@@ -118,6 +118,8 @@ pub trait StoreBackend: 'static {
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     fn active_code_task(&self, _answer: Answer<Option<crate::managed::Active>>) {}
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    fn may_begin(&self, _answer: Answer<Option<crate::tasks::Switch>>) {}
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     fn review_recovery(
         &self,
         _action: crate::managed::ReviewRecovery,
@@ -841,6 +843,12 @@ impl BokiStore {
     pub fn active_code_task(&self, answer: Answer<Option<crate::managed::Active>>) {
         if let Some(backend) = self.backend.with(|b| b.clone()) {
             backend.active_code_task(answer);
+        }
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    pub fn may_begin(&self, answer: Answer<Option<crate::tasks::Switch>>) {
+        if let Some(backend) = self.backend.with(|b| b.clone()) {
+            backend.may_begin(answer);
         }
     }
     #[cfg(not(any(target_os = "ios", target_os = "android")))]

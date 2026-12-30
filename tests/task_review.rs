@@ -8,6 +8,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use boki_app::board::{BoardAction, Control};
 use boki_app::bridge::PersonalHostBridge;
 use boki_app::managed::{Action, Phase, Work, WorkAction};
 use boki_app::tasks::{
@@ -849,6 +850,13 @@ async fn only_distinct_reported_models_can_pass_across_a_restart() {
         assert!(
             matches!(&made.implementers[..], [By::Agent(agent)] if agent.model.as_deref()==Some("served-a"))
         );
+        // The service for Boki's own tasks says nothing about who may review them.
+        host.board_action(BoardAction::Manage(Control::TaskModel {
+            bot: "boki".into(),
+            provider: Some("local".into()),
+        }))
+        .await
+        .unwrap();
         let first = common::model::Model::default();
         let second = common::model::Model::default();
         let first_url = first.serve_reporting(Some("served-b")).await;
