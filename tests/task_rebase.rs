@@ -5,12 +5,13 @@
 mod common;
 
 use std::fs;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use boki_app::bridge::PersonalHostBridge;
 use boki_app::delivery::Keep;
-use boki_app::managed::{Action, Leftover, OnNewBase, Phase, Work, WorkAction};
+use boki_app::managed::{Action, Leftover, OnNewBase, Phase, Screenshot, Work, WorkAction};
 use boki_app::tasks::{
     By, Candidate, Lapse, Missing, Origin, Reviews, Rules, Stage, Step, StoredRules, TaskAction,
     TaskDone, TaskError, TaskQuery, TaskView, Worth,
@@ -18,6 +19,7 @@ use boki_app::tasks::{
 use byok_store::SqliteStore;
 use byok_store::runs::{Place, RowChange, RunStore as _, write_rows};
 use common::shop::*;
+use image::{DynamicImage, ImageFormat};
 use serde_json::{Value, json};
 
 /// Thirty lines, so that two tasks can change the file in different places.
@@ -421,6 +423,67 @@ async fn whoever_read_it_on_the_old_base_is_not_the_second_reviewer() {
     assert_eq!(two.carried().len(), 1);
     stage.check(&task).await;
     let work = stage.passes(&task).await;
+    assert_eq!(work.verdict.stage, Stage::ToAccept);
+    stage.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn answers_that_come_after_the_new_base_stay_with_the_old_one() {
+    let stage = Bench::new(2, true).await;
+    let task = stage.ready("Task", EDIT).await;
+    let one = now(&stage.look(&task).await);
+    ask(&stage.host, &task, &one).await.unwrap();
+    asked(&stage.shop, 2).await;
+    stage.move_on(first_line);
+    let two = now(&stage.rebase(&task, &one).await.unwrap());
+    let work = stage.check(&task).await;
+    let reviewing = work.reviewing.unwrap();
+    assert_eq!((reviewing.candidate, reviewing.reading.len()), (one.id, 2));
+    // There is one place for reviewers.
+    refused(ask(&stage.host, &task, &two).await);
+
+    for _ in 0..2 {
+        stage.shop.model.say(PASS);
+    }
+    let work = over(&stage.host, &task).await;
+    assert_eq!(now(&work), two);
+    assert_eq!(two.carried(), [""; 0]);
+    let worths = reviews(&work).into_iter().map(|(.., worth)| worth);
+    assert_eq!(worths.collect::<Vec<_>>(), [Worth::OtherBase; 2]);
+    assert_eq!(work.verdict.stage, Stage::InReview);
+
+    stage.shop.model.say(PASS);
+    let work = stage.passes(&task).await;
+    assert_eq!(work.verdict.stage, Stage::ToAccept);
+    stage.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_screenshot_shows_only_the_version_that_it_was_made_of() {
+    let stage = Bench::new(1, true).await;
+    let task = stage.ready("Task", EDIT).await;
+    let work = stage.passes(&task).await;
+    let one = now(&work);
+    let mut picture = Cursor::new(vec![]);
+    let made = DynamicImage::new_luma8(2, 1).write_to(&mut picture, ImageFormat::Png);
+    made.unwrap();
+    let attach = WorkAction::AttachScreenshot {
+        request: "picture".into(),
+        candidate: one.id.clone(),
+        seen: work.seen(),
+        picture: Screenshot::from_bytes(picture.into_inner()).unwrap(),
+    };
+    stage.press(&task, attach).await;
+    let shot = async |id| stage.host.screenshot(&task.id, id, false).await.unwrap();
+    assert_eq!(shot(None).await.unwrap().commit, one.commit);
+
+    stage.move_on(first_line);
+    let two = now(&stage.rebase(&task, &one).await.unwrap());
+    // The review goes on counting for the same patch. How it looks there nobody has seen.
+    assert_eq!(two.carried().len(), 1);
+    assert!(shot(None).await.is_none());
+    assert_eq!(shot(Some("picture")).await.unwrap().commit, one.commit);
+    let work = stage.check(&task).await;
     assert_eq!(work.verdict.stage, Stage::ToAccept);
     stage.end().await;
 }

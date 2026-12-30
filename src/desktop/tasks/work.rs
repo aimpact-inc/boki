@@ -190,11 +190,12 @@ fn can_check(work: &Work) -> bool {
 
 fn actions(d: Desk, work: &Work) -> impl IntoElement {
     let mut all = controls();
-    if work.basis.task.state != TaskState::Todo && work.checking.is_none() {
+    let has_checks = work.checking.is_some() || work.checks_wait.is_some();
+    if work.basis.task.state != TaskState::Todo && !has_checks {
         return all;
     }
     let task = work.basis.task.clone();
-    if work.checking.is_some() || work.checks_wait.is_some() {
+    if has_checks {
         all = all.child(quiet_btn(
             "task-checks-stop",
             move || tr("work.stopChecks"),

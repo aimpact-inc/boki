@@ -18,8 +18,8 @@ use boki_app::managed::{Action, Phase, WorkAction};
 use boki_app::tasks::{
     Acceptance, Agent, Basis, Brief, By, Candidate, Check, Consent, Delivered, Entry, Evidence,
     Fact, GitHubBinding, HostStep, Opinion, Origin, Outcome, Project, Record, Repository, Reviews,
-    Round, Rules, Seat, StoredRules, Submission, Task, TaskAction, TaskDone, TaskError, TaskQuery,
-    TaskState, decide,
+    Round, Rules, Seat, Stage, StoredRules, Submission, Task, TaskAction, TaskDone, TaskError,
+    TaskQuery, TaskState, decide,
 };
 use byok_store::SqliteStore;
 use byok_store::runs::RunStore as _;
@@ -873,7 +873,7 @@ async fn the_version_of_a_run_that_the_user_stopped_waits_for_them() {
     })
     .await;
     // It had made one all the same.
-    let version = put_up(&shop, &host, &shop.repo, &task, agent()).await;
+    let version = put_up(&shop, &host, &shop.repo, &task).await;
     pause(&host, 0, true).await;
     pause(&host, 1, false).await;
     rests().await;
@@ -1223,7 +1223,6 @@ async fn put_up(
     host: &PersonalHostBridge,
     folder: &Path,
     task: &TaskDone,
-    by: By,
 ) -> Candidate {
     let work = look(host, task).await;
     let count = work.basis.record.entries.len();
@@ -1240,7 +1239,7 @@ async fn put_up(
         base: base.clone(),
         commit: made,
         told: 0,
-        implementers: vec![by],
+        implementers: vec![agent()],
         limits: String::new(),
     };
     let facts = work.basis.facts(None, now()).unwrap();
@@ -1250,6 +1249,23 @@ async fn put_up(
         .await
         .unwrap();
     look(host, task).await.verdict.candidate.unwrap()
+}
+
+/// The user commits to the target, and then puts the version there.
+async fn on_new_base(
+    shop: &Shop,
+    host: &PersonalHostBridge,
+    task: &TaskDone,
+    title: &str,
+) -> Candidate {
+    write(&shop.repo.join(format!("{title}.txt")), title);
+    let base = commit(&shop.repo, title);
+    let candidate = look(host, task).await.verdict.candidate.unwrap().id;
+    let action = WorkAction::Rebase { candidate };
+    let work = host.work(&task.id, action).await.unwrap();
+    let new = work.verdict.candidate.unwrap();
+    assert!(new.is_rebased() && new.base == base);
+    new
 }
 
 /// Another project with a task that has a version, and no run that Boki knows of.
@@ -1286,7 +1302,7 @@ async fn another_to(
         git(&folder, &["branch", branch]);
     }
     let task = create(host, &project, &title, branch, &[]).await;
-    let version = put_up(shop, host, &folder, &task, agent()).await;
+    let version = put_up(shop, host, &folder, &task).await;
     (project, task, version)
 }
 
@@ -1307,28 +1323,96 @@ fn rules_of(checks: Vec<Check>, project: &str) -> TaskAction {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_version_that_no_run_made_is_checked_too_unless_the_user_had_stopped_it() {
+async fn a_version_on_a_new_base_has_attempts_of_its_own_and_a_stop_goes_with_it() {
     let shop = Shop::new().await;
     let host = shop.open().await;
-    let (project, task, _) = another(&shop, &host, 1).await;
-    let rules = rules_of(vec![check("ok", "true")], &project);
-    command(&host, "rules", rules).await.unwrap();
+    let (project, task, _) = made(&shop, &host, "task").await;
+    set(&host, &project, 0, vec![check("killed", "kill -9 $$")]).await;
     switch_on(&host, &project).await;
-    ends(&shop, &task, 1).await;
+    ends(&shop, &task, TRIES_MAX).await;
+    let need = |next: &Next, why: Need| matches!(next, Next::NeedsYou(Some(_), it) if *it == why);
 
-    let folder = shop.root.join("project-1");
-    put_up(&shop, &host, &folder, &task, By::Boki).await;
-    look_anew(&host).await;
-    ends(&shop, &task, 2).await;
+    let new = on_new_base(&shop, &host, &task, "one").await;
+    ends(&shop, &task, 2 * TRIES_MAX).await;
+    let work = look(&host, &task).await;
+    assert!(need(&work.automatic.next, Need::Tries));
+    let begun = work.automatic.begun.iter();
+    let its = begun.filter(|it| it.candidate.as_ref() == Some(&new.id));
+    let attempts: Vec<_> = its.map(|it| work.automatic.attempt(it)).collect();
+    assert_eq!(attempts, [1, 2, 3]);
 
     host.work(&task.id, WorkAction::StopChecks).await.unwrap();
-    put_up(&shop, &host, &folder, &task, By::Boki).await;
+    on_new_base(&shop, &host, &task, "two").await;
     look_anew(&host).await;
-    rests().await;
-    assert_eq!(ended(&record(&shop, &task).await).len(), 2);
+    ends(&shop, &task, 2 * TRIES_MAX).await;
     let next = look(&host, &task).await.automatic.next;
-    let is_mine = matches!(next, Next::NeedsYou(Some(_), Need::Stopped));
-    assert!(is_mine, "{next:?}");
+    assert!(need(&next, Need::Stopped), "{next:?}");
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn from_the_run_to_the_merge_the_user_only_decides() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let project = shop.project(&host).await;
+    let ran = shop.root.join("ran");
+    let line = format!("git rev-parse HEAD >>{}", ran.display());
+    let rules = Rules {
+        checks: vec![check("ok", &line)],
+        reviews: Some(Reviews::Waived {
+            ground: "Only a test".into(),
+        }),
+        ..Rules::default()
+    };
+    let rules = TaskAction::Rules {
+        project: project.clone(),
+        revision: 0,
+        rules,
+    };
+    command(&host, "rules", rules).await.unwrap();
+    switch_on(&host, &project).await;
+    let calls = [makes("task.txt", "task")];
+    let task = create(&host, &project, "task", Some("main"), &calls).await;
+    host.manage(&task.id, task.revision, Action::Start)
+        .await
+        .unwrap();
+    until("the version is checked", async || {
+        approve(&host).await;
+        (ended(&record(&shop, &task).await).len() == 1).then_some(())
+    })
+    .await;
+    let of_the_run = shop.model.requests().len();
+    let work = look(&host, &task).await;
+    let old = work.verdict.candidate.clone().unwrap();
+    assert_eq!(work.verdict.stage, Stage::ToAccept);
+    let needs = |need| Next::NeedsYou(None, need);
+    assert_eq!(work.automatic.next, needs(Need::Accept));
+
+    write(&shop.repo.join("other.txt"), "by hand");
+    let base = commit(&shop.repo, "by hand");
+    assert_eq!(look(&host, &task).await.automatic.next, needs(Need::Target));
+    // Nothing goes there without a press.
+    look_anew(&host).await;
+    ends(&shop, &task, 1).await;
+    let candidate = old.id.clone();
+    host.work(&task.id, WorkAction::Rebase { candidate })
+        .await
+        .unwrap();
+    ends(&shop, &task, 2).await;
+    let work = look(&host, &task).await;
+    let new = work.verdict.candidate.clone().unwrap();
+    assert_eq!(new.base, base);
+    assert_eq!(work.verdict.stage, Stage::ToAccept);
+    assert_eq!(work.automatic.next, needs(Need::Accept));
+    let checked = std::fs::read_to_string(&ran).unwrap();
+    assert_eq!(checked, format!("{}\n{}\n", old.commit, new.commit));
+
+    let done = host.work(&task.id, accept_and_merge(&work, 1)).await;
+    let done = done.unwrap();
+    assert_eq!(done.verdict.stage, Stage::Finished);
+    assert_eq!(done.automatic.next, Next::Nothing(Idle::Done));
+    assert_eq!(shop.tip(), new.commit);
+    assert_eq!(shop.model.requests().len(), of_the_run);
     host.shutdown().await;
 }
 

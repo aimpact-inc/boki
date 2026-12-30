@@ -95,7 +95,7 @@ fn rules(id: &str) -> Rules {
     }
 }
 
-const TASKS: [(&str, &str, Option<Phase>); 39] = [
+const TASKS: [(&str, &str, Option<Phase>); 41] = [
     ("new", "Show prices with tax", None),
     (
         "running",
@@ -203,6 +203,12 @@ const TASKS: [(&str, &str, Option<Phase>); 39] = [
     ("auto-stopped", "Round to five cents", Some(Phase::Ended)),
     ("auto-reviews", "Show the change due", Some(Phase::Ended)),
     ("auto-press", "Lock the till at night", Some(Phase::Ended)),
+    ("auto-moved", "Weigh the fruit twice", Some(Phase::Ended)),
+    (
+        "auto-rebased",
+        "打印小票时合并相同的商品",
+        Some(Phase::Ended),
+    ),
 ];
 
 fn task(at: usize) -> Task {
@@ -319,10 +325,17 @@ fn intents(id: &str) -> Vec<Intent> {
             (2, Ground::Unfinished),
         ],
         "auto-stopped" => &[(0, Ground::NotRun)],
-        "auto-reviews" => &[
+        "auto-reviews" | "auto-moved" => &[
             (0, Ground::NotRun),
             (1, Ground::NotRun),
             (2, Ground::NotRun),
+        ],
+        // The last one is of the version on the new base.
+        "auto-rebased" => &[
+            (0, Ground::NotRun),
+            (1, Ground::NotRun),
+            (2, Ground::NotRun),
+            (0, Ground::NotRun),
         ],
         _ => &[],
     };
@@ -333,7 +346,7 @@ fn intents(id: &str) -> Vec<Intent> {
         Intent {
             task: id.into(),
             project: ON.into(),
-            candidate: Some("version-1".into()),
+            candidate: Some(if n == 3 { "version-2" } else { "version-1" }.into()),
             record: n as u64 + 100,
             step: AutoStep::Check {
                 check: check.name.clone(),
@@ -458,11 +471,11 @@ fn entries(id: &str) -> Vec<Entry> {
             ),
         ],
         "back" => vec![made(1), passed(1, 0), back("Ask before it is stored.")],
-        "moved-read" | "rebased" => {
+        "moved-read" | "rebased" | "auto-moved" | "auto-rebased" => {
             let passes = Opinion::Passes { remarks: vec![] };
             let mut all = vec![made(1), passed(1, 0), passed(1, 1), passed(1, 2)];
             all.extend(round(id, 1, None, vec![Some(passes)]));
-            if id == "rebased" {
+            if id.ends_with("rebased") {
                 let limits = "Ignored by Git and not in it: target/, .env";
                 all.push(Entry::Candidate(Candidate {
                     base: MOVED.repeat(20),
@@ -477,7 +490,9 @@ fn entries(id: &str) -> Vec<Entry> {
                     },
                     ..version(2, target, limits)
                 }));
-                all.push(passed(2, 0));
+                if id == "rebased" {
+                    all.push(passed(2, 0));
+                }
             }
             all
         }
@@ -636,7 +651,8 @@ fn work(id: &str) -> Work {
         record,
     };
     let tip = match id {
-        "moved" | "moved-read" | "conflict" | "cant" | "there" | "rebased" => MOVED.repeat(20),
+        "moved" | "moved-read" | "conflict" | "cant" | "there" | "rebased" | "auto-moved"
+        | "auto-rebased" => MOVED.repeat(20),
         _ => BASE.into(),
     };
     let on_new_base = match id {
@@ -644,7 +660,7 @@ fn work(id: &str) -> Work {
             same: false,
             reviews: 0,
         }),
-        "moved-read" => Some(OnNewBase::Fits {
+        "moved-read" | "auto-moved" => Some(OnNewBase::Fits {
             same: true,
             reviews: 1,
         }),
@@ -670,14 +686,15 @@ fn work(id: &str) -> Work {
     facts.delivered = delivery::delivered(id);
     let verdict = decide(&basis.record, &facts);
     let handover = handed.then(|| delivery::handover(id, &task_of("unknown"), now()));
-    let checking = ["checking", "auto-runs"].contains(&id).then(|| Checking {
-        candidate: if id == "checking" {
-            "version-2"
-        } else {
-            "version-1"
-        }
-        .into(),
-        check: "Style".into(),
+    let running = match id {
+        "checking" => Some(("version-2", 1)),
+        "auto-runs" => Some(("version-1", 1)),
+        "auto-rebased" => Some(("version-2", 0)),
+        _ => None,
+    };
+    let checking = running.map(|(candidate, check)| Checking {
+        candidate: candidate.into(),
+        check: rules("").checks[check].name.clone(),
         since: now() - 2 * MINUTE,
     });
     let intents = intents(id);
@@ -697,6 +714,9 @@ fn work(id: &str) -> Work {
         place: match id {
             "auto-runs" => Place::Boki {
                 request: "auto-runs-3".into(),
+            },
+            "auto-rebased" => Place::Boki {
+                request: "auto-rebased-4".into(),
             },
             "auto-turn" | "auto-press" => Place::Other,
             _ => Place::Free,
@@ -741,7 +761,7 @@ fn work(id: &str) -> Work {
         unkept_reviews,
         handover,
         on_new_base,
-        rebased: (id == "rebased").then(|| {
+        rebased: id.ends_with("rebased").then(|| {
             " src/price.rs | 3 +++\n\n@@ -40,2 +40,5 @@\n+    if price.is_zero() {\n+        warn(price);\n+    }".into()
         }),
     }
