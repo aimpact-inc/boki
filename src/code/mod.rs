@@ -646,18 +646,34 @@ impl CodeStore {
 
     /// Whether this view is still backed by the same live subscription and selection.
     pub(crate) fn still_viewing(self, id: &Id, core: &str) -> bool {
-        self.selected.get_untracked().as_ref() == Some(id)
-            && self.wire.get().is_some_and(|wire| {
-                let state = wire.state.borrow();
-                state.link == Link::Ready && state.core == core && state.session(id).is_some()
-            })
+        self.viewed_status_ms(id, core).is_some()
+    }
+
+    fn viewed_status_ms(self, id: &Id, core: &str) -> Option<u64> {
+        if self.selected.get_untracked().as_ref() != Some(id) {
+            return None;
+        }
+        let wire = self.wire.get()?;
+        let state = wire.state.borrow();
+        if state.link != Link::Ready || state.core != core {
+            return None;
+        }
+        state.session(id).map(|listed| listed.since)
     }
 
     /// The shown version comes from the attach snapshot. The subscription may learn it later.
-    pub(crate) fn saw_result(self, id: &Id, version: u64) {
-        self.seen.update(|seen| {
-            seen.insert(id.clone(), version);
-        });
+    pub(crate) fn saw_result(self, id: &Id, core: &str, version: u64) {
+        if self
+            .viewed_status_ms(id, core)
+            .is_some_and(|listed| listed <= version)
+            && !self
+                .seen
+                .with_untracked(|seen| seen.get(id).is_some_and(|seen| *seen >= version))
+        {
+            self.seen.update(|seen| {
+                seen.insert(id.clone(), version);
+            });
+        }
     }
 
     /// Remembers which side of Boki `tab` is on.

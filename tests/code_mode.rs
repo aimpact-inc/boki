@@ -77,6 +77,7 @@ struct Core {
     listeners: Vec<UnixStream>,
     /// What a terminal shows, in the pieces the socket gives it.
     shows: Vec<Vec<u8>>,
+    after_credit: Option<Vec<u8>>,
     /// The terminals that were opened, one after the other.
     opened: Vec<String>,
     resumed: Vec<bool>,
@@ -172,7 +173,19 @@ impl Fake {
             thread::sleep(Duration::from_millis(15));
         }
         while let Some(heard) = read_frame(&mut from) {
-            self.lock().heard.push(heard);
+            let after = {
+                let mut core = self.lock();
+                let got_credit = heard.0 == CREDIT;
+                core.heard.push(heard);
+                if got_credit {
+                    core.after_credit.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(after) = after {
+                stream.write_all(&after).ok()?;
+            }
         }
         Some(())
     }
@@ -603,6 +616,65 @@ fn clearing_an_attached_screen_does_not_acknowledge_a_result() -> Result<(), Str
     t.app.press("id:code-back")?;
     t.app.wait_for("id:code-inbox-page")?;
     assert_eq!(inbox(&t.app, "Ready for you"), 1);
+    Ok(())
+}
+
+#[test]
+fn live_bytes_cannot_acknowledge_a_blank_attach_paint() -> Result<(), String> {
+    for queued in [true, false] {
+        let mut t = open(
+            vec![terminal(
+                "t1",
+                Some("claude-code"),
+                "done",
+                "Awaiting result",
+            )],
+            |core| {
+                let mut paint = frame(4, DATA, b"\x1b[2J\x1b[H");
+                let live = frame(4, DATA, b"unrelated live output");
+                if queued {
+                    paint.extend(live);
+                } else {
+                    core.after_credit = Some(live);
+                }
+                core.shows.push(paint);
+            },
+        );
+        t.enter_code()?;
+        t.app.press("id:code-inbox-row >> text:Awaiting result")?;
+        t.app.wait_for("unrelated live output")?;
+        t.app.press("id:code-back")?;
+        t.app.wait_for("id:code-inbox-page")?;
+        assert_eq!(inbox(&t.app, "Ready for you"), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn an_older_attach_does_not_restore_an_already_seen_badge() -> Result<(), String> {
+    let mut t = open(
+        vec![terminal("t1", Some("claude-code"), "done", "Viewed")],
+        |core| {
+            core.terminals[0]["status_ms"] = json!(11);
+            core.shows = vec![frame(4, DATA, b"seen result version 11")];
+        },
+    );
+    t.enter_code()?;
+    t.app.press("id:code-inbox-row >> text:Viewed")?;
+    t.app.wait_for("seen result version 11")?;
+    t.app.press("id:code-back")?;
+    t.app.wait_for("id:code-inbox-page")?;
+    assert_eq!(inbox(&t.app, "Ready for you"), 0);
+    {
+        let mut core = t.core.lock();
+        core.terminals[0]["status_ms"] = json!(10);
+        core.shows = vec![frame(4, DATA, b"stale result version 10")];
+    }
+    t.app.press("id:code-session >> text:Viewed")?;
+    t.app.wait_for("stale result version 10")?;
+    t.app.press("id:code-back")?;
+    t.app.wait_for("id:code-inbox-page")?;
+    assert_eq!(inbox(&t.app, "Ready for you"), 0);
     Ok(())
 }
 

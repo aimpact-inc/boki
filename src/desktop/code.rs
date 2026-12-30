@@ -930,8 +930,6 @@ fn session_terminal(code: CodeStore, session: Memo<Option<Session>>, id: Id) -> 
             });
         }
     });
-    let snapshot = stored(None);
-    let acknowledged = stored(None);
 
     spawn(async move {
         let mut again = false;
@@ -965,7 +963,7 @@ fn session_terminal(code: CodeStore, session: Memo<Option<Session>>, id: Id) -> 
                 if let Some((cols, rows)) = now.filter(|now| *now != (cols, rows)) {
                     let _ = stream.input.send(Input::Size(cols, rows));
                 }
-                snapshot.replace(stream.result_at_attach);
+                let mut first_paint = true;
                 input.replace(Some(stream.input.clone()));
                 lost.set(false);
                 loop {
@@ -998,7 +996,7 @@ fn session_terminal(code: CodeStore, session: Memo<Option<Session>>, id: Id) -> 
                                     && code.still_viewing(&id, &core)
                             }) {
                                 api.reset();
-                                snapshot.replace(next.result_at_attach);
+                                first_paint = true;
                                 input.replace(Some(next.input.clone()));
                                 if let Some((cols, rows)) = (*size.borrow_and_update())
                                     .filter(|now| *now != (cols, rows))
@@ -1012,34 +1010,38 @@ fn session_terminal(code: CodeStore, session: Memo<Option<Session>>, id: Id) -> 
                             let Some(mut bytes) = received else {
                                 break;
                             };
-                            while let Ok(more) = stream.output.try_recv() {
-                                bytes.extend(more);
+                            // hc sends the attach paint as the first DATA frame on this
+                            // channel. Keep it separate even when live bytes are queued.
+                            let paint = std::mem::take(&mut first_paint);
+                            if !paint {
+                                while let Ok(more) = stream.output.try_recv() {
+                                    bytes.extend(more);
+                                }
                             }
                             api.write_bytes(&bytes);
                             let count = u32::try_from(bytes.len()).expect("no more than the credit");
                             let _ = stream.input.send(Input::Drawn(count));
 
-                            if let Some(version) = stream.result_at_attach
-                                && acknowledged.get() != Some(version)
+                            if paint
+                                && let Some(version) = stream.result_at_attach
                                 && !api.text().trim().is_empty()
                             {
                                 let (id, core) = (id.clone(), core.clone());
+                                let (rendered, drawing) = tokio::sync::oneshot::channel();
                                 after_answer(move || {
-                                    if acknowledged.get() != Some(version)
-                                        && snapshot.get() == Some(version)
-                                        && code.still_viewing(&id, &core)
-                                        && screen.api::<TerminalApi>()
-                                            .is_some_and(|api| !api.text().trim().is_empty())
+                                    if screen.api::<TerminalApi>()
+                                        .is_some_and(|api| !api.text().trim().is_empty())
                                     {
-                                        code.saw_result(&id, version);
-                                        acknowledged.replace(Some(version));
+                                        code.saw_result(&id, &core, version);
                                     }
+                                    let _ = rendered.send(());
                                 });
+                                // Live bytes must not replace this paint before the view renders it.
+                                let _ = drawing.await;
                             }
                         }
                     }
                 }
-                snapshot.replace(None);
                 input.replace(None);
                 again = true;
             }

@@ -282,7 +282,8 @@ pub struct Viewer {
 }
 
 pub struct Stream {
-    /// The result that already existed when the terminal prepared its initial screen.
+    /// The result associated with the first DATA frame, the attach paint.
+    /// Later DATA is live output without a result version.
     pub result_at_attach: Option<u64>,
     pub input: mpsc::UnboundedSender<Input>,
     /// Ends with the terminal or the connection. It holds no more than the credit allows.
