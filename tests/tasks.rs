@@ -1037,3 +1037,101 @@ async fn changing_cores_needs_confirmation_even_when_the_repository_and_account_
     run(&host, create(&project.id, "confirmed")).await.unwrap();
     assert_eq!(titles(&all(&host).await), ["confirmed"]);
 }
+
+#[tokio::test]
+async fn managed_code_outbox_entries_stay_out_of_personal_inbox_and_retire() {
+    use byok_bot_collaboration::outbox::{OWNER_OPEN, OWNER_SEQ, Outbox, THREAD_ACTIVE};
+    use byok_bot_collaboration::rules::outbox::{OpenItem, open_item};
+    use byok_bot_collaboration::rules::{Attention, Audience, Subject};
+    use byok_bot_collaboration::{BotId, PersonId, ThreadId, TurnId};
+    use byok_store::runs::Place;
+
+    let home = Home::new();
+    let host = home.open();
+    host.bootstrap_host().await.unwrap();
+    let before = host.inbox_head().await.unwrap();
+    host.shutdown().await;
+    drop(host);
+
+    let file = home.root.join("data/host/byok.sqlite");
+    let store = Arc::new(SqliteStore::open(&file).unwrap());
+    let tenant = Home::tenant();
+    let owner = PersonId::new("owner").unwrap();
+    let bot = BotId::new("boki").unwrap();
+    let now = now_unix_ms();
+    let row = |seq: u64, turn: &str, thread: &str| {
+        let item = open_item(
+            OpenItem {
+                subject: Subject::Answer {
+                    turn: TurnId::new(turn).unwrap(),
+                },
+                owner: owner.clone(),
+                bot: bot.clone(),
+                thread: ThreadId::new(thread).unwrap(),
+                audience: Audience::DirectOwner,
+                attention: Attention::L1,
+            },
+            seq,
+            now,
+        )
+        .unwrap();
+        RowChange {
+            area: "bot.outbox_item".into(),
+            key: item.subject.key(),
+            expected: None,
+            body: serde_json::to_string(&item).unwrap(),
+            places: vec![
+                Place {
+                    index: OWNER_SEQ.into(),
+                    group: owner.to_string(),
+                    at: item.change_seq,
+                },
+                Place {
+                    index: OWNER_OPEN.into(),
+                    group: owner.to_string(),
+                    at: item.created_at,
+                },
+                Place {
+                    index: THREAD_ACTIVE.into(),
+                    group: item.thread.to_string(),
+                    at: item.created_at,
+                },
+            ],
+            wake: None,
+        }
+    };
+    let changes = vec![
+        row(
+            before + 1,
+            "turn-code-1",
+            "code-00000000000000000000000000000001",
+        ),
+        row(before + 2, "turn-main-1", "thread-main"),
+    ];
+    write_rows(store.as_ref(), &tenant, vec![], changes)
+        .await
+        .unwrap();
+    drop(store);
+
+    let host = home.open();
+    let (_, changed) = host.inbox_since(before).await.unwrap();
+    assert_eq!(changed.len(), 1, "{changed:?}");
+    assert_eq!(changed[0].thread.as_str(), "thread-main");
+
+    let snap = host.snapshot().await.unwrap();
+    assert_eq!(snap.board.inbox.len(), 1, "{:?}", snap.board.inbox);
+    assert_eq!(snap.board.inbox[0].thread.as_str(), "thread-main");
+    host.shutdown().await;
+    drop(host);
+
+    let store = Arc::new(SqliteStore::open(&file).unwrap());
+    let open = Outbox::new(store)
+        .open(&tenant, &owner, byok_bot_collaboration::views::PAGE_MAX)
+        .await
+        .unwrap();
+    assert!(
+        open.iter()
+            .all(|item| !item.thread.as_str().starts_with("code-")),
+        "finished code outbox row should be retired: {open:?}"
+    );
+}

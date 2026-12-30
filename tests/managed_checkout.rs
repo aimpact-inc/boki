@@ -1457,7 +1457,8 @@ async fn a_worker_that_the_core_does_not_know_any_more_frees_the_device() {
         });
         let task = host.task_command(command(name, create)).await.unwrap();
         let start = host.manage(&task.id, task.revision, Action::Start).await;
-        let generation = start.expect(name).unwrap().generation;
+        let start = start.expect(name).unwrap();
+        let (generation, thread) = (start.generation, start.thread);
         let look = async |host: &PersonalHostBridge, action| {
             let told = host.manage(&task.id, task.revision, action).await;
             told.unwrap().unwrap()
@@ -1493,6 +1494,14 @@ async fn a_worker_that_the_core_does_not_know_any_more_frees_the_device() {
             host.bootstrap_host().await.unwrap();
         }
         if name == "forgotten-stop" {
+            // Once the turn has ended there is none to cancel, and Stop turns to the terminal.
+            until_host(&host, 60, |s| {
+                let mut threads = s.threads.iter();
+                threads
+                    .find(|t| t.id == thread && t.active_turn_id.is_none())
+                    .map(|_| ())
+            })
+            .await;
             look(&host, Action::Stop(generation)).await;
         }
         let ended =
