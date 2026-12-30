@@ -1276,11 +1276,9 @@ fn registration(d: Desk) -> impl IntoElement {
             let picks = remotes
                 .into_iter()
                 .map(|remote| {
-                    Pick::choice(
-                        remote.clone().into(),
-                        remote == selected.as_ref(),
-                        move || r.remote.set(remote.clone().into()),
-                    )
+                    Pick::choice(remote.clone(), remote == selected.as_ref(), move || {
+                        r.remote.set(remote.clone().into())
+                    })
                 })
                 .collect();
             form_field(
