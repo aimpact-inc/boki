@@ -15,7 +15,7 @@ const PAUSE: &str = "boki.advance_pause";
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Switch {
     pub on: bool,
-    /// What a change of it has to name. 0: nobody has touched it yet.
+    /// What a change that lets Boki go on has to name. 0: nobody has touched it yet.
     pub revision: u64,
 }
 
@@ -49,6 +49,13 @@ impl TaskAction {
         !matches!(
             self,
             Self::Automatic { on: false, .. } | Self::PauseAll { .. }
+        )
+    }
+
+    fn needs_consent(&self) -> bool {
+        matches!(
+            self,
+            Self::Automatic { on: true, .. } | Self::PauseAll { on: false, .. }
         )
     }
 }
@@ -152,7 +159,8 @@ impl TaskStore {
             }
             _ => return Err(TaskError::Stale),
         };
-        if now != revision {
+        // Holding back is right whatever has changed since the user looked.
+        if now != revision && action.needs_consent() {
             return Err(TaskError::Stale);
         }
         Ok(Decision {

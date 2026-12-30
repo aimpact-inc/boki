@@ -164,11 +164,12 @@ pub enum TaskAction {
     /// It ends when the project gets another folder or repository.
     Automatic {
         project: String,
-        /// The [`Switch::revision`] that the user saw.
+        /// The [`Switch::revision`] that the user saw. Switching it off needs no certain one.
         revision: u64,
         on: bool,
     },
-    /// Boki begins nothing by itself, in no project. What runs goes on.
+    /// Boki begins nothing by itself, in no project. What runs goes on. The revision is as in
+    /// [`Self::Automatic`], and only going on again needs a certain one.
     PauseAll { revision: u64, on: bool },
 }
 
