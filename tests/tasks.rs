@@ -1076,6 +1076,25 @@ async fn real_hc_and_github_verify_a_project_before_the_host_registers_it() {
     assert_eq!(view.projects[0].binding, preview.binding);
     assert_eq!(view.tasks[0].project, saved.id);
     assert_eq!(view.tasks[0].id, task.id);
+    let link = || TaskAction::Create {
+        project: saved.id.clone(),
+        brief: brief("Linked change"),
+        source: Some(Source::GitHub(GitHubNumber { number: 89 })),
+        parent: None,
+    };
+    let first = run(&reopened, link()).await.unwrap();
+    let again = run(&reopened, link()).await.unwrap();
+    assert!(first.created && !again.created);
+    assert_eq!(first.id, again.id);
+    let tasks = all(&reopened).await.tasks;
+    assert_eq!(tasks.len(), 2);
+    let linked = tasks.iter().find(|t| t.id == first.id).unwrap();
+    let Some(Source::GitHub(pr)) = &linked.source else {
+        panic!("expected a verified GitHub source");
+    };
+    assert_eq!(pr.object_type, GitHubType::PullRequest);
+    assert_eq!(pr.repository_id, 1_502_991_783);
+    assert!(!pr.node_id.is_empty());
     reopened.shutdown().await;
 }
 
