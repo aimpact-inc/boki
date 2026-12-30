@@ -2,6 +2,8 @@
 //! double.
 #![allow(dead_code)]
 
+use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -12,6 +14,20 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
+
+/// Nothing of whoever runs the test, above all not their Git settings.
+pub fn environment(home: &Path) -> BTreeMap<OsString, OsString> {
+    let home = home.as_os_str();
+    [
+        ("HOME", home),
+        ("XDG_CONFIG_HOME", home),
+        ("GIT_CONFIG_GLOBAL", "/dev/null".as_ref()),
+        ("GIT_CONFIG_SYSTEM", "/dev/null".as_ref()),
+        ("PATH", "/usr/bin:/bin:/usr/sbin:/sbin".as_ref()),
+    ]
+    .map(|(name, value)| (name.into(), value.to_owned()))
+    .into()
+}
 
 pub struct CodeFixture {
     root: TempDir,

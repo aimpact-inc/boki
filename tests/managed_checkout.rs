@@ -986,7 +986,10 @@ async fn managed_task_runs_in_one_real_terminal_and_survives_restart() {
         .with_runtime_source(RuntimeSource::WorkerBinary(find_boki_worker_binary()))
         .with_runtime_executable("pi", find_pi_runtime_binary());
         if !live {
-            cfg = cfg.with_github_cli(fixture.gh());
+            let environment = common::code::environment(&dir);
+            cfg = cfg
+                .with_github_cli(fixture.gh())
+                .with_user_environment(environment);
         }
         open_real_host(cfg)
     };
@@ -1298,6 +1301,7 @@ async fn a_refused_launch_or_early_stop_frees_the_device_and_offline_restart_fin
             .without_local_agent()
             .with_code_socket(fixture.socket())
             .with_github_cli(fixture.gh())
+            .with_user_environment(common::code::environment(&dir))
             .with_runtime_source(RuntimeSource::WorkerBinary(find_boki_worker_binary()))
             .with_runtime_executable("pi", find_pi_runtime_binary()),
         )
