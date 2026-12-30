@@ -95,8 +95,8 @@ pub struct Queue<'a> {
     /// How many starts the project has left.
     pub left: u32,
     pub before: &'a [Before],
-    /// No other agent works.
-    pub is_free: bool,
+    /// One more agent can work.
+    pub has_room: bool,
 }
 
 /// All that the decision about one task depends on.
@@ -154,7 +154,7 @@ pub struct Due {
 pub enum Waits {
     /// Another check runs.
     Turn,
-    /// Another agent works.
+    /// As many agents as can work do so.
     Agent,
     /// For the tasks that come first.
     Tasks,
@@ -220,6 +220,8 @@ pub struct Automation {
     /// The tasks that this one waits for. Empty once it has a version.
     pub before: Vec<Before>,
     pub next: Next,
+    /// Whether one more agent can work, whoever starts it.
+    pub has_room: bool,
     /// Why the last try could not begin, until one does.
     pub failed: Option<String>,
     /// All that it has begun so far, the oldest first.
@@ -289,7 +291,7 @@ fn start(it: &Snapshot, queue: Queue) -> Next {
         Next::Waits(due, Waits::Access)
     } else if it.now < it.not_before {
         Next::Waits(due, Waits::Until(it.not_before))
-    } else if !queue.is_free {
+    } else if !queue.has_room {
         Next::Waits(due, Waits::Agent)
     } else {
         Next::Now(due)

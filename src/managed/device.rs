@@ -10,6 +10,7 @@ use byok_device::providers::Providers;
 use byok_device::workspaces::{Admission, HomeUse, Place};
 use byok_kernel::device::Offer;
 use std::{path::PathBuf, sync::Arc};
+use tokio::sync::MutexGuard;
 
 pub(crate) struct ProjectAdmission {
     pub inner: TaskAdmission,
@@ -95,17 +96,22 @@ impl Admission for ProjectAdmission {
 }
 
 impl Controller {
+    /// For [`Self::dispatch`].
+    pub(crate) async fn turn(&self) -> MutexGuard<'_, ()> {
+        self.gate.lock().await
+    }
+
     /// Only a confirmed refusal clears the intent. A timeout, invalid response or crash
     /// after the write still requires a lookup on the original core before reuse.
     pub(crate) async fn dispatch(
         &self,
+        _turn: MutexGuard<'_, ()>,
         thread: &str,
         launch: &Launch,
         send: impl Future<Output = Result<execution::Receipt, byok_runtime::OpenError>> + Send,
     ) -> Result<execution::Receipt, byok_runtime::OpenError> {
         use byok_runtime::{OpenError, StillRunning};
         let failed = |e: crate::tasks::TaskError| OpenError::Failed(e.to_string());
-        let _guard = self.gate.lock().await;
         let mut run = self.by_thread(thread).await.map_err(failed)?;
         if run.report.phase != Phase::Running
             || run.launch.is_some()

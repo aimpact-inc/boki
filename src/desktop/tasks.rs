@@ -19,8 +19,8 @@ mod work;
 
 use super::nav::{Nav, new_id, sidebar_btn};
 use crate::code::CodeStore;
-use crate::managed::advance::Next;
-use crate::managed::{Action, Phase, Report, Work, WorkAction};
+use crate::managed::advance::{Next, Waits};
+use crate::managed::{AGENTS_MAX, Action, Active, Phase, Report, Work, WorkAction};
 use crate::store::{BokiStore, DesktopTab};
 use crate::tasks::{
     Answer, ApprovalOwner, Brief, Column, GitHubNumber, GitHubType, Project, Source, Step, Task,
@@ -108,7 +108,8 @@ pub struct Desk {
     /// Whether the list of what Boki did by itself is open.
     steps: Signal<bool>,
     rules: rules::Form,
-    active: Signal<Option<(String, u64, u64)>>,
+    /// The runs that have a place, as this window last heard.
+    active: Signal<Vec<Active>>,
     approval_owners: Signal<BTreeMap<String, ApprovalOwner>>,
     approval_projects: Signal<BTreeMap<String, String>>,
     inspected: Signal<bool>,
@@ -189,7 +190,7 @@ impl Desk {
             opened: signal(None),
             steps: signal(false),
             rules: rules::Form::new(),
-            active: signal(None),
+            active: signal(vec![]),
             approval_owners: signal(BTreeMap::new()),
             approval_projects: signal(BTreeMap::new()),
             inspected: signal(false),
@@ -521,6 +522,10 @@ impl Desk {
                 _ if self.running() || is_busy => Some(LOOK_EVERY),
                 Some(Next::Runs { .. } | Next::Now(_)) => Some(LOOK_EVERY),
                 Some(Next::Waits(..)) => Some(LOOK_SELDOM),
+                // It can start once another one has finished.
+                _ if work.is_some_and(|it| may_run(it) && !it.automatic.has_room) => {
+                    Some(LOOK_SELDOM)
+                }
                 _ => None,
             }
         })
@@ -690,12 +695,13 @@ impl Desk {
                     match result {
                         Ok(report) => {
                             phase = report.as_ref().map(|r| r.phase);
-                            if let Some(r) = report.as_ref().filter(|r| r.phase.is_open()) {
-                                self.active.set(Some((id.clone(), revision, r.generation)));
-                            } else if self.active.with_untracked(|current| {
-                                current.as_ref().is_some_and(|(at, _, _)| *at == id)
-                            }) {
-                                self.active.set(None);
+                            let mut active = self.active.get_untracked();
+                            active.retain(|(at, ..)| *at != id);
+                            if let Some(r) = report.as_ref().filter(|r| r.phase.is_active()) {
+                                active.push((id.clone(), revision, r.generation));
+                            }
+                            if self.active.with_untracked(|old| *old != active) {
+                                self.active.set(active);
                             }
                             if on_page() {
                                 if self.run.with_untracked(|run| *run != report) {
@@ -962,7 +968,7 @@ impl Desk {
         let generation = self.generation.get();
         let previous = self.active.get_untracked();
         spawn(async move {
-            let Ok(active) = ask(|answer| self.store.active_code_task(answer)).await else {
+            let Ok(active) = ask(|answer| self.store.active_code_tasks(answer)).await else {
                 return;
             };
             if generation == self.generation.get()
@@ -1027,19 +1033,96 @@ impl Desk {
 
     /// Capture the displayed attempt in the button. A later attempt must never receive
     /// a click that was meant for this one.
-    pub fn safe_stop(self) -> impl IntoElement {
+    fn stop_this(self, task: Task) -> impl IntoElement {
+        let attempt = computed(move || {
+            let of = |run: &Option<Report>| run.as_ref().map(|it| it.generation);
+            self.running().then(|| self.run.with(of)).flatten()
+        });
         dynamic(move || {
-            let Some((id, revision, attempt)) = self.active.get() else {
+            let Some(attempt) = attempt.get() else {
                 return view().into_element();
             };
+            let task = task.clone();
             quiet_btn(
                 "task-stop",
                 move || tr("code.stopActive"),
                 self.pending,
-                move || self.run_action(id.clone(), revision, Action::Stop(attempt)),
+                move || self.manage(task.clone(), Action::Stop(attempt)),
             )
             .into_element()
         })
+    }
+
+    /// For the unavailable page, which can't name the tasks: all of them, as they were shown.
+    pub fn safe_stop(self) -> impl IntoElement {
+        dynamic(move || {
+            let shown = self.active.get();
+            let count = shown.len();
+            if count == 0 {
+                return view().into_element();
+            }
+            let word = move || match count {
+                1 => tr("code.stopActive"),
+                _ => trf!("code.stopAllActive", count = count),
+            };
+            quiet_btn("task-stop", word, self.pending, move || {
+                self.stop_all(shown.clone());
+            })
+            .into_element()
+        })
+    }
+
+    /// Asks each of them to stop, and looks until they have.
+    fn stop_all(self, shown: Vec<Active>) {
+        if self.pending.get_untracked() {
+            return;
+        }
+        let generation = self.generation.get() + 1;
+        self.generation.replace(generation);
+        self.pending.set(true);
+        self.owner.run(|| {
+            spawn(async move {
+                for (id, revision, attempt) in &shown {
+                    let stop = Action::Stop(*attempt);
+                    let manage = |answer| self.store.manage(id.clone(), *revision, stop, answer);
+                    let on_page =
+                        |page: &Screen| matches!(page, Screen::Detail(task) if task.id == *id);
+                    match ask(manage).await {
+                        Ok(Some(report)) if self.screen.with_untracked(on_page) => {
+                            self.run.set(Some(report));
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            toast_error(error);
+                        }
+                    }
+                }
+                self.pending.set(false);
+                loop {
+                    let now = ask(|answer| self.store.active_code_tasks(answer)).await;
+                    if self.generation.get() != generation {
+                        return;
+                    }
+                    if let Ok(now) = now {
+                        let is_over = !now.iter().any(|it| shown.contains(it));
+                        self.active.set(now);
+                        if is_over {
+                            // The page that comes back shows how the run ended.
+                            if self.running()
+                                && let Screen::Detail(task) = self.screen.get_untracked()
+                            {
+                                self.manage(*task, Action::Inspect);
+                            }
+                            return;
+                        }
+                    }
+                    tokio::time::sleep(LOOK_EVERY).await;
+                    if self.generation.get() != generation {
+                        return;
+                    }
+                }
+            })
+        });
     }
 }
 
@@ -1854,30 +1937,50 @@ fn run_panel(d: Desk, task: Task) -> impl IntoElement {
     let again = task.clone();
     let available = task.state == TaskState::Todo;
     let queue = task.clone();
+    let stop = task.clone();
     let report = computed(move || d.run.get());
     // A version is sent back first.
     let is_free = computed(move || {
         available
             && d.inspected.get()
             && !d.running()
-            && !d.active.with(Option::is_some)
-            && before_is_done(d)
             && d.work.with(|it| it.as_ref().is_some_and(may_run))
     });
-    let next = computed(move || {
-        is_free.get().then(|| {
-            d.run.with(|r| match r {
-                Some(r) if r.phase == Phase::Held => {
-                    (Action::Collect(r.generation), "code.collectAgain")
-                }
-                Some(r) => (Action::Retry(r.generation), "code.retryRun"),
-                None => (Action::Start, "code.startRun"),
+    let may_start = computed(move || {
+        before_is_done(d)
+            && d.work
+                .with(|it| it.as_ref().is_some_and(|it| it.automatic.has_room))
+    });
+    // Only what is in the way of a start that nothing else is in the way of.
+    let is_full = computed(move || {
+        available
+            && !d.running()
+            && before_is_done(d)
+            && d.work.with(|it| {
+                let it = it.as_ref();
+                it.is_some_and(|it| {
+                    let says_so = matches!(it.automatic.next, Next::Waits(_, Waits::Agent));
+                    may_run(it) && !it.automatic.has_room && !says_so
+                })
             })
+    });
+    let next = computed(move || {
+        if !is_free.get() {
+            return None;
+        }
+        d.run.with(|r| match r {
+            // It needs no agent, nor what comes before the task.
+            Some(r) if r.phase == Phase::Held => {
+                Some((Action::Collect(r.generation), "code.collectAgain"))
+            }
+            _ if !may_start.get() => None,
+            Some(r) => Some((Action::Retry(r.generation), "code.retryRun")),
+            None => Some((Action::Start, "code.startRun")),
         })
     });
     // Another run is a way out when Boki can't take what the last one left.
     let held = computed(move || match next.get() {
-        Some((Action::Collect(generation), _)) => Some(generation),
+        Some((Action::Collect(generation), _)) if may_start.get() => Some(generation),
         _ => None,
     });
     let gone = computed(move || {
@@ -1924,7 +2027,7 @@ fn run_panel(d: Desk, task: Task) -> impl IntoElement {
                     },
                 ))
                 .child(automatic::queue_button(d, queue))
-                .child(when(move || d.running(), move || d.safe_stop()))
+                .child(d.stop_this(stop))
                 .child(quiet_btn(
                     "task-inspect",
                     move || tr("code.refresh"),
@@ -1932,6 +2035,10 @@ fn run_panel(d: Desk, task: Task) -> impl IntoElement {
                     move || d.manage(inspect.clone(), Action::Inspect),
                 )),
         )
+        .child(when(
+            move || is_full.get(),
+            move || caption(move || trf!("code.noRoom", max = AGENTS_MAX)),
+        ))
         .child(when(
             move || thread.with(|t| !t.is_empty()),
             move || super::chat::task_attention(d.store, computed(move || thread.get().into())),

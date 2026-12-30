@@ -6,7 +6,7 @@ use nsh_design::{toast_error, toast_info};
 
 use super::{Desk, ask, project_name};
 use crate::managed::advance::{AutoStep, Due, Ground, Idle, Intent, Need, Next, TRIES_MAX, Waits};
-use crate::managed::{Action, Phase, Work};
+use crate::managed::{AGENTS_MAX, Action, Phase, Work};
 use crate::tasks::{
     Allowance, Consent, Fact, Project, ReviewProfile, STARTS_MAX, Shown, Starts, Switch, Task,
     TaskAction, TaskQuery, TaskState, TaskView,
@@ -302,7 +302,7 @@ pub(super) fn starts(d: Desk, project: Project) -> impl IntoElement {
                         )))
                 },
             ))
-            .child(caption(move || tr("queue.consent"))),
+            .child(caption(move || trf!("queue.consent", max = AGENTS_MAX))),
     )
 }
 

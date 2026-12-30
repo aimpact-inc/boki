@@ -40,7 +40,7 @@ struct Case {
     delivered: Delivered,
     phase: Option<Phase>,
     on: bool,
-    /// How many starts are left, what comes first, and whether no agent works.
+    /// How many starts are left, what comes first, and whether one more agent can work.
     queue: Option<(u32, Vec<Before>, bool)>,
     paused: bool,
     /// The version, or the run, that the user stopped.
@@ -284,10 +284,10 @@ impl Case {
             verdict: &decide(&basis.record, &facts),
             phase: self.phase,
             on: self.on,
-            queue: self.queue.as_ref().map(|(left, before, is_free)| Queue {
+            queue: self.queue.as_ref().map(|(left, before, has_room)| Queue {
                 left: *left,
                 before,
-                is_free: *is_free,
+                has_room: *has_room,
             }),
             paused: self.paused,
             stop: self.stop.as_ref(),
@@ -651,7 +651,7 @@ fn a_queued_task_starts_only_when_all_that_it_needs_is_there() {
             needs(Need::Before),
         ),
         (
-            "another agent works",
+            "as many agents work as can",
             queued().having(|it| it.queue = Some((1, vec![], false))),
             Waiting(run(), Waits::Agent),
         ),
@@ -2291,7 +2291,7 @@ async fn a_queued_task_starts_once_when_the_one_before_it_is_finished() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn one_agent_works_at_a_time_and_the_next_project_has_its_turn_alone() {
+async fn two_agents_work_at_a_time_and_every_project_has_its_turn() {
     let shop = Shop::new().await;
     let host = shop.open().await;
     pause(&host, 0, true).await;
@@ -2309,9 +2309,9 @@ async fn one_agent_works_at_a_time_and_the_next_project_has_its_turn_alone() {
     }
     let store = SqliteStore::open(&shop.root.join("state/host/byok.sqlite")).unwrap();
     pause(&host, 1, false).await;
-    until("an agent asks", async || {
+    until("both agents ask", async || {
         let asks = host.snapshot().await.unwrap().pending_approvals;
-        (!asks.is_empty()).then_some(())
+        (asks.len() == 2).then_some(())
     })
     .await;
     rests().await;
@@ -2319,10 +2319,28 @@ async fn one_agent_works_at_a_time_and_the_next_project_has_its_turn_alone() {
     for task in &tasks {
         counts.push(runs_of(&store, task).await);
     }
-    assert_eq!(counts, [1, 0, 0]);
-    let next = look(&host, &tasks[2]).await.automatic.next;
+    assert_eq!(counts, [1, 0, 1]);
+    let next = look(&host, &tasks[1]).await.automatic.next;
     assert!(matches!(next, Next::Waits(_, Waits::Agent)), "{next:?}");
 
+    // The place of one is enough for the next.
+    let thread_of = async |task: &TaskDone| {
+        let run = row_of(&store, "boki.code_run", &task.id).await?;
+        Some(run["report"]["thread"].as_str()?.to_owned())
+    };
+    let thread = thread_of(&tasks[0]).await.unwrap();
+    until("the agents of the other two ask", async || {
+        let asks = host.snapshot().await.unwrap().pending_approvals;
+        for ask in asks.iter().filter(|it| it.thread_id == thread) {
+            let decided = host.decide_thread_approval(&thread, &ask.approval_id, true, "Approve");
+            decided.await.unwrap();
+        }
+        let asks_in = |thread: &str| asks.iter().any(|it| it.thread_id == thread);
+        let (second, third) = (thread_of(&tasks[2]).await?, thread_of(&tasks[1]).await?);
+        (asks_in(&second) && asks_in(&third)).then_some(())
+    })
+    .await;
+    assert_eq!(record(&shop, &tasks[2]).await.candidate(), None);
     for task in &tasks {
         put_up_alone(&shop, &host, task).await;
     }
@@ -2490,10 +2508,24 @@ async fn a_run_that_comes_to_nothing_lets_the_next_task_start_and_is_not_repeate
     allow(&host, &project, 5).await;
     let nothing = create(&host, &project, "nothing", Some("main"), &[]).await;
     let calls = [makes("a.txt", "a")];
+    // The user has one of the two places, and nobody answers what that agent asks.
+    let own = create(&host, &project, "own", Some("main"), &calls).await;
+    let start = host.manage(&own.id, own.revision, Action::Start);
+    start.await.unwrap();
+    until("it asks", async || {
+        let asks = host.snapshot().await.unwrap().pending_approvals;
+        (!asks.is_empty()).then_some(())
+    })
+    .await;
     let next = create(&host, &project, "next", Some("main"), &calls).await;
     enqueue(&host, &nothing).await;
     enqueue(&host, &next).await;
     pause(&host, 1, false).await;
+    until("the next one has begun", async || {
+        (runs_of(&store, &next).await == 1).then_some(())
+    })
+    .await;
+    assert_eq!(runs_of(&store, &nothing).await, 1);
     put_up_alone(&shop, &host, &next).await;
     let failed = inspect(&host, &nothing).await;
     assert_eq!(failed.phase, Phase::Failed, "{failed:?}");

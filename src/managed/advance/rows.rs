@@ -96,13 +96,7 @@ impl Controller {
         Ok(all)
     }
 
-    /// Whether Boki did this by itself.
-    pub(super) async fn has_begun(&self, request: &str) -> Result<bool, TaskError> {
-        let row = self.db.load_row(&self.tenant, INTENTS, request).await?;
-        Ok(row.is_some())
-    }
-
-    /// When Boki last did so in a project, if that was after `since`: a check for [`PROJECT`], an
+    /// When Boki last did something by itself in a project, if that was after `since`: a check for [`PROJECT`], an
     /// agent for [`STARTED`].
     pub(super) async fn served(
         &self,

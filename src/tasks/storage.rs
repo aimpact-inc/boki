@@ -264,7 +264,7 @@ impl TaskStore {
         Ok(TaskView {
             phases,
             stages,
-            active: None,
+            active: vec![],
             automatic,
             pause: self.paused().await?,
             starts,

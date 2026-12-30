@@ -1475,7 +1475,8 @@ impl TurnProduct for BokiSeat {
         let target = Checked::new(target).map_err(|err| StoreError::Backend(Box::new(err)))?;
         Ok(Placed::At(Box::new(TurnPlace {
             device,
-            device_limit: DeviceLimit::new(2).expect("2 satisfies DeviceLimit::new minimum"),
+            device_limit: DeviceLimit::new(crate::managed::AGENTS_MAX + 1)
+                .expect("at least one agent and a main thread"),
             provider: seat.provider,
             runtime: seat.runtime,
             account,
@@ -5518,11 +5519,11 @@ impl PersonalHostBridge {
     }
 
     /// Desktop-only recovery handle, also available when GitHub cannot be reached.
-    pub async fn active_code_task(&self) -> Result<Option<crate::managed::Active>, TaskError> {
+    pub async fn active_code_tasks(&self) -> Result<Vec<crate::managed::Active>, TaskError> {
         #[cfg(target_os = "macos")]
         return self.managed.active().await;
         #[cfg(not(target_os = "macos"))]
-        Ok(None)
+        Ok(vec![])
     }
 
     /// The pause, when Boki may begin something by itself in any project and is not held back. Also
