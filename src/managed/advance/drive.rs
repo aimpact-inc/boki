@@ -241,6 +241,7 @@ impl Controller {
             queue: known.queued.on.then_some(queue),
             fixes: known.starts.fixes.then_some(queue),
             asked: self.checks.waits(&basis.task.id).is_some(),
+            reading: self.reviews.is_on(&basis.task.id),
             paused: known.pause.on,
             stop: known.stopped.as_ref().map(|(_, stop)| stop),
             place,

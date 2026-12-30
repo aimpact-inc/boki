@@ -632,12 +632,6 @@ impl Record {
         })?
     }
 
-    /// Whether a reviewer who was asked has not answered yet, whichever version that was about.
-    pub fn is_being_read(&self) -> bool {
-        let mut seats = self.rounds().flat_map(|round| &round.seats);
-        seats.any(|seat| !self.evidence().any(|(_, it)| it.answers(&seat.id)))
-    }
-
     /// Whether the present version can be sent back and another one put up.
     pub fn has_room_for_another(&self) -> bool {
         self.entries.len() + 1 < ENTRIES_MAX - ENTRIES_KEPT
@@ -683,7 +677,13 @@ impl Record {
             _ => None,
         });
         let failed: Vec<_> = failed.collect();
-        if failed.is_empty() || !verdict.allows(Step::SendBack) || !self.unread.is_empty() {
+        // A pass can have become too old just now.
+        let is_open = |it: &Missing| matches!(it, Missing::Check { why, .. } if !matches!(why, CheckGap::Failed { .. }));
+        if failed.is_empty()
+            || verdict.missing.iter().any(is_open)
+            || !verdict.allows(Step::SendBack)
+            || !self.unread.is_empty()
+        {
             return Err(TaskError::Stale);
         }
         let by = Sender::Boki { failed };

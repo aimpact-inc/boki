@@ -3,6 +3,7 @@ use super::candidate::Made;
 use super::{Action, Phase, Report, candidate, checkout};
 use crate::bridge::CodeHost;
 use crate::command::Tools;
+use crate::delivery::inspect::is_commit;
 use crate::execution::{self, Launch, Receipt};
 use crate::rows::{json_change, keys};
 use crate::tasks::{
@@ -523,15 +524,16 @@ impl Controller {
         };
         // Nobody has decided about another base, or to begin without the work so far.
         if let Some(version) = repaired {
-            if version.target.is_some() && version.base != base {
-                return Err(TaskError::Stale);
+            if version.base != base {
+                return Err(TaskError::Refused(
+                    "The branch has moved since this version was made. Send it back yourself to go on from there.",
+                ));
             }
             let (tools, project) = (self.tools(), project.clone());
             let is_there = blocking(move || {
                 let git = checkout::git(&tools, &project, None)?;
-                let commit = format!("{}^{{commit}}", version.commit);
-                let look = ["cat-file", "-e", commit.as_str()];
-                Ok(git.read(project.root.as_ref(), &look).is_ok())
+                let root = project.root.as_ref();
+                is_commit(&git, root, &version.commit).map_err(|_| TaskError::NoRepository)
             });
             if given.is_none() || !is_there.await? {
                 return Err(TaskError::Refused(
@@ -585,6 +587,13 @@ impl Controller {
         let Some(_live) = self.enter(&run.report.thread) else {
             return Err(TaskError::Stale);
         };
+        // They can have asked for the checks again, or for a review, while this looked around.
+        if let Some(it) = &grant
+            && it.intent.step == AutoStep::SendBack
+            && (self.checks.waits(&task.id).is_some() || self.reviews.is_on(&task.id))
+        {
+            return Err(TaskError::Stale);
+        }
         // Commit the intent before creating a directory. Recovery never repeats a launch.
         let beside = match grant {
             None => (vec![], vec![]),

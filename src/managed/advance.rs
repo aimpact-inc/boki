@@ -129,6 +129,8 @@ pub struct Snapshot<'a> {
     pub queue: Option<Queue<'a>>,
     /// They wait for checks of it.
     pub asked: bool,
+    /// A reviewer is at work on it, whichever version that is about.
+    pub reading: bool,
     /// None: the user has not allowed Boki to put right what fails.
     pub fixes: Option<Queue<'a>>,
     /// See [`TaskAction::PauseAll`](crate::tasks::TaskAction).
@@ -316,8 +318,9 @@ fn fix(it: &Snapshot, failed: &[&str], expired: bool) -> Next {
         return Next::Nothing(Idle::Checking);
     }
     let record = &it.basis.record;
-    // What they find is for the same repair, also about the version before this one was rebased.
-    if record.is_being_read() {
+    // What they find is for the same repair.
+    let is_open = |it: &Missing| matches!(it, Missing::OpenReview(_));
+    if it.reading || it.verdict.missing.iter().any(is_open) {
         return Next::Nothing(Idle::Reviewing);
     }
     if expired {

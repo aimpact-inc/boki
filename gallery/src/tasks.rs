@@ -772,6 +772,7 @@ fn work(id: &str) -> Work {
         }),
         fixes: None,
         asked: false,
+        reading: false,
         paused: PAUSED.with(|it| it.get().on),
         stop: (id == "auto-stopped").then_some(&stop),
         thread: None,

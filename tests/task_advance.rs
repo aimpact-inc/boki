@@ -45,6 +45,7 @@ struct Case {
     /// The same, for a repair.
     fixes: Option<(u32, Vec<Before>, bool)>,
     asked: bool,
+    reading: bool,
     paused: bool,
     /// The version, or the run, that the user stopped.
     stop: Option<Stop>,
@@ -167,6 +168,7 @@ impl Case {
             queue: None,
             fixes: None,
             asked: false,
+            reading: false,
             paused: false,
             stop: None,
             place: Place::Free,
@@ -299,6 +301,7 @@ impl Case {
             queue: self.queue.as_ref().map(queue),
             fixes: self.fixes.as_ref().map(queue),
             asked: self.asked,
+            reading: self.reading,
             paused: self.paused,
             stop: self.stop.as_ref(),
             thread: self.phase.map(|_| "run"),
@@ -781,10 +784,8 @@ fn a_repair_needs_a_clear_failure_and_the_second_one_that_it_gets_better() {
             Nothing(Idle::Reviewing),
         ),
         (
-            "a reviewer still reads the version before Boki put it on another base",
-            may(Case::new().asked(None))
-                .with([moved("v2", None)])
-                .with(both("v2", bad, good)),
+            "a reviewer still reads another version",
+            failed().having(|it| it.reading = true),
             Nothing(Idle::Reviewing),
         ),
         (
@@ -2921,6 +2922,31 @@ async fn a_version_that_is_not_in_the_folder_stays_and_costs_nothing() {
     })
     .await;
     assert!(why.contains("not in the project folder"), "{why}");
+    assert_eq!(record(&shop, &task).await.candidate(), Some(&version));
+    assert_eq!(runs_of(&store, &task).await, 1);
+    assert_eq!(board(&host).await.starts[&project].left, 1);
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_repair_does_not_begin_where_the_version_did_not() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let project = shop.project(&host).await;
+    let store = SqliteStore::open(&shop.root.join("state/host/byok.sqlite")).unwrap();
+    set(&host, &project, 0, vec![check("never", "false")]).await;
+    let task = adds_a_line(&host, &project).await;
+    let version = version(&host, &task, Action::Start).await;
+    checked(&host, &task, &version).await;
+    // The user has taken it over by hand, so the branch is at the version itself.
+    git(&shop.repo, &["merge", "-q", "--ff-only", &version.commit]);
+    switch_on(&host, &project).await;
+    allow_with(&host, &project, 1, true).await;
+    let why = until("it could not begin", async || {
+        look(&host, &task).await.automatic.failed
+    })
+    .await;
+    assert!(why.contains("branch has moved"), "{why}");
     assert_eq!(record(&shop, &task).await.candidate(), Some(&version));
     assert_eq!(runs_of(&store, &task).await, 1);
     assert_eq!(board(&host).await.starts[&project].left, 1);
