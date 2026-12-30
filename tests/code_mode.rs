@@ -1793,6 +1793,7 @@ fn the_bundled_hc_runs_the_terminals() -> Result<(), String> {
 fn an_offline_restart_can_stop_the_attempt_without_opening_the_board() -> Result<(), String> {
     let mut t = open_with_task(vec![], |_| {}, true);
     t.app.press("id:mode-code")?;
+    t.app.wait_for("id:code-board")?;
     t.app.press("id:code-board")?;
     t.app.wait_for("id:code-unavailable")?;
     t.app.wait_for("id:task-stop")?;

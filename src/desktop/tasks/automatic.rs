@@ -503,12 +503,13 @@ fn need(why: Need, of: Option<&AutoStep>) -> SharedString {
     }
 }
 
-fn idle(why: Idle) -> SharedString {
+fn idle(why: Idle, checks: bool) -> SharedString {
     tr(match why {
         Idle::Off => "auto.idleOff",
         Idle::AllPaused => "auto.idleAllPaused",
         Idle::TaskPaused => "auto.idleTaskPaused",
         Idle::Cancelled => "auto.idleCancelled",
+        Idle::Running if !checks => "auto.idleRunningOnly",
         Idle::Running => "auto.idleRunning",
         Idle::Checking => "auto.idleChecking",
         Idle::Reviewing => "auto.idleReviewing",
@@ -583,7 +584,11 @@ fn state(work: &Work) -> (StatusLook, SharedString, SharedString) {
             tr("auto.needsYou"),
             need(*why, of.as_ref()),
         ),
-        Next::Nothing(why) => (StatusLook::QUIET, tr("auto.idle"), idle(*why)),
+        Next::Nothing(why) => (
+            StatusLook::QUIET,
+            tr("auto.idle"),
+            idle(*why, work.automatic.on),
+        ),
     }
 }
 

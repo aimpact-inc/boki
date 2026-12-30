@@ -1275,6 +1275,7 @@
   "auto.idleTaskPaused": "This task is paused.",
   "auto.idleCancelled": "This task is cancelled.",
   "auto.idleRunning": "The agent is working. Its version is checked after that.",
+  "auto.idleRunningOnly": "The agent is working.",
   "auto.idleChecking": "The checks that you started are running.",
   "auto.idleReviewing": "A review is still open.",
   "auto.idleMerging": "The merge is not settled yet.",

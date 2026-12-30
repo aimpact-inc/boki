@@ -1275,6 +1275,7 @@
   "auto.idleTaskPaused": "這個任務已暫停。",
   "auto.idleCancelled": "這個任務已取消。",
   "auto.idleRunning": "代理正在工作，完成後會檢查它的版本。",
+  "auto.idleRunningOnly": "代理正在工作。",
   "auto.idleChecking": "你開始的檢查正在執行。",
   "auto.idleReviewing": "複核還沒有結束。",
   "auto.idleMerging": "合入還沒有結果。",

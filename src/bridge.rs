@@ -3486,7 +3486,13 @@ impl PersonalHostBridge {
             .map_err(|e| BridgeError::Bootstrap(e.to_string()))?;
         // 3. Embedded in-process `byok-device` runner unless disabled or auto-worker absent.
         let device = self.start_embedded_device().await?;
-        // After it: this keeps the files of the Device open, and nothing would end it if that failed.
+        match device {
+            Some(_) => self.look_for_agents()?,
+            None => self.agents.none(),
+        }
+
+        // Once nothing here can fail any more: it keeps the files of the Device open, and only the
+        // shutdown ends it.
         #[cfg(target_os = "macos")]
         {
             let managed = self.managed.clone();
@@ -3498,10 +3504,6 @@ impl PersonalHostBridge {
                 }
                 managed.advance(host, admission).await;
             });
-        }
-        match device {
-            Some(_) => self.look_for_agents()?,
-            None => self.agents.none(),
         }
 
         // 4. Spawn background `Turns::advance` pump + `store.listen_tenant` / `Live` watcher.
@@ -6707,7 +6709,21 @@ impl CodeHost {
         &self,
         only: Option<&crate::tasks::ReviewProfile>,
     ) -> Result<(), TaskError> {
-        self.code_seat(only).await.map(drop)
+        self.code_seat(only).await?;
+        if let Some(profile) = only {
+            // The bot can't open a thread with any other than this.
+            let pinned = self.seat.board.task_model(&self.bot).await;
+            let pinned = pinned.map_err(|e| TaskError::Execution(e.to_string()))?;
+            if pinned
+                .and_then(|row| row.value)
+                .is_some_and(|it| it != profile.name)
+            {
+                return Err(TaskError::Refused(
+                    "Boki’s tasks are set to another service. Choose that one for the queue, or change the setting.",
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// None: the one that the user has chosen for the bot.
@@ -6747,19 +6763,6 @@ impl CodeHost {
                     && provider_profile.profile_hash.as_str() == profile.hash)
         {
             return Err(TaskError::Refused(crate::managed::OTHER_SERVICE));
-        }
-        if let Some(profile) = only {
-            // The bot can't open a thread with any other than this.
-            let pinned = self.seat.board.task_model(&self.bot).await;
-            let pinned = pinned.map_err(|e| TaskError::Execution(e.to_string()))?;
-            if pinned
-                .and_then(|row| row.value)
-                .is_some_and(|it| it != profile.name)
-            {
-                return Err(TaskError::Refused(
-                    "Boki’s tasks are set to another service. Choose that one for the queue, or change the setting.",
-                ));
-            }
         }
         if chosen.runtime != "pi" {
             return Err(TaskError::Refused(

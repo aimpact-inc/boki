@@ -720,7 +720,10 @@ impl TaskStore {
                 task.state = TaskState::Cancelled;
             }
             TaskChange::Depend { on } => {
-                checks = self.without_circle(&task, &on).await?;
+                // Fewer make no circle, and one that this Boki can't read must not hold up the rest.
+                if !on.is_subset(&task.dependencies) {
+                    checks = self.without_circle(&task, &on).await?;
+                }
                 task.dependencies = on;
             }
         }
