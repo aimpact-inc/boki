@@ -202,7 +202,19 @@ async fn each_of_two_reviewers_counts_and_the_second_round_is_the_last() {
     let shop = Shop::new().await;
     let host = shop.open().await;
     let calls = [makes("a.txt", "one"), makes("same.txt", "untouched")];
-    let Ready { task, made, .. } = ready(&host, &shop, 2, &calls).await;
+    let Ready {
+        project,
+        task,
+        made,
+    } = ready(&host, &shop, 2, &calls).await;
+    let mut rules = host.project_rules(&project).await.unwrap().unwrap();
+    rules.incremental_review = true;
+    let change = TaskAction::Rules {
+        project,
+        revision: rules.revision,
+        rules,
+    };
+    command(&host, "enable-incremental", change).await.unwrap();
     ask(&host, &task, &made).await.unwrap();
     // Neither model can finish until both requests have arrived.
     let questions = asked(&shop, 2).await;
@@ -215,8 +227,10 @@ async fn each_of_two_reviewers_counts_and_the_second_round_is_the_last() {
             .all(|s| reading.contains_key(&s.id))
     );
     assert!(reviews(&together).is_empty());
-    shop.model
-        .say(says("pass", &[finding(false, "the first one's remark")]));
+    shop.model.say_after(
+        2048,
+        says("pass", &[finding(false, "the first one's remark")]),
+    );
     let work = until("the first answer is on record", async || {
         let work = look(&host, &task).await;
         (reviews(&work).len() == 1).then_some(work)
@@ -233,7 +247,7 @@ async fn each_of_two_reviewers_counts_and_the_second_round_is_the_last() {
     assert_eq!(read_by(&questions[0]), read_by(&questions[1]));
 
     let blocks = [finding(true, "one is wrong"), finding(false, "a mere wish")];
-    shop.model.say(says("block", &blocks));
+    shop.model.say_after(2048, says("block", &blocks));
     let work = over(&host, &task).await;
     assert!(!work.verdict.allows(Step::Accept) && !work.verdict.allows(Step::AskReview));
     let blocking = work.verdict.missing.iter().filter_map(|it| match it {
@@ -440,6 +454,13 @@ async fn an_answer_to_a_part_of_the_text_is_none() {
     assert_eq!((opinion, worth), (Opinion::Ended, Worth::NoAnswer));
     let only_a_part = "The model read only a part of the text.";
     assert!(evidence.limits.contains(only_a_part), "{evidence:?}");
+    assert!(matches!(
+        evidence.fact,
+        Fact::Review {
+            full_input: false,
+            ..
+        }
+    ));
     assert_eq!(work.verdict.stage, Stage::InReview);
 
     let question = &shop.model.questions()[0];
@@ -465,7 +486,22 @@ async fn a_service_that_counts_in_its_own_way_can_review() {
     shop.model.say_with(12, 1500, PASS);
     ask(&host, &task, &made).await.unwrap();
     let work = over(&host, &task).await;
-    assert_eq!(work.verdict.stage, Stage::ToAccept, "{work:#?}");
+    assert_eq!(work.verdict.stage, Stage::InReview, "{work:#?}");
+    assert!(!work.verdict.allows(Step::Accept));
+    assert_eq!(
+        reviews(&work)
+            .iter()
+            .filter(|(_, _, worth)| *worth == Worth::CoverageUnknown)
+            .count(),
+        1
+    );
+    assert_eq!(
+        reviews(&work)
+            .iter()
+            .filter(|(_, _, worth)| *worth == Worth::Counts)
+            .count(),
+        1
+    );
     let unsaid = reviews(&work)
         .into_iter()
         .filter(|(_, evidence, _)| evidence.limits.contains("didn’t say how much"));
@@ -576,6 +612,8 @@ async fn the_change_is_data_and_nothing_in_it_is_hidden() {
     let outside = outside(&prompt, &mark);
     assert!(!outside.contains(order), "{outside}");
 
+    assert_eq!(reviews(&work)[0].2, Worth::CoverageUnknown);
+    assert!(!work.verdict.allows(Step::Accept));
     let limits = &reviews(&work)[0].1.limits;
     for named in [
         "it isn’t text: blob.bin",
@@ -813,7 +851,13 @@ async fn nobody_is_asked_where_another_model_is_wanted() {
         "{missing:?}"
     );
     assert!(!work.verdict.allows(Step::AskReview));
-    refused(ask(&host, &task, &made).await);
+    assert!(
+        work.verdict
+            .missing
+            .contains(&Missing::ReviewerModelUnknown)
+    );
+    let why = refused(ask(&host, &task, &made).await);
+    assert!(why.contains("reports which model answered"), "{why}");
     assert_eq!(shop.model.questions().len(), 1);
     host.shutdown().await;
 }

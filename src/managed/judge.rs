@@ -64,6 +64,24 @@ impl Controller {
         self.facts_at(basis, tip).await
     }
 
+    /// Rechecks the same GitHub target and local ancestry the run starts from.
+    pub(super) async fn verified_tip(&self, basis: &Basis) -> Result<Option<String>, TaskError> {
+        let (task, project, _, github) = self.tasks.verified_task(&basis.task.id).await?;
+        if task.revision != basis.task.revision || project.revision != basis.project.revision {
+            return Err(TaskError::Stale);
+        }
+        match task.brief.delivery {
+            Some(_) => self.base(&task, &project, github).await.map(Some),
+            // A candidate without a delivery target retains its frozen starting point.
+            None => Ok(None),
+        }
+    }
+
+    pub(super) async fn verified_facts(&self, basis: &Basis) -> Result<Facts, TaskError> {
+        let tip = self.verified_tip(basis).await?;
+        self.facts_at(basis, tip).await
+    }
+
     /// None: it can't be read now.
     async fn tip(&self, project: &Project, branch: &str) -> Option<String> {
         let (tools, project, branch) = (self.tools(), project.clone(), branch.to_owned());

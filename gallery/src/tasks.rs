@@ -70,6 +70,9 @@ fn rules(id: &str) -> Rules {
             other_model: id == "other",
         }),
         valid_ms: None,
+        local_delivery: vec!["main".into()],
+        high_risk_paths: vec![],
+        incremental_review: false,
         revision: 1,
     }
 }
@@ -277,6 +280,7 @@ fn round(id: &str, n: usize, since: Option<usize>, answers: Vec<Option<Opinion>>
         candidate: format!("version-{n}"),
         since: since.map(|n| format!("version-{n}")),
         policy: policy.fingerprint(),
+        incremental_policy: None,
         brief: facts.brief(),
         count: answers.len() as u8,
         other_model: false,
@@ -304,6 +308,7 @@ fn round(id: &str, n: usize, since: Option<usize>, answers: Vec<Option<Opinion>>
             candidate: format!("version-{n}"),
             fact: Fact::Review {
                 review: seat(at),
+                full_input: false,
                 opinion,
             },
             by: match ended {

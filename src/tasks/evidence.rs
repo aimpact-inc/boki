@@ -9,7 +9,7 @@ use byok_store::runs::{Place, RowCheck, RunStore as _, write_rows};
 use byok_store::{SqliteStore, StoreError};
 use serde::{Deserialize, Serialize};
 
-use super::verdict::{Asks, Facts, Relation, Rounds, Step, decide};
+use super::verdict::{Facts, Relation, Rounds, Step, decide};
 use super::{ID_MAX, TEXT_MAX, Task, TaskError, names_a_check, text};
 use crate::board::sha256_hex;
 use crate::rows::{MAX_CAS_RETRIES, json_change, keys};
@@ -23,7 +23,11 @@ const TASK: &str = "task";
 
 /// The format of the entries that this build writes, and the newest one that it reads. Any new field
 /// or kind needs the next number. A task with a newer entry is shown, and nothing is added to it.
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 3;
+
+fn readable_format(format: u32) -> bool {
+    matches!(format, 1 | FORMAT)
+}
 const REQUEST_MAX: usize = 128;
 const REFERENCE_MAX: usize = 1_024;
 const ENTRIES_MAX: usize = 1_000;
@@ -109,6 +113,9 @@ pub enum Fact {
         /// The [`Seat::id`] that it answers for.
         review: String,
         opinion: Opinion,
+        /// The full textual diff was sent and the runtime accounted for the input.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        full_input: bool,
     },
     /// For a person to look at.
     Screenshot,
@@ -153,6 +160,9 @@ pub struct Round {
     pub since: Option<String>,
     /// The fingerprint of the policy that asked for it.
     pub policy: String,
+    /// The rules and lifetime under which full coverage can be reused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incremental_policy: Option<String>,
     /// The digest of the goal, the conditions and the target that the work was read against.
     pub brief: String,
     pub count: u8,
@@ -232,6 +242,9 @@ pub enum HostStep {
     /// Ask these reviewers, at the same time.
     Ask {
         candidate: String,
+        /// The prior version actually used in the frozen input.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        since: Option<String>,
         seats: Vec<Seat>,
     },
     /// Also taken for an older candidate, whose place it does not change.
@@ -614,10 +627,14 @@ fn next(record: &Record, asked: &Asked, facts: &Facts) -> Result<Next, TaskError
             allowed(Step::Submit)?;
             Entry::Candidate(made)
         }
-        Asked::Host(HostStep::Ask { candidate, seats }) => {
+        Asked::Host(HostStep::Ask {
+            candidate,
+            since,
+            seats,
+        }) => {
             current(candidate)?;
             allowed(Step::AskReview)?;
-            Entry::Asked(round(record, candidate, seats, facts)?)
+            Entry::Asked(round(record, candidate, since.as_deref(), seats, facts)?)
         }
         Asked::User(step, seen) => {
             let (UserStep::Accept { candidate }
@@ -679,6 +696,7 @@ fn next(record: &Record, asked: &Asked, facts: &Facts) -> Result<Next, TaskError
 fn round(
     record: &Record,
     candidate: &str,
+    since: Option<&str>,
     seats: &[Seat],
     facts: &Facts,
 ) -> Result<Round, TaskError> {
@@ -721,15 +739,17 @@ fn round(
         busy.push(seat);
     }
     let brief = facts.brief();
-    let asks = Asks {
-        count,
-        other_model,
-        brief: &brief,
-    };
+    if let Some(since) = since {
+        let candidate = record.known(candidate).ok_or(TaskError::Stale)?;
+        if rounds.since(record, candidate, facts).as_deref() != Some(since) {
+            return Err(TaskError::Stale);
+        }
+    }
     Ok(Round {
         candidate: candidate.to_owned(),
-        since: rounds.since(candidate, asks),
+        since: since.map(str::to_owned),
         policy: policy.fingerprint(),
+        incremental_policy: policy.incremental_policy(),
         brief,
         count,
         other_model,
@@ -758,7 +778,10 @@ fn report(record: &Record, evidence: &Evidence, now: u64) -> Result<Next, TaskEr
     if record.known(&evidence.candidate).is_none() {
         return Err(TaskError::Refused("Boki doesn’t know this version."));
     }
-    if let Fact::Review { review, opinion } = &evidence.fact {
+    if let Fact::Review {
+        review, opinion, ..
+    } = &evidence.fact
+    {
         let seat = record.seat(review);
         let Some((_, seat)) = seat.filter(|(round, _)| round.candidate == evidence.candidate)
         else {
@@ -772,7 +795,7 @@ fn report(record: &Record, evidence: &Evidence, now: u64) -> Result<Next, TaskEr
         }
         // One that was taken for gone can still answer, so that its findings are not lost.
         let answered = record.evidence().any(|(_, other)| {
-            matches!(&other.fact, Fact::Review { review: its, opinion }
+            matches!(&other.fact, Fact::Review { review: its, opinion, .. }
                 if its == review && *opinion != Opinion::Ended)
         });
         if answered {
@@ -798,7 +821,7 @@ impl EvidenceStore {
         let mut record = Record::default();
         let head = self.store.load_row(&self.tenant, HEADS, task).await?;
         if let Some(head) = head
-            && format(&head.value)? > FORMAT
+            && !readable_format(format(&head.value)?)
         {
             record.newer.push(task.to_owned());
         }
@@ -806,7 +829,7 @@ impl EvidenceStore {
             let row = self.store.load_row(&self.tenant, ENTRIES, &key).await?;
             let Some(row) = row else { continue };
             record.revision += 1;
-            if format(&row.value)? > FORMAT {
+            if !readable_format(format(&row.value)?) {
                 record.newer.push(key);
             } else {
                 let filed = serde_json::from_str(&row.value).map_err(broken)?;

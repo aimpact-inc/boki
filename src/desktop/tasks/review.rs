@@ -28,6 +28,7 @@ pub(super) fn missing(missing: &Missing) -> Option<SharedString> {
             problem = fix.finding.problem,
             advice = fix.finding.advice
         ),
+        Missing::ReviewerModelUnknown => tr("work.missingReviewerModel"),
         Missing::Reviews { needed, have, .. } => {
             trf!("work.missingReviews", have = have, needed = needed)
         }
@@ -37,6 +38,7 @@ pub(super) fn missing(missing: &Missing) -> Option<SharedString> {
 
 pub(super) fn worth(worth: Worth) -> &'static str {
     match worth {
+        Worth::CoverageUnknown => "work.worthCoverageUnknown",
         Worth::NotIndependent => "work.worthNotIndependent",
         Worth::NotOtherModel => "work.worthNotOtherModel",
         Worth::SameReviewer => "work.worthSameReviewer",
@@ -83,7 +85,9 @@ fn seats(work: &Work) -> Vec<Seat> {
 fn answer<'a>(work: &'a Work, seat: &str) -> Option<(&'a str, &'a Evidence, &'a Opinion)> {
     let all = work.basis.record.evidence();
     let all = all.filter_map(|(id, it)| match &it.fact {
-        Fact::Review { review, opinion } if review == seat => Some((id, it, opinion)),
+        Fact::Review {
+            review, opinion, ..
+        } if review == seat => Some((id, it, opinion)),
         _ => None,
     });
     all.last()
@@ -106,8 +110,14 @@ pub(super) fn panel(d: Desk, work: &Work) -> Option<impl IntoElement> {
     let verdict = &work.verdict;
     let can_ask = verdict.steps.contains(&Step::AskReview);
     let seats = seats(work);
-    let hopeless = verdict.missing.contains(&Missing::ImplementerModelUnknown);
-    if !can_ask && !hopeless && seats.is_empty() && work.reviewing.is_none() {
+    let implementer_unknown = verdict.missing.contains(&Missing::ImplementerModelUnknown);
+    let reviewer_unknown = verdict.missing.contains(&Missing::ReviewerModelUnknown);
+    if !can_ask
+        && !implementer_unknown
+        && !reviewer_unknown
+        && seats.is_empty()
+        && work.reviewing.is_none()
+    {
         return None;
     }
     let task = work.basis.task.clone();
@@ -141,7 +151,7 @@ pub(super) fn panel(d: Desk, work: &Work) -> Option<impl IntoElement> {
             trf!("work.reviewsRound", round = round, max = ROUNDS_MAX)
         }));
     }
-    if hopeless {
+    if implementer_unknown {
         body = body.child(label(move || tr("work.missingImplementerModel")));
     }
     if can_ask {
@@ -193,7 +203,9 @@ pub(super) fn line(d: Desk, work: &Work, id: &str, evidence: &Evidence) -> impl 
     let worth = judged.map_or(Worth::NoAnswer, |it| it.worth);
     let relation = judged.and_then(|it| it.relation);
     let (reviewer, opinion) = match &evidence.fact {
-        Fact::Review { review, opinion } => {
+        Fact::Review {
+            review, opinion, ..
+        } => {
             let mut rounds = work.basis.record.rounds();
             let seat = rounds.find_map(|it| it.seats.iter().find(|seat| seat.id == *review));
             (seat.map(|seat| name(&seat.reviewer)), opinion.clone())

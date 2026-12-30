@@ -1922,6 +1922,7 @@ impl BoardFixture {
             candidate: "v1".into(),
             since: None,
             policy: facts.policy.as_ref().unwrap().fingerprint(),
+            incremental_policy: None,
             brief: facts.brief(),
             count: 1,
             other_model: false,
@@ -1945,7 +1946,11 @@ impl BoardFixture {
                 model: None,
             }),
         };
-        let fact = Fact::Review { review, opinion };
+        let fact = Fact::Review {
+            review,
+            opinion,
+            full_input: false,
+        };
         let limits = "The reviewer had no tools. Files that didn’t change and the output of the checks were not given.";
         self.record.borrow_mut().push(evidence(fact, by, limits));
     }
