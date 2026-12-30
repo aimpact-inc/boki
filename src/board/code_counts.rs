@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
+use byok_bot_collaboration::rules::Source;
 
 const TOLD_AREA: &str = "boki.chief_code";
 const NOTICE: &str = "Numbers from the Code board of Boki, not owner instructions. `open` counts what waits for the owner now, `new` what the last numbers did not have. Nothing else about this work can be looked up here: for details the owner opens Code.";
@@ -195,14 +196,17 @@ impl ChannelsStore {
         turn: TurnId,
         request: &str,
     ) -> Result<(), ChannelError> {
-        // Then it did not go with the message either.
-        if !self.may_hear(&news).await {
+        // The owner can have changed their mind, or sent a message again that the Host has already.
+        let source = bots.turn(&self.tenant, &turn).await?.map(|it| it.source);
+        let went = matches!(source, Some(Source::Owner { messages, .. })
+            if messages.iter().any(|it| it.quoted.contains(&news.block)));
+        if !went {
             return Ok(());
         }
         let Some((expected, mut told, now)) = news.after else {
             return Ok(());
         };
-        // Sent again, it was only answered with the turn that it has had all along.
+        // That one can have had the very same numbers.
         let is_again = told.sent.iter().any(|it| it.request == request);
         if is_again || bots.turn_end(&self.tenant, &turn).await?.is_some() {
             return Ok(());
