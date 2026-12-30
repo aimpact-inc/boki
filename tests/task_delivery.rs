@@ -19,7 +19,7 @@ use boki_app::managed::{Action, Handover, Leftover, Merge, Phase, Work, WorkActi
 use boki_app::tasks::{
     Agent, Brief, By, Check, Column, Entry, EvidenceStore, HostStep, Lapse, Missing, Reviews,
     Rules, Stage, Step, Submission, TaskAction, TaskChange, TaskCommand, TaskDone, TaskError,
-    TaskQuery,
+    TaskQuery, Worth,
 };
 use byok_kernel::TenantId;
 use byok_store::SqliteStore;
@@ -41,7 +41,8 @@ exit $code
 "#;
 
 /// A Git command waits until the test lets it go.
-const HOLD: &str = r#"case "$*" in *read-tree\ -m*) touch "$here/held"; until [ -e "$here/go" ]; do sleep 0.02; done;; esac"#;
+const HOLD: &str = r#"case "$*" in *read-tree\ -m*) touch "$here/held"; n=0
+    until [ -e "$here/go" ] || [ $n = 1000 ]; do sleep 0.02; n=$((n + 1)); done;; esac"#;
 
 struct Shop {
     code: CodeFixture,
@@ -533,10 +534,12 @@ async fn one_press_accepts_and_merges_and_the_next_task_goes_on_from_there() {
     // Others build on it, and the rules change. It stays done, and nothing can undo it.
     write(&shop.repo.join("c.txt"), "c");
     commit(&shop.repo, "by hand");
-    let more = Rules {
-        valid_ms: Some(1),
-        ..rules()
-    };
+    for task in [&first, &second] {
+        let evidence = look(&host, task).await.verdict.evidence;
+        assert!(evidence.iter().all(|it| it.worth == Worth::Counts));
+    }
+    let mut more = rules();
+    more.checks[0].command = "true # again".into();
     set(&host, &work.basis.project.id, 1, more).await;
     for task in [&first, &second] {
         let work = look(&host, task).await;

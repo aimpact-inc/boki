@@ -26,7 +26,7 @@ use crate::tasks::{
     TaskChange, TaskError, TaskState, TaskStore, UserStep, Verdict, decide,
 };
 
-pub(super) const MERGING: &str = "Boki is still merging this version.";
+const MERGING: &str = "Boki is still merging this version.";
 
 const SHELL_WITHIN: Duration = Duration::from_secs(20);
 const END_WITHIN: Duration = Duration::from_secs(30);
@@ -580,7 +580,7 @@ impl Controller {
                 let copy = Path::new(&run.report.checkout);
                 let git = checkout::git(&tools, &project, Some(copy))?;
                 checkout::verify(&git, &run)?;
-                align(&git, copy, &run.report.base, &commit)
+                align(&git, copy, &commit)
             });
             // Then the look says what is special about it.
             let _ = aligned.await;
@@ -621,23 +621,16 @@ impl Shown {
 }
 
 /// Boki commits the files of a copy with an index of its own, so to Git they are still changes there.
-/// When the version has exactly these files and commits, the copy is put on it. No file changes.
-fn align(
-    git: &crate::command::Git,
-    copy: &Path,
-    base: &str,
-    commit: &str,
-) -> Result<(), TaskError> {
+/// When the version has all commits of the copy, the copy is put on it. No file changes, and what
+/// differs from the version is still a change afterwards.
+fn align(git: &crate::command::Git, copy: &Path, commit: &str) -> Result<(), TaskError> {
     checkout::idle(git, copy)?;
     let line = |arguments: &[&str]| -> Result<String, TaskError> {
         let answer = String::from_utf8(git.read(copy, arguments)?).map_err(error)?;
         Ok(answer.trim_end().to_owned())
     };
     let head = line(&["rev-parse", "--verify", "HEAD"])?;
-    let same = line(&["rev-parse", "--verify", &format!("{commit}^{{tree}}")])?;
-    if delivery::inspect::contains(git, copy, commit, &head)?
-        && super::candidate::tree(git, copy, base)?.1 == same
-    {
+    if delivery::inspect::contains(git, copy, commit, &head)? {
         let reset = ["reset", "--quiet", "--mixed", commit, "--"];
         checkout::work(git, copy, &reset, &[], &[])?.success()?;
     }

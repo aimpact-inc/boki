@@ -33,7 +33,7 @@ fn line(answer: Vec<u8>) -> Result<String, TaskError> {
 }
 
 /// An index of Boki alone.
-pub(super) struct Index(tempfile::TempDir);
+struct Index(tempfile::TempDir);
 
 impl Index {
     fn run(&self, git: &Git, dir: &Path, arguments: &[&str]) -> Result<Answer, Fault> {
@@ -44,7 +44,7 @@ impl Index {
 }
 
 /// All files in `dir` that Git doesn't ignore, or has in `base`.
-pub(super) fn tree(git: &Git, dir: &Path, base: &str) -> Result<(Index, String), TaskError> {
+fn tree(git: &Git, dir: &Path, base: &str) -> Result<(Index, String), TaskError> {
     let index = Index(tempfile::tempdir().map_err(error)?);
     index.run(git, dir, &["read-tree", base])?.success()?;
     let all = ["-c", "add.ignoreErrors=false", "add", "--all", "--", "."];

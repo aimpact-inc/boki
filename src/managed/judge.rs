@@ -139,9 +139,6 @@ impl Controller {
             } => {
                 self.tasks.verified_task(task).await?;
                 let _guard = self.gate.lock().await;
-                if self.is_merging(task) {
-                    return Err(TaskError::Refused(super::deliver::MERGING));
-                }
                 let basis = self.tasks.basis(task).await?;
                 let facts = self.facts(&basis).await?;
                 let step = UserStep::SendBack { candidate, reason };
