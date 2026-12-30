@@ -60,6 +60,19 @@ pub struct Report {
     pub thread: String,
 }
 
+/// Only identifies the live batch. A replacement batch of the same task has another id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewHandle {
+    pub task: String,
+    pub batch: uuid::Uuid,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReviewRecovery {
+    Current,
+    Stop(ReviewHandle),
+}
+
 /// What the user at this computer does with the version of a task. It has no `Deserialize`, so that
 /// no message, tool or phone can be read as one.
 #[derive(Clone, Debug, PartialEq, Eq)]

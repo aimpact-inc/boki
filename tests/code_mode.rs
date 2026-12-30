@@ -12,7 +12,9 @@ use std::time::Duration;
 
 use boki_app::code::CodeStore;
 use boki_app::desktop::desktop_shell;
-use boki_app::managed::{Action, Checking, Phase, REVIEWER, Report, Work, WorkAction};
+use boki_app::managed::{
+    Action, Checking, Phase, REVIEWER, Report, ReviewHandle, ReviewRecovery, Work, WorkAction,
+};
 use boki_app::store::{
     ApprovalChoice, ApprovalTier, BokiState, BokiStore, DesktopTab, NeedsYouReason,
     PendingApproval, ThreadKind, ThreadStatus, ThreadSummary, TurnId,
@@ -1167,6 +1169,22 @@ fn verified(folder: &str, remote: Option<String>, target: Option<String>) -> Pro
 }
 
 impl boki_app::store::StoreBackend for BoardFixture {
+    fn review_recovery(&self, action: ReviewRecovery, answer: Answer<Option<ReviewHandle>>) {
+        let current = self.seat.borrow().as_ref().map(|_| ReviewHandle {
+            task: "task1".into(),
+            batch: uuid::Uuid::nil(),
+        });
+        let value = match action {
+            ReviewRecovery::Current => current,
+            ReviewRecovery::Stop(handle) => {
+                assert_eq!(current, Some(handle));
+                self.answer(Opinion::Ended);
+                None
+            }
+        };
+        let _ = answer.send(Ok(value));
+    }
+
     fn active_code_task(&self, answer: Answer<Option<(String, u64, u64)>>) {
         let _ = answer.send(Ok(self.active.get().then(|| ("task1".into(), 1, 7))));
     }
@@ -1532,6 +1550,32 @@ fn a_session_becomes_a_task_only_after_the_owner_confirms_a_project() -> Result<
     assert!(!t.app.screen().matches("id:task-send-back")?);
     // What it had shows on, and says why it doesn't count.
     t.app.wait_for("No longer counts")?;
+    Ok(())
+}
+
+#[test]
+fn an_offline_review_can_be_stopped_after_leaving_its_page() -> Result<(), String> {
+    let mut t = open(vec![], |_| CHECKED.store(true, Ordering::SeqCst));
+    let access = ACCESS.lock().unwrap().take().unwrap();
+    t.app.press("id:mode-code")?;
+    t.app.wait_for("id:code-board")?;
+    t.app.press("id:code-board")?;
+    t.app.press("id:task-open")?;
+    t.app.press("id:task-reviews-ask")?;
+    t.app.wait_for("id:task-reviews-stop")?;
+    t.app.press("id:board-back")?;
+    t.app.wait_for("id:task-open")?;
+    access.send_replace(Some("code.ghOffline".into()));
+    t.app.wait_for("id:code-stop-reviews")?;
+    assert!(t.app.screen().id("task-board").is_err());
+    assert!(!t.app.shows("Export dates") && !t.app.shows("Reviewer 1"));
+    t.app.press("id:code-stop-reviews")?;
+    t.app.wait_for_gone("id:code-stop-reviews", SOON)?;
+    access.send_replace(None);
+    t.app.wait_for("id:task-open")?;
+    t.app.press("id:task-open")?;
+    t.app.wait_for("id:task-reviews-ask")?;
+    assert_eq!(t.app.screen().count("id:review-open")?, 1);
     Ok(())
 }
 

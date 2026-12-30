@@ -23,7 +23,7 @@ use self::call::Reply;
 use self::input::Input;
 use super::controller::{Controller, blocking, error};
 use super::judge::now;
-use super::{REVIEWER, Reviewing, UnkeptReview, checkout};
+use super::{REVIEWER, ReviewHandle, ReviewRecovery, Reviewing, UnkeptReview, checkout};
 use crate::board::sha256_hex;
 use crate::bridge::{PersonalHostBridge, write_private_atomic};
 use crate::rows::{json_change, keys};
@@ -78,6 +78,7 @@ pub(super) struct Reviews {
 
 struct Now {
     task: String,
+    batch: uuid::Uuid,
     /// All that this process will bring to an end.
     seats: Vec<String>,
     working: Option<Reviewing>,
@@ -113,11 +114,33 @@ impl Reviews {
             let (stop, stopped) = watch::channel(false);
             *now = Some(Now {
                 task: task.to_owned(),
+                batch: uuid::Uuid::new_v4(),
                 seats: vec![],
                 working: None,
                 stop: Arc::new(stop),
             });
             Some((Turn(self.now.clone()), stopped))
+        })
+    }
+
+    /// A Stop from an offline window must compare and cancel under the same lock.
+    fn recovery(&self, action: ReviewRecovery) -> Result<Option<ReviewHandle>, TaskError> {
+        self.with(|now| {
+            let Some(now) = now.as_ref().filter(|now| !*now.stop.borrow()) else {
+                return Ok(None);
+            };
+            let current = ReviewHandle {
+                task: now.task.clone(),
+                batch: now.batch,
+            };
+            match action {
+                ReviewRecovery::Current => Ok(Some(current)),
+                ReviewRecovery::Stop(seen) if seen == current => {
+                    now.stop.send_replace(true);
+                    Ok(None)
+                }
+                ReviewRecovery::Stop(_) => Err(TaskError::Stale),
+            }
         })
     }
 
@@ -177,6 +200,13 @@ fn reviewers(record: &Record, verdict: &Verdict) -> Vec<String> {
 }
 
 impl Controller {
+    pub(crate) fn review_recovery(
+        &self,
+        action: ReviewRecovery,
+    ) -> Result<Option<ReviewHandle>, TaskError> {
+        self.reviews.recovery(action)
+    }
+
     /// Asks everybody who is missing. Returns once that is on record.
     pub(super) async fn ask_reviews(
         self: &Arc<Self>,
