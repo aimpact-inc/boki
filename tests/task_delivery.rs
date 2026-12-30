@@ -16,13 +16,13 @@ use boki_app::bridge::PersonalHostBridge;
 use boki_app::delivery::{Blocked, BranchNow, FolderNow, Keep, Outcome, Place, Verdict};
 use boki_app::managed::{Action, Handover, Leftover, Merge, Phase, Work, WorkAction};
 use boki_app::tasks::{
-    Agent, Brief, By, Column, Entry, HostStep, Lapse, Missing, Reviews, Rules, Stage, Step,
-    Submission, TaskAction, TaskChange, TaskDone, TaskError, TaskQuery, Worth,
+    Agent, Brief, By, Column, Entry, HostStep, Lapse, Missing, Outcome as CheckOutcome, Reviews,
+    Rules, Stage, Step, Submission, TaskAction, TaskChange, TaskDone, TaskError, TaskQuery, Worth,
 };
 use byok_store::SqliteStore;
 use common::shop::{
-    attempt, check, command, commit, create, git, inspect, look, open, put, runs, send_back, until,
-    write,
+    PASS, ask, asked, attempt, check, command, commit, create, finding, git, inspect, look, open,
+    over, put, refused, runs, says, send_back, until, write,
 };
 use serde_json::json;
 
@@ -984,6 +984,192 @@ async fn a_run_of_another_boki_does_not_stop_a_merge() {
     host.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_version_that_reviewers_let_pass_is_accepted_and_merged_in_one_press() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let project = shop.project(&host).await;
+    let checks = vec![check("right", "grep -qx 2 price.txt")];
+    common::shop::set(&host, &project, 0, checks).await;
+    let base = shop.tip();
+    let line = "echo 2 >price.txt; echo one >>why.txt";
+    let task = create(&host, &project, "Price", Some("main"), &[runs(line)]).await;
+    run(&host, &task, Action::Start).await;
+    let work = checked(&host, &task).await;
+    // The checks alone are not enough.
+    assert_eq!(work.verdict.stage, Stage::InReview);
+    let first = work.verdict.candidate.clone().unwrap();
+    let blocks = [finding(true, "It doesn't say why twice")];
+    shop.model.say(says("block", &blocks));
+    ask(&host, &task, &first).await.unwrap();
+    let work = over(&host, &task).await;
+    assert!(!work.verdict.allows(Step::Accept));
+    refused(press(&host, &task, accept(&work, "accept-1", None)).await);
+
+    send_back(&host, &task, "back", "").await;
+    let again = Action::Retry(inspect(&host, &task).await.generation);
+    run(&host, &task, again).await;
+    let work = checked(&host, &task).await;
+    assert_eq!(work.verdict.stage, Stage::InReview);
+    let second = work.verdict.candidate.clone().unwrap();
+    assert_ne!(second.commit, first.commit);
+    shop.model.say(PASS);
+    ask(&host, &task, &second).await.unwrap();
+    let work = over(&host, &task).await;
+    assert_eq!(
+        (work.verdict.stage, work.verdict.round),
+        (Stage::ToAccept, Some(2))
+    );
+    assert_eq!(shop.tip(), base);
+    let done = press(&host, &task, accept_and_merge(&work, 1))
+        .await
+        .unwrap();
+    assert_eq!(
+        (done.verdict.stage, outcome(&done), shop.tip()),
+        (Stage::Finished, DELIVERED, second.commit.clone())
+    );
+    assert_eq!(read(&shop.repo.join("why.txt")), "one\none\n");
+    assert_eq!(left_of(&host, &task).await, Leftover::Removed);
+
+    // The next task begins there, although GitHub still has the old commit.
+    let other = create(
+        &host,
+        &project,
+        "Other",
+        Some("main"),
+        &[runs("cat price.txt why.txt >seen.txt")],
+    )
+    .await;
+    run(&host, &other, Action::Start).await;
+    let work = checked(&host, &other).await;
+    let third = work.verdict.candidate.clone().unwrap();
+    assert_eq!(third.base, second.commit);
+    shop.model.say(PASS);
+    ask(&host, &other, &third).await.unwrap();
+    let work = over(&host, &other).await;
+    let done = press(&host, &other, accept_and_merge(&work, 2))
+        .await
+        .unwrap();
+    assert_eq!(done.verdict.stage, Stage::Finished);
+    assert_eq!(read(&shop.repo.join("seen.txt")), "2\none\none\n");
+    assert_eq!((shop.tip(), shop.status()), (third.commit, String::new()));
+    assert!(!read(&shop.root.join("log")).contains("push"));
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn while_a_review_is_open_nothing_is_accepted_or_merged() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let task = shop.ready(&host, "Task", "a.txt").await;
+    let project = project(&host, &shop).await;
+    let base = shop.tip();
+    let version = look(&host, &task).await.verdict.candidate.unwrap();
+    let wanted = Rules {
+        reviews: Some(Reviews::Needed {
+            count: 1,
+            other_model: false,
+        }),
+        ..rules()
+    };
+
+    // The button that the page had before the reviewer was asked, and the one that it has not now.
+    let ready = look(&host, &task).await;
+    let button = merge(&ready, "merge-1");
+    set(&host, &project, 1, wanted.clone()).await;
+    ask(&host, &task, &version).await.unwrap();
+    asked(&shop, 1).await;
+    let work = look(&host, &task).await;
+    assert_eq!(work.verdict.stage, Stage::InReview);
+    is_stale(press(&host, &task, accept_and_merge(&ready, 1)).await);
+    refused(press(&host, &task, accept(&work, "accept-1", None)).await);
+    refused(press(&host, &task, accept(&work, "accept-1", button)).await);
+    // Not even when the rules want no review any more: somebody still reads it.
+    set(&host, &project, 2, rules()).await;
+    let work = look(&host, &task).await;
+    refused(press(&host, &task, accept(&work, "accept-1", None)).await);
+    shop.model.say(PASS);
+    let work = over(&host, &task).await;
+    let accepted = press(&host, &task, accept(&work, "accept-1", None))
+        .await
+        .unwrap();
+    assert_eq!(accepted.verdict.stage, Stage::ToDeliver);
+
+    // One that was asked for after the acceptance holds the merge back, too.
+    let button = merge(&accepted, "merge-1").unwrap();
+    let other = Rules {
+        reviews: Some(Reviews::Needed {
+            count: 2,
+            other_model: false,
+        }),
+        ..wanted
+    };
+    set(&host, &project, 3, other).await;
+    ask(&host, &task, &version).await.unwrap();
+    asked(&shop, 2).await;
+    set(&host, &project, 4, rules()).await;
+    let work = look(&host, &task).await;
+    assert_eq!(work.verdict.accepted.as_ref().unwrap().lapsed, None);
+    let early = WorkAction::Merge {
+        candidate: version.id.clone(),
+        shown: work.shown(),
+        merge: button,
+    };
+    refused(press(&host, &task, early).await);
+    assert_eq!((acceptances(&work), shop.tip()), (1, base));
+    shop.model.say(PASS);
+    shop.model.say(PASS);
+    let work = over(&host, &task).await;
+    let done = press(&host, &task, only_merge(&work, "merge-2"))
+        .await
+        .unwrap();
+    assert_eq!(done.verdict.stage, Stage::Finished);
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_check_that_still_runs_changes_nothing_about_what_was_merged() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let task = shop.ready(&host, "Task", "a.txt").await;
+    let project = project(&host, &shop).await;
+    let go = shop.root.join("end");
+    let slow = format!(
+        "until [ -e '{}' ]; do sleep 0.05; done; exit 1",
+        go.display()
+    );
+    let mut more = rules();
+    more.checks.push(check("slow", &slow));
+    set(&host, &project, 1, more).await;
+    let version = look(&host, &task).await.verdict.candidate.unwrap();
+    common::shop::check_it(&host, &task, &version)
+        .await
+        .unwrap();
+    until("the slow one runs", async || {
+        let checking = look(&host, &task).await.checking;
+        checking.filter(|it| it.check == "slow")
+    })
+    .await;
+    // The user takes it out of the rules, and doesn't wait.
+    set(&host, &project, 2, rules()).await;
+    let work = look(&host, &task).await;
+    let done = press(&host, &task, accept_and_merge(&work, 1))
+        .await
+        .unwrap();
+    assert_eq!(done.verdict.stage, Stage::Finished);
+    assert!(done.checking.is_some());
+    write(&go, "");
+    let work = common::shop::rested(&host, &task).await;
+    let results = common::shop::results(&work);
+    assert_eq!(results["slow"].0, CheckOutcome::Failed);
+    assert_eq!(
+        (work.verdict.stage, &work.verdict.missing[..]),
+        (Stage::Finished, &[][..])
+    );
+    assert_eq!((shop.tip(), shop.worktrees()), (version.commit, 1));
+    host.shutdown().await;
+}
+
 // --- Crashes ---
 
 /// The other process of the tests below.
@@ -1274,6 +1460,51 @@ async fn a_merge_moves_no_other_branch_that_the_copy_is_on() {
         assert_eq!(git(&shop.repo, &["rev-parse", branch]), begun, "{branch}");
     }
     assert_eq!(git(&shop.repo, &["rev-parse", "staging"]), base);
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_name_that_changes_only_its_case_is_merged_and_loses_nothing() {
+    let shop = Shop::new().await;
+    for name in ["Foo.txt", "Bar.txt", "Baz.txt"] {
+        write(&shop.repo.join(name), name);
+    }
+    shop.code.set_sha(&commit(&shop.repo, "names"));
+    let host = shop.open().await;
+    let project = project(&host, &shop).await;
+    for (n, line, name, kept) in [
+        (1, "git mv Foo.txt foo.txt", "foo.txt", None),
+        // Git still has the old name there.
+        (2, "mv Bar.txt b; mv b bar.txt", "bar.txt", None),
+        // What was staged under the new name is in no file.
+        (
+            3,
+            "git mv Baz.txt baz.txt; echo a >baz.txt; git add baz.txt; echo b >baz.txt",
+            "baz.txt",
+            Some(Keep::NotInCandidate),
+        ),
+    ] {
+        let task = format!("Task-{n}");
+        let task = create(&host, &project, &task, Some("main"), &[runs(line)]).await;
+        let copy = run(&host, &task, Action::Start).await;
+        let work = checked(&host, &task).await;
+        let done = press(&host, &task, accept_and_merge(&work, n))
+            .await
+            .unwrap();
+        assert_eq!(outcome(&done), DELIVERED, "{line}");
+        let names = fs::read_dir(&shop.repo).unwrap();
+        let mut names = names.map(|it| it.unwrap().file_name());
+        assert!(names.any(|it| it == name), "{line}");
+        assert_eq!(shop.status(), "", "{line}");
+        match (left_of(&host, &task).await, kept) {
+            (Leftover::Removed, None) => assert!(!copy.exists()),
+            (Leftover::Kept { reasons, .. }, Some(kept)) => {
+                assert_eq!(reasons, [kept]);
+                assert_eq!(git(&copy, &["show", ":baz.txt"]), "a");
+            }
+            other => panic!("{line}: {other:?}"),
+        }
+    }
     host.shutdown().await;
 }
 

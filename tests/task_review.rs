@@ -11,8 +11,8 @@ use std::time::Duration;
 use boki_app::bridge::PersonalHostBridge;
 use boki_app::managed::{Action, Phase, Work, WorkAction};
 use boki_app::tasks::{
-    By, Candidate, Evidence, Fact, Missing, Opinion, Relation, Reviews, Rules, Seat, Stage, Step,
-    TaskAction, TaskDone, TaskError, Worth,
+    By, Candidate, Fact, Missing, Opinion, Relation, Reviews, Rules, Seat, Stage, Step, TaskAction,
+    TaskDone, Worth,
 };
 use byok_store::SqliteStore;
 use byok_store::runs::RunStore as _;
@@ -21,21 +21,11 @@ use common::shop::*;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
-const PASS: &str = r#"{"verdict": "pass", "findings": []}"#;
-
 /// Has a review open for a newer Boki.
 async fn newer(store: &SqliteStore, seat: &str) -> Value {
     let row = json!({"format": 9});
     put(store, "boki.review_run", seat, &row, &[("open", "")]).await;
     row
-}
-
-fn finding(blocking: bool, problem: &str) -> Value {
-    json!({"blocking": blocking, "problem": problem, "evidence": "a.txt:1", "advice": "Change it"})
-}
-
-fn says(verdict: &str, findings: &[Value]) -> String {
-    json!({"verdict": verdict, "findings": findings}).to_string()
 }
 
 async fn rules(host: &PersonalHostBridge, project: &str, revision: u64, count: u8, line: &str) {
@@ -97,45 +87,6 @@ async fn next(host: &PersonalHostBridge, task: &TaskDone, calls: &[Value]) -> Ca
     send_back(host, task, &request, &doing(calls)).await;
     let retry = Action::Retry(inspect(host, task).await.generation);
     version(host, task, retry).await
-}
-
-async fn ask(
-    host: &PersonalHostBridge,
-    task: &TaskDone,
-    version: &Candidate,
-) -> Result<Work, TaskError> {
-    let candidate = version.id.clone();
-    let action = WorkAction::AskReviews { candidate };
-    host.work(&task.id, action).await
-}
-
-/// So many were sent to the model.
-async fn asked(shop: &Shop, count: usize) -> Vec<Value> {
-    until("the model is asked", async || {
-        let questions = shop.model.questions();
-        (questions.len() >= count).then_some(questions)
-    })
-    .await
-}
-
-/// Every seat of the task has an answer, or is known to get none.
-async fn over(host: &PersonalHostBridge, task: &TaskDone) -> Work {
-    until("the reviewers are done", async || {
-        let work = look(host, task).await;
-        let answers = reviews(&work).len();
-        let seats: usize = work.basis.record.rounds().map(|it| it.seats.len()).sum();
-        (work.reviewing.is_none() && answers == seats).then_some(work)
-    })
-    .await
-}
-
-fn reviews(work: &Work) -> Vec<(Opinion, Evidence, Worth)> {
-    let judged = work.basis.record.evidence().zip(&work.verdict.evidence);
-    let reviews = judged.filter_map(|((_, evidence), judged)| match &evidence.fact {
-        Fact::Review { opinion, .. } => Some((opinion.clone(), evidence.clone(), judged.worth)),
-        _ => None,
-    });
-    reviews.collect()
 }
 
 fn open_seats(work: &Work) -> Vec<Seat> {
