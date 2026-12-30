@@ -116,7 +116,11 @@ const TASKS: [(&str, &str, Option<Phase>); 26] = [
         Some(Phase::Ended),
     ),
     ("rules", "Write the change log", Some(Phase::Ended)),
-    ("accept", "Show the parcel weight in the cart", Some(Phase::Ended)),
+    (
+        "accept",
+        "Show the parcel weight in the cart",
+        Some(Phase::Ended),
+    ),
     ("dirty", "Print the invoice on one page", Some(Phase::Ended)),
     ("waits", "Read prices from the new list", Some(Phase::Ended)),
     (
@@ -251,12 +255,12 @@ fn said(opinion: &Opinion) -> String {
 
 /// Reviewers who are asked about a version together, and what those have said who are done.
 fn round(id: &str, n: usize, since: Option<usize>, answers: Vec<Option<Opinion>>) -> Vec<Entry> {
-    let (project, rules) = (project(), rules(id));
+    let project = project();
     let task = task(TASKS.iter().position(|it| it.0 == id).expect("a task"));
     let basis = Basis {
         task,
         project,
-        rules: Some(rules),
+        rules: rules_of(id),
         record: Record::default(),
     };
     let facts = basis.facts(None, now()).expect("facts");
@@ -428,6 +432,20 @@ fn entries(id: &str) -> Vec<Entry> {
         "rules" => vec![made(1)],
         id if delivery::HANDED.contains(&id) => {
             let mut all = vec![made(1), passed(1, 0), passed(1, 1), passed(1, 2)];
+            let passes = Opinion::Passes { remarks: vec![] };
+            if id == "accept" {
+                let findings = vec![finding(
+                    "A cart without a parcel shows 0 kg.",
+                    "src/cart.rs:64 `format!(\"{weight} kg\")`",
+                    "Leave the line out.",
+                )];
+                let blocks = Opinion::Blocks { findings };
+                all.extend(round(id, 1, None, vec![Some(blocks)]));
+                all.extend([back(""), made(2), passed(2, 0), passed(2, 1), passed(2, 2)]);
+                all.extend(round(id, 2, Some(1), vec![Some(passes)]));
+            } else if delivery::REVIEWED.contains(&id) {
+                all.extend(round(id, 1, None, vec![Some(passes)]));
+            }
             let basis = Basis {
                 task: task_of(id),
                 project: project(),
@@ -451,7 +469,7 @@ fn task_of(id: &str) -> Task {
 fn rules_of(id: &str) -> Option<Rules> {
     match id {
         "rules" => None,
-        id if delivery::HANDED.contains(&id) => Some(delivery::rules(rules(id))),
+        id if delivery::HANDED.contains(&id) => Some(delivery::rules(id, rules(id))),
         _ => Some(rules(id)),
     }
 }
@@ -559,8 +577,8 @@ impl StoreBackend for Tasks {
             next: None,
             totals: TaskTotals {
                 todo: 3,
-                working: 11,
-                review: 10,
+                working: 10,
+                review: 11,
                 done: 2,
                 ..TaskTotals::default()
             },

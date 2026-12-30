@@ -27,8 +27,14 @@ pub const HANDED: [&str; 12] = [
     "own-filter",
 ];
 
-/// No review, so that a passed version can be accepted.
-pub fn rules(rules: Rules) -> Rules {
+/// Those that went the whole way, with a reviewer.
+pub const REVIEWED: [&str; 2] = ["accept", "merged"];
+
+/// No review for the others, so that a passed version can be accepted.
+pub fn rules(id: &str, rules: Rules) -> Rules {
+    if REVIEWED.contains(&id) {
+        return rules;
+    }
     Rules {
         reviews: Some(Reviews::Waived {
             ground: "One person works on this".into(),
