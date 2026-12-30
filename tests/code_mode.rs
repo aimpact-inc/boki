@@ -221,6 +221,13 @@ fn frame(channel: u32, kind: u8, payload: &[u8]) -> Vec<u8> {
     frame
 }
 
+/// The terminal shows this once it is open. What is typed before goes nowhere.
+const ASKS: &str = "Shall I go on?";
+
+fn asks(core: &mut Core) {
+    core.shows.push(frame(4, DATA, ASKS.as_bytes()));
+}
+
 fn read_frame(from: &mut impl std::io::Read) -> Option<(u8, Vec<u8>)> {
     let mut head = [0; 9];
     from.read_exact(&mut head).ok()?;
@@ -889,13 +896,13 @@ fn the_way_back_leads_to_the_same_project() -> Result<(), String> {
             terminal_in("/work/alpha", "t1", "blocked", "Talk"),
             terminal_in("/work/beta", "t2", "working", "Other"),
         ],
-        |_| {},
+        asks,
     );
     t.enter_code()?;
     t.app.press("id:code-projects >> text:alpha")?;
     t.app.wait_for("Inbox · alpha")?;
     t.app.press("id:code-inbox-row")?;
-    t.app.wait_for("id:terminal")?;
+    t.app.wait_for(ASKS)?;
     // With the keyboard alone, from a terminal that takes every other key.
     t.app.type_text("label:Talk", "inbox")?;
     let core = t.core.clone();
@@ -1302,6 +1309,8 @@ fn what_is_typed_reaches_the_core_that_listed_the_session() -> Result<(), String
     let talk = |title| vec![terminal("t1", Some("claude-code"), "blocked", title)];
     let first = Fake::start(&own, talk("OldTalk"));
     let second = Fake::start(&other, talk("NewTalk"));
+    asks(&mut first.lock());
+    asks(&mut second.lock());
     says(&[
         ("PATH", ""),
         ("XDG_STATE_HOME", at("other").to_str().unwrap()),
@@ -1322,10 +1331,7 @@ fn what_is_typed_reaches_the_core_that_listed_the_session() -> Result<(), String
     app.press("id:nav-tab-chat")?;
     app.wait_for("OldTalk, still")?;
     app.press("id:code-inbox-row")?;
-    app.wait_for("id:terminal")?;
-    app.wait_until("a terminal", FIRST_RUN, |_| {
-        !first.opened().is_empty() || !second.opened().is_empty()
-    })?;
+    app.wait_for_within(ASKS, FIRST_RUN)?;
     app.type_text("label:OldTalk, still", "yes")?;
     app.wait_until("the typing", SOON, |_| {
         first.heard(DATA) == b"yes" || second.heard(DATA) == b"yes"
@@ -1732,7 +1738,7 @@ fn without_github_the_sessions_work_and_the_board_tells_why() -> Result<(), Stri
     ] {
         let mut t = open(
             vec![terminal("t1", Some("claude-code"), "blocked", "Talk")],
-            |_| {},
+            asks,
         );
         let access = ACCESS.lock().unwrap().take().unwrap();
         // It is there while GitHub is still being checked.
@@ -1744,7 +1750,7 @@ fn without_github_the_sessions_work_and_the_board_tells_why() -> Result<(), Stri
         t.app.press_key("mod+k")?;
         t.app.type_text("text:Go to…", "Talk")?;
         t.app.press_key("enter")?;
-        t.app.wait_for("id:terminal")?;
+        t.app.wait_for(ASKS)?;
         assert!(t.app.screen().id("task-from-session").is_err());
         t.app.type_text("label:Talk", "yes")?;
         let core = t.core.clone();
