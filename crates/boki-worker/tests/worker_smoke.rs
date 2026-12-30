@@ -96,9 +96,16 @@ mod smoke {
             state,
         };
         let root = DeviceRoot::open(&path).unwrap().recover().await;
-        let program = PathBuf::from(env!("CARGO_BIN_EXE_boki-worker"));
+        // The ordinary discovery test checks that no copies of its executable remain.
+        let program = path.join("acp-worker");
+        std::fs::copy(env!("CARGO_BIN_EXE_boki-worker"), &program).unwrap();
         let env = byok_device::environment::of_agents(std::env::vars_os());
-        for runtime in root.workers(program).runtimes(env.clone()).await.unwrap() {
+        for runtime in root
+            .workers(program.clone())
+            .runtimes(env.clone())
+            .await
+            .unwrap()
+        {
             if !matches!(runtime.descriptor().id.as_str(), "dsh" | "hermes" | "omp") {
                 continue;
             }
@@ -119,6 +126,7 @@ mod smoke {
             )
             .await;
         }
+        assert_no_worker_process(&program);
     }
 
     #[cfg(target_os = "macos")]
@@ -185,5 +193,6 @@ mod smoke {
                 assert!(!child.status.success());
             }
         }
+        assert_no_worker_process(&worker);
     }
 }

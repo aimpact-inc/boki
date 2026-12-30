@@ -5533,6 +5533,10 @@ impl PersonalHostBridge {
     /// stands then. [`Board::inbox`](crate::board::Board) has the oldest open entries alone, so a
     /// new one can be missing there.
     pub async fn inbox_since(&self, mut cursor: u64) -> Result<(u64, Vec<OutboxItem>), StoreError> {
+        use byok_bot_collaboration::rules::Subject;
+        let _permit = self.remote_handler.admission.try_read().ok();
+        let can_mark = _permit.is_some();
+        let now = self.app.environment.now();
         let outbox = Outbox::new(self.store.clone());
         let (tenant, owner) = (self.config.tenant_id.clone(), self.owner_id.clone());
         let host = tokio::runtime::Handle::current();
@@ -5547,12 +5551,57 @@ impl PersonalHostBridge {
                         return Ok((cursor, changed));
                     }
                     cursor = page.next_cursor;
-                    changed.extend(page.items);
+                    for item in page.items {
+                        if crate::managed::owns(item.thread.as_str()) {
+                            if can_mark
+                                && matches!(
+                                    item.subject,
+                                    Subject::Answer { .. } | Subject::Failed { .. }
+                                )
+                            {
+                                let _ = outbox.mark_seen(&tenant, &owner, &item.subject, now).await;
+                            }
+                            continue;
+                        }
+                        changed.push(item);
+                    }
                 }
             })
         })
         .await
         .map_err(|err| StoreError::Backend(err.into()))?
+    }
+
+    async fn retire_managed_outbox(&self) {
+        use byok_bot_collaboration::rules::Subject;
+        let Ok(_permit) = self.remote_handler.admission.try_read() else {
+            return;
+        };
+        let outbox = Outbox::new(self.store.clone());
+        let (tenant, owner) = (&self.config.tenant_id, &self.owner_id);
+        loop {
+            let mut retired = false;
+            let Ok(items) = outbox.open(tenant, owner, PAGE_MAX).await else {
+                return;
+            };
+            let now = self.app.environment.now();
+            for item in items {
+                if crate::managed::owns(item.thread.as_str())
+                    && matches!(
+                        item.subject,
+                        Subject::Answer { .. } | Subject::Failed { .. }
+                    )
+                {
+                    retired |= outbox
+                        .mark_seen(tenant, owner, &item.subject, now)
+                        .await
+                        .unwrap_or(false);
+                }
+            }
+            if !retired {
+                return;
+            }
+        }
     }
 
     /// The owner read this chat: what only tells them something there waits for them no more. What
@@ -5585,6 +5634,7 @@ impl PersonalHostBridge {
     }
 
     pub async fn snapshot(&self) -> Result<HostUiSnapshot, StoreError> {
+        self.retire_managed_outbox().await;
         let ws = self.remote_handler.project_workspace(true, true).await?;
         let thread_info = ws
             .threads

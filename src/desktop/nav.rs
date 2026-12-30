@@ -119,6 +119,9 @@ impl Nav {
 
     /// Opens a chat: a bot's main one in the main pane, any other on the right of it.
     pub fn open_chat(self, id: &str) {
+        if crate::managed::owns(id) {
+            return;
+        }
         let main = self
             .store
             .read_untracked(|s| s.main_of(id).map(str::to_owned))
