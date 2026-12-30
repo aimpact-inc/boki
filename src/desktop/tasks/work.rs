@@ -156,7 +156,7 @@ fn can_check(work: &Work) -> bool {
 
 fn actions(d: Desk, work: &Work) -> impl IntoElement {
     let mut all = controls();
-    if work.basis.task.state != TaskState::Todo {
+    if work.basis.task.state != TaskState::Todo && work.checking.is_none() {
         return all;
     }
     let task = work.basis.task.clone();
@@ -178,7 +178,7 @@ fn actions(d: Desk, work: &Work) -> impl IntoElement {
             },
         ));
     }
-    if work.verdict.steps.contains(&Step::SendBack) {
+    if work.basis.task.state == TaskState::Todo && work.verdict.steps.contains(&Step::SendBack) {
         all = all.child(quiet_btn(
             "task-send-back",
             move || tr("work.sendBack"),
