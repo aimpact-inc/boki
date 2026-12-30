@@ -53,7 +53,7 @@ pub enum Class {
 
 impl Class {
     /// Of a state as [`CodeStore::status`] tells it.
-    fn of(status: Option<ThreadStatus>) -> Self {
+    pub(crate) fn of(status: Option<ThreadStatus>) -> Self {
         match status {
             Some(ThreadStatus::NeedsYou) => Self::NeedsYou,
             Some(ThreadStatus::Failed) => Self::Failed,
