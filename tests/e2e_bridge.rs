@@ -3428,7 +3428,6 @@ async fn macos_app_bundle_sidecars_discovered_by_auto_worker_without_env_or_cach
 #[tokio::test]
 #[cfg(unix)]
 async fn m4_13_interactive_account_login_and_quota_probe_end_to_end() {
-    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
     use boki_app::bridge::{HostAccountLoginSnapshot, PersonalHostBridge};
@@ -3518,7 +3517,10 @@ async fn m4_13_interactive_account_login_and_quota_probe_end_to_end() {
 
     let tmp = TempDir::new().expect("tempdir");
     let root = tmp.path().canonicalize().expect("canonicalize tempdir");
-    let cli_path = root.join("fake-demo-cli.sh");
+    // macOS can take longer to validate a newly generated executable than
+    // the login challenge deadline. Keep timing the interaction, using the system shell.
+    let cli_path = PathBuf::from("/bin/sh");
+    let script_path = root.join("fake-demo-cli.sh");
     let script = r#"#!/bin/sh
 set -eu
 if [ "${1:-}" = "auth" ] && [ "${2:-}" = "login" ]; then
@@ -3544,10 +3546,7 @@ if [ "${1:-}" = "auth" ] && [ "${2:-}" = "login" ]; then
 fi
 exit 1
 "#;
-    std::fs::write(&cli_path, script).expect("write fake cli");
-    let mut perms = std::fs::metadata(&cli_path).expect("stat").permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&cli_path, perms).expect("chmod 0755");
+    std::fs::write(&script_path, script).expect("write fake cli");
 
     let descriptor = Descriptor {
         id: Executor::new("demo-rt").expect("executor"),
@@ -3570,7 +3569,11 @@ exit 1
         accounts: Some(AccountConfig {
             config_dir_env: "DEMO_RT_HOME".to_owned(),
             keychain_service_prefix: None,
-            login_args: vec!["auth".to_owned(), "login".to_owned()],
+            login_args: vec![
+                script_path.to_str().unwrap().to_owned(),
+                "auth".to_owned(),
+                "login".to_owned(),
+            ],
             login_origins: vec!["https://auth.demo.example".to_owned()],
             usage_probe: true,
         }),
@@ -3657,17 +3660,29 @@ exit 1
         .probe_account_quota("demo-rt", Some(&acct_id))
         .await
         .expect("managed quota");
-    assert!(managed_quota.quota_summary.contains("Subscription active"));
-    assert!(managed_quota.quota_summary.contains("Plan: Pro"));
-    assert!(managed_quota.quota_summary.contains("5h window: 42% used"));
+    let boki_app::quota::SignIn::In { subscription, .. } = managed_quota.quota.sign_in else {
+        panic!("{:?}", managed_quota.quota);
+    };
+    assert!(subscription);
+    let usage = managed_quota.quota.usage().expect("figures");
+    assert_eq!(usage.plan.as_deref(), Some("Pro"));
+    let window = &usage.windows[0];
+    assert_eq!(window.label, "5h window");
+    assert_eq!(
+        window.used.map(|used| used.percent()).as_deref(),
+        Some("42")
+    );
     assert!(!managed_quota.verification_required);
 
     let default_quota = bridge
         .probe_account_quota("demo-rt", None)
         .await
         .expect("default quota");
-    assert!(default_quota.quota_summary.contains("Signed out"));
-    assert!(default_quota.quota_summary.contains("Re-auth required"));
+    assert_eq!(default_quota.quota.sign_in, boki_app::quota::SignIn::Out);
+    assert_eq!(
+        default_quota.quota.answer,
+        boki_app::quota::Answer::SignInNeeded
+    );
     assert!(default_quota.verification_required);
 
     let quota_snap = bridge.snapshot().await.expect("quota snapshot");
@@ -3675,9 +3690,7 @@ exit 1
         a.is_default
             && a.runtime == "demo-rt"
             && a.verification_required
-            && a.quota_summary
-                .as_deref()
-                .is_some_and(|s| s.contains("Re-auth required"))
+            && a.quota.last.as_ref() == Some(&default_quota.quota)
     }));
 
     // 4. Duplicate account login fails closed and cleans up its pending directory.
@@ -5645,6 +5658,74 @@ async fn a_sign_in_outside_of_boki_counts_with_the_next_message() {
         .expect("submit");
     until(&host, 20, |snap| replied(snap, 0)).await;
     host.shutdown().await;
+}
+
+/// Somebody signs in outside of Boki and looks at the usage. The turn that waits for the sign-in
+/// goes on with an explicit look for agents, or with the next message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_usage_check_starts_no_waiting_turn() {
+    use byok_device::providers::{Capabilities, KeyChange, ProviderKey};
+    // In the first case another model could run the turn already, so any retry shows.
+    for (has_model, with_a_message) in [(true, false), (false, false), (false, true)] {
+        let tmp = TempDir::new().expect("tempdir");
+        let root = tmp.path().canonicalize().expect("canonical root");
+        let signed_in = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let agents = vec![
+            common::agent_with_sign_in("codex", signed_in.clone(), false),
+            common::keyed_candidate("pi"),
+        ];
+        let tenant = TenantId::new("tenant-usage").expect("tenant");
+        let host = open_real_host(
+            PersonalHostConfig::new(&root, "boki-desktop", tenant)
+                .with_runtime_source(RuntimeSource::Candidates(agents)),
+        );
+        host.save_provider("mine", "openai-chat", "https://llm.example", "m", "key")
+            .unwrap();
+        let mut models = host.providers().list().unwrap().into_iter().flatten();
+        let model = models.next().unwrap();
+        host.remove_provider("mine").unwrap();
+        host.bootstrap_host().await.expect("bootstrap");
+        host.submit_owner_message("thread-main", "rk-usage-1", None, "hi", 1)
+            .await
+            .expect("submit");
+        let waits = |snap: &boki_app::bridge::HostUiSnapshot| {
+            let mut threads = snap.threads.iter();
+            threads.any(|t| t.subtitle.contains("or add a model first"))
+        };
+        let blocked = |snap: &_| waits(snap) && !snap.looking_for_agents;
+        until(&host, 20, |snap| blocked(snap).then_some(())).await;
+        // The look at the start tries the turn again when it ends.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        signed_in.store(true, std::sync::atomic::Ordering::SeqCst);
+        if has_model {
+            // Without a word to the turns.
+            let none = Capabilities::new(Vec::new()).unwrap();
+            let key = KeyChange::Set(ProviderKey::new("key".to_owned()));
+            let (id, provider) = (&model.binding.profile_ref, model.provider.clone());
+            host.providers().put(id, provider, &none, key).unwrap();
+        }
+
+        let told = host.probe_account_quota("codex", None).await.unwrap();
+        assert!(matches!(
+            told.quota.sign_in,
+            boki_app::quota::SignIn::In { .. }
+        ));
+        // Longer than the pump of the turns sleeps.
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        let snap = host.snapshot().await.unwrap();
+        assert!(waits(&snap) && replied(&snap, 0).is_none());
+
+        if with_a_message {
+            host.submit_owner_message("thread-main", "rk-usage-2", None, "again", 2)
+                .await
+                .expect("submit");
+            until(&host, 20, |snap| replied(snap, 1)).await;
+        } else {
+            host.look_for_agents().unwrap();
+            until(&host, 20, |snap| replied(snap, 0)).await;
+        }
+        host.shutdown().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

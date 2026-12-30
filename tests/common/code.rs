@@ -19,6 +19,10 @@ pub struct CodeFixture {
 
 impl CodeFixture {
     pub fn new() -> Self {
+        Self::on_core("fixture")
+    }
+
+    pub fn on_core(core: &'static str) -> Self {
         let root = tempfile::tempdir_in("/tmp").unwrap();
         let done = Arc::new(AtomicBool::new(false));
         let fixture = Self { root, done };
@@ -35,7 +39,7 @@ impl CodeFixture {
                     (
                         "hello",
                         json!({
-                            "generation":1, "framed":false, "core":{"id":"fixture"},
+                            "generation":1, "framed":false, "core":{"id":core},
                             "features":["framed","attach","events","status","automatic_input"]
                         }),
                     ),

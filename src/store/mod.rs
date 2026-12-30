@@ -1080,22 +1080,11 @@ impl BokiStore {
         if runtime_trimmed.is_empty() {
             return;
         }
-        let target_id = account_id
+        let managed = account_id
             .map(str::trim)
-            .filter(|id| !id.is_empty() && *id != "default")
-            .unwrap_or("default")
-            .to_owned();
-        self.state.update(|s| {
-            if let Some(acct) = s.accounts.iter_mut().find(|a| {
-                a.runtime.as_ref() == runtime_trimmed.as_str()
-                    && a.id.as_ref() == target_id.as_str()
-            }) {
-                acct.quota_summary = Some("Checking…".into());
-            }
-        });
+            .filter(|id| !id.is_empty() && *id != "default");
         if let Some(backend) = self.backend.with(|b| b.clone()) {
-            let opt = (target_id != "default").then_some(target_id.as_str());
-            backend.refresh_account_quota(&runtime_trimmed, opt);
+            backend.refresh_account_quota(&runtime_trimmed, managed);
         }
     }
 

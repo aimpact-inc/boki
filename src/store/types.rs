@@ -3,6 +3,7 @@
 use nsh_core::prelude::SharedString;
 
 use super::identities::{MessageKey, RequestKey, TurnId};
+use crate::quota::QuotaState;
 
 /// Distinguishes the primary personal thread from delegated task threads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -202,11 +203,13 @@ pub struct AccountRecord {
     pub active: bool,
     pub paused: bool,
     pub verification_required: bool,
+    /// Somebody signed in meanwhile, and Boki uses that only after the next look for agents.
+    pub look_again: bool,
     pub is_default: bool,
     pub host_state: SharedString,
     pub supports_login: bool,
     pub supports_quota_probe: bool,
-    pub quota_summary: Option<SharedString>,
+    pub quota: QuotaState,
 }
 
 /// Desktop model provider entry (never holds raw API keys).

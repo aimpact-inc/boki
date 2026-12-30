@@ -39,6 +39,9 @@ pub struct Project {
     pub root: String,
     /// The Git directory that all worktrees share. It identifies the local copy, not its owner.
     pub common_dir: String,
+    /// Older projects require a local confirmation before a core can operate on them.
+    #[serde(default)]
+    pub core_id: Option<String>,
     /// Version 1 projects require explicit confirmation before use.
     #[serde(default)]
     pub binding: Option<GitHubBinding>,

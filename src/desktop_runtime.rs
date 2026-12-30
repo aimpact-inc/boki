@@ -419,11 +419,12 @@ fn apply_host_snapshot_to_state(store: BokiStore, state: &mut BokiState, snap: H
             active: a.active,
             paused: a.paused,
             verification_required: a.verification_required,
+            look_again: a.look_again,
             is_default: a.is_default,
             host_state: SharedString::from(a.host_state),
             supports_login: a.supports_login,
             supports_quota_probe: a.supports_quota_probe,
-            quota_summary: a.quota_summary.map(SharedString::from),
+            quota: a.quota,
         })
         .collect();
     state.supported_account_runtimes = snap
@@ -1530,6 +1531,8 @@ fn attach_backend(store: BokiStore, ask: bool) {
                                         .probe_account_quota(&runtime, account_id.as_deref())
                                         .await
                                     {
+                                        // The account's row says it.
+                                        Err(BridgeError::SignInChanged) => {}
                                         Ok(_) => {
                                             let _ = upd_bg.send(DesktopUpdate::Notice(None));
                                         }

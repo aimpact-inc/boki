@@ -36,6 +36,7 @@ test("desktop workbench boots clean SQLite Main thread, saves provider, and pair
   await app.press("id:nav-tab-providers");
   await app.waitFor("id:desktop-providers-panel");
   await app.press("id:desktop-provider-add-btn");
+  await app.press("id:desktop-provider-custom-btn");
   await app.type("id:desktop-provider-name-input", "openai-ui");
   await app.type("id:desktop-provider-url-input", "https://api.openai.com/v1");
   await app.type("id:desktop-provider-model-input", "gpt-4.1-mini");
@@ -220,6 +221,7 @@ test("desktop model setup, memory, routines and device diagnostics use the live 
   await app.waitFor("id:onboarding");
   await app.press("id:onboarding-model");
   await app.press("id:desktop-provider-add-btn");
+  await app.press("id:desktop-provider-custom-btn");
   await app.waitFor("id:desktop-provider-model-input");
   await app.keyboard.press("escape");
   await app.waitFor("id:desktop-provider-model-input", { state: "gone" });
