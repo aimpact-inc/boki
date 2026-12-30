@@ -85,11 +85,7 @@ pub fn say(raw: &str) -> SharedString {
             None => {}
         }
     }
-    SharedString::from(
-        moment(raw, chrono::Local::now())
-            .or_else(|| used(raw))
-            .unwrap_or_else(|| raw.to_owned()),
-    )
+    SharedString::from(moment(raw, chrono::Local::now()).unwrap_or_else(|| raw.to_owned()))
 }
 
 /// An instant as the reader's clock shows it: the time today, the day as well otherwise.
@@ -120,12 +116,6 @@ pub fn when_at(ms: u64) -> SharedString {
         .and_then(|at| moment(&at.to_rfc3339(), chrono::Local::now()))
         .unwrap_or_default()
         .into()
-}
-
-/// How much of an account's allowance is gone, as `Current session: 42% used`.
-fn used(raw: &str) -> Option<String> {
-    let (window, percent) = raw.strip_suffix("% used")?.rsplit_once(": ")?;
-    Some(nsh_core::t!("accounts.used", window = say(window), percent = percent).to_string())
 }
 
 /// [`say`] for a line of facts parted by `·`.

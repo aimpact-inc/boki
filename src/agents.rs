@@ -153,13 +153,15 @@ impl LocalAgents {
         self.state().found = Some(Vec::new());
     }
 
-    /// Asks every agent that brings its own model whether it is here and signed in.
+    /// Asks every agent that brings its own model whether it is here and signed in. `said` hears
+    /// what each one answers to the latter.
     pub async fn look(
         &self,
         candidates: Vec<Candidate>,
         accounts: &Accounts,
         launch: &Launch,
         detected: Vec<DetectedAgent>,
+        said: impl Fn(&str, &AccountStatus),
     ) {
         let looks = candidates
             .into_iter()
@@ -167,7 +169,7 @@ impl LocalAgents {
                 let driver = candidate.runtime.descriptor();
                 !driver.provider && driver.id.as_str() != LocalAgent::RETIRED_CURSOR
             })
-            .map(|candidate| look_at(candidate, accounts, launch.clone()));
+            .map(|candidate| look_at(candidate, accounts, launch.clone(), &said));
         let found = futures_util::future::join_all(looks).await;
         let mut found: Vec<_> = found.into_iter().flatten().collect();
         // The last list serves until the agent has given another one.
@@ -254,6 +256,7 @@ async fn look_at(
     candidate: Candidate,
     accounts: &Accounts,
     mut launch: Launch,
+    said: &impl Fn(&str, &AccountStatus),
 ) -> Option<LocalAgent> {
     let can = candidate.runtime.descriptor().clone();
     launch.executable = candidate.executable;
@@ -293,7 +296,10 @@ async fn look_at(
     if can.accounts.is_some() || agent.id == LocalAgent::GROK_BUILD {
         let status = accounts.probe_status(&*candidate.runtime, None, launch);
         match timeout(LOOK_WITHIN, status).await {
-            Ok(Ok(status)) => set_status(&mut agent, &status),
+            Ok(Ok(status)) => {
+                said(&agent.id, &status);
+                set_status(&mut agent, &status);
+            }
             _ => agent.state = AgentState::Unknown,
         }
     }

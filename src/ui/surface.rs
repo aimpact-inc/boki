@@ -189,6 +189,24 @@ pub fn inner_row() -> View {
     view().app_class("flex-row items-center gap-4 py-2")
 }
 
+/// What stands under a [`row`]'s name when it is more than a line. The last child of the row.
+pub fn row_below(test_id: &'static str) -> View {
+    view().test_id(test_id).app_class("w-full gap-1 pl-11")
+}
+
+/// A name, its figure and a remark on the figure. The columns line up from one line to the next.
+pub fn figure_line(
+    name: impl IntoReactive<SharedString>,
+    figure: impl IntoReactive<SharedString>,
+    remark: impl IntoReactive<SharedString>,
+) -> impl IntoElement {
+    view()
+        .app_class("flex-row items-baseline gap-3")
+        .child(text(name).app_class("min-w-0 flex-1 text-xs text-foreground line-clamp-1"))
+        .child(text(figure).app_class("text-xs text-foreground tabular-nums"))
+        .child(text(remark).app_class("w-48 text-right text-xs text-muted-foreground tabular-nums"))
+}
+
 pub(super) fn memo(value: impl IntoReactive<SharedString>) -> Memo<SharedString> {
     match value.into_reactive() {
         Reactive::Static(value) => computed(move || value.clone()),
