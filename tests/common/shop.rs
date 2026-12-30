@@ -17,6 +17,7 @@ use boki_app::tasks::{
 };
 use byok_kernel::TenantId;
 use byok_store::SqliteStore;
+use byok_store::runs::{Place, RowChange, RunStore as _, write_rows};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -429,4 +430,31 @@ impl Shop {
         })
         .await;
     }
+}
+
+/// Writes a row as another version of Boki would.
+pub async fn put(
+    store: &SqliteStore,
+    area: &str,
+    key: &str,
+    body: &Value,
+    places: &[(&str, &str)],
+) {
+    let row = store.load_row(&tenant(), area, key).await.unwrap();
+    let place = |(index, group): &(&str, &str)| Place {
+        index: (*index).into(),
+        group: (*group).into(),
+        at: 0,
+    };
+    let row = RowChange {
+        area: area.into(),
+        key: key.into(),
+        expected: row.map(|row| row.revision),
+        body: body.to_string(),
+        places: places.iter().map(place).collect(),
+        wake: None,
+    };
+    write_rows(store, &tenant(), vec![], vec![row])
+        .await
+        .unwrap();
 }

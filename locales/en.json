@@ -826,7 +826,7 @@
   "rules.open": "Project rules",
   "rules.title": "Project rules",
   "rules.add": "Add check",
-  "rules.rights": "Boki runs these commands on this computer with your user rights, on code that an agent has changed. They can read and change your files and use the network. A pass only means that the command ended with 0.",
+  "rules.rights": "Boki runs these commands on this computer with your user rights, on code that an agent has changed. They can read and change your files and use the network. A check ends at the first line that fails. Where commands are joined with && or |, only a failure of the last one is sure to count. A pass only means that it ended with 0.",
   "rules.name": "Name",
   "rules.nameHint": "Tests",
   "rules.command": "Command",
@@ -927,5 +927,10 @@
   "said.reviewQuota": "The account has no more room at the moment.",
   "said.reviewOutputLimit": "The answer was longer than the model may write.",
   "said.reviewService": "The model’s service gave no answer.",
-  "said.runOtherGoal": "The task was edited after this run. Start it again with the new goal."
+  "said.runOtherGoal": "The task was edited after this run. Start it again with the new goal.",
+  "said.checkOther": "The files of its copy were not those of this version.",
+  "code.otherBoki": "Needs another version of Boki",
+  "work.unkept": "Boki could not keep the result of the last check: %{why}",
+  "said.otherBoki": "Another version of Boki ran this task last. Use that one to go on with it.",
+  "said.newerBoki": "This was saved by a newer Boki. Update Boki to change it."
 }

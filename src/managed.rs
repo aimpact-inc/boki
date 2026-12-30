@@ -89,6 +89,8 @@ pub struct Work {
     pub verdict: Verdict,
     pub checking: Option<Checking>,
     pub reviewing: Option<Reviewing>,
+    /// Why the result of its last check could not be kept, until another check begins.
+    pub unkept: Option<String>,
 }
 
 impl Work {

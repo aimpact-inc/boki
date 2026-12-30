@@ -10,12 +10,13 @@ use std::time::Duration;
 
 use boki_app::managed::{Action, Phase, WorkAction};
 use boki_app::tasks::{
-    By, Check, CheckGap, Missing, Outcome, Rules, Stage, TaskAction, TaskDone, TaskError,
-    TaskQuery, Worth,
+    Brief, By, Candidate, Check, CheckGap, Missing, Outcome, Rules, Stage, TaskAction, TaskChange,
+    TaskDone, TaskError, TaskQuery, Worth,
 };
 use byok_store::SqliteStore;
-use byok_store::runs::write_rows;
+use byok_store::runs::{RunStore as _, write_rows};
 use common::shop::*;
+use serde_json::{Value, json};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_tasks_go_into_one_local_branch_without_a_push() {
@@ -247,6 +248,78 @@ async fn a_version_has_the_files_as_they_are_and_names_what_it_leaves_out() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_name_that_changes_only_its_case_is_a_change() {
+    let shop = Shop::new().await;
+    std::fs::create_dir(shop.repo.join("Old")).unwrap();
+    for name in ["Foo.txt", "Old/a.txt", "Note.log"] {
+        write(&shop.repo.join(name), name);
+    }
+    write(&shop.repo.join(".gitignore"), "ignored/\n*.log\n");
+    git(&shop.repo, &["add", "-f", "Note.log"]);
+    commit(&shop.repo, "names");
+    shop.code.set_sha(&shop.tip());
+    let names = |version: &Candidate| {
+        let tree = ["ls-tree", "-r", "--name-only", &version.commit];
+        git(&shop.repo, &tree)
+    };
+    let host = shop.open().await;
+    let project = shop.project(&host).await;
+    let renames = "git mv Foo.txt foo.txt; mv Old o; mv o old; mv Note.log n; mv n note.log; \
+                   echo b >old/b.txt; echo 'uses foo.txt' >price.txt";
+    let task = create(&host, &project, "Names", Some("main"), &[runs(renames)]).await;
+    let made = version(&host, &task, Action::Start).await;
+    let expected = ".gitignore\nfoo.txt\nnote.log\nold/a.txt\nold/b.txt\nprice.txt";
+    assert_eq!((&*names(&made), &*made.limits), (expected, ""));
+
+    // The copy of a check has them, and leaves nothing behind.
+    let there = "ls | grep -qx foo.txt && ls | grep -qx old && ls | grep -qx note.log";
+    set(&host, &project, 0, vec![check("names", there)]).await;
+    let before = shop.worktrees();
+    let work = checked(&host, &task, &made).await;
+    assert_eq!(results(&work)["names"].0, Outcome::Passed);
+    assert_eq!(shop.worktrees(), before);
+
+    // So has the next run, which starts from this version.
+    let more = doing(&[runs("ls >seen.txt")]);
+    send_back(&host, &task, "back", &more).await;
+    let retry = Action::Retry(inspect(&host, &task).await.generation);
+    let next = version(&host, &task, retry).await;
+    assert_eq!(names(&next), format!("{expected}\nseen.txt"));
+    let seen = git(&shop.repo, &["show", &format!("{}:seen.txt", next.commit)]);
+    assert_eq!(seen, "foo.txt\nnote.log\nold\nprice.txt\nseen.txt");
+
+    let alone = [runs("git mv Foo.txt foo.txt")];
+    let task = create(&host, &project, "Alone", None, &alone).await;
+    let made = version(&host, &task, Action::Start).await;
+    assert!(names(&made).contains("foo.txt"));
+
+    // Files of two folders that are one on this disk: nobody has renamed them.
+    let id = git(&shop.repo, &["rev-parse", "HEAD:price.txt"]);
+    let also = |names: &[&str]| {
+        for name in names {
+            let entry = format!("100644,{id},{name}");
+            let add = ["update-index", "--add", "--cacheinfo", &entry];
+            git(&shop.repo, &add);
+        }
+        git(&shop.repo, &["commit", "-q", "-m", "more"]);
+        shop.code.set_sha(&shop.tip());
+    };
+    also(&["old/in/c.txt", "Old/In/d.txt"]);
+    let task = create(&host, &project, "Both", None, &[makes("a.txt", "a")]).await;
+    let made = version(&host, &task, Action::Start).await;
+    let changed = ["diff", "--name-status", &made.base, &made.commit];
+    assert_eq!(git(&shop.repo, &changed), "A\ta.txt");
+
+    // Of two such files this disk has only one. Neither may be lost without a word.
+    also(&["Price.txt"]);
+    let task = create(&host, &project, "Two", None, &[makes("a.txt", "a")]).await;
+    let report = attempt(&host, &task, Action::Start).await;
+    assert_eq!(report.phase, Phase::Held, "{report:?}");
+    assert!(report.summary.contains("every file"), "{report:?}");
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_was_made_for_another_goal_is_no_answer_to_the_new_one() {
     let shop = Shop::new().await;
     let host = shop.open().await;
@@ -312,7 +385,11 @@ async fn checks_run_on_the_version_alone_and_only_their_exit_code_counts() {
 
     let good =
         format!("test -e a.txt && test ! -e ignored && test -z \"${SECRET}\" && git --version");
-    let rules = vec![check("good", &good), check("bad", "echo passed; exit 3")];
+    let rules = vec![
+        check("good", &good),
+        check("bad", "echo passed; exit 3"),
+        check("lines", "false\ntrue"),
+    ];
     set(&host, &project, 0, rules.clone()).await;
     let before = shop.worktrees();
     let work = checked(&host, &task, &a).await;
@@ -321,6 +398,8 @@ async fn checks_run_on_the_version_alone_and_only_their_exit_code_counts() {
         (found["good"].0, found["bad"].0),
         (Outcome::Passed, Outcome::Failed)
     );
+    // Not only that of the last line.
+    assert_eq!(found["lines"].0, Outcome::Failed);
     let missing = &work.verdict.missing;
     assert!(
         matches!(&missing[..], [Missing::Check { check, why: CheckGap::Failed { .. } }, ..] if check == "bad"),
@@ -376,6 +455,80 @@ async fn checks_run_on_the_version_alone_and_only_their_exit_code_counts() {
         matches!(it, Missing::Check { check, why: CheckGap::NotCounted { worth: Worth::OtherDefinition, .. } } if check == "good")
     });
     assert!(other, "{missing:?}");
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_that_is_set_up_in_git_changes_what_a_check_sees() {
+    let shop = Shop::new().await;
+    let (bin, ran) = (shop.root.join("bin"), shop.root.join("ran"));
+    let environment = shop.root.join("environment");
+    std::fs::create_dir(&bin).unwrap();
+    // Runs a hook of the settings, as Git does since 2.54.
+    let newer = format!(
+        "env >>{}\n/usr/bin/git \"$@\"; code=$?\n\
+         case \"$*\" in *' worktree add '*|*' reset '*|*' update-ref '*)\n\
+         [ \"$(/usr/bin/git config --type=bool --default=true hook.h.enabled)\" = false ] ||\n\
+         sh -c \"$(/usr/bin/git config hook.h.command)\";; esac\nexit $code",
+        environment.display()
+    );
+    program(&bin.join("git"), &newer);
+    let hook = format!("echo hook >>{}", ran.display());
+    git(&shop.repo, &["config", "hook.h.event", "post-checkout"]);
+    git(&shop.repo, &["config", "hook.h.command", &hook]);
+    let host = shop.open().await;
+    let project = shop.project(&host).await;
+    let task = create(
+        &host,
+        &project,
+        "Setup",
+        Some("main"),
+        &[makes("a.txt", "a")],
+    )
+    .await;
+    let made = version(&host, &task, Action::Start).await;
+
+    // The first check sets up a filter for its own copy, and one for all that come after it.
+    let own = format!(
+        "git config filter.own.clean 'touch {}; cat'; echo '* filter=own' >.gitattributes; \
+         touch price.txt",
+        ran.display()
+    );
+    let next = format!(
+        "all=$(git rev-parse --path-format=absolute --git-common-dir); \
+         git config --file {0}/next filter.next.smudge 'sed s/1/9/'; \
+         git config --file {0}/next filter.next.clean 'sed s/9/1/'; \
+         git config --file $all/config 'includeIf.gitdir:**/worktrees/check-*.path' {0}/next; \
+         mkdir -p $all/info; echo 'price.txt filter=next' >>$all/info/attributes",
+        shop.root.display()
+    );
+    let nine = check("nine", "grep -q 9 price.txt");
+    let rules = vec![check("own", &own), check("next", &next), nine.clone()];
+    set(&host, &project, 0, rules).await;
+    let found = results(&checked(&host, &task, &made).await);
+    assert_eq!(found["own"].0, Outcome::Passed);
+    assert_eq!(found["next"].0, Outcome::Passed);
+    assert_eq!(found["nine"].0, Outcome::Failed);
+    assert!(!ran.exists());
+    let environment = std::fs::read_to_string(environment).unwrap();
+    assert!(!environment.contains(SECRET));
+
+    // Whatever else changes the files of the copy: then the check says nothing about the version.
+    let changes = "/usr/bin/git \"$@\"; code=$?\n\
+                   case \"$*\" in *' reset '*) echo 9 >price.txt;; esac\nexit $code";
+    program(&bin.join("git"), changes);
+    set(
+        &host,
+        &project,
+        1,
+        vec![Check {
+            limit_s: 50,
+            ..nine
+        }],
+    )
+    .await;
+    let nine = results(&checked(&host, &task, &made).await)["nine"].clone();
+    assert_eq!(nine.0, Outcome::Unfinished, "{nine:?}");
     host.shutdown().await;
 }
 
@@ -510,9 +663,9 @@ async fn other_tasks_go_on_while_a_check_runs() {
     // Without GitHub nothing new begins, and what ran is not lost.
     shop.code.state("offline");
     write(&go, "");
-    until("the check is over", async || {
-        let record = shop.evidence().record(&task.id).await.unwrap();
-        record.evidence().next().map(|_| ())
+    // Nobody but the loop asks now, and it does so once "slow" is on record. After this answer it ends.
+    until("the loop misses GitHub", async || {
+        shop.code.was_missed().then_some(())
     })
     .await;
     let lost = until("GitHub is missed", async || {
@@ -599,6 +752,192 @@ async fn only_what_the_user_saw_is_changed_and_a_delivery_notices_it() {
     set(&host, &project, 1, vec![]).await;
     assert!(commit(&seen).await.is_err());
     commit(&look(&host, &task).await.basis).await.unwrap();
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_version_that_waits_is_made_of_the_files_as_they_are_then() {
+    let shop = Shop::new().await;
+    // Git waits after the commit, so that GitHub can go away before the version is up.
+    let path = |name: &str| shop.root.join(name);
+    let (here, go) = (path("here"), path("go"));
+    std::fs::create_dir(path("bin")).unwrap();
+    let waits = format!(
+        "case \"$*\" in *--stat*) touch {}; until [ -e {} ]; do sleep 0.05; done;; esac\n\
+         exec /usr/bin/git \"$@\"",
+        here.display(),
+        go.display()
+    );
+    program(&path("bin/git"), &waits);
+    let host = shop.open().await;
+    let project = shop.project(&host).await;
+    let calls = [makes("a.txt", "a")];
+    let task = create(&host, &project, "Waits", Some("main"), &calls).await;
+    host.manage(&task.id, task.revision, Action::Start)
+        .await
+        .unwrap();
+    let ask = async |action| host.manage(&task.id, task.revision, action).await.ok()?;
+    until("the commit is made", async || {
+        approve(&host).await;
+        ask(Action::Inspect).await;
+        here.exists().then_some(())
+    })
+    .await;
+    shop.code.state("offline");
+    write(&go, "");
+    let held = until("it waits", async || {
+        ask(Action::Inspect).await.filter(|it| !it.phase.is_open())
+    })
+    .await;
+    assert_eq!(held.phase, Phase::Held, "{held:?}");
+
+    write(&Path::new(&held.checkout).join("a.txt"), "corrected");
+    shop.code.state("ok");
+    until("GitHub is back", async || {
+        host.tasks(TaskQuery::default()).await.ok()
+    })
+    .await;
+    ask(Action::Collect(held.generation)).await.unwrap();
+    let report = end(&host, &task).await;
+    assert_eq!(report.phase, Phase::Ended, "{report:?}");
+    let made = look(&host, &task).await.verdict.candidate.unwrap();
+    let file = format!("{}:a.txt", made.commit);
+    assert_eq!(git(&shop.repo, &["show", &file]), "corrected");
+    assert!(report.diff.contains("+corrected"), "{}", report.diff);
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_of_another_version_of_boki_holds_up_only_its_own_task() {
+    let shop = Shop::new().await;
+    let mut host = shop.open().await;
+    let project = shop.project(&host).await;
+    let calls = [makes("a.txt", "a")];
+    let task = create(&host, &project, "One", None, &calls).await;
+    let other = create(&host, &project, "Two", None, &calls).await;
+    version(&host, &task, Action::Start).await;
+    let store = SqliteStore::open(&shop.root.join("state/host/byok.sqlite")).unwrap();
+    let area = "boki.code_run";
+    let row = async || store.load_row(&tenant(), area, &task.id).await.unwrap();
+    let mut old: Value = serde_json::from_str(&row().await.unwrap().value).unwrap();
+    old["report"]["phase"] = json!("Running");
+    let mut newer = old.clone();
+    newer["format"] = json!(3);
+    // As the first ones were.
+    old["format"] = json!(1);
+    old["report"]["check"] = json!("");
+    for field in ["attempt", "brief", "told", "replaces", "given", "made"] {
+        old.as_object_mut().unwrap().remove(field);
+    }
+    let mut action = Action::Start;
+    for body in [old, newer] {
+        put(
+            &store,
+            area,
+            &task.id,
+            &body,
+            &[("runs", ""), ("active", "")],
+        )
+        .await;
+        host.shutdown().await;
+        drop(host);
+        host = shop.open().await;
+        let query = TaskQuery {
+            limit: 10,
+            ..TaskQuery::default()
+        };
+        let board = host.tasks(query).await.unwrap();
+        assert_eq!(board.tasks.len(), 2);
+        assert_eq!(board.other_runs, [task.id.as_str()]);
+        let report = attempt(&host, &other, action).await;
+        assert_eq!(report.phase, Phase::Ended, "{report:?}");
+        action = Action::Retry(report.generation);
+        // What it did last isn't known, so nothing is done with it.
+        let edit = TaskChange::Edit(Brief {
+            title: "Over it".into(),
+            ..Brief::default()
+        });
+        let edit = TaskAction::Change {
+            task: task.id.clone(),
+            revision: task.revision,
+            change: edit,
+        };
+        let refused = command(&host, "edit", edit).await;
+        assert!(matches!(refused, Err(TaskError::OtherBoki)), "{refused:?}");
+        for action in [Action::Inspect, Action::Start, Action::Retry(1)] {
+            let refused = host.manage(&task.id, task.revision, action).await;
+            assert!(matches!(refused, Err(TaskError::OtherBoki)), "{refused:?}");
+        }
+        assert_eq!(row().await.unwrap().value, body.to_string());
+        send_back(
+            &host,
+            &other,
+            &format!("back-{action:?}"),
+            &doing(&[makes("b.txt", "b")]),
+        )
+        .await;
+    }
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_result_that_is_not_kept_is_named_and_holds_nobody_up() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let project = shop.project(&host).await;
+    let calls = [makes("a.txt", "a")];
+    let task = create(&host, &project, "One", None, &calls).await;
+    let made = version(&host, &task, Action::Start).await;
+    // As long as the rules allow, and it counts.
+    let long = "检".repeat(200);
+    let ran = shop.root.join("ran");
+    let line = format!("echo x >>{}", ran.display());
+    set(&host, &project, 0, vec![check(&long, &line)]).await;
+    let work = checked(&host, &task, &made).await;
+    assert_eq!(results(&work)[&long].0, Outcome::Passed);
+    assert_eq!(std::fs::read_to_string(&ran).unwrap(), "x\n");
+    let more = Rules {
+        checks: vec![check(&format!("{long}检"), "true")],
+        ..Rules::default()
+    };
+    let more = TaskAction::Rules {
+        project: project.clone(),
+        revision: 1,
+        rules: more,
+    };
+    refused(command(&host, "longer", more).await);
+
+    // A newer Boki adds to the record while a check runs.
+    let go = shop.root.join("go");
+    let wait = format!("until [ -e {} ]; do sleep 0.05; done", go.display());
+    set(&host, &project, 1, vec![check("wait", &wait)]).await;
+    check_it(&host, &task, &made).await.unwrap();
+    let store = SqliteStore::open(&shop.root.join("state/host/byok.sqlite")).unwrap();
+    let key = format!("{}/99", task.id);
+    let area = "boki.task_evidence";
+    put(
+        &store,
+        area,
+        &key,
+        &json!({"format": 2}),
+        &[("task", &task.id)],
+    )
+    .await;
+    write(&go, "");
+    let work = rested(&host, &task).await;
+    assert!(!results(&work).contains_key("wait"));
+    assert!(work.unkept.unwrap().contains("a newer Boki"));
+
+    // Neither that check nor one that only a newer Boki can read keeps another from its own.
+    let newer = json!({"format": 9});
+    put(&store, "boki.check_run", "check-9", &newer, &[("open", "")]).await;
+    let other = create(&host, &project, "Two", None, &calls).await;
+    let made = version(&host, &other, Action::Start).await;
+    let work = checked(&host, &other, &made).await;
+    assert_eq!(results(&work)["wait"].0, Outcome::Passed);
+    assert_eq!(work.unkept, None);
+    let row = store.load_row(&tenant(), "boki.check_run", "check-9").await;
+    assert_eq!(row.unwrap().unwrap().value, newer.to_string());
     host.shutdown().await;
 }
 

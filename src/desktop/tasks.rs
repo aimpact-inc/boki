@@ -429,17 +429,18 @@ impl Desk {
                 }
                 self.pending.set(false);
                 self.back.set(None);
-                match done {
+                let refused = match done {
                     Ok(work) => {
                         if clears {
                             self.reason.set(SharedString::default());
                             self.offered.replace(SharedString::default());
                         }
                         self.work.set(Some(work));
-                        self.manage(task, Action::Inspect);
+                        None
                     }
-                    Err(error) => self.failure.set(Some(error)),
-                }
+                    Err(error) => Some(error),
+                };
+                self.follow(task.id, task.revision, Action::Inspect, refused);
             })
         });
     }
@@ -468,12 +469,18 @@ impl Desk {
     }
 
     fn run_action(self, id: String, revision: u64, action: Action) {
+        self.follow(id, revision, action, None);
+    }
+
+    /// Does it, and looks for as long as something runs. `refused` is why the last press did nothing.
+    /// It stays on the page until the next one.
+    fn follow(self, id: String, revision: u64, action: Action, mut refused: Option<SharedString>) {
         if self.pending.get_untracked() {
             return;
         }
         let generation = self.generation.get() + 1;
         self.generation.replace(generation);
-        self.failure.set(None);
+        self.failure.set(refused.clone());
         self.pending.set(action != Action::Inspect);
         self.owner.run(|| {
             spawn(async move {
@@ -485,6 +492,7 @@ impl Desk {
                         return;
                     }
                     self.pending.set(false);
+                    let mut trouble = None;
                     match result {
                         Ok(report) => {
                             if let Some(r) = report.as_ref().filter(|r| r.phase.is_open()) {
@@ -515,18 +523,23 @@ impl Desk {
                                     if self.work.with_untracked(|old| old.as_ref() != Some(&work)) {
                                         self.work.set(Some(work));
                                     }
+                                    self.inspected.set(true);
                                 }
-                                Err(error) => {
-                                    self.failure.set(Some(error));
-                                    return;
-                                }
+                                Err(error) => trouble = Some(error),
                             }
-                            self.inspected.set(true);
                         }
-                        Err(error) => {
-                            self.failure.set(Some(error));
-                            return;
+                        // The page may be behind: that can be why.
+                        Err(error) if next != Action::Inspect => {
+                            self.failure.set(Some(error.clone()));
+                            refused = Some(error);
+                            next = Action::Inspect;
+                            continue;
                         }
+                        Err(error) => trouble = Some(error),
+                    }
+                    let shown = refused.clone().or(trouble);
+                    if self.failure.with_untracked(|old| *old != shown) {
+                        self.failure.set(shown);
                     }
                     if !untracked(|| self.running() || self.verifying()) {
                         return;
@@ -827,6 +840,8 @@ fn list(d: Desk) -> impl IntoElement {
                             (Some(stage), Some((Phase::Ended, _))) => Some(stage),
                             (stage, phase) => phase.map(|(_, word)| word).or(stage),
                         };
+                        let other = board.other_runs.contains(&t.id);
+                        let state = if other { Some("code.otherBoki") } else { state };
                         let detail = if let Some(state) = state {
                             format!("{} · {}", tr(state), project).into()
                         } else if t.pause_reason.is_empty() {

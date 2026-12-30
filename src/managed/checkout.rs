@@ -77,13 +77,14 @@ pub(super) fn idle(git: &Git, dir: &Path) -> Result<(), TaskError> {
 
 /// A new copy with the files of `commit`. Its own Git directory.
 pub(super) fn open(
-    git: &Git,
+    tools: &Tools,
     project: &Project,
     dir: &Path,
     commit: &str,
 ) -> Result<PathBuf, TaskError> {
     let root = Path::new(&project.root);
-    if location(git, root, "--git-common-dir")? != Path::new(&project.common_dir) {
+    let main = git(tools, project, None)?;
+    if location(&main, root, "--git-common-dir")? != Path::new(&project.common_dir) {
         return Err(TaskError::BindingChanged);
     }
     let moved = TaskError::Refused("The working copy destination is already in use or has moved.");
@@ -93,12 +94,15 @@ pub(super) fn open(
         return Err(moved);
     }
     let name = dir.to_str().ok_or(TaskError::NoRepository)?;
-    let add = ["worktree", "add", "--detach", name, commit];
-    work(git, root, &add, &[], &[])?.success()?;
-    if location(git, dir, "--git-common-dir")? != Path::new(&project.common_dir) {
+    let add = ["worktree", "add", "--no-checkout", "--detach", name, commit];
+    work(&main, root, &add, &[], &[])?.success()?;
+    // Settings can be for this copy alone, so only now is it known which programs to leave out.
+    let own = git(tools, project, Some(dir))?;
+    if location(&own, dir, "--git-common-dir")? != Path::new(&project.common_dir) {
         return Err(TaskError::BindingChanged);
     }
-    location(git, dir, "--git-dir")
+    work(&own, dir, &["reset", "--hard", "--quiet"], &[], &[])?.success()?;
+    location(&own, dir, "--git-dir")
 }
 
 /// Where the work on a task begins: at the local branch that it goes into, or else where GitHub is.

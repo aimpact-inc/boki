@@ -115,6 +115,7 @@ impl Controller {
         Ok(Work {
             checking,
             reviewing,
+            unkept: self.checks.unkept(task),
             basis,
             verdict,
         })

@@ -15,7 +15,7 @@ use boki_app::tasks::{
     TaskAction, TaskDone, TaskError, Worth,
 };
 use byok_store::SqliteStore;
-use byok_store::runs::{Place, RowChange, RunStore as _, write_rows};
+use byok_store::runs::RunStore as _;
 use common::model::text;
 use common::shop::*;
 use serde_json::{Value, json};
@@ -23,26 +23,11 @@ use sha2::{Digest as _, Sha256};
 
 const PASS: &str = r#"{"verdict": "pass", "findings": []}"#;
 
-/// Of a review that a newer Boki has open.
-const NEWER: &str = r#"{"format": 9}"#;
-
-async fn put(store: &SqliteStore, seat: &str, revision: Option<u64>) {
-    let place = Place {
-        index: "open".into(),
-        group: String::new(),
-        at: 0,
-    };
-    let row = RowChange {
-        area: "boki.review_run".into(),
-        key: seat.into(),
-        expected: revision,
-        body: NEWER.into(),
-        places: vec![place],
-        wake: None,
-    };
-    write_rows(store, &tenant(), vec![], vec![row])
-        .await
-        .unwrap();
+/// Has a review open for a newer Boki.
+async fn newer(store: &SqliteStore, seat: &str) -> Value {
+    let row = json!({"format": 9});
+    put(store, "boki.review_run", seat, &row, &[("open", "")]).await;
+    row
 }
 
 fn finding(blocking: bool, problem: &str) -> Value {
@@ -588,9 +573,7 @@ async fn a_review_that_only_a_newer_boki_can_end_is_not_said_to_have_stopped() {
     let record = shop.evidence().record(&task.id).await.unwrap();
     let seat = record.rounds().next().unwrap().seats[0].clone();
     let store = SqliteStore::open(&shop.root.join("state/host/byok.sqlite")).unwrap();
-    let key = seat.id.as_str();
-    let row = store.load_row(&tenant(), "boki.review_run", key).await;
-    put(&store, key, row.unwrap().map(|row| row.revision)).await;
+    newer(&store, &seat.id).await;
 
     let host = shop.open().await;
     let why = refused(host.work(&task.id, WorkAction::StopReviews).await);
@@ -687,7 +670,7 @@ async fn a_crash_asks_nobody_twice_and_loses_no_answer() {
         }
         // A newer Boki has one open, too. It is not touched and holds up nobody.
         let store = SqliteStore::open(&shop.root.join("state/host/byok.sqlite")).unwrap();
-        put(&store, "review-0", None).await;
+        let row = newer(&store, "review-0").await;
 
         let host = shop.open().await;
         let work = over(&host, &task).await;
@@ -728,10 +711,10 @@ async fn a_crash_asks_nobody_twice_and_loses_no_answer() {
         let again = if answered { 2 } else { 3 };
         assert_eq!(shop.model.questions().len(), again);
         assert_eq!(inspect(&host, &task).await.phase, Phase::Ended);
-        let row = store
+        let kept = store
             .load_row(&tenant(), "boki.review_run", "review-0")
             .await;
-        assert_eq!(row.unwrap().unwrap().value, NEWER);
+        assert_eq!(kept.unwrap().unwrap().value, row.to_string());
         host.shutdown().await;
     }
 }

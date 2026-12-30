@@ -413,6 +413,7 @@ fn work(id: &str) -> Work {
         verdict,
         checking,
         reviewing,
+        unkept: None,
     }
 }
 
@@ -463,6 +464,7 @@ impl StoreBackend for Tasks {
             },
             newer_projects: vec![],
             newer_tasks: vec![],
+            other_runs: vec![],
         }));
     }
 
