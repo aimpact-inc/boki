@@ -118,7 +118,10 @@ impl Controller {
         seats_held.extend(self.reviews.held(task));
         let facts = self.facts(&basis).await?;
         let verdict = decide(&basis.record, &facts);
+        let automatic = self.automation(&basis, &verdict).await?;
         Ok(Work {
+            automatic,
+            checks_wait: self.checks.waits(task),
             checking,
             reviewing,
             seats_held,
@@ -138,9 +141,10 @@ impl Controller {
         task: &str,
         action: WorkAction,
     ) -> Result<Work, TaskError> {
+        let is_look = action == WorkAction::Look;
         match action {
             WorkAction::Look => {}
-            WorkAction::StopChecks => self.checks.stop(task),
+            WorkAction::StopChecks => self.stop_checks(task).await?,
             WorkAction::StopReviews => self.stop_reviews(task).await?,
             WorkAction::AskReviews { candidate } => {
                 self.ask_reviews(host, task, &candidate).await?;
@@ -180,6 +184,9 @@ impl Controller {
             WorkAction::Settle { request } => self.settle_merge(task, &request, false).await?,
             WorkAction::GiveUp { request } => self.settle_merge(task, &request, true).await?,
             WorkAction::ClearCopy => self.clear_copy(task).await?,
+        }
+        if !is_look {
+            self.driver.nudge();
         }
         self.look(task).await
     }

@@ -64,9 +64,10 @@ pub enum WorkAction {
     /// Only look.
     Look,
     /// Every check of the project that is missing, one after the other. They run the code of this
-    /// version with the rights of the user.
+    /// version with the rights of the user. After a check that Boki runs by itself, they are next.
     RunChecks { candidate: String },
-    /// Ends the check that runs, and starts no other.
+    /// Ends the check that runs, and starts no other. Boki does not run them by itself either, until
+    /// the user does.
     StopChecks,
     /// All reviewers who are missing. The goal and the change of this version go to the service of
     /// the model that is chosen for tasks.
@@ -112,6 +113,10 @@ pub enum WorkAction {
 pub struct Work {
     pub basis: Basis,
     pub verdict: Verdict,
+    /// What Boki does by itself, and why, or why not.
+    pub automatic: Automation,
+    /// The user has asked for the checks, and they are next.
+    pub checks_wait: bool,
     pub checking: Option<Checking>,
     pub reviewing: Option<Reviewing>,
     /// Seats that this process brings to an end. Nobody works on an open one that is not here.
@@ -174,9 +179,11 @@ pub struct UnkeptReview {
 /// letter in it.
 pub const REVIEWER: &str = "boki/reviewer-";
 
+use advance::Automation;
 #[cfg(target_os = "macos")]
 pub use deliver::{Handover, Leftover, Merge, Shown};
 
+pub mod advance;
 #[cfg(target_os = "macos")]
 mod candidate;
 #[cfg(target_os = "macos")]

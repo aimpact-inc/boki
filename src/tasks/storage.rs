@@ -21,7 +21,7 @@ const TASKS: &str = "boki.task";
 const SOURCES: &str = "boki.task_source";
 const REQUESTS: &str = "boki.task_request";
 
-const ALL: &str = "all";
+pub(super) const ALL: &str = "all";
 const PROJECT: &str = "project";
 
 /// The format of the rows that this build writes, and the newest one that it reads. Any new field
@@ -58,10 +58,10 @@ struct Request {
 }
 
 /// What a command comes to, given the rows that it read.
-struct Decision {
-    done: TaskDone,
-    checks: Vec<RowCheck>,
-    rows: Vec<RowChange>,
+pub(super) struct Decision {
+    pub done: TaskDone,
+    pub checks: Vec<RowCheck>,
+    pub rows: Vec<RowChange>,
 }
 
 /// The rows of projects and tasks. Only [`crate::bridge::PersonalHostBridge`] has one.
@@ -116,9 +116,15 @@ impl TaskStore {
             return Err(TaskError::Refused("This request has no usable id."));
         }
         let input = digest(&action)?;
-        let ready = self.deps.require().await?;
+        let ready = match action.needs_access() {
+            true => Some(self.deps.require().await?),
+            false => None,
+        };
         for _ in 0..MAX_CAS_RETRIES {
-            let decided = self.decide(&request, &action, now, &ready).await;
+            let decided = match &ready {
+                Some(ready) => self.decide(&request, &action, now, ready).await,
+                None => self.switch(&action).await,
+            };
             // Read last: the same request may have been written while this one was decided, and
             // then its own change is what makes this one look stale.
             if let Some(known) = self.load::<Request>(REQUESTS, &request).await? {
@@ -168,13 +174,16 @@ impl TaskStore {
         };
         let (mut tasks, newer_tasks) = self.tasks(index, group).await?;
         // After the tasks, so that the project of each one is among them.
-        let (projects, newer_projects) = self.list::<Project>(PROJECTS, ALL, "").await?;
-        let projects: Vec<_> = projects.into_iter().map(project).collect();
+        let (projects, newer_projects) = self.projects().await?;
         if let Some(id) = &query.project
             && !projects.iter().any(|project| &project.id == id)
             && !newer_projects.contains(id)
         {
             return Err(TaskError::NoProject);
+        }
+        let mut automatic = std::collections::BTreeMap::new();
+        for project in &projects {
+            automatic.insert(project.id.clone(), self.automatic(project).await?);
         }
         let mut totals = TaskTotals::default();
         for task in &tasks {
@@ -202,6 +211,8 @@ impl TaskStore {
             phases,
             stages,
             active: None,
+            automatic,
+            pause: self.paused().await?,
             projects,
             tasks,
             next,
@@ -238,10 +249,11 @@ impl TaskStore {
                     .register(request, confirmed.clone(), Some((project, *revision)), now)
                     .await;
             }
-            TaskAction::Create { project, .. } | TaskAction::Rules { project, .. } => {
-                project.clone()
-            }
+            TaskAction::Create { project, .. }
+            | TaskAction::Rules { project, .. }
+            | TaskAction::Automatic { project, .. } => project.clone(),
             TaskAction::Change { task, .. } => self.task(task).await?.project,
+            TaskAction::PauseAll { .. } => return self.switch(action).await,
         };
         let owner = self.project(&project_id).await?;
         self.verify(ready, &owner, None).await?;
@@ -282,6 +294,7 @@ impl TaskStore {
                 revision,
                 rules,
             } => self.set_rules(project, *revision, rules.clone()).await,
+            TaskAction::Automatic { .. } | TaskAction::PauseAll { .. } => self.switch(action).await,
         }?;
         decision.checks.push(RowCheck {
             area: PROJECTS.into(),
@@ -338,6 +351,12 @@ impl TaskStore {
             record,
             task,
         })
+    }
+
+    /// The oldest first, and the ids of those that need a newer Boki.
+    pub(super) async fn projects(&self) -> Result<(Vec<Project>, Vec<String>), TaskError> {
+        let (rows, newer) = self.list::<Project>(PROJECTS, ALL, "").await?;
+        Ok((rows.into_iter().map(project).collect(), newer))
     }
 
     pub(crate) async fn project(&self, id: &str) -> Result<Project, TaskError> {
@@ -447,11 +466,10 @@ impl TaskStore {
             .load::<Registry>(REGISTRY, ALL)
             .await?
             .map(|r| r.revision);
-        let (known, unknown) = self.list::<Project>(PROJECTS, ALL, "").await?;
+        let (known, unknown) = self.projects().await?;
         if !unknown.is_empty() {
             return Err(TaskError::NeedsNewerBoki);
         }
-        let known: Vec<_> = known.into_iter().map(project).collect();
         if let Some(existing) = known.iter().find(|p| p.common_dir == preview.common_dir)
             && !rebind.is_some_and(|(id, _)| id == existing.id)
         {
@@ -717,7 +735,7 @@ impl TaskStore {
         Ok((rows, newer))
     }
 
-    async fn load<T: DeserializeOwned>(
+    pub(super) async fn load<T: DeserializeOwned>(
         &self,
         area: &str,
         key: &str,
@@ -827,7 +845,7 @@ fn task_row(task: &Task, expected: Option<u64>) -> Result<RowChange, StoreError>
     row(TASKS, &task.id, expected, task, places)
 }
 
-fn row<T: Serialize>(
+pub(super) fn row<T: Serialize>(
     area: &str,
     key: &str,
     expected: Option<u64>,

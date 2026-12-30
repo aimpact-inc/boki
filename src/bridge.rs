@@ -3483,10 +3483,12 @@ impl PersonalHostBridge {
         #[cfg(target_os = "macos")]
         {
             let managed = self.managed.clone();
+            let admission = self.remote_handler.admission.clone();
             tokio::spawn(async move {
                 if managed.recover().await.is_err() {
                     log::warn!("The work on Code tasks that broke off was not looked at");
                 }
+                managed.advance(admission).await;
             });
         }
         // 3. Embedded in-process `byok-device` runner unless disabled or auto-worker absent.
@@ -5571,7 +5573,12 @@ impl PersonalHostBridge {
         let now = self.app.environment.now();
         #[cfg(target_os = "macos")]
         let _guard = self.managed.before_change(&command.action).await?;
-        self.tasks.command(command, now).await
+        let done = self.tasks.command(command, now).await;
+        #[cfg(target_os = "macos")]
+        if done.is_ok() {
+            self.managed.look_anew();
+        }
+        done
     }
 
     /// For the window of this computer alone.

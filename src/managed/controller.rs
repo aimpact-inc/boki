@@ -105,6 +105,7 @@ pub(crate) struct Controller {
     pub(super) checks: super::checks::Runner,
     pub(super) reviews: super::review::Reviews,
     pub(super) handing: super::deliver::Handing,
+    pub(super) driver: super::advance::Driver,
 }
 
 /// While it is held, nobody else works on the working copy of this run.
@@ -132,6 +133,7 @@ impl Controller {
         root: PathBuf,
         environment: Option<super::checks::Environment>,
     ) -> Self {
+        let driver = super::advance::Driver::default();
         Self {
             db: tasks.store.clone(),
             tenant: tasks.tenant.clone(),
@@ -140,7 +142,8 @@ impl Controller {
             views,
             owner,
             bot,
-            checks: super::checks::Runner::new(&root, environment),
+            checks: super::checks::Runner::new(&root, environment, driver.wake.clone()),
+            driver,
             reviews: super::review::Reviews::new(),
             root,
             gate: Mutex::new(()),
@@ -241,9 +244,13 @@ impl Controller {
         run.version = Some(run.version.unwrap_or(0) + 1);
         Ok(())
     }
+    /// The tasks that ever ran.
+    pub(super) async fn runs(&self) -> Result<Vec<String>, TaskError> {
+        Ok(keys(&*self.db, &self.tenant, AREA, "runs", "").await?)
+    }
     /// Those that are open, as far as this Boki can read them. One of another version must not hold
     /// up all other tasks for good.
-    async fn pending(&self) -> Result<Vec<Run>, TaskError> {
+    pub(super) async fn pending(&self) -> Result<Vec<Run>, TaskError> {
         let mut runs = vec![];
         for id in keys(&*self.db, &self.tenant, AREA, ACTIVE, "").await? {
             match self.load(&id).await {
@@ -257,7 +264,14 @@ impl Controller {
     pub(crate) async fn before_change(
         &self,
         action: &TaskAction,
-    ) -> Result<MutexGuard<'_, ()>, TaskError> {
+    ) -> Result<Option<MutexGuard<'_, ()>>, TaskError> {
+        // What only touches the switches waits for nobody.
+        if matches!(
+            action,
+            TaskAction::Automatic { .. } | TaskAction::PauseAll { .. }
+        ) {
+            return Ok(None);
+        }
         let guard = self.gate.lock().await;
         self.refuse_while_merging(action).await?;
         match action {
@@ -278,7 +292,7 @@ impl Controller {
             }
             _ => {}
         }
-        Ok(guard)
+        Ok(Some(guard))
     }
 
     /// Whether the run is still for this task and this project. Its base may be behind by now: that
@@ -493,7 +507,7 @@ impl Controller {
         Ok(run)
     }
 
-    async fn reconcile(self: &Arc<Self>, run: &mut Run) -> Result<(), TaskError> {
+    pub(super) async fn reconcile(self: &Arc<Self>, run: &mut Run) -> Result<(), TaskError> {
         if !run.report.phase.is_open() || self.is_live(&run.report.thread) {
             return Ok(());
         }
@@ -593,7 +607,7 @@ impl Controller {
         tokio::spawn(async move {
             let _live = live;
             let ended = match this.submit(&run).await {
-                Ok(()) => return,
+                Ok(()) => return this.driver.nudge(),
                 // Nothing would be different the next time.
                 Err(why @ (TaskError::Refused(_) | TaskError::Stale)) if is_final(&why) => {
                     (Phase::Failed, why)
@@ -697,11 +711,20 @@ impl Controller {
             || matches!(action, Action::Retry(_)) && open == Some(false)
         {
             let run = self.prepare(guard, host, &task, previous).await?;
+            self.driver.nudge();
             return Ok(Some(run.report));
         }
         let Some(mut run) = previous else {
             return Ok(None);
         };
+        if matches!(action, Action::Stop(_)) && run.report.phase.is_open() {
+            // It can still end well, and then its version is not for Boki to go on with.
+            let stop = super::advance::Stop {
+                candidate: None,
+                run: Some(run.report.thread.clone()),
+            };
+            self.remember_stop(id, stop).await?;
+        }
         if matches!(action, Action::Stop(_)) && run.report.phase == Phase::Collecting {
             run.set(Phase::Stopped, "Stopped. The working copy is retained.");
             self.save(&mut run, None).await?;
@@ -736,7 +759,7 @@ impl Controller {
         self.tasks.dependencies().readable().await?;
         let mut active = None;
         let (mut phases, mut other_runs) = (BTreeMap::new(), vec![]);
-        for id in keys(&*self.db, &self.tenant, AREA, "runs", "").await? {
+        for id in self.runs().await? {
             let mut run = match self.load(&id).await {
                 Ok(Some(run)) => run,
                 Ok(None) => continue,

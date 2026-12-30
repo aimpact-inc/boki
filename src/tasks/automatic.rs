@@ -1,0 +1,168 @@
+//! What the user lets Boki do by itself: a switch for each project, and one that holds all of it
+//! back. Both are only for a command of the user, see [`TaskAction`].
+
+use byok_store::Versioned;
+#[cfg(target_os = "macos")]
+use byok_store::runs::{RowChange, RowCheck};
+use serde::{Deserialize, Serialize};
+
+use super::storage::{ALL, Decision, row};
+use super::{Project, TaskAction, TaskDone, TaskError, TaskStore};
+
+const AUTOMATIC: &str = "boki.project_advance";
+const PAUSE: &str = "boki.advance_pause";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Switch {
+    pub on: bool,
+    /// What a change of it has to name. 0: nobody has touched it yet.
+    pub revision: u64,
+}
+
+/// How far Boki may go. Whoever allowed the checks has not allowed anything that costs model use, so
+/// that needs a level of its own.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Level {
+    Off,
+    /// Of the versions of tasks that the user has started.
+    Checks,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Automatic {
+    level: Level,
+    /// The [`Project::revision`] that it was said for. The folder or the repository of another one
+    /// can be different, so for that one the user has said nothing.
+    project: u64,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct Pause {
+    on: bool,
+}
+
+impl TaskAction {
+    /// What only holds Boki back must not wait for `hc` or GitHub. Going on is looked at again
+    /// before each step.
+    pub(super) fn needs_access(&self) -> bool {
+        !matches!(
+            self,
+            Self::Automatic { on: false, .. } | Self::PauseAll { .. }
+        )
+    }
+}
+
+fn known<T>(row: Option<&Versioned<T>>) -> u64 {
+    row.map_or(0, |row| row.revision)
+}
+
+impl TaskStore {
+    /// One that only a newer Boki can read is off.
+    pub async fn automatic(&self, project: &Project) -> Result<Switch, TaskError> {
+        let row = match self.load::<Automatic>(AUTOMATIC, &project.id).await {
+            Err(TaskError::NeedsNewerBoki) => return Ok(Switch::default()),
+            row => row?,
+        };
+        let on = |it: &Versioned<Automatic>| {
+            it.value.level == Level::Checks && it.value.project == project.revision
+        };
+        Ok(Switch {
+            on: row.as_ref().is_some_and(on),
+            revision: known(row.as_ref()),
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) async fn automatic_projects(
+        &self,
+    ) -> Result<std::collections::BTreeSet<String>, TaskError> {
+        let mut on = std::collections::BTreeSet::new();
+        for project in self.projects().await?.0 {
+            if self.automatic(&project).await?.on {
+                on.insert(project.id);
+            }
+        }
+        Ok(on)
+    }
+
+    /// Whether everything is held back. One that only a newer Boki can read does.
+    pub async fn paused(&self) -> Result<Switch, TaskError> {
+        match self.load::<Pause>(PAUSE, ALL).await {
+            Err(TaskError::NeedsNewerBoki) => Ok(Switch {
+                on: true,
+                revision: 0,
+            }),
+            row => {
+                let row = row?;
+                Ok(Switch {
+                    on: row.as_ref().is_some_and(|it| it.value.on),
+                    revision: known(row.as_ref()),
+                })
+            }
+        }
+    }
+
+    /// For the commit of what Boki does by itself: it fails when one of them has changed since. A
+    /// row that is not there can't be checked, so it is made.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn unless_held(
+        project: &Project,
+        automatic: Switch,
+        pause: Switch,
+    ) -> Result<(Vec<RowCheck>, Vec<RowChange>), TaskError> {
+        let check = |area: &str, key: &str, switch: Switch| RowCheck {
+            area: area.into(),
+            key: key.into(),
+            revision: switch.revision,
+        };
+        let mut checks = vec![check(AUTOMATIC, &project.id, automatic)];
+        let mut rows = vec![];
+        if pause.revision > 0 {
+            checks.push(check(PAUSE, ALL, pause));
+        } else {
+            rows.push(row(PAUSE, ALL, None, &Pause { on: false }, vec![])?);
+        }
+        Ok((checks, rows))
+    }
+
+    pub(super) async fn switch(&self, action: &TaskAction) -> Result<Decision, TaskError> {
+        let (id, revision, now, change) = match action {
+            TaskAction::Automatic {
+                project,
+                revision,
+                on,
+            } => {
+                let owner = self.project(project).await?;
+                let now = known(self.load::<Automatic>(AUTOMATIC, project).await?.as_ref());
+                let level = if *on { Level::Checks } else { Level::Off };
+                let after = Automatic {
+                    level,
+                    project: owner.revision,
+                };
+                let before = (now > 0).then_some(now);
+                let change = row(AUTOMATIC, project, before, &after, vec![])?;
+                (project.as_str(), *revision, now, change)
+            }
+            TaskAction::PauseAll { revision, on } => {
+                let now = known(self.load::<Pause>(PAUSE, ALL).await?.as_ref());
+                let before = (now > 0).then_some(now);
+                let change = row(PAUSE, ALL, before, &Pause { on: *on }, vec![])?;
+                (ALL, *revision, now, change)
+            }
+            _ => return Err(TaskError::Stale),
+        };
+        if now != revision {
+            return Err(TaskError::Stale);
+        }
+        Ok(Decision {
+            done: TaskDone {
+                id: id.to_owned(),
+                revision: now + 1,
+                created: now == 0,
+            },
+            checks: vec![],
+            rows: vec![change],
+        })
+    }
+}
