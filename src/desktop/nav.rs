@@ -87,6 +87,8 @@ pub struct Nav {
     /// Only where `hc` is on this computer.
     #[cfg(target_os = "macos")]
     pub code: Option<crate::code::CodeStore>,
+    #[cfg(target_os = "macos")]
+    pub tasks: super::tasks::Desk,
 }
 
 impl Nav {

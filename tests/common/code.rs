@@ -7,7 +7,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -15,6 +15,7 @@ use tempfile::TempDir;
 pub struct CodeFixture {
     root: TempDir,
     done: Arc<AtomicBool>,
+    refused: Arc<AtomicUsize>,
 }
 
 impl CodeFixture {
@@ -25,7 +26,12 @@ impl CodeFixture {
     pub fn on_core(core: &'static str) -> Self {
         let root = tempfile::tempdir_in("/tmp").unwrap();
         let done = Arc::new(AtomicBool::new(false));
-        let fixture = Self { root, done };
+        let refused = Arc::new(AtomicUsize::new(0));
+        let fixture = Self {
+            root,
+            done,
+            refused: refused.clone(),
+        };
         let socket = UnixListener::bind(fixture.socket()).unwrap();
         let done = fixture.done.clone();
         std::thread::spawn(move || {
@@ -50,7 +56,20 @@ impl CodeFixture {
                         break;
                     }
                     let message: Value = serde_json::from_str(&line).unwrap();
-                    assert_eq!(message["method"], method);
+                    if method == "events.subscribe" {
+                        match message["method"].as_str() {
+                            Some("terminal.list") => {}
+                            Some("terminal.run") => {
+                                refused.fetch_add(1, Ordering::SeqCst);
+                                let error = json!({"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"launch refused"}});
+                                let _ = writeln!(stream, "{error}");
+                                break;
+                            }
+                            _ => assert_eq!(message["method"], method),
+                        }
+                    } else {
+                        assert_eq!(message["method"], method);
+                    }
                     let reply = json!({"jsonrpc":"2.0","id":1, "result":result});
                     let _ = writeln!(stream, "{reply}");
                 }
@@ -74,6 +93,10 @@ impl CodeFixture {
             "fixture did not start: {probe:?}"
         );
         fixture
+    }
+
+    pub fn refusals(&self) -> usize {
+        self.refused.load(Ordering::SeqCst)
     }
 
     pub fn socket(&self) -> PathBuf {

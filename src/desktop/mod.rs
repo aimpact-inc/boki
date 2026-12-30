@@ -22,6 +22,8 @@ mod profile;
 mod quota;
 mod reports;
 mod settings;
+#[cfg(target_os = "macos")]
+mod tasks;
 mod tools;
 pub(crate) mod voice;
 
@@ -77,9 +79,16 @@ pub fn desktop_shell() -> impl IntoElement {
         archived: signal(false),
         #[cfg(target_os = "macos")]
         code: use_context(),
+        #[cfg(target_os = "macos")]
+        tasks: tasks::Desk::install(store),
     };
     #[cfg(target_os = "macos")]
     if let Some(code) = nav.code {
+        effect(move || {
+            if code.selected().is_some() {
+                nav.tasks.open.set(false);
+            }
+        });
         effect(move || {
             let tab = tab.get();
             untracked(|| code.visit(tab));

@@ -74,6 +74,11 @@ fn conversation(nav: Nav, at: Memo<SharedString>, ids: ChatIds) -> Conversation 
     Conversation::new(nav.store, at, ids, false, locked(nav.store))
 }
 
+#[cfg(target_os = "macos")]
+pub(super) fn task_attention(store: BokiStore, at: Memo<SharedString>) -> impl IntoElement {
+    Conversation::new(store, at, SIDE_IDS, false, locked(store)).attention()
+}
+
 /// Messages and the message box, with `first` over it.
 fn chat_view(
     nav: Nav,
@@ -87,56 +92,61 @@ fn chat_view(
     let next = Suggestion::new(store, at, chat, voice);
     view()
         .flex_1()
-        .child(chat.messages(Some(std::rc::Rc::new(message_foot))))
+        .child(chat.messages(Some(std::rc::Rc::new(move |message, words| {
+            message_foot(nav, message, words)
+        }))))
         .child(
             view()
                 .app_class("w-full max-w-3xl self-center gap-3 px-6 pb-5")
                 .child(first)
-                .child(latest_result(nav, at))
-                .child(updating(store, locked))
-                .child(
-                    view()
-                        .child(chat.attention())
-                        .child(next.pill(locked))
-                        .child(
-                            chat.composer(
-                                plus_menu(
-                                    "composer-plus",
-                                    "chat.add",
-                                    move || locked.get(),
-                                    vec![
-                                        MenuAction::new(
-                                            "composer-attach",
-                                            "chat.attach",
-                                            "paperclip",
-                                            move || chat.attach(),
-                                        ),
-                                        MenuAction::new(
-                                            "composer-tools",
-                                            "chat.tools",
-                                            "wrench",
-                                            move || nav.open_profile(ProfileTab::Tools),
-                                        ),
-                                    ],
+                .child(when(
+                    move || !at.with(|id| crate::managed::owns(id)),
+                    move || {
+                        view()
+                            .child(latest_result(nav, at))
+                            .child(updating(store, locked))
+                            .child(chat.attention())
+                            .child(next.pill(locked))
+                            .child(
+                                chat.composer(
+                                    plus_menu(
+                                        "composer-plus",
+                                        "chat.add",
+                                        move || locked.get(),
+                                        vec![
+                                            MenuAction::new(
+                                                "composer-attach",
+                                                "chat.attach",
+                                                "paperclip",
+                                                move || chat.attach(),
+                                            ),
+                                            MenuAction::new(
+                                                "composer-tools",
+                                                "chat.tools",
+                                                "wrench",
+                                                move || nav.open_profile(ProfileTab::Tools),
+                                            ),
+                                        ],
+                                    ),
+                                    view()
+                                        .app_class("flex-row items-center gap-1")
+                                        .child(bots::model_pick(nav, "bot-model", true))
+                                        .child(voice.controls(locked)),
+                                    move || {
+                                        next.set_aside();
+                                        voice.release(false);
+                                    },
+                                    move |e| {
+                                        if matches!(e.key.as_ref(), "Tab" | "ArrowRight")
+                                            && !locked.get_untracked()
+                                        {
+                                            next.accept();
+                                        }
+                                    },
                                 ),
-                                view()
-                                    .app_class("flex-row items-center gap-1")
-                                    .child(bots::model_pick(nav, "bot-model", true))
-                                    .child(voice.controls(locked)),
-                                move || {
-                                    next.set_aside();
-                                    voice.release(false);
-                                },
-                                move |e| {
-                                    if matches!(e.key.as_ref(), "Tab" | "ArrowRight")
-                                        && !locked.get_untracked()
-                                    {
-                                        next.accept();
-                                    }
-                                },
-                            ),
-                        ),
-                ),
+                            )
+                    },
+                )),
         )
 }
 
@@ -197,7 +207,11 @@ fn toolbar(nav: Nav, chat: Conversation) -> impl IntoElement {
 }
 
 /// Under an answer: copy it, keep it as a report or a document, and the reports made from it.
-fn message_foot(message: Memo<Option<MessageItem>>, words: Memo<SharedString>) -> AnyElement {
+fn message_foot(
+    _nav: Nav,
+    message: Memo<Option<MessageItem>>,
+    words: Memo<SharedString>,
+) -> AnyElement {
     let key = computed(move || {
         message.with(|m| {
             m.as_ref()
@@ -214,6 +228,41 @@ fn message_foot(message: Memo<Option<MessageItem>>, words: Memo<SharedString>) -
                 // These hold a state of their own, such as an open menu: it goes with the message.
                 .child(dynamic(move || copy_icon("message-copy", words.get())))
                 .child(reports::create_btn(message, words))
+                .child({
+                    #[cfg(target_os = "macos")]
+                    if let Some(code) = _nav.code {
+                        when(
+                            move || super::code::ready(code),
+                            move || {
+                                icon_btn(
+                                    "task-from-message",
+                                    "list-checks",
+                                    "code.fromMessage",
+                                    false,
+                                    move || {
+                                        if let Some(m) = message.get_untracked() {
+                                            let source = crate::tasks::Source::Message {
+                                                thread: m.thread_id.to_string(),
+                                                message: m.key.as_str().to_owned(),
+                                            };
+                                            _nav.tasks.compose(
+                                                code,
+                                                String::new(),
+                                                words.get_untracked().to_string(),
+                                                Some(source),
+                                            );
+                                        }
+                                    },
+                                )
+                            },
+                        )
+                        .into_element()
+                    } else {
+                        view().into_element()
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    view().into_element()
+                })
                 .child(dynamic(move || {
                     let identity = message.with(|m| {
                         m.as_ref().map(|m| {

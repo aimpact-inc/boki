@@ -51,6 +51,19 @@ enum DesktopCmd {
     Board(crate::board::BoardAction),
     TaskCommand(TaskCommand, Answer<TaskDone>),
     Tasks(TaskQuery, Answer<TaskView>),
+    CodeRecovery(Answer<Option<crate::managed::Active>>),
+    Manage(
+        String,
+        u64,
+        crate::managed::Action,
+        Answer<Option<crate::managed::Report>>,
+    ),
+    PreviewProject(
+        String,
+        Option<String>,
+        Option<String>,
+        Answer<crate::tasks::Project>,
+    ),
     Shutdown(tokio::sync::oneshot::Sender<()>),
     SetRemoteEnabled(bool),
     SetTunnelUrl(String),
@@ -589,6 +602,31 @@ impl StoreBackend for DesktopHostBackend {
             });
         }
     }
+    fn preview_project(
+        &self,
+        folder: String,
+        remote: Option<String>,
+        target: Option<String>,
+        answer: Answer<crate::tasks::Project>,
+    ) {
+        let _ = self
+            .tx
+            .send(DesktopCmd::PreviewProject(folder, remote, target, answer));
+    }
+    fn active_code_task(&self, answer: Answer<Option<crate::managed::Active>>) {
+        let _ = self.tx.send(DesktopCmd::CodeRecovery(answer));
+    }
+    fn manage(
+        &self,
+        task: String,
+        revision: u64,
+        action: crate::managed::Action,
+        answer: Answer<Option<crate::managed::Report>>,
+    ) {
+        let _ = self
+            .tx
+            .send(DesktopCmd::Manage(task, revision, action, answer));
+    }
     fn task_command(&self, command: TaskCommand, answer: Answer<TaskDone>) {
         let _ = self.tx.send(DesktopCmd::TaskCommand(command, answer));
     }
@@ -1075,6 +1113,8 @@ fn attach_backend(store: BokiStore, ask: bool) {
         tx: cmd_tx.clone(),
     }));
     let place = Place::choose();
+    #[cfg(target_os = "macos")]
+    let code_feed = use_context::<crate::code::AccessFeed>();
     let browsers = Browsers::new(place.browser_dir());
     provide_context(browsers.clone());
 
@@ -1094,6 +1134,8 @@ fn attach_backend(store: BokiStore, ask: bool) {
                     return;
                 }
             };
+            #[cfg(target_os = "macos")]
+            let _monitor = code_feed.map(|feed| feed.monitor(bridge.code_dependencies()));
             let data = root.parent().map(Path::to_path_buf).unwrap_or_default();
             let opening = browsers.clone();
             tokio::spawn(async move { opening.open().await });
@@ -1174,6 +1216,18 @@ fn attach_backend(store: BokiStore, ask: bool) {
                                 DesktopCmd::ListMcpTools(_,ticket)=>DesktopUpdate::McpTools(ticket,McpState::Failed(McpProblem::Other)),
                                 DesktopCmd::AddRemoteMcp{done,..}|DesktopCmd::SetMcpToken(_,_,done)=>{
                                     let _=done.send(Err(notice.into()));
+                                    continue;
+                                }
+                                DesktopCmd::PreviewProject(_,_,_,answer)=>{
+                                    let _=answer.send(Err(TaskError::Updating));
+                                    continue;
+                                }
+                                DesktopCmd::CodeRecovery(answer)=>{
+                                    let _=answer.send(Err(TaskError::Updating));
+                                    continue;
+                                }
+                                DesktopCmd::Manage(_,_,_,answer)=>{
+                                    let _=answer.send(Err(TaskError::Updating));
                                     continue;
                                 }
                                 DesktopCmd::TaskCommand(_,answer)=>{
@@ -1661,6 +1715,27 @@ fn attach_backend(store: BokiStore, ask: bool) {
                             }
                             // Beside the loop: a folder on a slow disk holds up nobody else, and
                             // the snapshot below has nothing about tasks.
+                            DesktopCmd::PreviewProject(folder, remote, target, answer) => {
+                                let bridge = Arc::clone(&bridge);
+                                tokio::spawn(async move {
+                                    let _=answer.send(bridge.preview_project(&folder,remote.as_deref(),target.as_deref()).await);
+                                });
+                                continue;
+                            }
+                            DesktopCmd::CodeRecovery(answer) => {
+                                let bridge=Arc::clone(&bridge);
+                                tokio::spawn(async move{
+                                    let _=answer.send(bridge.active_code_task().await);
+                                });
+                                continue;
+                            }
+                            DesktopCmd::Manage(task, revision, action, answer) => {
+                                let bridge = Arc::clone(&bridge);
+                                tokio::spawn(async move {
+                                    let _=answer.send(bridge.manage(&task,revision,action).await);
+                                });
+                                continue;
+                            }
                             DesktopCmd::TaskCommand(command, answer) => {
                                 let bridge = Arc::clone(&bridge);
                                 tokio::spawn(async move {

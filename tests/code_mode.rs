@@ -11,7 +11,11 @@ use std::time::Duration;
 
 use boki_app::code::CodeStore;
 use boki_app::desktop::desktop_shell;
-use boki_app::store::{BokiState, BokiStore, DesktopTab};
+use boki_app::managed::{Action, Phase, Report};
+use boki_app::store::{
+    ApprovalChoice, ApprovalTier, BokiState, BokiStore, DesktopTab, NeedsYouReason,
+    PendingApproval, ThreadKind, ThreadStatus, ThreadSummary, TurnId,
+};
 use boki_app::ui::ensure_boki_theme;
 use nsh_core::geometry::{Points, Size};
 use nsh_core::platform::Os;
@@ -207,19 +211,31 @@ fn read_frame(from: &mut impl std::io::Read) -> Option<(u8, Vec<u8>)> {
 }
 
 /// The window finds its socket here, so one test runs at a time.
-static SOCKET: Mutex<Option<PathBuf>> = Mutex::new(None);
+static SOCKET: Mutex<Option<(PathBuf, bool)>> = Mutex::new(None);
 static TURN: Mutex<()> = Mutex::new(());
+static ACCESS: Mutex<Option<tokio::sync::watch::Sender<Option<String>>>> = Mutex::new(None);
 
 #[component]
 fn Window() -> impl IntoElement {
     ensure_boki_theme();
-    provide_context(BokiStore::new_with_state(BokiState {
+    let store = BokiStore::new_with_state(BokiState {
         tray_ready: true,
         desktop_tab: DesktopTab::Team,
         ..BokiState::default()
+    });
+    let socket = SOCKET.lock().unwrap().clone();
+    let cold = socket.as_ref().is_some_and(|(_, cold)| *cold);
+    store.attach_backend(std::rc::Rc::new(BoardFixture {
+        store,
+        cold,
+        active: std::cell::Cell::new(cold),
+        ..Default::default()
     }));
-    if let Some(socket) = SOCKET.lock().unwrap().clone() {
-        provide_context(CodeStore::follow(socket));
+    provide_context(store);
+    if let Some((socket, _)) = socket {
+        let (access, events) = tokio::sync::watch::channel(cold.then(|| "code.ghOffline".into()));
+        *ACCESS.lock().unwrap() = Some(access);
+        provide_context(CodeStore::follow_with_access(socket, events));
     }
     nsh_core::element::desktop::window()
         .id("main")
@@ -234,13 +250,17 @@ struct Test {
 }
 
 fn open(terminals: Vec<Value>, prepare: impl FnOnce(&mut Core)) -> Test {
+    open_with_task(terminals, prepare, false)
+}
+
+fn open_with_task(terminals: Vec<Value>, prepare: impl FnOnce(&mut Core), cold: bool) -> Test {
     let turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
     // The path of a socket has to be short.
     let dir = tempfile::tempdir_in("/tmp").expect("a directory");
     let socket = dir.path().join("hc.sock");
     let core = Fake::start(&socket, terminals);
     prepare(&mut core.lock());
-    *SOCKET.lock().unwrap() = Some(socket);
+    *SOCKET.lock().unwrap() = Some((socket, cold));
     let mut app = start();
     app.wait_for("id:home-page").expect("a window");
     Test {
@@ -387,7 +407,9 @@ fn the_inbox_shows_what_waits_in_many_projects() -> Result<(), String> {
             &format!("Task {n:02}"),
         )
     });
-    let mut t = open(terminals.collect(), |_| {});
+    let mut t = open(terminals.collect(), |core| {
+        core.shows.push(frame(4, DATA, b"Results on screen"));
+    });
     t.app.wait_for(FIVE)?;
     t.app.press("id:mode-code")?;
     t.app.wait_for("id:code-inbox-page")?;
@@ -432,6 +454,7 @@ fn the_inbox_shows_what_waits_in_many_projects() -> Result<(), String> {
     let core = t.core.clone();
     t.app
         .wait_until("the terminal", SOON, |_| core.opened() == ["t5"])?;
+    t.app.wait_for("Results on screen")?;
     t.app.press("id:code-back")?;
     t.app.wait_for("id:code-inbox-page")?;
     assert_eq!(counts(&t.app), (3, 2, 3));
@@ -455,6 +478,26 @@ fn the_inbox_shows_what_waits_in_many_projects() -> Result<(), String> {
     t.core.tell(&status_at("t5", "done", 11));
     t.app.wait_for("52 in progress")?;
     assert_eq!(counts(&t.app), (2, 2, 4));
+    Ok(())
+}
+
+#[test]
+fn the_inbox_keeps_a_result_if_its_terminal_never_opens() -> Result<(), String> {
+    let mut t = open(
+        vec![terminal("t1", Some("codex"), "done", "Unseen")],
+        |_| {},
+    );
+    t.app.press("id:mode-code")?;
+    t.app.wait_for("id:code-inbox-row >> text:Unseen")?;
+    assert_eq!(inbox(&t.app, "Ready for you"), 1);
+    // The subscription lives, but new connections fail.
+    t.core.lock().away = true;
+    t.app.press("id:code-inbox-row >> text:Unseen")?;
+    t.app.wait_for_within("id:code-lost", SOON)?;
+    assert!(t.core.opened().is_empty());
+    t.app.press("id:code-back")?;
+    t.app.wait_for("id:code-inbox-page")?;
+    assert_eq!(inbox(&t.app, "Ready for you"), 1);
     Ok(())
 }
 
@@ -876,5 +919,286 @@ fn without_a_core_there_is_no_code_mode() -> Result<(), String> {
     let mut app = start();
     app.wait_for("id:home-page")?;
     assert!(app.screen().id("mode-code").is_err());
+    Ok(())
+}
+
+#[test]
+fn an_offline_restart_can_stop_the_attempt_without_opening_the_board() -> Result<(), String> {
+    let mut t = open_with_task(vec![], |_| {}, true);
+    t.app.press("id:mode-code")?;
+    t.app.wait_for("id:code-unavailable")?;
+    t.app.wait_for("id:task-stop")?;
+    assert!(t.app.screen().id("task-board").is_err());
+    t.app.press("id:task-stop")?;
+    t.app.wait_for_gone("id:task-stop", SOON)?;
+    assert!(t.core.opened().is_empty());
+    Ok(())
+}
+
+#[test]
+fn github_loss_hides_the_inbox_board_and_search_results() -> Result<(), String> {
+    let mut t = open(
+        vec![terminal("t1", Some("codex"), "blocked", "Separate project")],
+        |_| {},
+    );
+    let access = ACCESS.lock().unwrap().take().unwrap();
+    t.app.press("id:mode-code")?;
+    t.app.wait_for("id:code-inbox-page")?;
+    access.send_replace(Some("code.ghLogin".into()));
+    t.app.wait_for("id:code-unavailable")?;
+    assert!(!t.app.shows("Separate project"));
+    assert!(t.app.screen().id("code-board").is_err());
+    t.app.press_key("mod+k")?;
+    t.app.type_text("text:Go to…", "Separate project")?;
+    assert!(!t.app.shows("Separate project · alpha"));
+    t.app.press_key("escape")?;
+    access.send_replace(None);
+    t.app
+        .wait_for_within("id:code-inbox-row >> text:Separate project", SOON)?;
+    assert!(t.core.opened().is_empty());
+    Ok(())
+}
+
+use boki_app::tasks::{
+    Answer, GitHubBinding, Project, Task, TaskAction, TaskCommand, TaskDone, TaskQuery, TaskState,
+    TaskTotals, TaskView,
+};
+
+#[derive(Default)]
+struct BoardFixture {
+    store: BokiStore,
+    project: std::cell::RefCell<Option<Project>>,
+    tasks: std::cell::RefCell<Vec<Task>>,
+    cold: bool,
+    active: std::cell::Cell<bool>,
+}
+
+impl boki_app::store::StoreBackend for BoardFixture {
+    fn active_code_task(&self, answer: Answer<Option<(String, u64, u64)>>) {
+        let _ = answer.send(Ok(self.active.get().then(|| ("task1".into(), 1, 7))));
+    }
+
+    fn tasks(&self, query: TaskQuery, answer: Answer<TaskView>) {
+        assert!(!self.cold, "recovery must not read the board");
+        let projects: Vec<_> = self.project.borrow().iter().cloned().collect();
+        let tasks: Vec<_> = self
+            .tasks
+            .borrow()
+            .iter()
+            .filter(|t| query.project.as_ref().is_none_or(|id| t.project == *id))
+            .cloned()
+            .collect();
+        let totals = TaskTotals {
+            todo: tasks.len(),
+            ..Default::default()
+        };
+        let _ = answer.send(Ok(TaskView {
+            active: None,
+            phases: Default::default(),
+            projects,
+            tasks,
+            next: None,
+            totals,
+            newer_projects: vec![],
+            newer_tasks: vec![],
+        }));
+    }
+
+    fn manage(&self, id: String, revision: u64, action: Action, answer: Answer<Option<Report>>) {
+        assert_eq!((id.as_str(), revision), ("task1", 1));
+        let phase = match action {
+            Action::Inspect if self.active.get() => Phase::Running,
+            Action::Inspect => {
+                let _ = answer.send(Ok(None));
+                return;
+            }
+            Action::Start => {
+                assert!(!self.active.replace(true));
+                self.store.update(|state| {
+                    let id = SharedString::from("code-123");
+                    let turn = TurnId::new("turn-1");
+                    state.threads.push(ThreadSummary {
+                        id: id.clone(),
+                        title: "Test task".into(),
+                        subtitle: SharedString::default(),
+                        kind: ThreadKind::Task,
+                        status: ThreadStatus::NeedsYou,
+                        needs_you_reason: Some(NeedsYouReason::ToolApproval),
+                        review_seq: 0,
+                        unread: false,
+                        active_turn_id: Some(turn.clone()),
+                        runtime_label: "pi".into(),
+                        tool_gate_supported: true,
+                    });
+                    state.pending_approvals.insert(
+                        id,
+                        PendingApproval {
+                            approval_id: "approval-1".into(),
+                            attempt_id: "attempt-1".into(),
+                            turn_id: turn,
+                            tier: ApprovalTier::ToolGate,
+                            reason: NeedsYouReason::ToolApproval,
+                            actor: "Pi".into(),
+                            target: "Write tests".into(),
+                            impact: "Update the working copy".into(),
+                            tool_name: Some("write".into()),
+                            allow_always_on_desktop: false,
+                            choices: vec![
+                                ApprovalChoice {
+                                    id: "approve-once".into(),
+                                    label: "Allow".into(),
+                                    approve: true,
+                                    desktop_only: false,
+                                },
+                                ApprovalChoice {
+                                    id: "reject".into(),
+                                    label: "Reject".into(),
+                                    approve: false,
+                                    desktop_only: false,
+                                },
+                            ],
+                        },
+                    );
+                });
+                Phase::Running
+            }
+            Action::Stop(generation) => {
+                assert_eq!(generation, 7);
+                assert!(self.active.replace(false));
+                self.store.update(|state| state.pending_approvals.clear());
+                Phase::Stopped
+            }
+            Action::Retry(generation) => {
+                assert_eq!(generation, 7);
+                assert!(!self.active.get());
+                Phase::Review
+            }
+        };
+        let _ = answer.send(Ok(Some(Report {
+            generation: if phase == Phase::Review { 8 } else { 7 },
+            phase,
+            summary: format!("Fixture {phase:?}"),
+            checkout: "/work/fixture".into(),
+            base: "ace123".into(),
+            diff: String::new(),
+            check: String::new(),
+            terminal: Some("t23".into()),
+            thread: "code-123".into(),
+        })));
+    }
+
+    fn preview_project(
+        &self,
+        folder: String,
+        remote: Option<String>,
+        target: Option<String>,
+        answer: Answer<Project>,
+    ) {
+        let _ = answer.send(Ok(Project {
+            id: "test-project".into(),
+            common_dir: format!("{folder}/.git"),
+            root: folder,
+            core_id: Some("fixture".into()),
+            binding: Some(GitHubBinding {
+                host: "github.com".into(),
+                account_id: 1,
+                repository_id: 12,
+                full_name: "smith/widgets".into(),
+                remote: remote.unwrap_or_else(|| "origin".into()),
+                base_sha: "ace123".into(),
+            }),
+            target: Some(target.unwrap_or_else(|| "main".into())),
+            created_at: 1,
+            revision: 1,
+        }));
+    }
+
+    fn task_command(&self, command: TaskCommand, answer: Answer<TaskDone>) {
+        let id = match command.action {
+            TaskAction::Confirm { project } => {
+                let id = project.id.clone();
+                self.project.replace(Some(project));
+                id
+            }
+            TaskAction::Create {
+                project,
+                brief,
+                source,
+                parent,
+            } => {
+                assert!(
+                    source.is_none(),
+                    "an external terminal must have no persistent session reference"
+                );
+                assert_eq!(project, "test-project");
+                let id = String::from("task1");
+                self.tasks.borrow_mut().push(Task {
+                    id: id.clone(),
+                    project,
+                    brief,
+                    source,
+                    parent,
+                    dependencies: Default::default(),
+                    order: 1,
+                    state: TaskState::Todo,
+                    pause_reason: String::new(),
+                    created_at: 1,
+                    updated_at: 1,
+                    revision: 1,
+                });
+                id
+            }
+            _ => panic!("the owner did not request this command"),
+        };
+        let _ = answer.send(Ok(TaskDone {
+            id,
+            revision: 1,
+            created: true,
+        }));
+    }
+}
+
+#[test]
+fn a_session_becomes_a_task_only_after_the_owner_confirms_a_project() -> Result<(), String> {
+    let mut t = open(
+        vec![terminal("t1", Some("codex"), "working", "Export dates")],
+        |_| {},
+    );
+    t.app.press("id:mode-code")?;
+    t.app.press("id:code-board")?;
+    t.app.wait_for("id:task-board")?;
+    assert!(t.app.screen().id("task-open").is_err());
+    t.app.press("id:code-session")?;
+    t.app.press("id:task-from-session")?;
+    t.app.wait_for("id:task-draft")?;
+    t.app.press("id:project-add")?;
+    t.app.type_text("id:project-folder", "/tmp/widgets")?;
+    t.app.press("id:project-verify")?;
+    t.app.wait_for("github.com/smith/widgets · #12")?;
+    t.app.press("id:project-confirm")?;
+    t.app.wait_for("id:task-draft")?;
+    t.app.press("id:task-save")?;
+    t.app.wait_for("id:task-open")?;
+    t.app
+        .wait_for("1 to do · 0 working · 0 awaiting review · 0 paused · 0 cancelled")?;
+    t.app.press("id:task-open")?;
+    t.app.wait_for("id:task-start")?;
+    t.app.press("id:task-start")?;
+    t.app.wait_for("Fixture Running")?;
+    t.app.wait_for("id:side-approval-bar")?;
+    assert!(t.app.screen().enabled("id:side-approve-once")?);
+    assert!(t.app.screen().enabled("id:side-approve-reject")?);
+    assert!(t.app.screen().id("task-edit").is_err());
+    let access = ACCESS.lock().unwrap().take().unwrap();
+    access.send_replace(Some("code.ghOffline".into()));
+    t.app.wait_for("id:code-unavailable")?;
+    assert!(t.app.screen().id("side-approve-once").is_err());
+    t.app.press("id:task-stop")?;
+    t.app.wait_for_gone("id:task-stop", SOON)?;
+    access.send_replace(None);
+    t.app.wait_for("Fixture Stopped")?;
+    t.app.press("id:task-start")?;
+    t.app.wait_for("Fixture Review")?;
+    assert!(t.core.heard(DATA).is_empty());
     Ok(())
 }

@@ -839,7 +839,10 @@ pub fn side_chat(nav: Nav) -> impl IntoElement {
                             .child(caption(move || look.get().word()))
                     },
                 ))
-                .child(when(move || of_bot.get(), move || side_menu(nav, at)))
+                .child(when(
+                    move || of_bot.get() && !at.with(|id| crate::managed::owns(id)),
+                    move || side_menu(nav, at),
+                ))
                 .child(close_btn(nav)),
         )
         .child(chat::side_chat(nav, at))
