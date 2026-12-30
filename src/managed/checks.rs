@@ -1,4 +1,4 @@
-//! Runs the checks of a project on a version, one at a time, in a fresh copy that is gone afterwards.
+//! Runs each project check in a fresh checkout. Only identifiable, clean copies are removed.
 //!
 //! Boki owns the processes itself. `hc` would keep the output only as lines of a terminal, can't take
 //! its own environment away from a program, and leaves what detached itself running when it ends one.
@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -59,10 +59,33 @@ pub(super) struct Started {
     commit: String,
     check: Check,
     copy: PathBuf,
+    /// None until the detached checkout was created and its identity committed.
+    owner: Option<CheckCopy>,
     output: PathBuf,
     at: u64,
     #[serde(skip)]
     version: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct CheckCopy {
+    git_dir: PathBuf,
+    directory: (u64, u64),
+    admin: (u64, u64),
+}
+
+impl CheckCopy {
+    fn identify(copy: &Path, git_dir: PathBuf) -> Option<Self> {
+        let identity = |path: &Path| {
+            let meta = fs::symlink_metadata(path).ok()?;
+            (meta.is_dir() && path.canonicalize().ok()? == path).then_some((meta.dev(), meta.ino()))
+        };
+        Some(Self {
+            directory: identity(copy)?,
+            admin: identity(&git_dir)?,
+            git_dir,
+        })
+    }
 }
 
 struct Ended {
@@ -226,7 +249,7 @@ impl Controller {
             let _turn = turn;
             let mut next = Some((basis, started));
             while let Some((basis, mut started)) = next.take() {
-                let ended = this.run_one(&basis.project, &started, &stop).await;
+                let ended = this.run_one(&basis.project, &mut started, &stop).await;
                 if let Err(why) = this.end_check(&mut started, ended).await {
                     let unkept = (started.task.clone(), why.to_string());
                     this.checks.lose(Some(unkept));
@@ -284,6 +307,7 @@ impl Controller {
             candidate: candidate.to_owned(),
             commit: version.commit.clone(),
             copy: root.join("worktrees").join(&request),
+            owner: None,
             output: root.join(OUTPUT).join(format!("{request}.log")),
             at: now(),
             check,
@@ -305,7 +329,30 @@ impl Controller {
         Ok(Some((basis, started)))
     }
 
-    async fn run_one(&self, project: &Project, started: &Started, stop: &Arc<AtomicBool>) -> Ended {
+    async fn run_one(
+        &self,
+        project: &Project,
+        started: &mut Started,
+        stop: &Arc<AtomicBool>,
+    ) -> Ended {
+        let (tools, repo, copy, commit) = (
+            self.tools(),
+            project.clone(),
+            started.copy.clone(),
+            started.commit.clone(),
+        );
+        let opened = blocking(move || {
+            let admin = checkout::open(&tools, &repo, &copy, &commit)?;
+            CheckCopy::identify(&copy, admin).ok_or(TaskError::BindingChanged)
+        })
+        .await;
+        let Ok(owner) = opened else {
+            return Ended::unfinished("There was no copy to run it in.");
+        };
+        started.owner = Some(owner);
+        if self.save_check(started, true).await.is_err() {
+            return Ended::unfinished(&kept(&started.copy));
+        }
         let (tools, project, started) = (self.tools(), project.clone(), started.clone());
         let (trees, stop) = (self.checks.trees(), stop.clone());
         let environment = self.checks.environment.clone();
@@ -377,10 +424,10 @@ impl Controller {
 
     async fn recover_check(&self, mut started: Started, ended: bool) -> Result<(), TaskError> {
         let project = self.tasks.basis(&started.task).await?.project;
-        let (tools, copy) = (self.tools(), started.copy.clone());
+        let (tools, saved) = (self.tools(), started.clone());
         let gone = blocking(move || {
             let git = checkout::git(&tools, &project, None)?;
-            Ok(ended && remove(&git, &project, &copy))
+            Ok(ended && remove(&git, &project, &saved))
         });
         let mut result = Ended::unfinished("Boki ended while it ran.");
         if !gone.await.unwrap_or(false) {
@@ -472,9 +519,9 @@ fn run(
     // Anew each time: whatever ran since can have set up more programs.
     let git = |copy| checkout::git(tools, project, copy);
     let copy = &*started.copy;
-    let mut ended = if checkout::open(tools, project, copy, &started.commit).is_err() {
-        Ended::unfinished("There was no copy to run it in.")
-    } else if !git(Some(copy)).is_ok_and(|git| candidate::is_in(&git, copy, &started.commit)) {
+    let mut ended = if !git(Some(copy)).is_ok_and(|git| {
+        owned(&git, project, started) && candidate::is_in(&git, copy, &started.commit)
+    }) {
         Ended::unfinished("The files of its copy were not those of this version.")
     } else {
         let mut ended = in_copy(started, trees, clean(environment), stop);
@@ -484,7 +531,7 @@ fn run(
         }
         ended
     };
-    if !git(None).is_ok_and(|git| remove(&git, project, copy)) {
+    if !git(None).is_ok_and(|git| remove(&git, project, started)) {
         ended.limits.push(kept(copy));
     }
     ended
@@ -605,24 +652,59 @@ fn changed(git: &Git, copy: &Path) -> bool {
         .is_ok_and(|answer| !answer.is_empty())
 }
 
-/// Only a copy that Boki made, and in which nothing runs. It holds nothing but the version and what
-/// the check wrote.
-fn remove(git: &Git, project: &Project, copy: &Path) -> bool {
-    if fs::symlink_metadata(copy).is_err() {
-        return true;
-    }
-    let is_ours = crate::git::repository(copy).is_some_and(|found| {
-        found.copy.as_deref() == Some(copy)
-            && found.git_dir().as_deref() == Some(Path::new(&project.common_dir))
-    });
-    let Some(name) = copy.to_str().filter(|_| is_ours) else {
+// Common Git storage is shared by all of a project's worktrees. It cannot prove
+// which checkout occupies a path after a crash or a move.
+fn owned(git: &Git, project: &Project, started: &Started) -> bool {
+    let Some(expected) = &started.owner else {
         return false;
     };
-    if !working_in(copy).is_ok_and(|found| found.is_empty()) {
+    let copy = &started.copy;
+    let Ok(admin) = checkout::location(git, copy, "--git-dir") else {
+        return false;
+    };
+    CheckCopy::identify(copy, admin).as_ref() == Some(expected)
+        && checkout::location(git, copy, "--show-toplevel")
+            .as_ref()
+            .ok()
+            == Some(copy)
+        && checkout::location(git, copy, "--git-common-dir")
+            .is_ok_and(|d| d == Path::new(&project.common_dir))
+        && fs::read_to_string(expected.git_dir.join("HEAD"))
+            .is_ok_and(|head| head.trim_end() == started.commit)
+}
+
+fn remove(git: &Git, project: &Project, started: &Started) -> bool {
+    let copy = &started.copy;
+    if let Err(e) = fs::symlink_metadata(copy) {
+        return e.kind() == std::io::ErrorKind::NotFound;
+    }
+    let Some(name) = copy.to_str() else {
+        return false;
+    };
+    if started.owner.is_none()
+        || !working_in(copy).is_ok_and(|found| found.is_empty())
+        || !owned(git, project, started)
+    {
         return false;
     }
     let root = Path::new(&project.root);
-    let remove = ["worktree", "remove", "--force", name];
+    // A check can generate ignored files too. Never discard them or force past Git's final check.
+    if !git
+        .read(
+            copy,
+            &[
+                "status",
+                "--porcelain=v1",
+                "--untracked-files=all",
+                "--ignored",
+                "-z",
+            ],
+        )
+        .is_ok_and(|v| v.is_empty())
+    {
+        return false;
+    }
+    let remove = ["worktree", "remove", name];
     let done = checkout::work(git, root, &remove, &[], &[]);
     done.is_ok_and(|answer| answer.code == Some(0))
 }

@@ -500,7 +500,7 @@ impl Desk {
         self.pending.set(action != Action::Inspect);
         self.owner.run(|| {
             spawn(async move {
-                let (mut next, mut phase) = (action, None);
+                let mut next = action;
                 loop {
                     let result =
                         ask(|answer| self.store.manage(id.clone(), revision, next, answer)).await;
@@ -508,6 +508,7 @@ impl Desk {
                         return;
                     }
                     self.pending.set(false);
+                    let phase;
                     let mut trouble = None;
                     let on_page = || {
                         self.screen.with_untracked(
