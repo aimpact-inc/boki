@@ -5,7 +5,7 @@ use crate::command::Tools;
 use crate::execution::{self, Launch, Receipt};
 use crate::rows::{json_change, keys};
 use crate::tasks::{
-    Agent, By, Project, Step, Task, TaskAction, TaskError, TaskState, TaskStore, decide,
+    Agent, By, Project, Step, Task, TaskAction, TaskChange, TaskError, TaskState, TaskStore, decide,
 };
 use byok_bot_collaboration::{PersonId, ThreadId, rules::Ending, views::Views};
 use byok_kernel::TenantId;
@@ -15,7 +15,7 @@ use byok_store::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, PoisonError};
 use tokio::sync::{Mutex, MutexGuard};
 
@@ -285,13 +285,14 @@ impl Controller {
         let guard = self.gate.lock().await;
         self.refuse_while_merging(action).await?;
         match action {
-            TaskAction::Change { task, .. }
-                if self
-                    .load(task)
-                    .await?
-                    .is_some_and(|r| r.report.phase.is_open()) =>
-            {
-                return Err(error("Stop this attempt before editing the task."));
+            TaskAction::Change { task, change, .. } => {
+                if let Some(run) = self.load(task).await?
+                    && run.report.phase.is_open()
+                    && !(run.report.phase == Phase::Running
+                        && matches!(change, TaskChange::Pause { .. } | TaskChange::Resume))
+                {
+                    return Err(error("Stop this attempt before editing the task."));
+                }
             }
             TaskAction::Rebind { .. }
                 if !self.pending().await?.is_empty() || !self.open_checks().await?.is_empty() =>
@@ -309,9 +310,12 @@ impl Controller {
     /// is for the verdict, and must not hold up the work on it.
     async fn verify_run(&self, run: &Run) -> Result<(Task, Project, PathBuf, String), TaskError> {
         let (task, project, ready, github) = self.tasks.verified_task(&run.task).await?;
-        if task.revision != run.revision
-            || task.state != TaskState::Todo
-            || ready.core_id != run.core
+        if task.state != TaskState::Todo || !task.dependencies.is_empty() {
+            return Err(TaskError::Refused(
+                "Resume the task and resolve its dependencies first.",
+            ));
+        }
+        if ready.core_id != run.core
             || project.revision != run.project_revision
             || project.common_dir != run.common
         {
@@ -323,6 +327,9 @@ impl Controller {
     /// Right before the launch it also has to begin where the task goes now.
     pub(super) async fn verify_launch(&self, run: &Run) -> Result<PathBuf, TaskError> {
         let (task, project, socket, github) = self.verify_run(run).await?;
+        if task.revision != run.revision {
+            return Err(TaskError::Stale);
+        }
         if self.base(&task, &project, github).await? != run.report.base {
             return Err(TaskError::BindingChanged);
         }
@@ -330,7 +337,7 @@ impl Controller {
         Ok(socket)
     }
 
-    async fn base(
+    pub(super) async fn base(
         &self,
         task: &Task,
         project: &Project,
@@ -348,7 +355,7 @@ impl Controller {
     async fn verify_copy(&self, run: &Run, project: &Project, idle: bool) -> Result<(), TaskError> {
         let (tools, project, run) = (self.tools(), project.clone(), run.clone());
         blocking(move || {
-            let copy = Path::new(&run.report.checkout);
+            let copy = checkout::original(&run)?;
             let git = checkout::git(&tools, &project, Some(copy))?;
             checkout::verify(&git, &run)?;
             if idle { checkout::idle(copy) } else { Ok(()) }
@@ -374,7 +381,17 @@ impl Controller {
             .as_ref()
             .filter(|l| l.attempt == attempt && run.report.phase == Phase::Running)
             .ok_or(TaskError::Stale)?;
-        let (_, project, ..) = self.verify_run(&run).await?;
+        let (task, project, ..) = self.verify_run(&run).await?;
+        // Only pause and resume are permitted during execution. Resume changes
+        // the task revision, not the work that this particular attempt was given.
+        if task.revision != run.revision {
+            let basis = self.tasks.basis(&run.task).await?;
+            if basis.task.revision != task.revision
+                || basis.facts(None, super::judge::now())?.brief() != run.brief
+            {
+                return Err(TaskError::Stale);
+            }
+        }
         self.verify_copy(&run, &project, false).await?;
         let live = execution::inspect(launch)
             .await
@@ -660,14 +677,16 @@ impl Controller {
 
     /// Each step can be done again after a crash, and then gives the same.
     async fn submit(&self, run: &Run) -> Result<(), TaskError> {
-        let basis = self.tasks.basis(&run.task).await?;
         let made = match &run.made {
             Some(made) => made.clone(),
             None => {
-                let (tools, project, copy) = (self.tools(), basis.project.clone(), run.clone());
-                let (title, record) = (basis.task.brief.title.clone(), basis.record.clone());
+                // Recovery enters here too. A temporary index still writes objects and refs.
+                let basis = self.tasks.basis(&run.task).await?;
+                let (task, project, ..) = self.verify_run(run).await?;
+                let (tools, copy) = (self.tools(), run.clone());
+                let (title, record) = (task.brief.title, basis.record);
                 let (made, diff) = blocking(move || {
-                    let dir = Path::new(&copy.report.checkout);
+                    let dir = checkout::original(&copy)?;
                     let git = checkout::git(&tools, &project, Some(dir))?;
                     let made = candidate::make(&git, &copy, &title, record.candidates())?;
                     let diff = candidate::diff(&git, dir, &copy.report.base, &made.commit);
@@ -684,14 +703,12 @@ impl Controller {
                 made
             }
         };
-        let ready = self.tasks.verified_task(&run.task).await?;
+        let (_, project, ..) = self.verify_run(run).await?;
+        self.verify_copy(run, &project, true).await?;
         let _guard = self.gate.lock().await;
         let Some(mut run) = self.again(run, Phase::Collecting).await? else {
             return Ok(());
         };
-        if ready.1.common_dir != run.common {
-            return Err(TaskError::BindingChanged);
-        }
         self.put_up(&run, made).await?;
         run.set(Phase::Ended, "");
         self.save(&mut run, None).await
@@ -710,7 +727,7 @@ impl Controller {
             };
             let (tools, copy) = (this.tools(), run.clone());
             let diff = blocking(move || {
-                let git = checkout::git(&tools, &project, Some(copy.report.checkout.as_ref()))?;
+                let git = checkout::git(&tools, &project, Some(checkout::original(&copy)?))?;
                 candidate::unfinished(&git, &copy)
             });
             let diff = diff.await;
@@ -777,6 +794,8 @@ impl Controller {
             }
         }
         if matches!(action, Action::Collect(_)) && run.report.phase == Phase::Held {
+            self.verify_run(&run).await?;
+            checkout::original(&run)?;
             run.set(Phase::Collecting, "Making a version of the changes");
             // The user can have corrected the files since.
             run.made = None;

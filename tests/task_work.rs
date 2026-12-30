@@ -378,6 +378,140 @@ async fn a_process_that_is_left_in_the_copy_holds_up_only_the_version() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn collecting_again_needs_both_services_and_the_original_copy() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let project = shop.project(&host).await;
+    let task = create(
+        &host,
+        &project,
+        "Collect",
+        None,
+        &[makes("mine.txt", "mine")],
+    )
+    .await;
+    let start = host
+        .manage(&task.id, task.revision, Action::Start)
+        .await
+        .unwrap()
+        .unwrap();
+    let copy = Path::new(&start.checkout);
+    until("approval", async || {
+        (!host.snapshot().await.unwrap().pending_approvals.is_empty()).then_some(())
+    })
+    .await;
+    let mut busy = Command::new("/bin/sleep")
+        .arg("60")
+        .current_dir(copy)
+        .spawn()
+        .unwrap();
+    let held = end(&host, &task).await;
+    busy.kill().unwrap();
+    busy.wait().unwrap();
+    assert_eq!(held.phase, Phase::Held);
+
+    let refs = || {
+        git(
+            &shop.repo,
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/boki/candidates",
+            ],
+        )
+    };
+    let collect = async || {
+        host.manage(&task.id, task.revision, Action::Collect(held.generation))
+            .await
+    };
+    shop.code.state("offline");
+    assert!(matches!(collect().await, Err(TaskError::Dependency(_))));
+    assert_eq!(inspect(&host, &task).await, held);
+    assert!(refs().is_empty());
+
+    shop.code.state("ok");
+    let private = git(copy, &["rev-parse", "--absolute-git-dir"]);
+    std::fs::rename(copy.join("mine.txt"), shop.root.join("saved.txt")).unwrap();
+    git(&shop.repo, &["worktree", "remove", &held.checkout]);
+    git(
+        &shop.repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            &held.checkout,
+            &held.base,
+        ],
+    );
+    // Both paths match the run, including the path of the private Git directory.
+    assert_eq!(git(copy, &["rev-parse", "--absolute-git-dir"]), private);
+    write(&copy.join("unrelated.txt"), "someone else's change");
+    assert!(matches!(collect().await, Err(TaskError::BindingChanged)));
+    assert_eq!(inspect(&host, &task).await, held);
+    assert!(refs().is_empty());
+    assert!(look(&host, &task).await.verdict.candidate.is_none());
+    assert_eq!(git(copy, &["status", "--porcelain"]), "?? unrelated.txt");
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pausing_does_not_stop_or_replace_the_running_attempt() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let project = shop.project(&host).await;
+    let task = create(&host, &project, "Pause", None, &[makes("done.txt", "ok")]).await;
+    let start = host
+        .manage(&task.id, task.revision, Action::Start)
+        .await
+        .unwrap()
+        .unwrap();
+    let ask = until("approval", async || {
+        host.snapshot()
+            .await
+            .unwrap()
+            .pending_approvals
+            .into_iter()
+            .find(|a| a.thread_id == start.thread)
+    })
+    .await;
+    let change = |revision, change| TaskAction::Change {
+        task: task.id.clone(),
+        revision,
+        change,
+    };
+    let paused = command(
+        &host,
+        "pause",
+        change(
+            task.revision,
+            TaskChange::Pause {
+                reason: "Wait".into(),
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(
+        host.decide_thread_approval(&ask.thread_id, &ask.approval_id, true, "Approve")
+            .await
+            .is_err()
+    );
+    assert!(!Path::new(&start.checkout).join("done.txt").exists());
+    assert_eq!(inspect(&host, &paused).await.phase, Phase::Running);
+    let resumed = command(&host, "resume", change(paused.revision, TaskChange::Resume))
+        .await
+        .unwrap();
+    let done = end(&host, &resumed).await;
+    assert_eq!(done.phase, Phase::Ended, "{done:?}");
+    assert_eq!(done.thread, start.thread);
+    assert_eq!(done.generation, start.generation);
+    assert_eq!(done.checkout, start.checkout);
+    assert!(done.diff.contains("done.txt"));
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_was_made_for_another_goal_is_no_answer_to_the_new_one() {
     let shop = Shop::new().await;
     let host = shop.open().await;
