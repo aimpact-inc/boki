@@ -1,6 +1,7 @@
 //! What a reviewer has to answer, and nothing that comes close to it.
 
 use serde::Deserialize;
+use serde_json::Value;
 
 use crate::tasks::{Finding, Opinion};
 
@@ -13,15 +14,8 @@ const EVIDENCE_MAX: usize = 1_000;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Answer {
-    verdict: Said,
+    verdict: String,
     findings: Vec<Found>,
-}
-
-#[derive(Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-enum Said {
-    Pass,
-    Block,
 }
 
 #[derive(Deserialize)]
@@ -63,19 +57,29 @@ pub(super) fn read(answer: &str) -> Option<Opinion> {
         let it = it.strip_prefix("json").unwrap_or(it);
         it.strip_prefix('\n')?.strip_suffix("```")
     });
-    let answer: Answer = serde_json::from_str(fenced.unwrap_or(answer)).ok()?;
+    let answer = fenced.unwrap_or(answer);
+    // A list of the values without their names would do for a struct.
+    let shape: Value = serde_json::from_str(answer).ok()?;
+    if !shape.is_object() || !shape["findings"].as_array()?.iter().all(Value::is_object) {
+        return None;
+    }
+    let answer: Answer = serde_json::from_str(answer).ok()?;
+    let passes = match answer.verdict.as_str() {
+        "pass" => true,
+        "block" => false,
+        _ => return None,
+    };
     if !answer.findings.iter().all(Found::is_whole) {
         return None;
     }
     let (blocking, rest): (Vec<_>, Vec<_>) =
         answer.findings.into_iter().partition(|it| it.blocking);
     let all = |found: Vec<Found>| found.into_iter().map(Found::finding).collect();
-    match answer.verdict {
-        // Whatever it calls itself: something has to change.
-        _ if !blocking.is_empty() => Some(Opinion::Blocks {
+    // Whatever it calls itself: something has to change.
+    if !blocking.is_empty() {
+        return Some(Opinion::Blocks {
             findings: all(blocking),
-        }),
-        Said::Pass => Some(Opinion::Passes { remarks: all(rest) }),
-        Said::Block => None,
+        });
     }
+    passes.then(|| Opinion::Passes { remarks: all(rest) })
 }

@@ -248,7 +248,11 @@ fn reason(class: &FailureClass) -> &'static str {
         }
         FailureClass::InputTooLarge => "There was more to read than the model has room for.",
         FailureClass::LimitReached => "The answer was longer than the model may write.",
-        _ => "The model’s service gave no answer.",
+        FailureClass::Provider | FailureClass::Overloaded | FailureClass::ModelUnavailable => {
+            "The model’s service gave no answer."
+        }
+        // The program refuses to send some questions itself, and a broken connection has two ends.
+        _ => "The model’s program or its service gave no answer.",
     }
 }
 

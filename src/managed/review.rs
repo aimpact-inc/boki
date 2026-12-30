@@ -27,7 +27,7 @@ use crate::board::sha256_hex;
 use crate::bridge::{PersonalHostBridge, write_private_atomic};
 use crate::rows::{json_change, keys};
 use crate::tasks::{
-    Agent, By, Evidence, Fact, HostStep, Missing, Opinion, RECORD_FULL, Record, Seat, Step,
+    Agent, By, Evidence, Fact, HostStep, Missing, Opinion, RECORD_FULL, Record, Seat, Stage, Step,
     TaskError, Verdict, Worth, decide,
 };
 
@@ -356,10 +356,14 @@ impl Controller {
                 Missing::TargetMoved { .. } | Missing::OtherRepository
             )
         });
-        if same && here && !moved && !verdict.steps.is_empty() {
-            Ok(())
-        } else {
+        if !same || !here || moved {
             Err(CHANGED)
+        } else if verdict.stage == Stage::Blocked {
+            Err("Another reviewer asked for changes in the last round, so this one was not asked.")
+        } else if verdict.steps.is_empty() {
+            Err(CHANGED)
+        } else {
+            Ok(())
         }
     }
 

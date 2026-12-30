@@ -325,6 +325,47 @@ async fn each_of_two_reviewers_counts_and_the_second_round_is_the_last() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_can_change_nothing_any_more_is_not_asked() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let Ready { task, made, .. } = ready(&host, &shop, 2, &[makes("a.txt", "one")]).await;
+    let blocks = says("block", &[finding(true, "one is wrong")]);
+    shop.model.say(&blocks);
+    shop.model.say(PASS);
+    ask(&host, &task, &made).await.unwrap();
+    over(&host, &task).await;
+    let second = next(&host, &task, &[makes("a.txt", "two")]).await;
+    checked(&host, &task, &second).await;
+    shop.model.say(&blocks);
+    ask(&host, &task, &second).await.unwrap();
+    let work = over(&host, &task).await;
+    assert_eq!(work.verdict.stage, Stage::Blocked);
+    assert_eq!(shop.model.questions().len(), 3);
+    let (opinion, evidence, _) = reviews(&work).pop().unwrap();
+    assert_eq!(opinion, Opinion::Ended);
+    let why = "Another reviewer asked for changes in the last round, so this one was not asked.";
+    assert!(evidence.limits.ends_with(why), "{evidence:?}");
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_question_that_stays_on_this_computer_is_not_put_down_to_the_service() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    // The runtime does not send its own key.
+    let key = runs("printf 'sk-task-%s' work >a.txt");
+    let Ready { task, made, .. } = ready(&host, &shop, 1, &[key]).await;
+    ask(&host, &task, &made).await.unwrap();
+    let work = over(&host, &task).await;
+    assert_eq!(shop.model.questions().len(), 0);
+    let (opinion, evidence, _) = reviews(&work).pop().unwrap();
+    assert_eq!(opinion, Opinion::Ended);
+    let why = "The model’s program or its service gave no answer.";
+    assert!(evidence.limits.ends_with(why), "{evidence:?}");
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn whoever_is_asked_is_held_until_their_answer_is_there() {
     let shop = Shop::new().await;
     let host = shop.open().await;
@@ -360,6 +401,10 @@ async fn only_an_answer_in_the_form_is_an_answer() {
         r#"{"verdict": "pass"}"#.to_owned(),
         r#"{"verdict": "pass", "findings": [], "sure": false}"#.to_owned(),
         r#"{"verdict": "passed", "findings": []}"#.to_owned(),
+        r#"{"verdict": {"pass": null}, "findings": []}"#.to_owned(),
+        r#"{"verdict": "block", "verdict": "pass", "findings": []}"#.to_owned(),
+        r#"["pass", []]"#.to_owned(),
+        r#"{"verdict": "pass", "findings": [[false, "a", "a", "a"]]}"#.to_owned(),
         says("block", &[finding(false, "a wish")]),
         says("pass", &[empty]),
         says("pass", &vec![finding(false, "many"); 51]),
