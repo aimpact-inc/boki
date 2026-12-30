@@ -148,6 +148,24 @@ impl TaskStore {
         Ok((tasks, newer, said))
     }
 
+    /// Every task that this Boki can read of the projects that `ready` is for, with the folder.
+    #[cfg(target_os = "macos")]
+    pub(crate) async fn of_account(
+        &self,
+        ready: &super::Ready,
+    ) -> Result<Vec<(super::Task, String)>, TaskError> {
+        let mut all = vec![];
+        for project in self.projects().await?.0 {
+            let account = project.binding.as_ref().map(|it| it.account_id);
+            if project.core_id.as_ref() == Some(&ready.core_id) && account == Some(ready.account_id)
+            {
+                let tasks = self.tasks(PROJECT, &project.id).await?.0;
+                all.extend(tasks.into_iter().map(|it| (it, project.root.clone())));
+            }
+        }
+        Ok(all)
+    }
+
     #[cfg(target_os = "macos")]
     pub(crate) async fn automatic_projects(
         &self,

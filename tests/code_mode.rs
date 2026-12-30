@@ -1875,6 +1875,7 @@ fn without_github_the_sessions_work_and_the_board_tells_why() -> Result<(), Stri
     Ok(())
 }
 
+use boki_app::board::CodeWait;
 use boki_app::delivery::{
     Aim, Blocked, Change, Delivery, FolderNow, Kind, Outcome as CameOfIt, Place, Preview, Unclear,
     Verdict as Merges,
@@ -1882,7 +1883,7 @@ use boki_app::delivery::{
 use boki_app::managed::advance::{
     AutoStep, Automation, Before, Ground, Idle, Intent, Need, Next, Waits,
 };
-use boki_app::managed::{Handover, Leftover, Merge, Pull, PullWork};
+use boki_app::managed::{Handover, Leftover, Merge, Pull, PullWork, Waiting};
 use boki_app::tasks::{
     Acceptance, Agent, Allowance, Answer, Basis, Brief, By, Candidate, Carried, Check, Consent,
     Delivered, Entry, Evidence, Fact, Finding, Gap, GitHubBinding, Method, Opinion, Origin,
@@ -1919,6 +1920,8 @@ struct BoardFixture {
     /// The switch of the project, the pause, and what Boki does by itself.
     automatic: std::cell::Cell<Switch>,
     paused: std::cell::Cell<Switch>,
+    /// Why the task waits in the Inbox.
+    problem: std::cell::Cell<Option<CodeWait>>,
     /// Whether the Chief hears about the project.
     chief: std::cell::Cell<Switch>,
     /// What Boki may start, whether the task is queued, and what that waits for.
@@ -2333,6 +2336,16 @@ impl boki_app::store::StoreBackend for BoardFixture {
             }
         };
         let _ = answer.send(Ok(value));
+    }
+
+    fn waiting_code_tasks(&self, answer: Answer<Vec<Waiting>>) {
+        let task = self.tasks.borrow().first().cloned();
+        let all = self.problem.get().zip(task).map(|(why, task)| Waiting {
+            root: "/tmp/widgets".into(),
+            task,
+            why,
+        });
+        let _ = answer.send(Ok(all.into_iter().collect()));
     }
 
     fn may_begin(&self, answer: Answer<Option<Switch>>) {
@@ -3446,6 +3459,26 @@ fn a_managed_task_approval_waits_in_code_inbox_and_stays_out_of_boki_chats() -> 
     t.app.wait_for("id:task-detail")?;
     t.app.wait_for("id:side-approval-bar")?;
     assert!(t.app.screen().enabled("id:side-approve-once")?);
+    Ok(())
+}
+
+#[test]
+fn a_task_that_failed_waits_in_the_inbox_and_opens_from_there() -> Result<(), String> {
+    let mut t = open(vec![], |_| {
+        *BOARD.lock().unwrap() = Some(|board| {
+            board.put_up();
+            board.problem.set(Some(CodeWait::Failed));
+        });
+    });
+    t.app.wait_for_within("id:mode-code >> text:1", SOON)?;
+    t.enter_code()?;
+    t.app
+        .wait_for("id:code-task-problem >> text:Export dates")?;
+    t.app
+        .wait_for("id:code-task-problem >> text:/a check failed · widgets/")?;
+    assert!(t.app.screen().id("code-clear").is_err());
+    t.app.press("id:code-task-problem")?;
+    t.app.wait_for("id:task-detail")?;
     Ok(())
 }
 

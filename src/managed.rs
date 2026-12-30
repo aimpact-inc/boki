@@ -71,6 +71,15 @@ pub struct Report {
     pub thread: String,
 }
 
+/// A task that waits for the user, for the Inbox of Code.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Waiting {
+    pub task: crate::tasks::Task,
+    /// The folder of its project.
+    pub root: String,
+    pub why: crate::board::CodeWait,
+}
+
 /// Only identifies the live batch. A replacement batch of the same task has another id.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReviewHandle {

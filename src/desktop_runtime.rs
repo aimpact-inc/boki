@@ -53,6 +53,7 @@ enum DesktopCmd {
     Tasks(TaskQuery, Answer<TaskView>),
     CodeRecovery(Answer<Vec<crate::managed::Active>>),
     MayBegin(Answer<Option<crate::tasks::Switch>>),
+    WaitingCode(Answer<Vec<crate::managed::Waiting>>),
     ReviewRecovery(
         crate::managed::ReviewRecovery,
         Answer<Option<crate::managed::ReviewHandle>>,
@@ -655,6 +656,9 @@ impl StoreBackend for DesktopHostBackend {
     }
     fn may_begin(&self, answer: Answer<Option<crate::tasks::Switch>>) {
         let _ = self.tx.send(DesktopCmd::MayBegin(answer));
+    }
+    fn waiting_code_tasks(&self, answer: Answer<Vec<crate::managed::Waiting>>) {
+        let _ = self.tx.send(DesktopCmd::WaitingCode(answer));
     }
     fn review_recovery(
         &self,
@@ -1325,6 +1329,10 @@ fn attach_backend(store: BokiStore, ask: bool) {
                                     let _=answer.send(Err(TaskError::Updating));
                                     continue;
                                 }
+                                DesktopCmd::WaitingCode(answer)=>{
+                                    let _=answer.send(Err(TaskError::Updating));
+                                    continue;
+                                }
                                 DesktopCmd::Manage(_,_,_,answer)=>{
                                     let _=answer.send(Err(TaskError::Updating));
                                     continue;
@@ -1860,6 +1868,18 @@ fn attach_backend(store: BokiStore, ask: bool) {
                                 let bridge=Arc::clone(&bridge);
                                 tokio::spawn(async move{
                                     let _=answer.send(bridge.may_begin().await);
+                                });
+                                continue;
+                            }
+                            DesktopCmd::WaitingCode(mut answer) => {
+                                let bridge=Arc::clone(&bridge);
+                                tokio::spawn(async move{
+                                    // The window has asked again since.
+                                    let all=tokio::select!{
+                                        all=bridge.waiting_code_tasks()=>all,
+                                        ()=answer.closed()=>return,
+                                    };
+                                    let _=answer.send(all);
                                 });
                                 continue;
                             }
