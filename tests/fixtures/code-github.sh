@@ -19,6 +19,7 @@ graphql)
     branch=*) branch=${arg#branch=refs/heads/} ;;
     esac
   done
+  [ "$(cat state)" != revoked-first ] || [ "$name" != first ] || exit 1
   id=42
   [ "$name" != second ] || id=43
   sha=$(cat sha)

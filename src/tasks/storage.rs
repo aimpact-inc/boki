@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use byok_kernel::TenantId;
 use byok_store::runs::{Place, RowChange, RowCheck, RunStore as _, write_rows};
 use byok_store::{SqliteStore, StoreError, Versioned};
+use futures_util::{StreamExt as _, stream};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -161,7 +162,7 @@ impl TaskStore {
         phases: std::collections::BTreeMap<String, crate::managed::Phase>,
         stages: std::collections::BTreeMap<String, Stage>,
     ) -> Result<TaskView, TaskError> {
-        self.deps.readable().await?;
+        let ready = self.deps.readable().await?;
         let (index, group) = match &query.project {
             Some(project) => (PROJECT, project.as_str()),
             None => (ALL, ""),
@@ -176,6 +177,19 @@ impl TaskStore {
         {
             return Err(TaskError::NoProject);
         }
+        let ready = &ready;
+        let projects_needing_verification =
+            stream::iter(projects.iter().filter(|project| project.binding.is_some()))
+                .map(|project| async move {
+                    self.verify(ready, project, None)
+                        .await
+                        .err()
+                        .map(|_| project.id.clone())
+                })
+                .buffer_unordered(4)
+                .filter_map(std::future::ready)
+                .collect()
+                .await;
         let mut totals = TaskTotals::default();
         for task in &tasks {
             let (phase, stage) = (phases.get(&task.id), stages.get(&task.id));
@@ -203,6 +217,7 @@ impl TaskStore {
             stages,
             active: None,
             projects,
+            projects_needing_verification,
             tasks,
             next,
             totals,

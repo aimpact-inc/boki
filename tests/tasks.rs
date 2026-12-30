@@ -800,7 +800,23 @@ async fn a_host_without_either_dependency_cannot_write_tasks() {
         Err(TaskError::RepositoryUnavailable)
     ));
     home.code.state("ok");
-    assert!(all(&host).await.tasks.is_empty());
+    let available = home.repository("independent");
+    home.code.connect(&available, "sample/second");
+    let other = run(&host, register(&available)).await.unwrap();
+    home.code.state("revoked-first");
+    let list = all(&host).await;
+    assert_eq!(
+        list.projects_needing_verification,
+        [registered.id.clone()].into()
+    );
+    assert!(matches!(
+        run(&host, create(&registered.id, "Still refused")).await,
+        Err(TaskError::RepositoryUnavailable)
+    ));
+    let task = run(&host, create(&other.id, "Continue")).await.unwrap();
+    assert_eq!(all(&host).await.tasks[0].id, task.id);
+    home.code.state("ok");
+    assert!(all(&host).await.projects_needing_verification.is_empty());
 }
 
 #[tokio::test]

@@ -1005,6 +1005,14 @@ fn project_name(p: &Project) -> SharedString {
     }
 }
 
+fn project_for_board(p: &Project, needs_check: bool) -> SharedString {
+    if needs_check {
+        format!("{} · {}", project_name(p), tr("code.projectUnverified")).into()
+    } else {
+        project_name(p)
+    }
+}
+
 fn projects(d: Desk, filter: bool) -> impl IntoElement {
     dynamic(move || {
         let selected = if filter {
@@ -1028,7 +1036,8 @@ fn projects(d: Desk, filter: bool) -> impl IntoElement {
         if let Some(board) = d.board.get() {
             for p in board.projects {
                 let checked = selected.as_ref() == Some(&p.id);
-                let name = project_name(&p);
+                let needs_check = board.projects_needing_verification.contains(&p.id);
+                let name = project_for_board(&p, needs_check);
                 if checked {
                     label = name.clone();
                 }
@@ -1040,7 +1049,7 @@ fn projects(d: Desk, filter: bool) -> impl IntoElement {
                             d.draft.project.set(Some(p.id.clone()));
                         }
                     })
-                    .disabled(!filter && p.binding.is_none()),
+                    .disabled(!filter && (p.binding.is_none() || needs_check)),
                 );
             }
         }
@@ -1104,20 +1113,23 @@ fn list(d: Desk) -> impl IntoElement {
             }
             let filter = d.filter.get();
             for p in &board.projects {
-                if filter.as_ref() == Some(&p.id) || (filter.is_none() && p.binding.is_none()) {
+                let needs_check = board.projects_needing_verification.contains(&p.id);
+                if filter.as_ref() == Some(&p.id)
+                    || (filter.is_none() && (p.binding.is_none() || needs_check))
+                {
                     let project = p.clone();
                     let rules = p.clone();
                     list = list.child(
                         rows().child(
                             row()
                                 .child(row_text(
-                                    project_name(p),
+                                    project_for_board(p, needs_check),
                                     p.target.clone().unwrap_or_default(),
                                 ))
                                 .child(quiet_btn(
                                     "project-rules",
                                     move || tr("rules.open"),
-                                    d.pending,
+                                    move || d.pending.get() || needs_check,
                                     move || d.rules_of(rules.clone()),
                                 ))
                                 .child(quiet_btn(
@@ -1350,7 +1362,19 @@ fn draft(d: Desk) -> impl IntoElement {
         move || tr("action.save"),
         move || {
             d.pending.get()
-                || fields.project.with(Option::is_none)
+                || fields.project.with(|id| {
+                    id.as_ref().is_none_or(|id| {
+                        d.board.with(|board| {
+                            board.as_ref().is_none_or(|board| {
+                                !board
+                                    .projects
+                                    .iter()
+                                    .any(|p| p.id == *id && p.binding.is_some())
+                                    || board.projects_needing_verification.contains(id)
+                            })
+                        })
+                    })
+                })
                 || fields.title.with(|s| s.trim().is_empty())
         },
         move || {

@@ -216,6 +216,8 @@ pub struct TaskView {
     pub active: Option<(String, u64, u64)>,
     /// All of them, the oldest first.
     pub projects: Vec<Project>,
+    /// Bound projects whose repository or target could not be verified for this view.
+    pub projects_needing_verification: BTreeSet<String>,
     /// One page, in order.
     pub tasks: Vec<Task>,
     pub next: Option<TaskCursor>,

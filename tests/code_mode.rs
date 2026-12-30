@@ -2084,6 +2084,7 @@ impl boki_app::store::StoreBackend for BoardFixture {
             phases,
             projects,
             tasks,
+            projects_needing_verification: Default::default(),
             next: None,
             totals,
             newer_projects: vec![],

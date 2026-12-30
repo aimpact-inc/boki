@@ -775,6 +775,7 @@
   "code.pickProject": "Choose a project",
   "code.preparing": "Preparing workspace",
   "code.rebind": "Verify location",
+  "code.projectUnverified": "Repository access needs to be checked again",
   "code.refresh": "Refresh",
   "code.remote": "Git remote",
   "code.remoteHint": "Name a remote if there are several",
