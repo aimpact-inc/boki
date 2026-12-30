@@ -8,6 +8,8 @@ use boki_app::managed::{Handover, Leftover};
 use boki_app::tasks::{Acceptance, Delivered, Entry, Facts, Reviews, Rules, Task};
 
 const BASE: &str = "3f1c9a7e52d04b8896aa1c5f0e7d2b4c6a8f9013";
+/// The target of the task with the lapsed acceptance.
+pub const LONG: &str = "feature/2417-returns-of-every-shop-in-the-monthly-report-for-accounting";
 const CANDIDATE: &str = "1b7e2d91c4f05a63d8e1f2a7b9c0d4e5f6a78123";
 
 pub const HANDED: [&str; 12] = [
@@ -133,7 +135,12 @@ pub fn handover(id: &str, other: &Task, now: u64) -> Handover {
             });
         }
         "has-it" => it.preview = Some(preview(Verdict::UpToDate)),
-        "lapsed" => it.preview = Some(preview(Verdict::Ready)),
+        "lapsed" => {
+            it.preview = Some(Preview {
+                branch: LONG.into(),
+                ..preview(Verdict::Ready)
+            });
+        }
         "merging" => {
             it.merging = true;
             it.last = last(Outcome::Unknown {

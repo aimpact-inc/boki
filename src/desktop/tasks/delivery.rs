@@ -32,7 +32,17 @@ pub(super) fn missing(missing: &Missing) -> Option<SharedString> {
 
 /// In place of the word for the stage. A merge isn't all done while its folder is behind.
 pub(super) fn stage(work: &Work) -> Option<&'static str> {
-    let last = work.handover.as_ref()?.last.as_ref()?;
+    let handover = work.handover.as_ref()?;
+    let last = handover.last.as_ref();
+    if work.verdict.stage == Stage::ToDeliver {
+        let is_open = last.is_some_and(|it| !it.outcome.is_settled());
+        return if handover.merging {
+            Some("deliver.stageMerging")
+        } else {
+            (handover.unreadable || is_open).then_some("deliver.stageUnknown")
+        };
+    }
+    let last = last?;
     let behind = matches!(last.outcome, Outcome::Delivered { folder, .. } if !is_right(folder));
     (work.verdict.stage == Stage::Finished && behind).then_some("deliver.checkFolder")
 }
@@ -191,7 +201,10 @@ fn handed(d: Desk, work: &Work, handover: &Handover) -> Vec<AnyElement> {
     let name = branch(work);
     let mut lines = vec![];
     if handover.merging {
-        let title = trf!("deliver.merging", branch = name);
+        let last = handover.last.as_ref();
+        let last = last.filter(|it| !it.outcome.is_settled());
+        let into = last.map_or(&*name, |it| it.aim.branch());
+        let title = trf!("deliver.merging", branch = into);
         // The row has a glyph only with a second line.
         let folder = handover.last.as_ref().and_then(|it| it.place.as_ref());
         let folder = folder.map_or_else(|| tr("status.working"), |it| it.folder.clone().into());
@@ -326,28 +339,30 @@ fn command(work: &Work, place: &Place) -> impl IntoElement {
 }
 
 fn came_of(d: Desk, work: &Work, last: &Delivery) -> AnyElement {
-    let name = branch(work);
+    // The task may have another target by now.
+    let name = last.aim.branch();
     let place = last.place.as_ref();
     let folder = place.map_or_else(|| last.aim.root.clone(), |it| it.folder.clone());
     let at = when_at(last.settled_at.unwrap_or(last.created_at));
     match last.outcome {
         Outcome::Delivered { folder: now, found } => {
-            let title = if found {
-                "deliver.found"
+            // Boki doesn't know what somebody else did with it.
+            let (title, pushed) = if found {
+                ("deliver.found", "deliver.notPushedByBoki")
             } else {
-                "deliver.merged"
+                ("deliver.merged", "deliver.notPushed")
             };
             let title = trf!(title, branch = name);
             let said = match now {
                 _ if is_right(now) => {
-                    let words = format!("{at} · {}", tr("deliver.notPushed"));
+                    let words = format!("{at} · {}", tr(pushed));
                     return line(StatusLook::GOOD, title, words).into_element();
                 }
                 FolderNow::Expected => trf!("deliver.folderExpected", folder = folder),
                 FolderNow::Missing => trf!("deliver.folderMissing", folder = folder),
                 _ => trf!("deliver.folderChanged", folder = folder),
             };
-            let words = format!("{said}\n{at} · {}", tr("deliver.notPushed"));
+            let words = format!("{said}\n{at} · {}", tr(pushed));
             line(StatusLook::ATTENTION, title, words).into_element()
         }
         Outcome::Refused { why } => {

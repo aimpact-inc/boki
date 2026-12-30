@@ -1105,6 +1105,15 @@ fn to_accept(board: &BoardFixture, verdict: Merges) {
 }
 
 impl BoardFixture {
+    fn accept(&self) {
+        let facts = self.look().basis.facts(None, 10).unwrap();
+        self.record.borrow_mut().push(Entry::Accepted(Acceptance {
+            candidate: "v1".into(),
+            policy: facts.policy.as_ref().unwrap().fingerprint(),
+            brief: facts.brief(),
+        }));
+    }
+
     fn saw(&self, look: &Work, merge: &Merge) {
         let preview = look.handover.as_ref().unwrap().preview.as_ref().unwrap();
         assert_eq!(merge.expected, *preview.now.as_ref().unwrap());
@@ -1322,12 +1331,7 @@ impl boki_app::store::StoreBackend for BoardFixture {
                 let merge = merge.expect("one press for both");
                 self.saw(&look, &merge);
                 self.pressed.borrow_mut().extend([request, merge.request]);
-                let facts = look.basis.facts(None, 10).unwrap();
-                self.record.borrow_mut().push(Entry::Accepted(Acceptance {
-                    candidate: "v1".into(),
-                    policy: facts.policy.as_ref().unwrap().fingerprint(),
-                    brief: facts.brief(),
-                }));
+                self.accept();
                 let why = "Accepted, but not merged. Something changed since this was accepted. \
                            Check it, then try again.";
                 let _ = answer.send(Err(TaskError::Execution(why.into())));
@@ -1595,6 +1599,7 @@ fn an_unknown_merge_is_looked_at_again_or_given_up_only_after_a_yes() -> Result<
     let mut t = open(vec![], |_| {
         *BOARD.lock().unwrap() = Some(|board| {
             to_accept(board, Merges::Ready);
+            board.accept();
             board.handover.replace(Some(Handover {
                 last: Some(delivery(CameOfIt::Unknown {
                     why: Unclear::Locked,
@@ -1607,7 +1612,8 @@ fn an_unknown_merge_is_looked_at_again_or_given_up_only_after_a_yes() -> Result<
     t.app.press("id:mode-code")?;
     t.app.press("id:code-board")?;
     t.app.press("id:task-open")?;
-    t.app.wait_for("Not known whether main has this version")?;
+    t.app.wait_for("Unclear if main has it")?;
+    t.app.wait_for("Accepted, merge not settled")?;
     t.app.press("id:task-merge-settle")?;
     t.app.press("id:task-merge-give-up")?;
     assert_eq!(
@@ -1616,12 +1622,39 @@ fn an_unknown_merge_is_looked_at_again_or_given_up_only_after_a_yes() -> Result<
     );
     t.app.answer_dialog(DialogAnswer::Press("Cancel".into()))?;
     assert!(t.app.pending_dialog().is_none());
-    t.app.wait_for("Not known whether main has this version")?;
+    t.app.wait_for("Unclear if main has it")?;
     t.app.press("id:task-merge-give-up")?;
     t.app
         .answer_dialog(DialogAnswer::Press("Stop looking".into()))?;
     t.app
         .wait_for("You stopped looking at an earlier merge into main")?;
     assert!(!t.app.screen().matches("id:task-merge-give-up")?);
+    Ok(())
+}
+
+#[test]
+fn an_earlier_merge_names_its_own_branch_and_only_what_boki_knows() -> Result<(), String> {
+    let mut t = open(vec![], |_| {
+        *BOARD.lock().unwrap() = Some(|board| {
+            to_accept(board, Merges::Ready);
+            // The task goes into `main` by now.
+            let mut last = delivery(CameOfIt::Delivered {
+                folder: FolderNow::Candidate,
+                found: true,
+            });
+            last.aim.target = "refs/heads/release/2".into();
+            board.handover.replace(Some(Handover {
+                last: Some(last),
+                ..Handover::default()
+            }));
+        });
+    });
+    t.app.press("id:mode-code")?;
+    t.app.press("id:code-board")?;
+    t.app.press("id:task-open")?;
+    t.app.wait_for("Found in local release/2")?;
+    let screen = t.app.screen();
+    assert!(screen.matches("text:/Boki pushed nothing to GitHub/")?);
+    assert!(!screen.matches("text:/Nothing was pushed/")?);
     Ok(())
 }

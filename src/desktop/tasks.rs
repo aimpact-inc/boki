@@ -703,7 +703,7 @@ fn projects(d: Desk, filter: bool) -> impl IntoElement {
 }
 
 fn controls() -> View {
-    view().app_class("flex-row flex-wrap items-center gap-2")
+    view().app_class("max-w-full flex-row flex-wrap items-center gap-2")
 }
 
 fn more(d: Desk) -> impl IntoElement {

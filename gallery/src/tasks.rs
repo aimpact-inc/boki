@@ -131,7 +131,14 @@ fn task(at: usize) -> Task {
             title: title.into(),
             goal: "The cart, the invoice and the export show the same total to the cent.".into(),
             criteria: vec!["The totals of last month don’t change".into()],
-            delivery: Some("main".into()),
+            delivery: Some(
+                if id == "lapsed" {
+                    delivery::LONG
+                } else {
+                    "main"
+                }
+                .into(),
+            ),
         },
         source: None,
         parent: None,
@@ -145,7 +152,7 @@ fn task(at: usize) -> Task {
     }
 }
 
-fn version(n: usize, limits: &str) -> Candidate {
+fn version(n: usize, target: &str, limits: &str) -> Candidate {
     Candidate {
         id: format!("version-{n}"),
         repository: Repository {
@@ -154,7 +161,7 @@ fn version(n: usize, limits: &str) -> Candidate {
         },
         base: BASE.into(),
         commit: format!("{n}b7e2d91c4f05a63d8e1f2a7b9c0d4e5f6a78123"),
-        target: Some("main".into()),
+        target: Some(target.into()),
         implementers: vec![By::Agent(Agent {
             id: "boki".into(),
             run: "attempt-1".into(),
@@ -182,7 +189,15 @@ fn result(n: usize, check: usize, outcome: Outcome, limits: &str) -> Entry {
 }
 
 fn entries(id: &str) -> Vec<Entry> {
-    let made = |n| Entry::Candidate(version(n, "Ignored by Git and not in it: target/, .env"));
+    let target = task_of(id).brief.delivery.unwrap_or_default();
+    let target = &*target;
+    let made = |n| {
+        Entry::Candidate(version(
+            n,
+            target,
+            "Ignored by Git and not in it: target/, .env",
+        ))
+    };
     let passed = |n, check| result(n, check, Outcome::Passed, "");
     let back = |reason: &str| Entry::SentBack {
         candidate: "version-1".into(),

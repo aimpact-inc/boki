@@ -104,7 +104,7 @@ pub fn section_with(
         .app_class("gap-2")
         .child(
             view()
-                .app_class("min-h-8 flex-row items-center justify-between gap-2")
+                .app_class("min-h-8 flex-row flex-wrap items-center justify-between gap-2")
                 .child(heading(move || tr(title)))
                 .child(trailing),
         )
