@@ -466,7 +466,19 @@ impl Controller {
             return Ok(());
         }
         // Whoever worked on it gave up, and it would hold back the task until the next start.
-        self.recover_reviews(Some(task)).await
+        self.recover_reviews(Some(task)).await?;
+        let record = self.tasks.basis(task).await?.record;
+        let has_answer = |seat: &Seat| {
+            let mut all = record.evidence();
+            all.any(|(_, it)| matches!(&it.fact, Fact::Review { review, .. } if *review == seat.id))
+        };
+        let mut seats = record.rounds().flat_map(|round| &round.seats);
+        if seats.all(has_answer) {
+            return Ok(());
+        }
+        Err(TaskError::Refused(
+            "Boki can’t end this review. A newer Boki asked for it, or no more fits into the record of this task.",
+        ))
     }
 
     /// Ends the reviewer who works, and waits until that is on record.

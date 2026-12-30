@@ -23,6 +23,28 @@ use sha2::{Digest as _, Sha256};
 
 const PASS: &str = r#"{"verdict": "pass", "findings": []}"#;
 
+/// Of a review that a newer Boki has open.
+const NEWER: &str = r#"{"format": 9}"#;
+
+async fn put(store: &SqliteStore, seat: &str, revision: Option<u64>) {
+    let place = Place {
+        index: "open".into(),
+        group: String::new(),
+        at: 0,
+    };
+    let row = RowChange {
+        area: "boki.review_run".into(),
+        key: seat.into(),
+        expected: revision,
+        body: NEWER.into(),
+        places: vec![place],
+        wake: None,
+    };
+    write_rows(store, &tenant(), vec![], vec![row])
+        .await
+        .unwrap();
+}
+
 fn finding(blocking: bool, problem: &str) -> Value {
     json!({"blocking": blocking, "problem": problem, "evidence": "a.txt:1", "advice": "Change it"})
 }
@@ -32,12 +54,27 @@ fn says(verdict: &str, findings: &[Value]) -> String {
 }
 
 async fn rules(host: &PersonalHostBridge, project: &str, revision: u64, count: u8, line: &str) {
+    let other_model = false;
+    set(
+        host,
+        project,
+        revision,
+        line,
+        Reviews::Needed { count, other_model },
+    )
+    .await;
+}
+
+async fn set(
+    host: &PersonalHostBridge,
+    project: &str,
+    revision: u64,
+    line: &str,
+    reviews: Reviews,
+) {
     let rules = Rules {
         checks: vec![check("Tests", line)],
-        reviews: Some(Reviews::Needed {
-            count,
-            other_model: false,
-        }),
+        reviews: Some(reviews),
         ..Rules::default()
     };
     let action = TaskAction::Rules {
@@ -511,6 +548,92 @@ async fn who_is_stopped_gave_no_answer() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_counts_however_long_the_names_are_that_it_lacks() {
+    let shop = Shop::new().await;
+    let folder = ["one", "two", "three"]
+        .map(|name| name.repeat(50))
+        .join("/");
+    std::fs::create_dir_all(shop.repo.join(&folder)).unwrap();
+    for at in 0..12 {
+        let file = shop.repo.join(format!("{folder}/{at}.txt"));
+        write(&file, &format!("the content of {at}\n"));
+    }
+    let base = commit(&shop.repo, "more");
+    shop.code.set_sha(&base);
+    let host = shop.open().await;
+    let moves = format!("cd {folder}; for f in *.txt; do mv $f new-$f; done");
+    let Ready { task, made, .. } = ready(&host, &shop, 1, &[runs(&moves)]).await;
+    shop.model.say(PASS);
+    ask(&host, &task, &made).await.unwrap();
+    let work = over(&host, &task).await;
+    assert_eq!(work.verdict.stage, Stage::ToAccept);
+    // Not all are named, and that is said.
+    let limits = &reviews(&work)[0].1.limits;
+    assert!(
+        limits.contains("Renamed: ") && limits.contains(" … (+"),
+        "{limits}"
+    );
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_review_that_only_a_newer_boki_can_end_is_not_said_to_have_stopped() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let Ready { task, made, .. } = ready(&host, &shop, 1, &[makes("a.txt", "a")]).await;
+    host.shutdown().await;
+    drop(host);
+    let is_asked = || !shop.model.questions().is_empty();
+    shop.crash(&task, Some(&made), is_asked).await;
+    let record = shop.evidence().record(&task.id).await.unwrap();
+    let seat = record.rounds().next().unwrap().seats[0].clone();
+    let store = SqliteStore::open(&shop.root.join("state/host/byok.sqlite")).unwrap();
+    let key = seat.id.as_str();
+    let row = store.load_row(&tenant(), "boki.review_run", key).await;
+    put(&store, key, row.unwrap().map(|row| row.revision)).await;
+
+    let host = shop.open().await;
+    let why = refused(host.work(&task.id, WorkAction::StopReviews).await);
+    assert!(why.contains("can’t end this review"), "{why}");
+    let work = look(&host, &task).await;
+    assert_eq!(open_seats(&work), [seat]);
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nobody_is_asked_where_another_model_is_wanted() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let Ready {
+        project,
+        task,
+        made,
+    } = ready(&host, &shop, 1, &[makes("a.txt", "a")]).await;
+    shop.model.say(PASS);
+    ask(&host, &task, &made).await.unwrap();
+    assert_eq!(over(&host, &task).await.verdict.stage, Stage::ToAccept);
+
+    // Which model made the change isn't known, so no answer could count.
+    let other_model = true;
+    let wanted = Reviews::Needed {
+        count: 1,
+        other_model,
+    };
+    set(&host, &project, 1, "true", wanted).await;
+    let work = look(&host, &task).await;
+    assert_eq!(work.verdict.stage, Stage::InReview);
+    let missing = &work.verdict.missing;
+    assert!(
+        missing.contains(&Missing::ImplementerModelUnknown),
+        "{missing:?}"
+    );
+    assert!(!work.verdict.allows(Step::AskReview));
+    refused(ask(&host, &task, &made).await);
+    assert_eq!(shop.model.questions().len(), 1);
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_change_that_is_too_large_is_not_cut() {
     let shop = Shop::new().await;
     let host = shop.open().await;
@@ -563,24 +686,8 @@ async fn a_crash_asks_nobody_twice_and_loses_no_answer() {
             write(&folder.join(format!("{}.txt", seats[0].id)), PASS);
         }
         // A newer Boki has one open, too. It is not touched and holds up nobody.
-        let newer = r#"{"format": 9}"#;
         let store = SqliteStore::open(&shop.root.join("state/host/byok.sqlite")).unwrap();
-        let place = Place {
-            index: "open".into(),
-            group: String::new(),
-            at: 0,
-        };
-        let row = RowChange {
-            area: "boki.review_run".into(),
-            key: "review-0".into(),
-            expected: None,
-            body: newer.into(),
-            places: vec![place],
-            wake: None,
-        };
-        write_rows(&store, &tenant(), vec![], vec![row])
-            .await
-            .unwrap();
+        put(&store, "review-0", None).await;
 
         let host = shop.open().await;
         let work = over(&host, &task).await;
@@ -624,7 +731,7 @@ async fn a_crash_asks_nobody_twice_and_loses_no_answer() {
         let row = store
             .load_row(&tenant(), "boki.review_run", "review-0")
             .await;
-        assert_eq!(row.unwrap().unwrap().value, newer);
+        assert_eq!(row.unwrap().unwrap().value, NEWER);
         host.shutdown().await;
     }
 }

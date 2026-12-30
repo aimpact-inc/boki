@@ -909,6 +909,7 @@
   "said.reviewUnreachable": "連不上 hc 或 GitHub，所以沒有請求這位複核者。",
   "said.reviewForm": "答覆不符合 Boki 要求的格式，不算數。",
   "said.reviewNotKept": "Boki 無法保存這份答覆。",
+  "said.reviewNotEnded": "Boki 無法結束這次複核。它由更新版本的 Boki 發起，或這項任務的記錄已滿。",
   "said.reviewCutShort": "記錄這份答覆時，Boki 中斷過。",
   "said.reviewUnknown": "這位複核者工作時 Boki 中斷了，無法得知模型有沒有答覆。",
   "said.reviewUnasked": "在請求這位複核者之前，Boki 中斷了。",

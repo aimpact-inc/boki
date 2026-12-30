@@ -909,6 +909,7 @@
   "said.reviewUnreachable": "hc or GitHub could not be reached, so this reviewer was not asked.",
   "said.reviewForm": "The answer was not in the form that Boki asked for, so it counts for nothing.",
   "said.reviewNotKept": "Boki could not keep this answer.",
+  "said.reviewNotEnded": "Boki can’t end this review. A newer Boki asked for it, or no more fits into the record of this task.",
   "said.reviewCutShort": "Boki ended while this answer was put on record.",
   "said.reviewUnknown": "Boki ended while this reviewer worked. It is not known whether the model answered.",
   "said.reviewUnasked": "Boki ended before this reviewer was asked.",

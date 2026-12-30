@@ -58,14 +58,14 @@ fn rules(id: &str) -> Rules {
                 "blocks" | "last" => 2,
                 _ => 1,
             },
-            other_model: false,
+            other_model: id == "other",
         }),
         valid_ms: None,
         revision: 1,
     }
 }
 
-const TASKS: [(&str, &str, Option<Phase>); 12] = [
+const TASKS: [(&str, &str, Option<Phase>); 13] = [
     ("new", "Show prices with tax", None),
     (
         "running",
@@ -101,6 +101,7 @@ const TASKS: [(&str, &str, Option<Phase>); 12] = [
         Some(Phase::Ended),
     ),
     ("last", "Keep the cart for a week", Some(Phase::Ended)),
+    ("other", "Send the invoice as a PDF", Some(Phase::Ended)),
     ("rules", "Write the change log", Some(Phase::Ended)),
 ];
 
@@ -169,6 +170,31 @@ fn finding(problem: &str, evidence: &str, advice: &str) -> Finding {
         evidence: evidence.into(),
         advice: advice.into(),
     }
+}
+
+/// The whole answer of a reviewer.
+fn said(opinion: &Opinion) -> String {
+    let (verdict, findings) = match opinion {
+        Opinion::Passes { remarks } => ("pass", remarks),
+        Opinion::Blocks { findings } => ("block", findings),
+        Opinion::Ended => return "It looks good to me.".into(),
+    };
+    let findings: Vec<_> = findings
+        .iter()
+        .map(|it| {
+            format!(
+                r#"{{"blocking": {}, "problem": {:?}, "evidence": {:?}, "advice": {:?}}}"#,
+                verdict == "block",
+                it.problem,
+                it.evidence,
+                it.advice
+            )
+        })
+        .collect();
+    format!(
+        r#"{{"verdict": "{verdict}", "findings": [{}]}}"#,
+        findings.join(", ")
+    )
 }
 
 /// Reviewers who are asked about a version together, and what those have said who are done.
@@ -273,7 +299,7 @@ fn entries(id: &str) -> Vec<Entry> {
             ),
         ],
         "back" => vec![made(1), passed(1, 0), back("Ask before it is stored.")],
-        "moved" | "reviews" => vec![made(1), passed(1, 0), passed(1, 1), passed(1, 2)],
+        "moved" | "reviews" | "other" => vec![made(1), passed(1, 0), passed(1, 1), passed(1, 2)],
         "reading" => {
             let remark = finding(
                 "The subject repeats the name of the shop.",
@@ -428,7 +454,7 @@ impl StoreBackend for Tasks {
             next: None,
             totals: TaskTotals {
                 todo: 3,
-                working: 9,
+                working: 10,
                 ..TaskTotals::default()
             },
             newer_projects: vec![],
@@ -445,10 +471,11 @@ impl StoreBackend for Tasks {
         let _ = answer.send(Ok(work(&id)));
     }
 
-    fn check_output(&self, task: String, _: String, answer: Answer<String>) {
-        if ["reading", "blocks", "last"].contains(&&*task) {
-            let said = r#"{"verdict": "pass", "findings": []}"#;
-            let _ = answer.send(Ok(said.into()));
+    fn check_output(&self, task: String, evidence: String, answer: Answer<String>) {
+        let record = work(&task).basis.record;
+        let found = record.evidence().find(|(id, _)| *id == evidence);
+        if let Some(Fact::Review { opinion, .. }) = found.map(|(_, it)| &it.fact) {
+            let _ = answer.send(Ok(said(opinion)));
             return;
         }
         let lines = "[…]\nerror: this expression creates a reference which is immediately dereferenced\n  --> src/total.rs:14:22\nerror: could not compile `shop` (lib) due to 1 previous error";
