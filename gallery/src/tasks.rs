@@ -432,7 +432,7 @@ fn work(id: &str) -> Work {
         verdict,
         checking,
         seats_held: match &reviewing {
-            Some(_) => vec!["review-1-0".into(), "review-1-1".into()],
+            Some(_) => (0..3).map(|at| format!("review-1-{at}")).collect(),
             None => vec![],
         },
         reviewing,
