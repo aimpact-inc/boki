@@ -8,6 +8,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
@@ -233,6 +234,8 @@ static SOCKET: Mutex<Option<(PathBuf, bool)>> = Mutex::new(None);
 static SETUP: Mutex<Option<(Setup, PathBuf)>> = Mutex::new(None);
 /// What the login shell says, none where it does not.
 static SHELL: Mutex<Option<Env>> = Mutex::new(None);
+/// How often it was asked.
+static ASKED: AtomicUsize = AtomicUsize::new(0);
 /// The core that the window settles on, for a Host beside it.
 static CORE: Mutex<Option<CoreSocket>> = Mutex::new(None);
 static TURN: Mutex<()> = Mutex::new(());
@@ -982,7 +985,11 @@ impl Home {
                 root: dir.path().join("root"),
                 copy,
                 own: Env::new(),
-                shell: || SHELL.lock().unwrap().clone(),
+                shell: || {
+                    ASKED.fetch_add(1, Ordering::SeqCst);
+                    SHELL.lock().unwrap().clone()
+                },
+                patience: FIRST_RUN,
             },
             dir.path().join("data"),
         ));
@@ -1306,38 +1313,87 @@ fn code_starts_hc_in_place_and_then_waits_for_github() -> Result<(), String> {
     Ok(())
 }
 
-/// A second core can take the socket file while the first still runs and tells its sessions.
+/// The socket file can change hands while the first core still tells its sessions: to another core, or
+/// to a new run of the same one.
 #[test]
 fn a_terminal_of_another_core_at_the_same_socket_is_not_opened() -> Result<(), String> {
+    for (core, asked) in [("another", false), ("a", true)] {
+        let home = Home::new(true);
+        let socket = home
+            .dir
+            .path()
+            .join("home/.local/state/herdr-core/default/default.sock");
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let first = Fake::start(
+            &socket,
+            vec![terminal("t1", Some("claude-code"), "blocked", "OldTalk")],
+        );
+        says(&[("PATH", "")]);
+        let mut app = start();
+        app.wait_for("id:home-page")?;
+        app.press("id:mode-code")?;
+        app.wait_for_within("OldTalk", FIRST_RUN)?;
+
+        std::fs::remove_file(&socket).unwrap();
+        let mut theirs = terminal("t1", Some("claude-code"), "blocked", "NewTalk");
+        theirs["created_ms"] = json!(2);
+        let second = Fake::start(&socket, vec![theirs]);
+        second.lock().id = core;
+        app.press("id:code-inbox-row")?;
+        app.wait_until("a try to open it", FIRST_RUN, |_| second.lock().met > 0)?;
+        app.wait_for("id:code-lost")?;
+        app.type_text("label:OldTalk", "yes")?;
+        app.wait_until("another try", FIRST_RUN, |_| second.lock().met > 2)?;
+        // Even the request would give the other core's terminal the size of this window.
+        assert_eq!(!second.opened().is_empty(), asked, "{core}");
+        assert_eq!(second.heard(DATA), b"");
+        assert!(first.opened().is_empty());
+    }
+    Ok(())
+}
+
+/// A folder on a disk of the network that is away can hold up a look for good.
+#[test]
+fn a_look_that_does_not_end_leaves_the_user_a_way_on() -> Result<(), String> {
     let home = Home::new(true);
-    let socket = home
-        .dir
-        .path()
-        .join("home/.local/state/herdr-core/default/default.sock");
-    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
-    let first = Fake::start(
-        &socket,
-        vec![terminal("t1", Some("claude-code"), "blocked", "OldTalk")],
-    );
-    says(&[("PATH", "")]);
+    SETUP.lock().unwrap().as_mut().unwrap().0.patience = Duration::from_millis(300);
+    let state = home.dir.path().join("home/.local/state/herdr-core/default");
+    std::fs::create_dir_all(&state).unwrap();
+    let shell = SHELL.lock().unwrap();
     let mut app = start();
     app.wait_for("id:home-page")?;
     app.press("id:mode-code")?;
-    app.wait_for_within("OldTalk", FIRST_RUN)?;
+    app.wait_for_within("Set up coding terminals to use Code.", FIRST_RUN)?;
+    assert!(!home.dir.path().join("data").exists());
+    // The Host has its answer too: where Boki's own environment leads.
+    let mut core = CORE.lock().unwrap().clone().expect("a window");
+    let settled = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(async { tokio::time::timeout(SOON, core.settled()).await });
+    assert_eq!(settled, Ok(Some(state.join("default.sock"))));
+    let _core = Fake::start(&state.join("default.sock"), Vec::new());
+    app.press("id:code-retry")?;
+    app.wait_for_within("No coding agent is running", FIRST_RUN)?;
+    drop(shell);
+    Ok(())
+}
 
-    std::fs::remove_file(&socket).unwrap();
-    let mut theirs = terminal("t1", Some("claude-code"), "blocked", "NewTalk");
-    theirs["created_ms"] = json!(2);
-    let second = Fake::start(&socket, vec![theirs]);
-    app.press("id:code-inbox-row")?;
-    app.wait_until("a try to open it", FIRST_RUN, |_| {
-        !second.opened().is_empty()
+#[test]
+fn another_try_asks_the_shell_once() -> Result<(), String> {
+    let _home = Home::new(false);
+    let mut app = start();
+    app.wait_for("id:home-page")?;
+    app.press("id:mode-code")?;
+    app.wait_for_within("id:code-retry", FIRST_RUN)?;
+    let quiet = Duration::from_secs(1);
+    app.wait(quiet)?;
+    let before = ASKED.load(Ordering::SeqCst);
+    app.press("id:code-retry")?;
+    app.wait_until("a look", FIRST_RUN, |_| {
+        ASKED.load(Ordering::SeqCst) > before
     })?;
-    app.wait_for("id:code-lost")?;
-    app.type_text("label:OldTalk", "yes")?;
-    app.wait_until("another try", FIRST_RUN, |_| second.opened().len() > 2)?;
-    assert_eq!(second.heard(DATA), b"");
-    assert!(first.opened().is_empty());
+    app.wait(quiet)?;
+    assert_eq!(ASKED.load(Ordering::SeqCst), before + 1);
     Ok(())
 }
 

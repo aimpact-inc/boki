@@ -288,7 +288,9 @@ pub struct Stream {
 }
 
 /// Opens a terminal to type into. It is let go when `input` is dropped; its program runs on.
-pub async fn attach(socket: &Path, id: &Id, viewer: &Viewer) -> Result<Stream, Fault> {
+/// `core` is the one that listed it: another can answer at the same socket by now, and it has the same
+/// addresses. It must not even hear of the size.
+pub async fn attach(socket: &Path, core: &str, id: &Id, viewer: &Viewer) -> Result<Stream, Fault> {
     #[derive(Deserialize)]
     struct Opened {
         created_ms: u64,
@@ -307,6 +309,9 @@ pub async fn attach(socket: &Path, id: &Id, viewer: &Viewer) -> Result<Stream, F
         channel,
     ) = within(async {
         let mut connection = Connection::open(socket, true).await?;
+        if connection.core_id != core {
+            return Err(Fault::Refused);
+        }
         let asked = request(
             "terminal.attach",
             &json!({
@@ -328,7 +333,7 @@ pub async fn attach(socket: &Path, id: &Id, viewer: &Viewer) -> Result<Stream, F
         if !attached.automatic_input {
             return Err(Fault::Outdated);
         }
-        // Another core can answer at the same socket by now, and it has the same addresses.
+        // The same core can have started anew, and its addresses with it.
         if attached.terminal.created_ms != id.created {
             return Err(Fault::Refused);
         }

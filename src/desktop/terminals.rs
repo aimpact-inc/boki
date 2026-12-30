@@ -169,17 +169,12 @@ pub fn blocked(
 }
 
 pub fn retry(code: CodeStore) -> impl IntoElement {
-    let hc = use_context::<HcStore>();
+    // [`unusable`] looks for `hc` when it shows again.
     quiet_btn(
         "code-retry",
         || tr("action.retry"),
         false,
-        move || {
-            if let Some(hc) = hc {
-                hc.look();
-            }
-            code.try_again();
-        },
+        move || code.try_again(),
     )
 }
 
@@ -216,7 +211,10 @@ pub fn unusable(code: CodeStore, link: Link) -> impl IntoElement {
                     None => view().into_element(),
                 })
                 .child(match act {
-                    Some(Act::Install | Act::Start) => view().into_element(),
+                    // Another look may tell more.
+                    Some(Act::Install | Act::Start) if state.step != Step::Unknown => {
+                        view().into_element()
+                    }
                     _ => retry(code).into_element(),
                 });
             blocked(tr(what), why.map(|key| words(&state, key)), helps).into_element()

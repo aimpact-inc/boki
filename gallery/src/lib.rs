@@ -664,7 +664,7 @@ fn coding(link: Link) -> CodeStore {
     if link != Link::Ready {
         return CodeStore::new(CodeState {
             link,
-            sessions: Vec::new(),
+            ..CodeState::default()
         });
     }
     if let Some(socket) = boki_app::code::socket() {

@@ -49,6 +49,8 @@ const PLACE: [&str; 5] = [
 ];
 
 const ASK_SHELL: Duration = Duration::from_secs(5);
+/// For each half of a look. The first one asks the shell.
+const LOOK: Duration = Duration::from_secs(10);
 /// The system looks at a program before its first run, which can take seconds on a busy computer.
 const ASK_VERSION: Duration = Duration::from_secs(20);
 const VERIFY: Duration = Duration::from_secs(30);
@@ -121,6 +123,8 @@ pub struct Setup {
     pub own: Env,
     /// That of the user's terminals, which an app does not get. None where the shell does not say.
     pub shell: fn() -> Option<Env>,
+    /// How long each half of a look may take. One that does not end tells nothing.
+    pub patience: Duration,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -160,11 +164,20 @@ pub struct Place {
     env: Env,
 }
 
-/// What a look at this computer told.
+/// The first half of a look: which cores run.
+#[derive(Clone, Debug, Default)]
+struct Reach {
+    /// The core at the settled place runs.
+    answers: bool,
+    /// Another one does instead.
+    elsewhere: bool,
+    shell: Option<Env>,
+}
+
+/// What a whole look at this computer told.
 #[derive(Clone, Debug)]
 struct Seen {
     found: Found,
-    /// The core at the settled place runs.
     answers: bool,
     shell: Option<Env>,
 }
@@ -187,12 +200,12 @@ impl Setup {
                     .inspect_err(|error| log::warn!("hc: {error}"))
                     .ok()
             },
+            patience: LOOK,
         })
     }
 
-    /// Where the core of a terminal with `env` listens, and whether it does. As `hc` finds it, except
-    /// that a `socket` in its settings is known only while a core runs.
-    fn core(&self, env: &Env) -> (PathBuf, bool) {
+    /// Where the core of a terminal with `env` listens, as `hc` finds it, and where it keeps its state.
+    fn place(&self, env: &Env) -> (PathBuf, PathBuf) {
         let set = |name| {
             env.get(OsStr::new(name))
                 .filter(|value| !value.is_empty())
@@ -210,6 +223,13 @@ impl Setup {
                 .map_or_else(|| state.clone(), |run| run.join("herdr-core"))
                 .join(name)
         });
+        (socket, state)
+    }
+
+    /// The same, and whether it answers. A `socket` in the settings of `hc` is known only while a core
+    /// runs.
+    fn core(&self, env: &Env) -> (PathBuf, bool) {
+        let (socket, state) = self.place(env);
         if answers(&socket) {
             return (socket, true);
         }
@@ -223,53 +243,66 @@ impl Setup {
     /// The first look, which settles the place: where a core runs, else where one would for the
     /// terminals of the user. Blocks, as a login shell can take seconds.
     pub fn settle(&self) -> (Place, Found) {
-        let (place, seen) = self.first();
-        (place, seen.found)
+        let (place, reach) = self.first();
+        (place, self.judge(&reach))
     }
 
-    fn first(&self) -> (Place, Seen) {
-        let (mut socket, mut runs) = self.core(&self.own);
-        let shell = if runs { None } else { (self.shell)() };
+    fn first(&self) -> (Place, Reach) {
+        let (mut socket, mut answers) = self.core(&self.own);
+        let shell = if answers { None } else { (self.shell)() };
         if let Some(env) = &shell {
-            (socket, runs) = self.core(env);
+            (socket, answers) = self.core(env);
         }
         let env = shell.as_ref().unwrap_or(&self.own).clone();
-        (Place { socket, env }, self.judge(shell, runs))
+        let reach = Reach {
+            answers,
+            elsewhere: false,
+            shell,
+        };
+        (Place { socket, env }, reach)
+    }
+
+    /// The place when the first look never ends: what Boki knows without one.
+    fn unseen(&self) -> Place {
+        Place {
+            socket: self.place(&self.own).0,
+            env: self.own.clone(),
+        }
     }
 
     /// A later look. Blocks too.
-    fn again(&self, place: &Place) -> Seen {
+    fn again(&self, place: &Place) -> Reach {
         if answers(&place.socket) {
-            return self.judge(None, true);
+            return Reach {
+                answers: true,
+                ..Reach::default()
+            };
         }
         let shell = (self.shell)();
-        let other = [Some(&place.env), Some(&self.own), shell.as_ref()]
+        let elsewhere = [Some(&place.env), Some(&self.own), shell.as_ref()]
             .into_iter()
             .flatten()
             .map(|env| self.core(env))
             .any(|(socket, runs)| runs && socket != place.socket);
-        if other {
-            return Seen {
-                found: Found::Elsewhere,
-                answers: false,
-                shell,
-            };
+        Reach {
+            answers: false,
+            elsewhere,
+            shell,
         }
-        self.judge(shell, false)
     }
 
-    fn judge(&self, shell: Option<Env>, answers: bool) -> Seen {
-        let found = match self.files(shell.as_ref()) {
+    /// The second half of a look. It blocks as well, and never ends at a folder on a disk of the
+    /// network that is away.
+    fn judge(&self, reach: &Reach) -> Found {
+        if reach.elsewhere {
+            return Found::Elsewhere;
+        }
+        match self.files(reach.shell.as_ref()) {
             Some(program @ Found::Program(_)) => program,
-            _ if answers => Found::Running,
+            _ if reach.answers => Found::Running,
             Some(broken) => broken,
-            None if shell.is_none() => Found::Unknown,
+            None if reach.shell.is_none() => Found::Unknown,
             None => Found::Nothing,
-        };
-        Seen {
-            found,
-            answers,
-            shell,
         }
     }
 
@@ -347,7 +380,7 @@ impl Setup {
         };
         printed(verified).map_err(told(trouble))?;
         // The look and the check took seconds, in which the user may have installed one.
-        if let Some(found) = self.files(shell) {
+        if let Some(found) = self.search(shell).await? {
             return Ok(found);
         }
         // The place that Herdr's own installer uses.
@@ -361,7 +394,15 @@ impl Setup {
         run(install, INSTALL)
             .await
             .map_err(told(Trouble::NotInstalled))?;
-        self.files(shell).ok_or(Trouble::NotInstalled)
+        self.search(shell).await?.ok_or(Trouble::NotInstalled)
+    }
+
+    /// [`Self::files`] with an end. Without an answer nothing may be installed.
+    async fn search(&self, shell: Option<&Env>) -> Result<Option<Found>, Trouble> {
+        let (work, shell) = (self.clone(), shell.cloned());
+        within(self.patience, move || work.files(shell.as_ref()))
+            .await
+            .ok_or(Trouble::NotInstalled)
     }
 
     /// Starts the core unless it runs. `server start` would give the terminals the environment of
@@ -484,11 +525,11 @@ impl HcStore {
                     && std::fs::File::create_new(data.join(MARK)).is_ok()
             };
             let work = setup.clone();
-            let Some((place, seen)) = blocking(move || work.first()).await else {
-                return;
-            };
+            let (place, reach) = blocking(setup.patience, move || work.first())
+                .await
+                .unwrap_or_else(|| (setup.unseen(), Reach::default()));
             settle.at(place.socket.clone());
-            store.keep(&seen).await;
+            let seen = store.search(&setup, reach).await;
             store.step(seen.found.step());
             // Where Boki could not tell, a later start still has its try.
             let first = store.read_untracked(|s| s.step != Step::Unknown) && mark();
@@ -605,14 +646,25 @@ impl HcStore {
     }
 
     async fn find(self, setup: &Setup, place: &Place) -> Seen {
-        let (setup, place) = (setup.clone(), place.clone());
-        let seen = blocking(move || setup.again(&place)).await;
-        // Not knowing is no reason to install.
-        let seen = seen.unwrap_or(Seen {
-            found: Found::Unknown,
-            answers: false,
-            shell: None,
-        });
+        let (work, place) = (setup.clone(), place.clone());
+        let reach = blocking(setup.patience, move || work.again(&place)).await;
+        self.search(setup, reach.unwrap_or_default()).await
+    }
+
+    async fn search(self, setup: &Setup, reach: Reach) -> Seen {
+        let (work, asked) = (setup.clone(), reach.clone());
+        let found = blocking(setup.patience, move || work.judge(&asked)).await;
+        let Reach { answers, shell, .. } = reach;
+        let seen = Seen {
+            // Not knowing is no reason to install.
+            found: found.unwrap_or(if answers {
+                Found::Running
+            } else {
+                Found::Unknown
+            }),
+            answers,
+            shell,
+        };
         self.keep(&seen).await;
         seen
     }
@@ -640,9 +692,18 @@ impl HcStore {
     }
 }
 
-async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
-    background(async move { tokio::task::spawn_blocking(work).await.ok() })
-        .await
-        .ok()
-        .flatten()
+/// None once `patience` has ended. The thread stays with what it waits for.
+async fn within<T: Send + 'static>(
+    patience: Duration,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let work = tokio::task::spawn_blocking(work);
+    tokio::time::timeout(patience, work).await.ok()?.ok()
+}
+
+async fn blocking<T: Send + 'static>(
+    patience: Duration,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    background(within(patience, work)).await.ok().flatten()
 }

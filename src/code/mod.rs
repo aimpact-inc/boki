@@ -177,6 +177,8 @@ pub struct CodeState {
     pub link: Link,
     /// By project, and in a project the oldest first.
     pub sessions: Vec<Session>,
+    /// The id of the core that told them.
+    pub core: String,
 }
 
 impl CodeState {
@@ -192,6 +194,7 @@ impl CodeState {
         Self {
             link: Link::Ready,
             sessions,
+            core: String::new(),
         }
     }
 
@@ -298,7 +301,7 @@ async fn follow(socket: PathBuf, state: watch::Sender<CodeState>, again: Arc<Not
             } else {
                 Link::Down
             },
-            sessions: Vec::new(),
+            ..CodeState::default()
         });
         tokio::select! {
             () = state.closed() => return,
@@ -309,8 +312,11 @@ async fn follow(socket: PathBuf, state: watch::Sender<CodeState>, again: Arc<Not
 }
 
 async fn read(socket: &Path, state: &watch::Sender<CodeState>, wait: &mut Duration) -> Fault {
-    let publish = |terminals: &[Terminal]| {
-        let next = CodeState::ready(terminals);
+    let publish = |terminals: &[Terminal], core: &str| {
+        let next = CodeState {
+            core: core.to_owned(),
+            ..CodeState::ready(terminals)
+        };
         state.send_if_modified(|now| {
             let new = *now != next;
             *now = next;
@@ -323,14 +329,14 @@ async fn read(socket: &Path, state: &watch::Sender<CodeState>, wait: &mut Durati
             Err(fault) => return fault,
         };
         *wait = FIRST_WAIT;
-        publish(&terminals);
+        publish(&terminals, events.core_id());
         loop {
             let event = match events.next().await {
                 Ok(event) => event,
                 Err(fault) => return fault,
             };
             match apply(&mut terminals, event) {
-                Some(true) => publish(&terminals),
+                Some(true) => publish(&terminals, events.core_id()),
                 Some(false) => {}
                 // A new subscription starts from a whole snapshot.
                 None => break,
@@ -671,12 +677,13 @@ impl CodeStore {
         }
     }
 
-    /// The socket, and a wait for the session to be there; none once Code mode has ended.
-    pub(crate) async fn running(self, id: &Id) -> Option<PathBuf> {
+    /// The socket and the core that lists the session, and a wait for it to be there; none once Code
+    /// mode has ended.
+    pub(crate) async fn running(self, id: &Id) -> Option<(PathBuf, String)> {
         let wire = self.wire.get()?;
         let mut state = wire.state.clone();
-        state.wait_for(|s| s.session(id).is_some()).await.ok()?;
-        Some(wire.socket.clone())
+        let listed = state.wait_for(|s| s.session(id).is_some()).await.ok()?;
+        Some((wire.socket.clone(), listed.core.clone()))
     }
 }
 
