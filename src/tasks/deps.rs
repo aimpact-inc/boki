@@ -1,7 +1,7 @@
 //! The Host owns the readiness decision. A repository check also reads its viewer and target in
 //! the same GitHub response, so a switch of accounts cannot reuse the earlier identity.
 
-use super::{GitHubBinding, TaskError, git_ref};
+use super::{GitHubBinding, GitHubObject, GitHubType, Project, TaskError, git_ref};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use std::path::{Path, PathBuf};
@@ -57,10 +57,13 @@ impl Settle {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ready {
+    /// Changes on loss of readiness or a different account, core or socket.
+    pub(crate) identity: u64,
     pub socket: PathBuf,
     pub core_id: String,
     pub account_id: u64,
     pub login: String,
+    pub checked_at: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -133,8 +136,24 @@ impl Dependencies {
         self.state.subscribe()
     }
 
-    fn publish(&self, value: CodeAccess) -> CodeAccess {
+    fn publish(&self, mut value: CodeAccess) -> CodeAccess {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        // Even an A → B → A change invalidates a read started under the first A.
+        static NEXT: AtomicU64 = AtomicU64::new(1);
         self.state.send_if_modified(|old| {
+            if let CodeAccess::Ready(next) = &mut value {
+                next.identity = match old {
+                    CodeAccess::Ready(previous)
+                        if previous.account_id == next.account_id
+                            && previous.core_id == next.core_id
+                            && previous.socket == next.socket =>
+                    {
+                        previous.identity
+                    }
+                    _ => NEXT.fetch_add(1, Ordering::Relaxed),
+                };
+            }
             if *old == value {
                 return false;
             }
@@ -161,16 +180,29 @@ impl Dependencies {
 
     /// A read may reuse the latest observation. Commands always recheck both providers.
     pub(crate) async fn readable(&self) -> Result<Ready, TaskError> {
-        if self
+        let entered = match &*self.state.borrow() {
+            CodeAccess::Ready(current) => Some(current.clone()),
+            _ => None,
+        };
+        let fresh = self
             .checked
             .lock()
             .await
-            .is_some_and(|at| at.elapsed() < Duration::from_secs(15))
-            && let CodeAccess::Ready(ready) = &*self.state.borrow()
-        {
-            return Ok(ready.clone());
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(15));
+        let ready = match &entered {
+            Some(current) if fresh => current.clone(),
+            _ => self.require().await?,
+        };
+        self.still_current(entered.as_ref().unwrap_or(&ready))?;
+        Ok(ready)
+    }
+
+    pub(crate) fn still_current(&self, previous: &Ready) -> Result<(), TaskError> {
+        match &*self.state.borrow() {
+            CodeAccess::Ready(current) if current.identity == previous.identity => Ok(()),
+            CodeAccess::Unavailable(error) => Err((*error).into()),
+            _ => Err(TaskError::BindingChanged),
         }
-        self.require().await
     }
 
     pub async fn require(&self) -> Result<Ready, TaskError> {
@@ -196,10 +228,15 @@ impl Dependencies {
             return Err(DependencyError::GhLogin);
         }
         Ok(Ready {
+            identity: 0,
             core_id,
             socket,
             account_id: user.id,
             login: user.login,
+            checked_at: chrono::Utc::now()
+                .timestamp_millis()
+                .try_into()
+                .unwrap_or_default(),
         })
     }
 
@@ -279,6 +316,95 @@ impl Dependencies {
         serde_json::from_str(body).map_err(|_| GhOffline)
     }
 
+    // A late error from an earlier session must not clear a newer login.
+    fn unavailable(&self, ready: &Ready, error: DependencyError) -> TaskError {
+        self.state.send_if_modified(|current| {
+            if !matches!(current, CodeAccess::Ready(now) if now.identity == ready.identity) {
+                return false;
+            }
+            *current = CodeAccess::Unavailable(error);
+            true
+        });
+        error.into()
+    }
+
+    async fn repository_query<T: DeserializeOwned>(
+        &self,
+        ready: &Ready,
+        folders: (&str, &str),
+        args: &[&str],
+    ) -> Result<T, TaskError> {
+        let graph = match self.github::<Graph<T>>(args, Some(folders)).await {
+            Ok(graph) => graph.data,
+            Err(DependencyError::GhOffline) => return Err(TaskError::RepositoryUnavailable),
+            Err(error) => return Err(self.unavailable(ready, error)),
+        };
+        if graph.viewer.database_id != ready.account_id {
+            return Err(self.unavailable(ready, DependencyError::GhLogin));
+        }
+        self.still_current(ready)?;
+        graph.repository.ok_or(TaskError::RepositoryUnavailable)
+    }
+
+    pub(super) async fn github_object(
+        &self,
+        ready: &Ready,
+        project: &Project,
+        number: i32,
+    ) -> Result<GitHubObject, TaskError> {
+        let missing =
+            || TaskError::Refused("Check the issue or pull request number in this repository.");
+        if number < 1 {
+            return Err(missing());
+        }
+        let binding = project.binding.as_ref().ok_or(TaskError::BindingChanged)?;
+        let (owner, name) = binding
+            .full_name
+            .split_once('/')
+            .ok_or(TaskError::BindingChanged)?;
+        let repo: ObjectRepository = self
+            .repository_query(
+                ready,
+                (&project.root, &project.common_dir),
+                &[
+                    "graphql",
+                    "-f",
+                    OBJECT_QUERY,
+                    "-f",
+                    &format!("owner={owner}"),
+                    "-f",
+                    &format!("name={name}"),
+                    "-F",
+                    &format!("number={number}"),
+                ],
+            )
+            .await
+            .map_err(|error| match error {
+                TaskError::RepositoryUnavailable => TaskError::Refused(
+                    "Check repository access and the issue or pull request number.",
+                ),
+                other => other,
+            })?;
+        if repo.database_id != binding.repository_id {
+            return Err(TaskError::BindingChanged);
+        }
+        let object = repo.issue_or_pull_request.ok_or_else(missing)?;
+        if object.repository.database_id != binding.repository_id {
+            return Err(TaskError::BindingChanged);
+        }
+        if object.number != number || object.id.trim().is_empty() || object.id.len() > super::ID_MAX
+        {
+            return Err(missing());
+        }
+        Ok(GitHubObject {
+            host: binding.host.clone(),
+            repository_id: repo.database_id,
+            node_id: object.id,
+            number,
+            object_type: object.object_type,
+        })
+    }
+
     pub(crate) async fn repository(
         &self,
         ready: &Ready,
@@ -289,8 +415,10 @@ impl Dependencies {
         let (remote, owner, name) = self.remote_name((root, common_dir), remote).await?;
         let branch = target.map(|s| git_ref(s.to_owned())).transpose()?;
         let requested = branch.as_deref().unwrap_or_default();
-        let result = self
-            .github::<Graph>(
+        let repo: Repository = self
+            .repository_query(
+                ready,
+                (root, common_dir),
                 &[
                     "graphql",
                     "-f",
@@ -302,22 +430,8 @@ impl Dependencies {
                     "-f",
                     &format!("branch=refs/heads/{requested}"),
                 ],
-                Some((root, common_dir)),
             )
-            .await;
-        let graph = match result {
-            Ok(graph) => graph.data,
-            Err(DependencyError::GhOffline) => return Err(TaskError::RepositoryUnavailable),
-            Err(error) => {
-                self.publish(CodeAccess::Unavailable(error));
-                return Err(error.into());
-            }
-        };
-        if graph.viewer.database_id != ready.account_id {
-            self.publish(CodeAccess::Unavailable(DependencyError::GhLogin));
-            return Err(TaskError::BindingChanged);
-        }
-        let repo = graph.repository.ok_or(TaskError::RepositoryUnavailable)?;
+            .await?;
         let chosen = if branch.is_some() {
             repo.requested
         } else {
@@ -371,15 +485,49 @@ const QUERY: &str = "query=query($owner:String!, $name:String!, $branch:String!)
     }
 }";
 
+const OBJECT_QUERY: &str = "query=query($owner:String!, $name:String!, $number:Int!) {
+    viewer { databaseId }
+    repository(owner:$owner, name:$name) {
+        databaseId
+        issueOrPullRequest(number:$number) {
+            __typename
+            ... on Issue { id number repository { databaseId } }
+            ... on PullRequest { id number repository { databaseId } }
+        }
+    }
+}";
+
 #[derive(Deserialize)]
-struct Graph {
-    data: Data,
+#[serde(rename_all = "camelCase")]
+struct ObjectRepository {
+    database_id: u64,
+    issue_or_pull_request: Option<Object>,
 }
 
 #[derive(Deserialize)]
-struct Data {
+struct Object {
+    repository: RepositoryId,
+    id: String,
+    number: i32,
+    #[serde(rename = "__typename")]
+    object_type: GitHubType,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RepositoryId {
+    database_id: u64,
+}
+
+#[derive(Deserialize)]
+struct Graph<T> {
+    data: Data<T>,
+}
+
+#[derive(Deserialize)]
+struct Data<T> {
     viewer: Viewer,
-    repository: Option<Repository>,
+    repository: Option<T>,
 }
 
 #[derive(Deserialize)]
@@ -441,6 +589,11 @@ impl Dependencies {
         Err(DependencyError::CoreMissing.into())
     }
 
+    pub(super) async fn remotes(&self, repository: (&str, &str)) -> Result<Vec<String>, TaskError> {
+        let list = self.git(repository, &["remote"], "").await?;
+        Ok(list.lines().map(str::to_owned).collect())
+    }
+
     /// Resolve the fetch URL as Git sees it. A fork with multiple remotes needs an explicit choice.
     async fn remote_name(
         &self,
@@ -448,10 +601,10 @@ impl Dependencies {
         selected: Option<&str>,
     ) -> Result<(String, String, String), TaskError> {
         let missing = || TaskError::Refused("Choose a GitHub remote for this project.");
-        let remotes = self.git(repository, &["remote"], "").await?;
+        let remotes = self.remotes(repository).await?;
         let name = match selected {
-            Some(name) if remotes.lines().any(|remote| remote == name) => name,
-            None if remotes.lines().count() == 1 => remotes.trim(),
+            Some(name) if remotes.iter().any(|remote| remote == name) => name,
+            None if remotes.len() == 1 => remotes[0].as_str(),
             _ => return Err(missing()),
         };
         let urls = self

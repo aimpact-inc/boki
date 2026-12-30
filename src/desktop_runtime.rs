@@ -76,6 +76,8 @@ enum DesktopCmd {
     ),
     CheckOutput(String, String, Answer<String>),
     ProjectRules(String, Answer<Option<crate::tasks::Rules>>),
+    SearchCodeTasks(Answer<Vec<crate::tasks::TaskSearchItem>>),
+    ProjectRemotes(String, Answer<Vec<String>>),
     PreviewProject(
         String,
         Option<String>,
@@ -620,6 +622,14 @@ impl StoreBackend for DesktopHostBackend {
             });
         }
     }
+    fn search_code_tasks(&self, answer: Answer<Vec<crate::tasks::TaskSearchItem>>) {
+        let _ = self.tx.send(DesktopCmd::SearchCodeTasks(answer));
+    }
+
+    fn project_remotes(&self, folder: String, answer: Answer<Vec<String>>) {
+        let _ = self.tx.send(DesktopCmd::ProjectRemotes(folder, answer));
+    }
+
     fn preview_project(
         &self,
         folder: String,
@@ -1279,6 +1289,14 @@ fn attach_backend(store: BokiStore, ask: bool) {
                                     let _=done.send(Err(notice.into()));
                                     continue;
                                 }
+                                DesktopCmd::SearchCodeTasks(answer)=>{
+                                    let _=answer.send(Err(TaskError::Updating));
+                                    continue;
+                                }
+                                DesktopCmd::ProjectRemotes(_,answer)=>{
+                                    let _=answer.send(Err(TaskError::Updating));
+                                    continue;
+                                }
                                 DesktopCmd::PreviewProject(_,_,_,answer)=>{
                                     let _=answer.send(Err(TaskError::Updating));
                                     continue;
@@ -1797,6 +1815,20 @@ fn attach_backend(store: BokiStore, ask: bool) {
                             }
                             // Beside the loop: a folder on a slow disk holds up nobody else, and
                             // the snapshot below has nothing about tasks.
+                            DesktopCmd::SearchCodeTasks(answer) => {
+                                let bridge = Arc::clone(&bridge);
+                                tokio::spawn(async move {
+                                    let _ = answer.send(bridge.search_code_tasks().await);
+                                });
+                                continue;
+                            }
+                            DesktopCmd::ProjectRemotes(folder, answer) => {
+                                let bridge = Arc::clone(&bridge);
+                                tokio::spawn(async move {
+                                    let _ = answer.send(bridge.project_remotes(&folder).await);
+                                });
+                                continue;
+                            }
                             DesktopCmd::PreviewProject(folder, remote, target, answer) => {
                                 let bridge = Arc::clone(&bridge);
                                 tokio::spawn(async move {
