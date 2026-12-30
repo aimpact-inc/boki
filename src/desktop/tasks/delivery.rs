@@ -1,6 +1,8 @@
 //! Where a version goes: accepting it, merging it into its local branch, and what came of that.
 //! What a press would do is said by the Host alone, see [`Preview`].
 
+use std::path::PathBuf;
+
 use nsh_core::prelude::*;
 
 use super::{Desk, controls};
@@ -23,8 +25,7 @@ pub(super) fn missing(missing: &Missing) -> Option<SharedString> {
         Missing::OtherTarget => tr("work.missingOtherTarget"),
         Missing::TargetUnknown => tr("work.missingTargetUnknown"),
         Missing::TargetMoved { to } => {
-            let to: String = to.chars().take(10).collect();
-            trf!("work.missingTargetMoved", commit = to)
+            trf!("work.missingTargetMoved", commit = super::rebase::short(to))
         }
         _ => return None,
     })
@@ -62,7 +63,7 @@ pub(super) fn copy_is_gone(work: &Work) -> bool {
     handover.is_some_and(|it| it.leftover == Some(Leftover::Removed))
 }
 
-fn branch(work: &Work) -> String {
+pub(super) fn branch(work: &Work) -> String {
     work.basis.task.brief.delivery.clone().unwrap_or_default()
 }
 
@@ -175,7 +176,11 @@ pub(super) fn actions(d: Desk, work: &Work) -> Option<impl IntoElement> {
     )))
 }
 
-fn line(look: StatusLook, title: impl Into<SharedString>, detail: impl Into<SharedString>) -> View {
+pub(super) fn line(
+    look: StatusLook,
+    title: impl Into<SharedString>,
+    detail: impl Into<SharedString>,
+) -> View {
     row().child(row_state(title.into(), move || look, detail.into()))
 }
 
@@ -305,7 +310,7 @@ fn would(work: &Work, preview: &Preview) -> Vec<AnyElement> {
                 line = line.child(command(work, place));
             }
             if !preview.files.is_empty() {
-                line = line.child(caption(files(preview)));
+                line = line.child(caption(named(&preview.files, preview.file_count)));
             }
             lines.push(line.into_element());
         }
@@ -340,10 +345,11 @@ fn would(work: &Work, preview: &Preview) -> Vec<AnyElement> {
     lines
 }
 
-fn files(preview: &Preview) -> SharedString {
-    let names = preview.files.iter().map(|it| it.to_string_lossy());
+/// The first files, and how many more there are.
+pub(super) fn named(files: &[PathBuf], count: usize) -> SharedString {
+    let names = files.iter().map(|it| it.to_string_lossy());
     let names = names.collect::<Vec<_>>().join(", ");
-    match preview.file_count.saturating_sub(preview.files.len()) {
+    match count.saturating_sub(files.len()) {
         0 => names.into(),
         more => trf!("deliver.files", files = names, count = more),
     }

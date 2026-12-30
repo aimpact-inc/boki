@@ -120,6 +120,16 @@ pub struct Dependencies {
     checked: Arc<Mutex<Option<Instant>>>,
 }
 
+impl CodeAccess {
+    /// Whether nothing but the time of the last look differs.
+    pub(crate) fn is_as(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Ready(one), Self::Ready(other)) => one.identity == other.identity,
+            (one, other) => one == other,
+        }
+    }
+}
+
 impl Dependencies {
     pub fn new(socket: Option<CoreSocket>, gh: PathBuf) -> Self {
         Self {

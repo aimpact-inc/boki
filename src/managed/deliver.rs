@@ -216,7 +216,7 @@ fn allows_delivery(basis: &Basis) -> bool {
     basis.task.brief.delivery.as_ref().is_some_and(|branch| {
         basis
             .rules
-            .as_ref()
+            .get()
             .is_some_and(|rules| rules.permits_delivery(branch))
     })
 }
@@ -277,7 +277,7 @@ impl Controller {
         };
         if let Some(rules) = basis
             .rules
-            .as_ref()
+            .get()
             .filter(|it| !it.high_risk_paths.is_empty())
             && let Some(policy) = facts.policy.as_mut()
         {
@@ -562,10 +562,10 @@ impl Controller {
         let run = match self.load(task).await {
             // It only says which copy can go afterwards.
             Err(TaskError::OtherBoki) => None,
-            run => run?.filter(|run| {
-                let made = run.made.as_ref();
-                made.is_some_and(|made| made.commit == version.commit)
-            }),
+            run => {
+                let worked_on = basis.record.worked_on(&version.id).map(|it| &it.commit);
+                run?.filter(|run| run.made.as_ref().map(|made| &made.commit) == worked_on)
+            }
         };
         let aim = aim(&basis, &merge.expected, &version.commit).ok_or(TaskError::Stale)?;
         let order = Order {
@@ -613,7 +613,8 @@ impl Controller {
                 if !allows_delivery(&basis) {
                     return Err(DeliveryError::Refused(TARGET_NOT_ALLOWED));
                 }
-                if host.verified_tip(&basis).await.map_err(|_| changed())? != Some(expected) {
+                let (tip, _) = host.verified_tip(&basis).await.map_err(|_| changed())?;
+                if tip != Some(expected) {
                     return Err(changed());
                 }
                 Ok(())
@@ -705,10 +706,11 @@ impl Controller {
             return;
         };
         let (this, task) = (self.clone(), delivery.task.clone());
+        let delivered = delivery.aim.candidate.clone();
         tokio::spawn(async move {
             let _live = live;
             // The page says what is still there, and why.
-            let _ = this.clear(&task, &checkout).await;
+            let _ = this.clear(&task, &checkout, &delivered).await;
         });
     }
 
@@ -728,9 +730,23 @@ impl Controller {
     /// The index is merged from the old `HEAD` to the version: under its own lock Git changes only
     /// entries that are as in the one or the other. What somebody has staged since the look stays,
     /// and is then in the way of the removal.
-    async fn clear(&self, task: &str, checkout: &Checkout) -> Result<(), TaskError> {
+    ///
+    /// The copy has the files that somebody worked on. `delivered` can be the same change on another
+    /// base, and then the copy is compared with what it was made into, which Boki keeps.
+    async fn clear(
+        &self,
+        task: &str,
+        checkout: &Checkout,
+        delivered: &str,
+    ) -> Result<(), TaskError> {
         let deliveries = self.handing.ready().await?;
-        let project = self.tasks.basis(task).await?.project;
+        let Basis {
+            project, record, ..
+        } = self.tasks.basis(task).await?;
+        let mut versions = record.candidates().rev();
+        let version = versions.find(|it| it.commit == delivered);
+        let made = version.and_then(|it| record.worked_on(&it.id));
+        let made = made.map_or(delivered, |it| &it.commit).to_owned();
         // A commit that somebody makes after the look then stops the clean-up.
         let (tools, first, of) = (self.tools(), checkout.clone(), project.clone());
         let head = blocking(move || {
@@ -743,18 +759,16 @@ impl Controller {
             Ok(String::from_utf8_lossy(&head).trim_end().to_owned())
         });
         let head = head.await;
-        let left = deliveries.cleanup(&checkout.id, now()).await?;
-        let Some(candidate) = left
-            .filter(|it| it.checkout == *checkout && it.reasons.is_empty())
-            .map(|it| it.candidate)
-        else {
+        let left = deliveries.cleanup(&checkout.id, &made, now()).await?;
+        if left.is_none_or(|it| it.checkout != *checkout || !it.reasons.is_empty()) {
             return Ok(());
-        };
+        }
         let (_, current, _, _) = self.tasks.verified_task(task).await?;
         if current != project {
             return Err(TaskError::BindingChanged);
         }
         let head = head?;
+        let version = made.clone();
         let (tools, original) = (self.tools(), checkout.clone());
         let removed = blocking(move || {
             let copy = Path::new(&original.folder);
@@ -788,16 +802,16 @@ impl Controller {
                 change(copy, &out, &names)?;
             }
             // In this order the look understands a clean-up that broke off in between.
-            let files = ["read-tree", "-i", "-m", &head, &candidate];
+            let files = ["read-tree", "-i", "-m", &head, &version];
             change(copy, &files, &[])?;
-            let detach = ["update-ref", "--no-deref", "HEAD", &candidate, &head];
+            let detach = ["update-ref", "--no-deref", "HEAD", &version, &head];
             change(copy, &detach, &[])?;
             let remove = ["worktree", "remove", &original.folder];
             change(Path::new(&project.root), &remove, &[])
         });
         // What came in meanwhile is on the page, and so is that there is nothing.
         let _ = removed.await;
-        deliveries.cleanup(&checkout.id, now()).await?;
+        deliveries.cleanup(&checkout.id, &made, now()).await?;
         Ok(())
     }
 
@@ -816,6 +830,6 @@ impl Shown {
     fn is_of(&self, basis: &Basis) -> bool {
         self.seen.task == basis.task.revision
             && self.project == basis.project.revision
-            && self.rules == basis.rules.as_ref().map_or(0, |it| it.revision)
+            && self.rules == basis.rules.revision()
     }
 }

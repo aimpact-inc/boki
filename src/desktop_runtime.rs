@@ -75,7 +75,7 @@ enum DesktopCmd {
         Answer<Option<crate::managed::Picture>>,
     ),
     CheckOutput(String, String, Answer<String>),
-    ProjectRules(String, Answer<Option<crate::tasks::Rules>>),
+    ProjectRules(String, Answer<crate::tasks::StoredRules>),
     SearchCodeTasks(Answer<Vec<crate::tasks::TaskSearchItem>>),
     ProjectRemotes(String, Answer<Vec<String>>),
     PreviewProject(
@@ -688,7 +688,7 @@ impl StoreBackend for DesktopHostBackend {
             .tx
             .send(DesktopCmd::CheckOutput(task, evidence, answer));
     }
-    fn project_rules(&self, project: String, answer: Answer<Option<crate::tasks::Rules>>) {
+    fn project_rules(&self, project: String, answer: Answer<crate::tasks::StoredRules>) {
         let _ = self.tx.send(DesktopCmd::ProjectRules(project, answer));
     }
     fn task_command(&self, command: TaskCommand, answer: Answer<TaskDone>) {

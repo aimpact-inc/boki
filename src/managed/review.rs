@@ -209,7 +209,7 @@ impl Controller {
         let wanted = reviewers(&basis.record, &verdict);
         let profiles = basis
             .rules
-            .as_ref()
+            .get()
             .ok_or(TaskError::Stale)?
             .review_profiles
             .as_slice();
@@ -449,6 +449,10 @@ impl Controller {
 
     async fn record(&self, asked: &Asked, reply: Reply) -> Result<(), TaskError> {
         let basis = self.tasks.basis(&asked.task).await?;
+        // What isn't there may be in what this Boki can't read.
+        if !basis.record.unread.is_empty() {
+            return Err(TaskError::OtherBoki);
+        }
         let mut rounds = basis.record.rounds();
         if !rounds.any(|round| round.seats.iter().any(|seat| seat.id == asked.seat)) {
             // Nobody was asked, and nothing else leads to what they would have read.

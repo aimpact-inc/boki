@@ -106,6 +106,8 @@ pub(crate) struct Controller {
     pub(super) checks: super::checks::Runner,
     pub(super) reviews: super::review::Reviews,
     pub(super) handing: super::deliver::Handing,
+    pub(super) plans: super::rebase::Plans,
+    pub(super) driver: super::advance::Driver,
 }
 
 /// While it is held, nobody else works on the working copy of this run.
@@ -133,6 +135,7 @@ impl Controller {
         root: PathBuf,
         environment: Option<super::checks::Environment>,
     ) -> Self {
+        let driver = super::advance::Driver::default();
         Self {
             db: tasks.store.clone(),
             tenant: tasks.tenant.clone(),
@@ -141,8 +144,10 @@ impl Controller {
             views,
             owner,
             bot,
-            checks: super::checks::Runner::new(&root, environment),
+            checks: super::checks::Runner::new(&root, environment, driver.wake.clone()),
+            driver,
             reviews: super::review::Reviews::new(),
+            plans: Default::default(),
             root,
             gate: Mutex::new(()),
             live: Arc::default(),
@@ -246,9 +251,10 @@ impl Controller {
         run.version = Some(run.version.unwrap_or(0) + 1);
         Ok(())
     }
+
     /// Those that are open, as far as this Boki can read them. One of another version must not hold
     /// up all other tasks for good.
-    async fn pending(&self) -> Result<Vec<Run>, TaskError> {
+    pub(super) async fn pending(&self) -> Result<Vec<Run>, TaskError> {
         let mut runs = vec![];
         for id in keys(&*self.db, &self.tenant, AREA, ACTIVE, "").await? {
             match self.load(&id).await {
@@ -280,7 +286,14 @@ impl Controller {
     pub(crate) async fn before_change(
         &self,
         action: &TaskAction,
-    ) -> Result<MutexGuard<'_, ()>, TaskError> {
+    ) -> Result<Option<MutexGuard<'_, ()>>, TaskError> {
+        // What only touches the switches waits for nobody.
+        if matches!(
+            action,
+            TaskAction::Automatic { .. } | TaskAction::PauseAll { .. }
+        ) {
+            return Ok(None);
+        }
         let guard = self.gate.lock().await;
         self.refuse_while_merging(action).await?;
         match action {
@@ -302,7 +315,7 @@ impl Controller {
             }
             _ => {}
         }
-        Ok(guard)
+        Ok(Some(guard))
     }
 
     /// Whether the run is still for this task and this project. Its base may be behind by now: that
@@ -436,6 +449,9 @@ impl Controller {
             return Err(TaskError::Stale);
         }
         let basis = self.tasks.basis(&task.id).await?;
+        if !basis.record.unread.is_empty() {
+            return Err(TaskError::OtherBoki);
+        }
         let facts = basis.facts(None, super::judge::now())?;
         let verdict = decide(&basis.record, &facts);
         if verdict.candidate.is_some() {
@@ -532,7 +548,7 @@ impl Controller {
         Ok(run)
     }
 
-    async fn reconcile(self: &Arc<Self>, run: &mut Run) -> Result<(), TaskError> {
+    pub(super) async fn reconcile(self: &Arc<Self>, run: &mut Run) -> Result<(), TaskError> {
         if !run.report.phase.is_open() || self.is_live(&run.report.thread) {
             return Ok(());
         }
@@ -660,7 +676,7 @@ impl Controller {
         tokio::spawn(async move {
             let _live = live;
             let ended = match this.submit(&run).await {
-                Ok(()) => return,
+                Ok(()) => return this.driver.nudge(),
                 // Nothing would be different the next time.
                 Err(why @ (TaskError::Refused(_) | TaskError::Stale)) if is_final(&why) => {
                     (Phase::Failed, why)
@@ -769,11 +785,21 @@ impl Controller {
             || matches!(action, Action::Retry(_)) && open == Some(false)
         {
             let run = self.prepare(guard, host, &task, previous).await?;
+            self.driver.nudge();
             return Ok(Some(run.report));
         }
         let Some(mut run) = previous else {
             return Ok(None);
         };
+        let mut remembered = Ok(());
+        if matches!(action, Action::Stop(_)) {
+            // It can still end well, or has just done so. Its version is not for Boki to go on with.
+            let stop = super::advance::Stop {
+                candidate: None,
+                run: Some(run.report.thread.clone()),
+            };
+            remembered = self.remember_stop(id, stop).await;
+        }
         if matches!(action, Action::Stop(_)) && run.report.phase == Phase::Collecting {
             run.set(Phase::Stopped, "Stopped. The working copy is retained.");
             self.save(&mut run, None).await?;
@@ -802,7 +828,7 @@ impl Controller {
             self.save(&mut run, None).await?;
         }
         self.reconcile(&mut run).await?;
-        Ok(Some(run.report))
+        remembered.map(|()| Some(run.report))
     }
 
     pub(crate) async fn project(
@@ -815,14 +841,14 @@ impl Controller {
         let mut active = None;
         let mut approval_owners = BTreeMap::new();
         let mut approval_projects = BTreeMap::new();
-        let (mut phases, mut other_runs) = (BTreeMap::new(), vec![]);
+        let (mut phases, mut others) = (BTreeMap::new(), vec![]);
         let index = if query.approvals_only { ACTIVE } else { "runs" };
         for id in keys(&*self.db, &self.tenant, AREA, index, "").await? {
             let mut run = match self.load(&id).await {
                 Ok(Some(run)) => run,
                 Ok(None) => continue,
                 Err(TaskError::OtherBoki) => {
-                    other_runs.push(id);
+                    others.push(id);
                     continue;
                 }
                 Err(error) => return Err(error),
@@ -862,11 +888,12 @@ impl Controller {
                 ..Default::default()
             });
         }
-        let stages = self.stages(phases.keys()).await?;
+        let (stages, unread) = self.stages(phases.keys()).await?;
         let mut view = self.tasks.with_runs(&ready, query, phases, stages).await?;
         view.active = active;
         view.approval_owners = approval_owners;
-        view.other_runs = other_runs;
+        others.extend(unread);
+        view.other_runs = others;
         Ok(view)
     }
 

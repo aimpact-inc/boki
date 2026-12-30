@@ -1,5 +1,6 @@
 //! Local Code tasks bound to a GitHub repository and a checkout. See ADR-0006 and ADR-0007.
 
+mod automatic;
 mod deps;
 mod evidence;
 mod rules;
@@ -12,14 +13,17 @@ use byok_store::StoreError;
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
+pub use automatic::Switch;
 pub use deps::{CodeAccess, CoreSocket, Dependencies, DependencyError, Ready, Settle};
 pub use evidence::{
-    Acceptance, Agent, By, Candidate, Entry, Evidence, EvidenceStore, Fact, Filed, Finding,
-    HostStep, Kept, Opinion, Outcome, Record, Repository, Round, Seat, Seen, Submission, UserStep,
+    Acceptance, Agent, By, Candidate, Carried, Entry, Evidence, EvidenceStore, Fact, FailedCheck,
+    Filed, Finding, HostStep, Kept, Opinion, Origin, Outcome, Rebase, Record, Repository, Round,
+    Seat, Seen, Sender, Submission, UserStep,
 };
 pub(crate) use evidence::{RECORD_FULL, SAME_AGAIN};
-pub use rules::{Basis, Check, ReviewProfile, Rules};
+pub use rules::{Basis, Check, ReviewProfile, Rules, StoredRules};
 pub use storage::TaskStore;
+pub(crate) use verdict::carries;
 pub use verdict::{
     Accepted, CheckGap, CheckRule, Delivered, Facts, Fix, Judged, Lapse, Missing, Policy,
     ROUNDS_MAX, Relation, Reviews, Stage, Step, Verdict, Worth, decide,
@@ -184,6 +188,28 @@ pub enum TaskAction {
         revision: u64,
         rules: Rules,
     },
+    /// Whether Boki runs the checks of this project by itself, for tasks that the user has started.
+    /// It ends when the project gets another folder or repository.
+    Automatic {
+        project: String,
+        /// The [`Switch::revision`] that the user saw. Switching it off needs no certain one.
+        revision: u64,
+        /// None: switch it off.
+        on: Option<Consent>,
+    },
+    /// Boki begins nothing by itself, in no project. What runs goes on. The revision is as in
+    /// [`Self::Automatic`], and only going on again needs a certain one.
+    PauseAll { revision: u64, on: bool },
+}
+
+/// What the page showed when the user let Boki run the checks: they agree to these commands in this
+/// folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Consent {
+    /// The [`Project::revision`].
+    pub project: u64,
+    /// The [`Rules::revision`]. 0: there are no rules yet.
+    pub rules: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -206,7 +232,8 @@ pub enum TaskChange {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskDone {
-    /// The project of [`TaskAction::Register`] and [`TaskAction::Rules`], otherwise the task.
+    /// The project of [`TaskAction::Register`], [`TaskAction::Rules`] and [`TaskAction::Automatic`],
+    /// otherwise the task.
     pub id: String,
     pub revision: u64,
     /// False when the project, or a task of this source, was there before, and for a change.
@@ -254,6 +281,10 @@ pub struct TaskView {
     /// Of the tasks that have had a version to judge.
     pub stages: std::collections::BTreeMap<String, Stage>,
     pub active: Option<(String, u64, u64)>,
+    /// Whether Boki runs the checks by itself, for each of `projects`.
+    pub automatic: std::collections::BTreeMap<String, Switch>,
+    /// On: it does so in none of them.
+    pub pause: Switch,
     /// The registered task and attempt for each running managed thread, across all projects.
     pub approval_owners: std::collections::BTreeMap<String, ApprovalOwner>,
     /// All of them, the oldest first.
@@ -268,8 +299,8 @@ pub struct TaskView {
     /// Ids of what only a newer Boki can read. They are in no other field.
     pub newer_projects: Vec<String>,
     pub newer_tasks: Vec<String>,
-    /// Ids of the tasks whose last run only another version of Boki can read, a newer or an older
-    /// one. They have no phase here.
+    /// Ids of the tasks whose last run or record only another version of Boki can read, a newer or an
+    /// older one. Such a run has no phase here, and such a record no stage.
     pub other_runs: Vec<String>,
 }
 
@@ -340,7 +371,9 @@ pub enum TaskError {
     Updating,
     #[error("This was saved by a newer Boki. Update Boki to change it.")]
     NeedsNewerBoki,
-    #[error("Another version of Boki ran this task last. Use that one to go on with it.")]
+    #[error(
+        "Another version of Boki worked on this task last, and this one can’t read all of its record. Go on with that version, or make a new task."
+    )]
     OtherBoki,
     #[error("This task has changed since you opened it. Check it, then try again.")]
     Stale,

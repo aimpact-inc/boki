@@ -7,36 +7,26 @@ mod common;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::ops::Deref;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use boki_app::bridge::PersonalHostBridge;
 use boki_app::delivery::{Blocked, BranchNow, FolderNow, Keep, Outcome, Place, Verdict};
-use boki_app::managed::{Action, Handover, Leftover, Merge, Phase, Work, WorkAction};
+use boki_app::managed::{Action, Leftover, Merge, Phase, Work, WorkAction};
 use boki_app::tasks::{
     Agent, Brief, By, Column, Entry, HostStep, Lapse, Missing, Outcome as CheckOutcome, Reviews,
-    Rules, Stage, Step, Submission, TaskAction, TaskChange, TaskDone, TaskError, TaskQuery, Worth,
+    Rules, Stage, Step, StoredRules, Submission, TaskAction, TaskChange, TaskDone, TaskError,
+    TaskQuery, Worth,
 };
 use byok_store::SqliteStore;
 use byok_store::runs::RunStore as _;
 use common::shop::{
-    PASS, ask, asked, attempt, check, command, commit, create, finding, git, inspect, look, open,
-    over, put, refused, runs, says, send_back, until, write,
+    PASS, accept, accept_and_merge, ask, asked, attempt, check, command, commit, create, finding,
+    git, handover, inspect, left_of, look, merge, open, over, put, refused, runs, says, send_back,
+    until, write,
 };
 use serde_json::json;
-
-/// `before` and `after` are pieces of shell that a test writes. In them `$PPID` is Boki.
-const SHIM: &str = r#"#!/bin/sh
-here=${0%/bin/git}
-printf '%s\n' "$*" >> "$here/log"
-[ -f "$here/before" ] && . "$here/before"
-/usr/bin/git "$@"
-code=$?
-[ -f "$here/after" ] && . "$here/after"
-exit $code
-"#;
 
 /// A Git command waits until the test lets it go.
 const HOLD: &str = r#"case "$*" in *read-tree\ -m*) touch "$here/held"; n=0
@@ -65,10 +55,7 @@ fn read(path: &Path) -> String {
 impl Shop {
     async fn new() -> Self {
         let shop = common::shop::Shop::new().await;
-        let shim = shop.root.join("bin/git");
-        fs::create_dir(shop.root.join("bin")).unwrap();
-        write(&shim, SHIM);
-        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+        shop.stand_before_git();
         write(&shop.repo.join("notes.txt"), "notes\n");
         shop.code.set_sha(&commit(&shop.repo, "notes"));
         Self(shop)
@@ -76,17 +63,6 @@ impl Shop {
 
     fn status(&self) -> String {
         git(&self.repo, &["status", "--porcelain"])
-    }
-
-    fn around(&self, when: &str, script: &str) {
-        write(&self.root.join(when), script);
-    }
-
-    /// From now on nothing is in front of `git`, and the log is empty.
-    fn calm(&self) {
-        for file in ["before", "after", "log"] {
-            let _ = fs::remove_file(self.root.join(file));
-        }
     }
 
     /// The commands since [`Self::calm`] that move a branch or write its files.
@@ -203,7 +179,7 @@ async fn project(host: &PersonalHostBridge, shop: &Shop) -> String {
         target: None,
     };
     let project = command(host, "register", register).await.unwrap().id;
-    if host.project_rules(&project).await.unwrap().is_none() {
+    if host.project_rules(&project).await.unwrap() == StoredRules::None {
         set(host, &project, 0, rules()).await;
     }
     project
@@ -235,37 +211,8 @@ async fn checked(host: &PersonalHostBridge, task: &TaskDone) -> Work {
     common::shop::checked(host, task, &made).await
 }
 
-fn handover(work: &Work) -> &Handover {
-    work.handover.as_ref().unwrap()
-}
-
 fn outcome(work: &Work) -> Outcome {
     handover(work).last.as_ref().unwrap().outcome
-}
-
-/// What the button of a page that shows `work` does.
-fn merge(work: &Work, request: &str) -> Option<Merge> {
-    let preview = handover(work).preview.as_ref()?;
-    Some(Merge {
-        request: request.into(),
-        expected: preview.now.clone()?,
-        place: preview.place.clone(),
-    })
-}
-
-fn accept(work: &Work, request: &str, merge: Option<Merge>) -> WorkAction {
-    WorkAction::Accept {
-        request: request.into(),
-        candidate: work.verdict.candidate.clone().unwrap().id,
-        shown: work.shown(),
-        merge,
-    }
-}
-
-fn accept_and_merge(work: &Work, n: u32) -> WorkAction {
-    let merge = merge(work, &format!("merge-{n}"));
-    assert!(merge.is_some());
-    accept(work, &format!("accept-{n}"), merge)
 }
 
 fn only_merge(work: &Work, request: &str) -> WorkAction {
@@ -849,23 +796,40 @@ async fn rules_that_change_after_the_press_still_stop_the_write() {
     let host = shop.open().await;
     let task = shop.ready(&host, "Task", "a.txt").await;
     let project = project(&host, &shop).await;
+    let both = |rules| Rules {
+        local_delivery: vec!["main".into(), "release".into()],
+        ..rules
+    };
+    set(&host, &project, 1, both(rules())).await;
+    git(&shop.repo, &["branch", "release"]);
+    let first = create(&host, &project, "First", Some("release"), &[]).await;
+    let first_work = shop.put_up(&host, &first, "b.txt").await;
     let work = look(&host, &task).await;
-    // As another Boki that works on this repository. The press waits for it.
-    let turn = fs::File::open(shop.repo.join(".git")).unwrap();
-    turn.lock().unwrap();
-    shop.calm();
-    let pressed = {
-        let (host, task, action) = (host.clone(), task.clone(), accept_and_merge(&work, 1));
+    let spawn = |task: &TaskDone, action| {
+        let (host, task) = (host.clone(), task.clone());
         tokio::spawn(async move { press(&host, &task, action).await })
     };
+    // A merge into another branch of this repository. The press waits for it, however long.
+    shop.around(
+        "before",
+        r#"case "$*" in *update-ref*) touch "$here/held";
+            until [ -e "$here/go" ] || [ ! -d "$here" ]; do sleep 0.02; done;; esac"#,
+    );
+    let merged = spawn(&first, accept_and_merge(&first_work, 2));
+    let held = shop.root.join("held");
+    until("the first one writes", async || held.exists().then_some(())).await;
+    shop.calm();
+    let pressed = spawn(&task, accept_and_merge(&work, 1));
     until("it is about to write", async || {
         handover(&look(&host, &task).await).merging.then_some(())
     })
     .await;
-    let mut other = rules();
+    let mut other = both(rules());
     other.checks[0].command = "true # again".into();
-    set(&host, &project, 1, other).await;
-    drop(turn);
+    set(&host, &project, 2, other).await;
+    write(&shop.root.join("go"), "");
+    let merged = outcome(&merged.await.unwrap().unwrap());
+    assert!(matches!(merged, Outcome::Delivered { .. }), "{merged:?}");
     let refused = pressed.await.unwrap();
     let Err(TaskError::Execution(why)) = refused else {
         panic!("{refused:?}");
@@ -1487,8 +1451,9 @@ async fn a_crash_at_any_step_is_looked_at_and_never_repeated() {
         let work = until("it is settled", async || {
             let work = look(&host, &task).await;
             let last = handover(&work).last.as_ref();
-            last.is_none_or(|it| it.outcome.is_settled())
-                .then_some(work)
+            // It can end within a look, which then says that it still goes on.
+            let settled = last.is_none_or(|it| it.outcome.is_settled());
+            (settled && !handover(&work).merging).then_some(work)
         })
         .await;
         let last = handover(&work).last.as_ref().map(|it| it.outcome);
@@ -1655,14 +1620,6 @@ async fn the_copy_of_a_run_goes_only_when_nothing_in_it_is_lost() {
     }
     assert_eq!(shop.status(), "");
     host.shutdown().await;
-}
-
-async fn left_of(host: &PersonalHostBridge, task: &TaskDone) -> Leftover {
-    until("the copy was looked at", async || {
-        let left = handover(&look(host, task).await).leftover.clone().unwrap();
-        (left != Leftover::Checking).then_some(left)
-    })
-    .await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

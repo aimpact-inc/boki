@@ -19,13 +19,13 @@ use crate::rows::{MAX_CAS_RETRIES, json_change, keys};
 const REGISTRY: &str = "boki.project_registry";
 const PROJECT_FORMAT: u32 = 3;
 const TASK_FORMAT: u32 = 2;
-const RULES_FORMAT: u32 = 5;
+const RULES_FORMAT: u32 = 6;
 const TASKS: &str = "boki.task";
 const SOURCES: &str = "boki.task_source";
 const REQUESTS: &str = "boki.task_request";
 
-const ALL: &str = "all";
-const PROJECT: &str = "project";
+pub(super) const ALL: &str = "all";
+pub(super) const PROJECT: &str = "project";
 
 /// The format of the rows that this build writes, and the newest one that it reads. Any new field
 /// or state needs the next number: an older Boki would drop the one and fail at the other.
@@ -61,10 +61,10 @@ struct Request {
 }
 
 /// What a command comes to, given the rows that it read.
-struct Decision {
-    done: TaskDone,
-    checks: Vec<RowCheck>,
-    rows: Vec<RowChange>,
+pub(super) struct Decision {
+    pub done: TaskDone,
+    pub checks: Vec<RowCheck>,
+    pub rows: Vec<RowChange>,
 }
 
 /// The rows of projects and tasks. Only [`crate::bridge::PersonalHostBridge`] has one.
@@ -119,9 +119,15 @@ impl TaskStore {
             return Err(TaskError::Refused("This request has no usable id."));
         }
         let input = digest(&action)?;
-        let ready = self.deps.require().await?;
+        let ready = match action.needs_access() {
+            true => Some(self.deps.require().await?),
+            false => None,
+        };
         for _ in 0..MAX_CAS_RETRIES {
-            let decided = self.decide(&request, &action, now, &ready).await;
+            let decided = match &ready {
+                Some(ready) => self.decide(&request, &action, now, ready).await,
+                None => self.switch(&action).await,
+            };
             // Read last: the same request may have been written while this one was decided, and
             // then its own change is what makes this one look stale.
             if let Some(known) = self.load::<Request>(REQUESTS, &request).await? {
@@ -199,13 +205,16 @@ impl TaskStore {
         };
         let (mut tasks, newer_tasks) = self.tasks(index, group).await?;
         // After the tasks, so that the project of each one is among them.
-        let (projects, newer_projects) = self.list::<Project>(PROJECTS, ALL, "").await?;
-        let projects: Vec<_> = projects.into_iter().map(project).collect();
+        let (projects, newer_projects) = self.projects().await?;
         if let Some(id) = &query.project
             && !projects.iter().any(|project| &project.id == id)
             && !newer_projects.contains(id)
         {
             return Err(TaskError::NoProject);
+        }
+        let mut automatic = std::collections::BTreeMap::new();
+        for project in &projects {
+            automatic.insert(project.id.clone(), self.automatic(project).await?);
         }
         let bound: Vec<_> = projects
             .iter()
@@ -254,6 +263,8 @@ impl TaskStore {
             phases,
             stages,
             active: None,
+            automatic,
+            pause: self.paused().await?,
             approval_owners: Default::default(),
             projects,
             projects_needing_verification,
@@ -292,10 +303,11 @@ impl TaskStore {
                     .register(request, confirmed.clone(), Some((project, *revision)), now)
                     .await;
             }
-            TaskAction::Create { project, .. } | TaskAction::Rules { project, .. } => {
-                project.clone()
-            }
+            TaskAction::Create { project, .. }
+            | TaskAction::Rules { project, .. }
+            | TaskAction::Automatic { project, .. } => project.clone(),
             TaskAction::Change { task, .. } => self.task(task).await?.project,
+            TaskAction::PauseAll { .. } => return self.switch(action).await,
         };
         let owner = self.project(&project_id).await?;
         self.verify(ready, &owner, None).await?;
@@ -357,6 +369,7 @@ impl TaskStore {
                 revision,
                 rules,
             } => self.set_rules(project, *revision, rules.clone()).await,
+            TaskAction::Automatic { .. } | TaskAction::PauseAll { .. } => self.switch(action).await,
         }?;
         decision.checks.push(RowCheck {
             area: PROJECTS.into(),
@@ -373,7 +386,10 @@ impl TaskStore {
         rules: Rules,
     ) -> Result<Decision, TaskError> {
         let rules = rules.checked()?;
-        let known = self.rules(project).await?.map_or(0, |known| known.revision);
+        let known = match self.rules(project).await? {
+            StoredRules::Newer => return Err(TaskError::NeedsNewerBoki),
+            known => known.revision(),
+        };
         if known != revision {
             return Err(TaskError::Stale);
         }
@@ -389,12 +405,20 @@ impl TaskStore {
         })
     }
 
-    /// None: the user hasn't set any.
-    pub async fn rules(&self, project: &str) -> Result<Option<Rules>, TaskError> {
-        let row = self.load::<Rules>(RULES, project).await?;
-        Ok(row.map(|row| Rules {
+    /// Those of another format are no error, because everything else about the project goes on.
+    pub async fn rules(&self, project: &str) -> Result<StoredRules, TaskError> {
+        let Some(row) = self.store.load_row(&self.tenant, RULES, project).await? else {
+            return Ok(StoredRules::None);
+        };
+        let Format { format } = serde_json::from_str(&row.value).map_err(broken)?;
+        // What the older ones lack has a true default at its type. No released build wrote format 2.
+        if !matches!(format, 1 | 3 | 5 | RULES_FORMAT) {
+            return Ok(StoredRules::Newer);
+        }
+        let rules = serde_json::from_str(&row.value).map_err(broken)?;
+        Ok(StoredRules::Rules(Rules {
             revision: row.revision,
-            ..row.value
+            ..rules
         }))
     }
 
@@ -413,6 +437,12 @@ impl TaskStore {
             record,
             task,
         })
+    }
+
+    /// The oldest first, and the ids of those that need a newer Boki.
+    pub(super) async fn projects(&self) -> Result<(Vec<Project>, Vec<String>), TaskError> {
+        let (rows, newer) = self.list::<Project>(PROJECTS, ALL, "").await?;
+        Ok((rows.into_iter().map(project).collect(), newer))
     }
 
     pub(crate) async fn project(&self, id: &str) -> Result<Project, TaskError> {
@@ -535,11 +565,10 @@ impl TaskStore {
             .load::<Registry>(REGISTRY, ALL)
             .await?
             .map(|r| r.revision);
-        let (known, unknown) = self.list::<Project>(PROJECTS, ALL, "").await?;
+        let (known, unknown) = self.projects().await?;
         if !unknown.is_empty() {
             return Err(TaskError::NeedsNewerBoki);
         }
-        let known: Vec<_> = known.into_iter().map(project).collect();
         let occupant = known.iter().find(|p| p.common_dir == preview.common_dir);
         let before = if let Some((id, revision)) = rebind {
             let old = known
@@ -780,7 +809,11 @@ impl TaskStore {
     }
 
     /// In order, and the ids of those that need a newer Boki.
-    async fn tasks(&self, index: &str, group: &str) -> Result<(Vec<Task>, Vec<String>), TaskError> {
+    pub(super) async fn tasks(
+        &self,
+        index: &str,
+        group: &str,
+    ) -> Result<(Vec<Task>, Vec<String>), TaskError> {
         let (rows, newer) = self.list(TASKS, index, group).await?;
         let mut tasks: Vec<_> = rows.into_iter().map(task).collect();
         tasks.sort_by_cached_key(cursor);
@@ -804,7 +837,7 @@ impl TaskStore {
         Ok((rows, newer))
     }
 
-    async fn load<T: DeserializeOwned>(
+    pub(super) async fn load<T: DeserializeOwned>(
         &self,
         area: &str,
         key: &str,
@@ -813,8 +846,7 @@ impl TaskStore {
             return Ok(None);
         };
         let Format { format } = serde_json::from_str(&row.value).map_err(broken)?;
-        // Only formats 1 and 3 have known defaults for the missing rule fields.
-        if format > format_for(area) || (area == RULES && !matches!(format, 1 | 3 | RULES_FORMAT)) {
+        if format > format_for(area) {
             return Err(TaskError::NeedsNewerBoki);
         }
         Ok(Some(Versioned {
@@ -918,7 +950,7 @@ fn task_row(task: &Task, expected: Option<u64>) -> Result<RowChange, StoreError>
     row(TASKS, &task.id, expected, task, places)
 }
 
-fn row<T: Serialize>(
+pub(super) fn row<T: Serialize>(
     area: &str,
     key: &str,
     expected: Option<u64>,

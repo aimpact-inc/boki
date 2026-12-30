@@ -579,16 +579,20 @@ impl Deliveries {
 
     /// Looks whether the checkout could go, and saves that. A delivery only notes that nobody has
     /// looked yet. None: nothing from it was delivered.
+    ///
+    /// `made` is the commit of what the checkout had when its work was done. That is the delivered
+    /// one, or one with the same change on another base, which the caller keeps.
     pub async fn cleanup(
         &self,
         checkout: &str,
+        made: &str,
         now: u64,
     ) -> Result<Option<Cleanup>, DeliveryError> {
         let Some(known) = self.records.cleanup(checkout).await? else {
             return Ok(None);
         };
-        let (tools, seen) = (self.tools.clone(), known.clone());
-        let reasons = blocking(move || cleanup::reasons(&tools, &seen)).await?;
+        let (tools, seen, made) = (self.tools.clone(), known.clone(), made.to_owned());
+        let reasons = blocking(move || cleanup::reasons(&tools, &seen, &made)).await?;
         let found = Cleanup {
             reasons,
             looked_at: now,

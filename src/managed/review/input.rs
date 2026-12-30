@@ -203,7 +203,11 @@ fn task(basis: &Basis) -> String {
 }
 
 fn rules(basis: &Basis) -> String {
-    let checks = basis.rules.iter().flat_map(|rules| &rules.checks);
+    let checks = basis
+        .rules
+        .get()
+        .into_iter()
+        .flat_map(|rules| &rules.checks);
     let checks: Vec<_> = checks
         .map(|check| format!("- {}: {}", check.name, check.command))
         .collect();

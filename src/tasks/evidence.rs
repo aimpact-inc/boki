@@ -7,9 +7,10 @@ use std::sync::Arc;
 use byok_kernel::TenantId;
 use byok_store::runs::{Place, RowCheck, RunStore as _, write_rows};
 use byok_store::{SqliteStore, StoreError};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use super::verdict::{Facts, Relation, Rounds, Step, decide};
+use super::verdict::{Facts, Relation, Rounds, Step, carries, decide};
 use super::{ID_MAX, TEXT_MAX, Task, TaskError, names_a_check, text};
 use crate::board::sha256_hex;
 use crate::rows::{MAX_CAS_RETRIES, json_change, keys};
@@ -21,13 +22,15 @@ const HEADS: &str = "boki.task_evidence_head";
 const TASKS: &str = "boki.task";
 const TASK: &str = "task";
 
-/// The format of the entries that this build writes, and the newest one that it reads. Any new field
-/// or kind needs the next number. A task with a newer entry is shown, and nothing is added to it.
-const FORMAT: u32 = 3;
+/// The format of the entries that this build writes. Any new field or kind needs the next number. A
+/// task with an entry that this build can't read is shown, and nothing is added to it.
+const FORMAT: u32 = 4;
 
-fn readable_format(format: u32) -> bool {
-    matches!(format, 1 | FORMAT)
+/// What the older ones lack has a true default at its type. No released build wrote format 2.
+fn is_readable(format: u32) -> bool {
+    matches!(format, 1 | 3 | FORMAT)
 }
+
 const REQUEST_MAX: usize = 128;
 const REFERENCE_MAX: usize = 1_024;
 const ENTRIES_MAX: usize = 1_000;
@@ -38,6 +41,8 @@ const LIST_MAX: usize = 50;
 pub(crate) const RECORD_FULL: &str = "Boki keeps no more about this task.";
 /// The answer to a version that was sent back and is put up again.
 pub(crate) const SAME_AGAIN: &str = "Nothing has changed since this was sent back.";
+
+pub(crate) const MOVED_AGAIN: &str = "The delivery branch has moved again. Try again.";
 
 /// A GitHub repository, whatever it is called now.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +67,33 @@ pub struct Candidate {
     pub implementers: Vec<By>,
     /// What the makers had in their folder and is not in it. Empty: nothing that is known.
     pub limits: String,
+    #[serde(default)]
+    pub origin: Origin,
+}
+
+/// Where a version comes from.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Origin {
+    /// Its implementers worked on it.
+    #[default]
+    Run,
+    /// Boki put the change of the version right before it, `of`, on a new base. Nobody worked on it.
+    Rebase {
+        of: String,
+        /// None: whatever was reviewed has to be reviewed again.
+        carried: Option<Carried>,
+    },
+}
+
+/// Reviews of the version before that can count for the rebased one too, though the reviewers have
+/// not seen the new base. The ground is that both make exactly the same change.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Carried {
+    /// The digest of the patch, which is the same for both.
+    pub patch: String,
+    /// The ids of the answers. At least one.
+    pub reviews: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,10 +223,32 @@ pub enum Entry {
     /// The next version belongs to a new attempt.
     SentBack {
         candidate: String,
+        /// In the words of the user. Empty when Boki sent it back.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
         reason: String,
-        by: By,
+        by: Sender,
     },
     Accepted(Acceptance),
+}
+
+/// Who sent a version back.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Sender {
+    User,
+    /// Nobody pressed anything: these checks failed. At least one.
+    Boki {
+        failed: Vec<FailedCheck>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailedCheck {
+    pub check: String,
+    /// The id of its result.
+    pub evidence: String,
+    /// The fingerprint of each error, so that two attempts can be compared.
+    pub errors: Vec<String>,
 }
 
 /// Only that the user takes this version. Whether it was delivered is kept elsewhere.
@@ -221,8 +275,9 @@ pub struct Filed {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Record {
     pub entries: Vec<Filed>,
-    /// Keys of entries that only a newer Boki can read. They are not in `entries`.
-    pub newer: Vec<String>,
+    /// Keys of what only another version of Boki can read, a newer or an older one. None of it is in
+    /// `entries`, so it may hold anything, also a failure.
+    pub unread: Vec<String>,
     revision: u64,
 }
 
@@ -239,6 +294,8 @@ pub(super) enum Room {
 #[derive(Clone, Debug, Serialize)]
 pub enum HostStep {
     Submit(Submission),
+    /// Put up the present version on the commit where its target is now.
+    Rebase(Rebase),
     /// Ask these reviewers, at the same time.
     Ask {
         candidate: String,
@@ -269,6 +326,17 @@ pub struct Submission {
     pub limits: String,
 }
 
+/// The change of a version on a new base, made by Boki alone.
+#[derive(Clone, Debug, Serialize)]
+pub struct Rebase {
+    /// The present version.
+    pub of: String,
+    pub base: String,
+    pub commit: String,
+    /// The digest of its patch, when that is exactly the patch of `of`.
+    pub same_patch: Option<String>,
+}
+
 /// What the user at this computer decides. It has no `Deserialize`, so that no message, tool or
 /// phone can be read as one.
 #[derive(Clone, Debug, Serialize)]
@@ -289,7 +357,7 @@ pub struct Seen {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Kept {
-    /// The candidate of [`HostStep::Submit`], otherwise the request.
+    /// The candidate of [`HostStep::Submit`] and [`HostStep::Rebase`], otherwise the request.
     pub id: String,
     pub revision: u64,
     /// False when it was there before.
@@ -326,14 +394,42 @@ impl Candidate {
             limits,
             ..
         } = submission;
-        if ![base, commit].into_iter().all(|id| is_commit(id)) {
-            return Err(TaskError::Refused("Boki can’t tell which version this is."));
-        }
         if implementers.is_empty() || implementers.len() > LIST_MAX {
             return Err(TaskError::Refused("Boki can’t tell who made this version."));
         }
         implementers.iter().try_for_each(By::check)?;
         bounded(limits)?;
+        Ok(Self {
+            implementers: implementers.clone(),
+            limits: limits.clone(),
+            ..Self::at(repository, target, base, commit)?
+        })
+    }
+
+    /// The change of `self` on another base.
+    fn moved(&self, rebase: &Rebase, carried: Option<Carried>) -> Result<Self, TaskError> {
+        let (repository, target) = (self.repository.clone(), self.target.clone());
+        Ok(Self {
+            implementers: vec![By::Boki],
+            limits: self.limits.clone(),
+            origin: Origin::Rebase {
+                of: self.id.clone(),
+                carried,
+            },
+            ..Self::at(repository, target, &rebase.base, &rebase.commit)?
+        })
+    }
+
+    /// Without its makers.
+    fn at(
+        repository: Repository,
+        target: Option<String>,
+        base: &str,
+        commit: &str,
+    ) -> Result<Self, TaskError> {
+        if ![base, commit].into_iter().all(is_commit) {
+            return Err(TaskError::Refused("Boki can’t tell which version this is."));
+        }
         let repository = repository.normal();
         word(&repository.host, ID_MAX)?;
         // Kept for good, so it is spelled out.
@@ -341,12 +437,33 @@ impl Candidate {
         Ok(Self {
             id: format!("candidate-{}", &id[..32]),
             repository,
-            base: base.clone(),
-            commit: commit.clone(),
+            base: base.to_owned(),
+            commit: commit.to_owned(),
             target,
-            implementers: implementers.clone(),
-            limits: limits.clone(),
+            implementers: vec![],
+            limits: String::new(),
+            origin: Origin::Run,
         })
+    }
+
+    /// The reviews of the version before that this one was given.
+    pub fn carried(&self) -> &[String] {
+        match &self.origin {
+            Origin::Rebase {
+                carried: Some(carried),
+                ..
+            } => &carried.reviews,
+            _ => &[],
+        }
+    }
+
+    pub fn is_rebased(&self) -> bool {
+        matches!(self.origin, Origin::Rebase { .. })
+    }
+
+    /// Whether Boki made it of this version.
+    pub(crate) fn is_of(&self, version: &str) -> bool {
+        matches!(&self.origin, Origin::Rebase { of, .. } if of == version)
     }
 }
 
@@ -522,6 +639,17 @@ impl Record {
         })
     }
 
+    /// Those of earlier attempts. None of them can be put up again.
+    pub(crate) fn sent_back(&self) -> impl Iterator<Item = &Candidate> {
+        let back = |filed: &Filed| matches!(filed.entry, Entry::SentBack { .. });
+        let until = self.entries.iter().rposition(back).unwrap_or(0);
+        let before = self.entries[..until].iter();
+        before.filter_map(|filed| match &filed.entry {
+            Entry::Candidate(candidate) => Some(candidate),
+            _ => None,
+        })
+    }
+
     pub fn rounds(&self) -> impl DoubleEndedIterator<Item = &Round> {
         self.entries.iter().filter_map(|filed| match &filed.entry {
             Entry::Asked(round) => Some(round),
@@ -534,6 +662,17 @@ impl Record {
         self.entries.iter().filter_map(|filed| match &filed.entry {
             Entry::Evidence(evidence) => Some((filed.request.as_str(), evidence)),
             _ => None,
+        })
+    }
+
+    /// The version that somebody worked on last, whose change this one has: itself, or the one from
+    /// before Boki put it on a new base, however often that was.
+    pub fn worked_on(&self, candidate: &str) -> Option<&Candidate> {
+        let mut before = self.candidates().rev();
+        before.find(|it| it.id == candidate).and_then(|it| {
+            // Each one is of the version right before it. The same version can be there twice.
+            let mut made = std::iter::once(it).chain(before);
+            made.find(|it| !it.is_rebased())
         })
     }
 
@@ -585,6 +724,11 @@ fn next(record: &Record, asked: &Asked, facts: &Facts) -> Result<Next, TaskError
         Some(current) if current.id == candidate => Ok(()),
         _ => Err(TaskError::Stale),
     };
+    // Not even for another target: what was said about it would be lost.
+    let not_sent_back = |commit: &str| match record.sent_back().any(|old| old.commit == commit) {
+        true => Err(TaskError::Refused(SAME_AGAIN)),
+        false => Ok(()),
+    };
     let entry = match asked {
         Asked::Host(HostStep::Report(evidence)) => return report(record, evidence, facts.now),
         Asked::Host(HostStep::Submit(submission)) => {
@@ -615,17 +759,30 @@ fn next(record: &Record, asked: &Asked, facts: &Facts) -> Result<Next, TaskError
             if news.iter().any(|filed| filed.entry.blocks()) {
                 return Err(TaskError::Stale);
             }
-            // Not even for another target: what was said about it would be lost.
-            let back = |filed: &Filed| matches!(filed.entry, Entry::SentBack { .. });
-            let before = record.entries.iter().rposition(back).unwrap_or(0);
-            let mut before = record.entries[..before].iter();
-            if before.any(
-                |filed| matches!(&filed.entry, Entry::Candidate(old) if old.commit == made.commit),
-            ) {
-                return Err(TaskError::Refused(SAME_AGAIN));
-            }
+            not_sent_back(&made.commit)?;
             allowed(Step::Submit)?;
             Entry::Candidate(made)
+        }
+        Asked::Host(HostStep::Rebase(rebase)) => {
+            let now = record.candidate().ok_or(TaskError::Stale)?;
+            // Another window was faster.
+            if now.base == rebase.base && now.is_of(&rebase.of) {
+                return Ok(Next::There(now.id.clone()));
+            }
+            current(&rebase.of)?;
+            if facts.tip.as_ref() != Some(&rebase.base) {
+                return Err(TaskError::Refused(MOVED_AGAIN));
+            }
+            not_sent_back(&rebase.commit)?;
+            allowed(Step::Rebase)?;
+            let carried = rebase.same_patch.as_ref().and_then(|patch| {
+                let reviews = carries(record, facts, now);
+                (!reviews.is_empty()).then(|| Carried {
+                    patch: patch.clone(),
+                    reviews,
+                })
+            });
+            Entry::Candidate(now.moved(rebase, carried)?)
         }
         Asked::Host(HostStep::Ask {
             candidate,
@@ -684,7 +841,7 @@ fn next(record: &Record, asked: &Asked, facts: &Facts) -> Result<Next, TaskError
                     Entry::SentBack {
                         candidate: candidate.clone(),
                         reason: text(reason)?,
-                        by: By::User,
+                        by: Sender::User,
                     }
                 }
             }
@@ -821,19 +978,17 @@ impl EvidenceStore {
         let mut record = Record::default();
         let head = self.store.load_row(&self.tenant, HEADS, task).await?;
         if let Some(head) = head
-            && !readable_format(format(&head.value)?)
+            && read::<Head>(&head.value).is_none()
         {
-            record.newer.push(task.to_owned());
+            record.unread.push(task.to_owned());
         }
         for key in keys(&*self.store, &self.tenant, ENTRIES, TASK, task).await? {
             let row = self.store.load_row(&self.tenant, ENTRIES, &key).await?;
             let Some(row) = row else { continue };
             record.revision += 1;
-            if !readable_format(format(&row.value)?) {
-                record.newer.push(key);
-            } else {
-                let filed = serde_json::from_str(&row.value).map_err(broken)?;
-                record.entries.push(filed);
+            match read(&row.value) {
+                Some(filed) => record.entries.push(filed),
+                None => record.unread.push(key),
             }
         }
         Ok(record)
@@ -880,8 +1035,8 @@ impl EvidenceStore {
         let task = &facts.task;
         for _ in 0..MAX_CAS_RETRIES {
             let record = self.record(&task.id).await?;
-            if !record.newer.is_empty() {
-                return Err(TaskError::NeedsNewerBoki);
+            if !record.unread.is_empty() {
+                return Err(TaskError::OtherBoki);
             }
             let mut before = record.entries.iter().zip(1..);
             if let Some((known, revision)) = before.find(|(known, _)| known.request == request) {
@@ -1001,12 +1156,11 @@ pub(super) fn digest<T: Serialize>(value: &T) -> String {
     sha256_hex(&value)
 }
 
-/// Of any row here. A newer one may have nothing else that this build knows.
-fn format(row: &str) -> Result<u32, StoreError> {
-    let Head { format } = serde_json::from_str(row).map_err(broken)?;
-    Ok(format)
-}
-
-fn broken(error: serde_json::Error) -> StoreError {
-    StoreError::Backend(error.into())
+/// None: another version of Boki wrote it.
+fn read<T: DeserializeOwned>(row: &str) -> Option<T> {
+    let Head { format } = serde_json::from_str(row).ok()?;
+    if !is_readable(format) {
+        return None;
+    }
+    serde_json::from_str(row).ok()
 }

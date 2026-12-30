@@ -12,7 +12,7 @@ use super::*;
 
 const LOOK_WITHIN: Duration = Duration::from_secs(60);
 
-pub(super) fn reasons(tools: &Tools, left: &Cleanup) -> Vec<Keep> {
+pub(super) fn reasons(tools: &Tools, left: &Cleanup, made: &str) -> Vec<Keep> {
     let folder = Path::new(&left.checkout.folder);
     if !left.checkout.owns(Path::new(&left.common_dir)) {
         return vec![Keep::NotAWorktree];
@@ -26,7 +26,7 @@ pub(super) fn reasons(tools: &Tools, left: &Cleanup) -> Vec<Keep> {
         Ok(_) => {}
         Err(Fault) => _ = reasons.insert(Keep::NotChecked),
     }
-    match contents(&git, folder, &left.candidate) {
+    match contents(&git, folder, made) {
         Ok(found) => reasons.extend(found),
         Err(Fault) => _ = reasons.insert(Keep::NotChecked),
     }

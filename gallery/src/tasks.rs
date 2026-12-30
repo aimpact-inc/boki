@@ -1,16 +1,22 @@
 //! Made-up tasks in every state that their page can show. The verdicts are the real ones.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use boki_app::managed::advance::{
+    AutoStep, Automation, Ground, Intent, Place, Snapshot, Stop, Waits,
+};
 use boki_app::managed::{
-    Action, Checking, Phase, REVIEWER, Report, Reviewing, UnkeptReview, Work, WorkAction,
+    Action, Checking, OnNewBase, Phase, Picture, REVIEWER, Report, Reviewing, UnkeptReview, Work,
+    WorkAction,
 };
 use boki_app::store::StoreBackend;
 use boki_app::tasks::{
-    Agent, Answer, Basis, Brief, By, Candidate, Check, Entry, Evidence, Fact, Finding,
-    GitHubBinding, Opinion, Outcome, Project, Record, Repository, Reviews, Round, Rules, Seat,
-    Stage, Task, TaskQuery, TaskState, TaskTotals, TaskView, decide,
+    Agent, Answer, Basis, Brief, By, Candidate, Carried, Check, Entry, Evidence, Fact, Finding,
+    GitHubBinding, Opinion, Origin, Outcome, Project, Record, Repository, Reviews, Round, Rules,
+    Seat, Sender, Stage, StoredRules, Switch, Task, TaskAction, TaskCommand, TaskDone, TaskQuery,
+    TaskState, TaskTotals, TaskView, decide,
 };
 use serde_json::{from_value, json};
 
@@ -18,6 +24,8 @@ use crate::delivery;
 
 const MINUTE: u64 = 60_000;
 const BASE: &str = "3f1c9a7e52d04b8896aa1c5f0e7d2b4c6a8f9013";
+/// Twenty times: where the branch is now.
+const MOVED: &str = "9d";
 
 /// The time at the start. The page looks again every other second and draws only what is new.
 fn now() -> u64 {
@@ -26,6 +34,19 @@ fn now() -> u64 {
         let since = SystemTime::now().duration_since(UNIX_EPOCH);
         since.expect("after 1970").as_millis() as u64
     })
+}
+
+/// In this one Boki runs the checks by itself.
+const ON: &str = "till";
+
+fn project_of(id: &str) -> Project {
+    let mut project = project();
+    if id.starts_with("auto-") {
+        project.id = ON.into();
+        project.root = "/work/till".into();
+        project.binding.as_mut().expect("a repository").full_name = "sample/till".into();
+    }
+    project
 }
 
 fn project() -> Project {
@@ -69,6 +90,7 @@ fn rules(id: &str) -> Rules {
             },
             other_model: id == "other",
         }),
+        carry_reviews: true,
         valid_ms: None,
         local_delivery: vec!["main".into()],
         high_risk_paths: vec![],
@@ -78,7 +100,7 @@ fn rules(id: &str) -> Rules {
     }
 }
 
-const TASKS: [(&str, &str, Option<Phase>); 26] = [
+const TASKS: [(&str, &str, Option<Phase>); 41] = [
     ("new", "Show prices with tax", None),
     (
         "running",
@@ -101,6 +123,19 @@ const TASKS: [(&str, &str, Option<Phase>); 26] = [
         "Sort the search results by stock",
         Some(Phase::Ended),
     ),
+    (
+        "moved-read",
+        "Show the opening hours of each shop",
+        Some(Phase::Ended),
+    ),
+    (
+        "conflict",
+        "搜索结果按库存排序，缺货的排在最后并标明到货时间",
+        Some(Phase::Ended),
+    ),
+    ("cant", "Split the long address line", Some(Phase::Ended)),
+    ("there", "Spell the names of the towns", Some(Phase::Ended)),
+    ("rebased", "Warn before a price is zero", Some(Phase::Ended)),
     ("back", "Remember the last address", Some(Phase::Ended)),
     ("reviews", "Name the shop in every mail", Some(Phase::Ended)),
     (
@@ -157,13 +192,35 @@ const TASKS: [(&str, &str, Option<Phase>); 26] = [
         "Replace the picture of the shop",
         Some(Phase::Ended),
     ),
+    (
+        "auto-runs",
+        "Count the coins at the end of a day",
+        Some(Phase::Ended),
+    ),
+    ("auto-turn", "Print the receipt twice", Some(Phase::Ended)),
+    (
+        "auto-access",
+        "收银台断网时先记账，恢复后再同步到总账",
+        Some(Phase::Ended),
+    ),
+    ("auto-later", "Open the drawer by key", Some(Phase::Ended)),
+    ("auto-tries", "Read the scale", Some(Phase::Ended)),
+    ("auto-stopped", "Round to five cents", Some(Phase::Ended)),
+    ("auto-reviews", "Show the change due", Some(Phase::Ended)),
+    ("auto-press", "Lock the till at night", Some(Phase::Ended)),
+    ("auto-moved", "Weigh the fruit twice", Some(Phase::Ended)),
+    (
+        "auto-rebased",
+        "打印小票时合并相同的商品",
+        Some(Phase::Ended),
+    ),
 ];
 
 fn task(at: usize) -> Task {
     let (id, title, _) = TASKS[at];
     Task {
         id: id.into(),
-        project: "shop".into(),
+        project: project_of(id).id,
         brief: Brief {
             title: title.into(),
             goal: "The cart, the invoice and the export show the same total to the cent.".into(),
@@ -205,6 +262,7 @@ fn version(n: usize, target: &str, limits: &str) -> Candidate {
             model: None,
         })],
         limits: limits.into(),
+        origin: Origin::Run,
     }
 }
 
@@ -258,9 +316,58 @@ fn said(opinion: &Opinion) -> String {
     )
 }
 
+/// What Boki began by itself, by check of the rules. The result of one is filed under its id.
+fn intents(id: &str) -> Vec<Intent> {
+    let begun: &[(usize, Ground)] = match id {
+        "auto-runs" => &[
+            (0, Ground::NotRun),
+            (1, Ground::NotRun),
+            (1, Ground::Unfinished),
+        ],
+        "auto-tries" => &[
+            (2, Ground::NotRun),
+            (2, Ground::Unfinished),
+            (2, Ground::Unfinished),
+        ],
+        "auto-stopped" => &[(0, Ground::NotRun)],
+        "auto-reviews" | "auto-moved" => &[
+            (0, Ground::NotRun),
+            (1, Ground::NotRun),
+            (2, Ground::NotRun),
+        ],
+        // The last one is of the version on the new base.
+        "auto-rebased" => &[
+            (0, Ground::NotRun),
+            (1, Ground::NotRun),
+            (2, Ground::NotRun),
+            (0, Ground::NotRun),
+        ],
+        _ => &[],
+    };
+    // What stands in the record before them.
+    let before = if id == "auto-tries" { 3 } else { 1 };
+    let begun = begun.iter().enumerate().map(|(n, (check, ground))| {
+        let check = &rules("").checks[*check];
+        Intent {
+            task: id.into(),
+            project: ON.into(),
+            candidate: Some(if n == 3 { "version-2" } else { "version-1" }.into()),
+            record: n as u64 + 100,
+            step: AutoStep::Check {
+                check: check.name.clone(),
+                definition: check.definition(),
+            },
+            ground: *ground,
+            at: now() - (9 - 2 * n as u64) * MINUTE,
+            request: format!("{id}-{}", before + n),
+        }
+    });
+    begun.collect()
+}
+
 /// Reviewers who are asked about a version together, and what those have said who are done.
 fn round(id: &str, n: usize, since: Option<usize>, answers: Vec<Option<Opinion>>) -> Vec<Entry> {
-    let project = project();
+    let project = project_of(id);
     let task = task(TASKS.iter().position(|it| it.0 == id).expect("a task"));
     let basis = Basis {
         task,
@@ -309,7 +416,7 @@ fn round(id: &str, n: usize, since: Option<usize>, answers: Vec<Option<Opinion>>
             candidate: format!("version-{n}"),
             fact: Fact::Review {
                 review: seat(at),
-                full_input: false,
+                full_input: opinion != Opinion::Ended,
                 opinion,
             },
             by: match ended {
@@ -343,7 +450,7 @@ fn entries(id: &str) -> Vec<Entry> {
     let back = |reason: &str| Entry::SentBack {
         candidate: "version-1".into(),
         reason: reason.into(),
-        by: By::User,
+        by: Sender::User,
     };
     match id {
         "checking" => vec![
@@ -370,7 +477,34 @@ fn entries(id: &str) -> Vec<Entry> {
             ),
         ],
         "back" => vec![made(1), passed(1, 0), back("Ask before it is stored.")],
-        "moved" | "reviews" | "other" => vec![made(1), passed(1, 0), passed(1, 1), passed(1, 2)],
+        "moved-read" | "rebased" | "auto-moved" | "auto-rebased" => {
+            let passes = Opinion::Passes { remarks: vec![] };
+            let mut all = vec![made(1), passed(1, 0), passed(1, 1), passed(1, 2)];
+            all.extend(round(id, 1, None, vec![Some(passes)]));
+            if id.ends_with("rebased") {
+                let limits = "Ignored by Git and not in it: target/, .env";
+                all.push(Entry::Candidate(Candidate {
+                    base: MOVED.repeat(20),
+                    implementers: vec![By::Boki],
+                    origin: Origin::Rebase {
+                        of: "version-1".into(),
+                        carried: Some(Carried {
+                            patch: "f".repeat(64),
+                            // The answer of the round is the last entry.
+                            reviews: vec![format!("{id}-{}", all.len() - 1)],
+                        }),
+                    },
+                    ..version(2, target, limits)
+                }));
+                if id == "rebased" {
+                    all.push(passed(2, 0));
+                }
+            }
+            all
+        }
+        "moved" | "conflict" | "cant" | "there" | "reviews" | "other" | "auto-reviews" => {
+            vec![made(1), passed(1, 0), passed(1, 1), passed(1, 2)]
+        }
         "reading" => {
             let remark = finding(
                 "The subject repeats the name of the shop.",
@@ -436,7 +570,28 @@ fn entries(id: &str) -> Vec<Entry> {
             all.extend(round(id, 2, Some(1), second));
             all
         }
-        "rules" => vec![made(1)],
+        "rules" | "auto-turn" | "auto-access" | "auto-later" | "auto-press" => vec![made(1)],
+        "auto-runs" => {
+            let long = "It took longer than its time limit.";
+            let unfinished = result(1, 1, Outcome::Unfinished, long);
+            vec![made(1), passed(1, 0), unfinished]
+        }
+        "auto-tries" => {
+            let killed = "Something ended it before it was done.";
+            let ended = || result(1, 2, Outcome::Unfinished, killed);
+            vec![
+                made(1),
+                passed(1, 0),
+                passed(1, 1),
+                ended(),
+                ended(),
+                ended(),
+            ]
+        }
+        "auto-stopped" => {
+            let stopped = "It was stopped before it was done.";
+            vec![made(1), result(1, 0, Outcome::Unfinished, stopped)]
+        }
         id if delivery::HANDED.contains(&id) => {
             let mut all = vec![made(1), passed(1, 0), passed(1, 1), passed(1, 2)];
             let passes = Opinion::Passes { remarks: vec![] };
@@ -455,7 +610,7 @@ fn entries(id: &str) -> Vec<Entry> {
             }
             let basis = Basis {
                 task: task_of(id),
-                project: project(),
+                project: project_of(id),
                 rules: rules_of(id),
                 record: Record::default(),
             };
@@ -473,11 +628,11 @@ fn task_of(id: &str) -> Task {
     task(TASKS.iter().position(|it| it.0 == id).expect("a task"))
 }
 
-fn rules_of(id: &str) -> Option<Rules> {
+fn rules_of(id: &str) -> StoredRules {
     match id {
-        "rules" => None,
-        id if delivery::HANDED.contains(&id) => Some(delivery::rules(id, rules(id))),
-        _ => Some(rules(id)),
+        "rules" => StoredRules::None,
+        id if delivery::HANDED.contains(&id) => StoredRules::Rules(delivery::rules(id, rules(id))),
+        _ => StoredRules::Rules(rules(id)),
     }
 }
 
@@ -497,24 +652,95 @@ fn work(id: &str) -> Work {
         .collect();
     let basis = Basis {
         task: task_of(id),
-        project: project(),
+        project: project_of(id),
         rules: rules_of(id),
         record,
     };
-    let tip = if id == "moved" {
-        "9d".repeat(20)
-    } else {
-        BASE.into()
+    let tip = match id {
+        "moved" | "moved-read" | "conflict" | "cant" | "there" | "rebased" | "auto-moved"
+        | "auto-rebased" => MOVED.repeat(20),
+        _ => BASE.into(),
+    };
+    let on_new_base = match id {
+        "moved" => Some(OnNewBase::Fits {
+            same: false,
+            reviews: 0,
+        }),
+        "moved-read" | "auto-moved" => Some(OnNewBase::Fits {
+            same: true,
+            reviews: 1,
+        }),
+        "conflict" => Some(OnNewBase::Conflict {
+            files: [
+                "src/search/results.rs",
+                "src/search/stock_order.rs",
+                "locales/zh-Hans/search.json",
+                "assets/icons/out-of-stock.svg",
+            ]
+            .map(Into::into)
+            .into(),
+            file_count: 7,
+            program: true,
+        }),
+        "there" => Some(OnNewBase::There),
+        "cant" => Some(OnNewBase::Cant(
+            "Boki needs Git 2.41 or newer to put this change on the new base.".into(),
+        )),
+        _ => None,
     };
     let mut facts = basis.facts(Some(tip), now()).expect("facts");
     facts.delivered = delivery::delivered(id);
     let verdict = decide(&basis.record, &facts);
     let handover = handed.then(|| delivery::handover(id, &task_of("unknown"), now()));
-    let checking = (id == "checking").then(|| Checking {
-        candidate: "version-2".into(),
-        check: "Style".into(),
+    let running = match id {
+        "checking" => Some(("version-2", 1)),
+        "auto-runs" => Some(("version-1", 1)),
+        "auto-rebased" => Some(("version-2", 0)),
+        _ => None,
+    };
+    let checking = running.map(|(candidate, check)| Checking {
+        candidate: candidate.into(),
+        check: rules("").checks[check].name.clone(),
         since: now() - 2 * MINUTE,
     });
+    let intents = intents(id);
+    let on = basis.project.id == ON && ON_NOW.with(|on| on.get().on);
+    let stop = Stop {
+        candidate: Some("version-1".into()),
+        run: None,
+    };
+    let snapshot = Snapshot {
+        basis: &basis,
+        verdict: &verdict,
+        phase: Some(Phase::Ended),
+        on,
+        paused: PAUSED.with(|it| it.get().on),
+        stop: (id == "auto-stopped").then_some(&stop),
+        thread: None,
+        place: match id {
+            "auto-runs" => Place::Boki {
+                request: "auto-runs-3".into(),
+            },
+            "auto-rebased" => Place::Boki {
+                request: "auto-rebased-4".into(),
+            },
+            "auto-turn" | "auto-press" => Place::Other,
+            _ => Place::Free,
+        },
+        intents: Some(&intents),
+        ready: id != "auto-access",
+        not_before: if id == "auto-later" {
+            now() + 24 * 60 * MINUTE
+        } else {
+            0
+        },
+        now: now(),
+    };
+    let automatic = Automation {
+        on,
+        next: boki_app::managed::advance::next(&snapshot),
+        begun: intents.clone(),
+    };
     let unkept_reviews = match id {
         "unkept" => vec![UnkeptReview {
             seat: "review-1-0".into(),
@@ -527,6 +753,8 @@ fn work(id: &str) -> Work {
         reading: [("review-1-1".into(), now() - MINUTE)].into(),
     });
     Work {
+        automatic,
+        checks_wait: (id == "auto-press").then_some(Waits::Turn),
         basis,
         verdict,
         checking,
@@ -535,9 +763,14 @@ fn work(id: &str) -> Work {
             None => vec![],
         },
         reviewing,
+        checks_refused: None,
         unkept: None,
         unkept_reviews,
         handover,
+        on_new_base,
+        rebased: id.ends_with("rebased").then(|| {
+            " src/price.rs | 3 +++\n\n@@ -40,2 +40,5 @@\n+    if price.is_zero() {\n+        warn(price);\n+    }".into()
+        }),
     }
 }
 
@@ -565,6 +798,12 @@ fn report(at: usize) -> Option<Report> {
     })
 }
 
+thread_local! {
+    static SHOP_ON: Cell<Switch> = const { Cell::new(Switch { on: false, revision: 0 }) };
+    static ON_NOW: Cell<Switch> = const { Cell::new(Switch { on: true, revision: 1 }) };
+    static PAUSED: Cell<Switch> = const { Cell::new(Switch { on: false, revision: 0 }) };
+}
+
 pub struct Tasks;
 
 impl StoreBackend for Tasks {
@@ -575,7 +814,12 @@ impl StoreBackend for Tasks {
             .map(|it| (it.0.into(), work(it.0).verdict.stage))
             .collect();
         let _ = answer.send(Ok(TaskView {
-            projects: vec![project()],
+            projects: vec![project(), project_of("auto-runs")],
+            automatic: BTreeMap::from([
+                ("shop".into(), SHOP_ON.with(Cell::get)),
+                (ON.into(), ON_NOW.with(Cell::get)),
+            ]),
+            pause: PAUSED.with(Cell::get),
             tasks: (0..TASKS.len()).map(task).collect(),
             phases: phases.collect(),
             stages,
@@ -584,9 +828,9 @@ impl StoreBackend for Tasks {
             projects_needing_verification: Default::default(),
             next: None,
             totals: TaskTotals {
-                todo: 3,
+                todo: 10,
                 working: 10,
-                review: 11,
+                review: 12,
                 done: 2,
                 ..TaskTotals::default()
             },
@@ -605,6 +849,29 @@ impl StoreBackend for Tasks {
         let _ = answer.send(Ok(work(&id)));
     }
 
+    fn screenshot(&self, _: String, _: Option<String>, _: bool, answer: Answer<Option<Picture>>) {
+        let _ = answer.send(Ok(None));
+    }
+
+    fn task_command(&self, command: TaskCommand, answer: Answer<TaskDone>) {
+        let (switch, now) = match command.action {
+            TaskAction::Automatic { project, on, .. } if project == ON => (&ON_NOW, on.is_some()),
+            TaskAction::Automatic { on, .. } => (&SHOP_ON, on.is_some()),
+            TaskAction::PauseAll { on, .. } => (&PAUSED, on),
+            _ => return,
+        };
+        let revision = switch.with(|it| {
+            let revision = it.get().revision + 1;
+            it.set(Switch { on: now, revision });
+            revision
+        });
+        let _ = answer.send(Ok(TaskDone {
+            id: String::new(),
+            revision,
+            created: false,
+        }));
+    }
+
     fn check_output(&self, task: String, evidence: String, answer: Answer<String>) {
         let record = work(&task).basis.record;
         let found = record.evidence().find(|(id, _)| *id == evidence);
@@ -620,7 +887,7 @@ impl StoreBackend for Tasks {
         let _ = answer.send(Ok(lines.into()));
     }
 
-    fn project_rules(&self, _: String, answer: Answer<Option<Rules>>) {
-        let _ = answer.send(Ok(Some(rules(""))));
+    fn project_rules(&self, _: String, answer: Answer<StoredRules>) {
+        let _ = answer.send(Ok(StoredRules::Rules(rules(""))));
     }
 }

@@ -4,13 +4,15 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::fs::Permissions;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
 use boki_app::bridge::{PersonalHostBridge, PersonalHostConfig, RuntimeSource};
-use boki_app::managed::{Action, Phase, Report, Work, WorkAction};
+use boki_app::managed::{Action, Handover, Leftover, Merge, Phase, Report, Work, WorkAction};
 use boki_app::tasks::{
     Brief, Candidate, Check, Evidence, EvidenceStore, Fact, Opinion, Outcome, Reviews, Rules,
     TaskAction, TaskChange, TaskCommand, TaskDone, TaskError, Worth,
@@ -36,6 +38,17 @@ pub struct Shop {
     pub root: PathBuf,
     pub repo: PathBuf,
 }
+
+/// `before` and `after` are pieces of shell that a test writes. In them `$PPID` is Boki.
+pub const SHIM: &str = r#"#!/bin/sh
+here=${0%/bin/git}
+printf '%s\n' "$*" >> "$here/log"
+[ -f "$here/before" ] && . "$here/before"
+/usr/bin/git "$@"
+code=$?
+[ -f "$here/after" ] && . "$here/after"
+exit $code
+"#;
 
 pub fn tenant() -> TenantId {
     TenantId::new("tenant-boki").unwrap()
@@ -175,6 +188,25 @@ impl Shop {
 
     pub fn tip(&self) -> String {
         git(&self.repo, &["rev-parse", "main"])
+    }
+
+    /// From now on Boki calls [`SHIM`] in place of Git.
+    pub fn stand_before_git(&self) {
+        let shim = self.root.join("bin/git");
+        std::fs::create_dir(self.root.join("bin")).unwrap();
+        write(&shim, SHIM);
+        std::fs::set_permissions(&shim, Permissions::from_mode(0o755)).unwrap();
+    }
+
+    pub fn around(&self, when: &str, script: &str) {
+        write(&self.root.join(when), script);
+    }
+
+    /// From now on nothing is in front of `git`, and the log is empty.
+    pub fn calm(&self) {
+        for file in ["before", "after", "log"] {
+            let _ = std::fs::remove_file(self.root.join(file));
+        }
     }
 
     pub fn worktrees(&self) -> usize {
@@ -392,6 +424,45 @@ pub fn refused(result: Result<impl Sized, TaskError>) -> String {
         Err(error) => panic!("{error:?}"),
         Ok(_) => panic!("it was not refused"),
     }
+}
+
+// --- Deliveries ---
+
+pub fn handover(work: &Work) -> &Handover {
+    work.handover.as_ref().unwrap()
+}
+
+/// What the button of a page that shows `work` does.
+pub fn merge(work: &Work, request: &str) -> Option<Merge> {
+    let preview = handover(work).preview.as_ref()?;
+    Some(Merge {
+        request: request.into(),
+        expected: preview.now.clone()?,
+        place: preview.place.clone(),
+    })
+}
+
+pub fn accept(work: &Work, request: &str, merge: Option<Merge>) -> WorkAction {
+    WorkAction::Accept {
+        request: request.into(),
+        candidate: work.verdict.candidate.clone().unwrap().id,
+        shown: work.shown(),
+        merge,
+    }
+}
+
+pub fn accept_and_merge(work: &Work, n: u32) -> WorkAction {
+    let merge = merge(work, &format!("merge-{n}"));
+    assert!(merge.is_some());
+    accept(work, &format!("accept-{n}"), merge)
+}
+
+pub async fn left_of(host: &PersonalHostBridge, task: &TaskDone) -> Leftover {
+    until("the copy was looked at", async || {
+        let left = handover(&look(host, task).await).leftover.clone().unwrap();
+        (left != Leftover::Checking).then_some(left)
+    })
+    .await
 }
 
 // --- Reviewers ---

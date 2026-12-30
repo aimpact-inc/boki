@@ -2,6 +2,7 @@
 set -eu
 [ "$1" = api ] && [ "$2" = --hostname ] && [ "$3" = github.com ] && [ "$4" = --include ] || exit 1
 cd "${0%/*}"
+[ ! -e hook ] || . ./hook
 case "$(cat state)" in
 login) printf 'HTTP/2.0 401 Unauthorized\r\n\r\n'; exit 1 ;;
 offline) echo >>refused; exit 1 ;;
@@ -13,12 +14,13 @@ viewer=17
 case "$5" in
 user) printf '{"id":%d,"login":"fixture"}' "$viewer" ;;
 graphql)
-  [ "$(cat state)" != revoked ] || exit 1
+  [ "$(cat state)" != revoked ] || { echo >>refused; exit 1; }
   if [ "$(cat state)" = changed-viewer ]; then
     echo '{"data":{"viewer":{"databaseId":18},"repository":null}}'
     exit 0
   fi
   number=
+  branch=
   for arg in "$@"; do
     case "$arg" in
     owner=*) owner=${arg#owner=} ;;
@@ -27,6 +29,10 @@ graphql)
     number=*) number=${arg#number=} ;;
     esac
   done
+  [ ! -e "gone-$branch" ] || {
+    printf '{"data":{"viewer":{"databaseId":%d},"repository":{"databaseId":42,"nameWithOwner":"%s/%s","defaultBranchRef":{"name":"main","target":{"oid":"%s"}},"requested":null}}}' "$viewer" "$owner" "$name" "$(cat sha)"
+    exit 0
+  }
   [ "$(cat state)" != revoked-first ] || [ "$name" != first ] || exit 1
   id=42
   [ "$name" != second ] || id=43

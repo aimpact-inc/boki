@@ -2,12 +2,14 @@
 
 use nsh_core::prelude::*;
 
-use super::{Desk, Screen, ask, controls, field};
-use crate::tasks::{Check, Project, ReviewProfile, Reviews, Rules, Task, TaskAction};
+use super::{Desk, Screen, ask, automatic, controls, field};
+use crate::tasks::{
+    Check, Project, ReviewProfile, Reviews, Rules, StoredRules, Task, TaskAction, TaskError,
+};
 use crate::trf;
 use crate::ui::{
-    caption, choice_input, form_field, icon_btn, notice, panel, primary_btn, quiet_btn, section,
-    section_with, text_area, text_input, toggle, tr,
+    caption, choice_input, form_field, icon_btn, notice, panel, primary_btn, quiet_btn, say,
+    section, section_with, text_area, text_input, toggle, tr,
 };
 
 const MINUTE_S: u64 = 60;
@@ -17,11 +19,12 @@ const NONE: &str = "none";
 #[derive(Clone, Copy)]
 pub(super) struct Form {
     /// None: they are still being read.
-    revision: Signal<Option<u64>>,
+    pub revision: Signal<Option<u64>>,
     checks: Signal<Vec<Line>>,
     /// How many, [`NONE`], or nothing chosen yet.
     reviews: Signal<SharedString>,
     other_model: Signal<bool>,
+    carry: Signal<bool>,
     profiles: [Signal<SharedString>; 5],
     saved: Signal<Vec<ReviewProfile>>,
     local_delivery: Signal<SharedString>,
@@ -71,6 +74,7 @@ impl Form {
             checks: signal(vec![]),
             reviews: field(),
             other_model: signal(false),
+            carry: signal(false),
             profiles: std::array::from_fn(|_| field()),
             saved: signal(vec![]),
             local_delivery: field(),
@@ -91,7 +95,9 @@ impl Form {
         }
     }
 
-    fn show(self, rules: &Rules) {
+    fn show(self, stored: StoredRules) {
+        let revision = stored.revision();
+        let rules = stored.get().cloned().unwrap_or_default();
         self.checks
             .set(rules.checks.iter().map(Line::new).collect());
         let (reviews, other_model, ground) = match &rules.reviews {
@@ -101,6 +107,7 @@ impl Form {
         };
         self.reviews.set(reviews.into());
         self.other_model.set(other_model);
+        self.carry.set(rules.carry_reviews);
         self.saved.set(rules.review_profiles.clone());
         for (index, field) in self.profiles.iter().enumerate() {
             field.set(
@@ -120,7 +127,7 @@ impl Form {
         self.ground.set(ground.to_owned().into());
         let days = rules.valid_ms.map(|ms| ms.div_ceil(DAY_MS).to_string());
         self.valid.set(days.unwrap_or_else(|| NONE.into()).into());
-        self.revision.set(Some(rules.revision));
+        self.revision.set(Some(revision));
     }
 
     /// None: something in it is missing.
@@ -176,6 +183,7 @@ impl Form {
         }
         Some(Rules {
             checks: checks?,
+            carry_reviews: self.carry.get() && matches!(reviews, Some(Reviews::Needed { .. })),
             reviews,
             review_profiles,
             local_delivery: lines(self.local_delivery),
@@ -211,9 +219,11 @@ impl Desk {
                     return;
                 }
                 match rules {
-                    Ok(rules) => self
-                        .owner
-                        .run(|| self.rules.show(&rules.unwrap_or_default())),
+                    Ok(StoredRules::Newer) => {
+                        let newer = TaskError::NeedsNewerBoki.to_string();
+                        self.failure.set(Some(say(&newer)));
+                    }
+                    Ok(rules) => self.owner.run(|| self.rules.show(rules)),
                     Err(error) => self.failure.set(Some(error)),
                 }
             })
@@ -224,6 +234,7 @@ impl Desk {
 pub(super) fn page(d: Desk, project: Project) -> impl IntoElement {
     let form = d.rules;
     let name = super::project_name(&project);
+    let automatic = automatic::switch(d, project.clone());
     let id = project.id;
     let add = move || {
         let check = Check {
@@ -234,95 +245,100 @@ pub(super) fn page(d: Desk, project: Project) -> impl IntoElement {
         d.owner
             .run(|| form.checks.update(|all| all.push(Line::new(&check))));
     };
-    view().app_class("gap-5").child(caption(name)).child(when(
-        move || form.revision.with(Option::is_some),
-        move || {
-            let id = id.clone();
-            view()
-                .test_id("project-rules")
-                .app_class("gap-5")
-                .child(section_with(
-                    "code.checks",
-                    quiet_btn("rules-add", move || tr("rules.add"), d.pending, add),
-                    view()
-                        .app_class("gap-3")
-                        .child(notice(
-                            "rules-rights",
-                            "circle-alert",
-                            true,
-                            move || tr("rules.rights"),
-                            view(),
-                        ))
-                        .child(dynamic(move || {
-                            let lines = form.checks.get().into_iter().enumerate();
-                            let lines = lines.map(|(at, line)| check(d, at, line).into_element());
-                            view()
-                                .app_class("gap-3")
-                                .children(lines.collect::<Vec<_>>())
-                        })),
-                ))
-                .child(section("rules.reviews", reviews(d, form)))
-                .child(section(
-                    "rules.delivery",
-                    panel("rules-delivery-panel")
-                        .child(form_field(
-                            "rules.allowedBranches",
-                            text_area(
-                                "rules-local-delivery",
+    view()
+        .app_class("gap-5")
+        .child(caption(name))
+        .child(when(
+            move || form.revision.with(Option::is_some),
+            move || {
+                let id = id.clone();
+                view()
+                    .test_id("project-rules")
+                    .app_class("gap-5")
+                    .child(section_with(
+                        "code.checks",
+                        quiet_btn("rules-add", move || tr("rules.add"), d.pending, add),
+                        view()
+                            .app_class("gap-3")
+                            .child(notice(
+                                "rules-rights",
+                                "circle-alert",
+                                true,
+                                move || tr("rules.rights"),
+                                view(),
+                            ))
+                            .child(dynamic(move || {
+                                let lines = form.checks.get().into_iter().enumerate();
+                                let lines =
+                                    lines.map(|(at, line)| check(d, at, line).into_element());
+                                view()
+                                    .app_class("gap-3")
+                                    .children(lines.collect::<Vec<_>>())
+                            })),
+                    ))
+                    .child(section("rules.reviews", reviews(d, form)))
+                    .child(section(
+                        "rules.delivery",
+                        panel("rules-delivery-panel")
+                            .child(form_field(
                                 "rules.allowedBranches",
-                                "rules.allowedBranchesHint",
-                                form.local_delivery,
+                                text_area(
+                                    "rules-local-delivery",
+                                    "rules.allowedBranches",
+                                    "rules.allowedBranchesHint",
+                                    form.local_delivery,
+                                )
+                                .auto_correct(false),
+                            ))
+                            .child(caption(move || tr("rules.deliveryHint"))),
+                    ))
+                    .child(section(
+                        "rules.highRiskPaths",
+                        panel("rules-risk-panel")
+                            .child(
+                                text_area(
+                                    "rules-high-risk-paths",
+                                    "rules.highRiskPaths",
+                                    "rules.highRiskPathsHint",
+                                    form.high_risk_paths,
+                                )
+                                .auto_correct(false),
                             )
-                            .auto_correct(false),
-                        ))
-                        .child(caption(move || tr("rules.deliveryHint"))),
-                ))
-                .child(section(
-                    "rules.highRiskPaths",
-                    panel("rules-risk-panel")
-                        .child(
-                            text_area(
-                                "rules-high-risk-paths",
-                                "rules.highRiskPaths",
-                                "rules.highRiskPathsHint",
-                                form.high_risk_paths,
-                            )
-                            .auto_correct(false),
-                        )
-                        .child(caption(move || tr("rules.highRiskHint"))),
-                ))
-                .child(section(
-                    "rules.valid",
-                    panel("rules-valid-panel").child(choice_input(
-                        "rules-valid",
+                            .child(caption(move || tr("rules.highRiskHint"))),
+                    ))
+                    .child(section(
                         "rules.valid",
-                        [
-                            (NONE, "rules.validAlways"),
-                            ("1", "rules.valid1"),
-                            ("7", "rules.valid7"),
-                            ("30", "rules.valid30"),
-                        ]
-                        .map(|(id, word)| (id.into(), tr(word)))
-                        .into(),
-                        form.valid,
-                    )),
-                ))
-                .child(controls().child(primary_btn(
-                    "rules-save",
-                    move || tr("action.save"),
-                    move || d.pending.get() || form.read(d).is_none(),
-                    move || {
-                        if let Some(rules) = untracked(|| form.read(d)) {
-                            d.submit(TaskAction::Rules {
-                                project: id.clone(),
-                                revision: rules.revision,
-                                rules,
-                            });
-                        }
-                    },
-                )))
-        },
-    ))
+                        panel("rules-valid-panel").child(choice_input(
+                            "rules-valid",
+                            "rules.valid",
+                            [
+                                (NONE, "rules.validAlways"),
+                                ("1", "rules.valid1"),
+                                ("7", "rules.valid7"),
+                                ("30", "rules.valid30"),
+                            ]
+                            .map(|(id, word)| (id.into(), tr(word)))
+                            .into(),
+                            form.valid,
+                        )),
+                    ))
+                    .child(controls().child(primary_btn(
+                        "rules-save",
+                        move || tr("action.save"),
+                        move || d.pending.get() || form.read(d).is_none(),
+                        move || {
+                            if let Some(rules) = untracked(|| form.read(d)) {
+                                d.submit(TaskAction::Rules {
+                                    project: id.clone(),
+                                    revision: rules.revision,
+                                    rules,
+                                });
+                            }
+                        },
+                    )))
+            },
+        ))
+        .child(automatic)
 }
 
 fn check(d: Desk, at: usize, line: Line) -> impl IntoElement {
@@ -366,6 +382,23 @@ fn check(d: Desk, at: usize, line: Line) -> impl IntoElement {
             )
             .auto_correct(false),
         ))
+}
+
+fn switch(
+    id: &'static str,
+    word: &'static str,
+    hint: &'static str,
+    on: Signal<bool>,
+) -> impl IntoElement {
+    view()
+        .app_class("gap-1.5")
+        .child(
+            view()
+                .app_class("flex-row items-center justify-between gap-3")
+                .child(crate::ui::label(move || tr(word)))
+                .child(toggle(id, word, on, false, move |now| on.set(now))),
+        )
+        .child(caption(move || tr(hint)))
 }
 
 fn reviewer_profiles(d: Desk, form: Form) -> impl IntoElement {
@@ -441,37 +474,29 @@ fn reviews(d: Desk, form: Form) -> impl IntoElement {
             move || is_needed.get(),
             move || {
                 view()
-                    .app_class("gap-1.5")
-                    .child(
-                        view()
-                            .app_class("flex-row items-center justify-between gap-3")
-                            .child(crate::ui::label(move || tr("rules.otherModel")))
-                            .child(toggle(
-                                "rules-other-model",
-                                "rules.otherModel",
-                                form.other_model,
-                                false,
-                                move |on| form.other_model.set(on),
-                            )),
-                    )
-                    .child(caption(move || tr("rules.otherModelHint")))
+                    .app_class("gap-4")
+                    .child(switch(
+                        "rules-other-model",
+                        "rules.otherModel",
+                        "rules.otherModelHint",
+                        form.other_model,
+                    ))
                     .child(when(
                         move || form.other_model.get(),
                         move || reviewer_profiles(d, form),
                     ))
-                    .child(
-                        view()
-                            .app_class("flex-row items-center justify-between gap-3")
-                            .child(crate::ui::label(move || tr("rules.incrementalReview")))
-                            .child(toggle(
-                                "rules-incremental-review",
-                                "rules.incrementalReview",
-                                form.incremental_review,
-                                false,
-                                move |on| form.incremental_review.set(on),
-                            )),
-                    )
-                    .child(caption(move || tr("rules.incrementalReviewHint")))
+                    .child(switch(
+                        "rules-incremental-review",
+                        "rules.incrementalReview",
+                        "rules.incrementalReviewHint",
+                        form.incremental_review,
+                    ))
+                    .child(switch(
+                        "rules-carry",
+                        "rules.carry",
+                        "rules.carryHint",
+                        form.carry,
+                    ))
             },
         ))
         .child(when(

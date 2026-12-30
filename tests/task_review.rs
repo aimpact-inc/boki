@@ -208,7 +208,8 @@ async fn each_of_two_reviewers_counts_and_the_second_round_is_the_last() {
         task,
         made,
     } = ready(&host, &shop, 2, &calls).await;
-    let mut rules = host.project_rules(&project).await.unwrap().unwrap();
+    let rules = host.project_rules(&project).await.unwrap();
+    let mut rules = rules.get().unwrap().clone();
     rules.incremental_review = true;
     let change = TaskAction::Rules {
         project,
@@ -532,7 +533,7 @@ async fn an_answer_that_the_record_does_not_take_is_shown_and_not_lost() {
             };
             (0..900).map(one).collect()
         } else {
-            vec![json!({"format": 2})]
+            vec![json!({"format": 5})]
         };
         let write = async |places: &[(&str, &str)]| {
             for (at, row) in rows.iter().enumerate() {
@@ -547,7 +548,11 @@ async fn an_answer_that_the_record_does_not_take_is_shown_and_not_lost() {
             (!work.unkept_reviews.is_empty()).then_some(work)
         })
         .await;
-        let because = if full { "keeps no more" } else { "newer Boki" };
+        let because = if full {
+            "keeps no more"
+        } else {
+            "Another version of Boki"
+        };
         let [unkept] = &work.unkept_reviews[..] else {
             panic!("{work:?}")
         };
@@ -855,7 +860,8 @@ async fn only_distinct_reported_models_can_pass_across_a_restart() {
             KEY,
         )
         .unwrap();
-        let mut rules = host.project_rules(&project).await.unwrap().unwrap();
+        let rules = host.project_rules(&project).await.unwrap();
+        let mut rules = rules.get().unwrap().clone();
         rules.reviews = Some(Reviews::Needed {
             count: 2,
             other_model: true,
@@ -995,7 +1001,7 @@ async fn nobody_is_asked_where_another_model_is_wanted() {
     };
     // An earlier version could ask for other models without choosing any profiles.
     let store = SqliteStore::open(&shop.root.join("state/host/byok.sqlite")).unwrap();
-    let mut old = json!(host.project_rules(&project).await.unwrap().unwrap());
+    let mut old = json!(host.project_rules(&project).await.unwrap().get().unwrap());
     old["format"] = json!(3);
     old["reviews"] = json!(wanted);
     put(&store, "boki.project_policy", &project, &old, &[]).await;

@@ -1,7 +1,9 @@
 //! Local managed development. Only desktop commands can reach this module.
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 
-use crate::tasks::{Basis, By, Missing, Record, Seen, Verdict, Worth};
+use crate::tasks::{Basis, By, Evidence, Missing, Record, Seen, Verdict, Worth};
 
 /// Task id, task revision and execution generation. No project data is needed to stop.
 pub type Active = (String, u64, u64);
@@ -80,15 +82,20 @@ pub enum WorkAction {
     /// Only look.
     Look,
     /// Every check of the project that is missing, one after the other. They run the code of this
-    /// version with the rights of the user.
+    /// version with the rights of the user. After a check that Boki runs by itself, they are next.
     RunChecks { candidate: String },
-    /// Ends the check that runs, and starts no other.
+    /// Ends the check that runs, and starts no other. Boki does not run them by itself either, until
+    /// the user does.
     StopChecks,
     /// All reviewers who are missing. The goal and the change of this version go to the service of
     /// the model that is chosen for tasks.
     AskReviews { candidate: String },
     /// Ends the reviewer who works, and asks no other.
     StopReviews,
+    /// Puts this version on the commit that its target has moved to, as [`Work::on_new_base`] says.
+    /// No agent runs.
+    #[cfg(target_os = "macos")]
+    Rebase { candidate: String },
     /// The next run goes on from the content of this version.
     SendBack {
         request: String,
@@ -136,6 +143,12 @@ pub enum WorkAction {
 pub struct Work {
     pub basis: Basis,
     pub verdict: Verdict,
+    /// What Boki does by itself, and why, or why not.
+    pub automatic: Automation,
+    /// The user has asked for the checks, and this is what they wait for. None: nothing waits.
+    pub checks_wait: Option<advance::Waits>,
+    /// Why the checks that waited were not begun, until the user asks again.
+    pub checks_refused: Option<String>,
     pub checking: Option<Checking>,
     pub reviewing: Option<Reviewing>,
     /// Seats that this process brings to an end. Nobody works on an open one that is not here.
@@ -146,6 +159,33 @@ pub struct Work {
     /// None: there is no version, or it goes nowhere.
     #[cfg(target_os = "macos")]
     pub handover: Option<Handover>,
+    /// None: the target of the version has not moved, or nothing may be done about it now.
+    pub on_new_base: Option<OnNewBase>,
+    /// The changes of a version that Boki put on a new base. None: it is as its run left it.
+    pub rebased: Option<String>,
+}
+
+/// What [`WorkAction::Rebase`] would come to now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OnNewBase {
+    Fits {
+        /// The change is exactly the same there.
+        same: bool,
+        /// So many reviews that count would go on counting.
+        reviews: usize,
+    },
+    /// The change and the new base don't go together. Nothing comes of it.
+    Conflict {
+        /// The first of them, as Git names them, and how many there are.
+        files: Vec<PathBuf>,
+        file_count: usize,
+        /// The project merges one of them with a program, and Boki runs none.
+        program: bool,
+    },
+    /// The target has everything that the version changes.
+    There,
+    /// Why not. Another run could still do it.
+    Cant(String),
 }
 
 impl Work {
@@ -162,7 +202,7 @@ impl Work {
         Shown {
             seen: self.seen(),
             project: self.basis.project.revision,
-            rules: self.basis.rules.as_ref().map_or(0, |it| it.revision),
+            rules: self.basis.rules.revision(),
         }
     }
 }
@@ -197,6 +237,7 @@ pub struct UnkeptReview {
 /// letter in it.
 pub const REVIEWER: &str = "boki/reviewer-";
 
+use advance::Automation;
 /// So many as are still missing. One who ended without an answer can be asked again.
 pub(crate) fn reviewers(record: &Record, verdict: &Verdict) -> Vec<(usize, String)> {
     let mut busy: Vec<&str> = vec![];
@@ -209,13 +250,15 @@ pub(crate) fn reviewers(record: &Record, verdict: &Verdict) -> Vec<(usize, Strin
         }
     }
     let judged = record.evidence().zip(&verdict.evidence);
+    let version = verdict.candidate.as_ref();
+    let its = |id: &str, evidence: &Evidence| {
+        version.is_some_and(|it| {
+            it.id == evidence.candidate || it.carried().iter().any(|carried| carried == id)
+        })
+    };
     busy.extend(judged.filter_map(
-        |((_, evidence), judged)| match (&evidence.by, judged.worth) {
-            (By::Agent(agent), Worth::Counts)
-                if Some(&evidence.candidate) == verdict.candidate.as_ref().map(|it| &it.id) =>
-            {
-                Some(agent.id.as_str())
-            }
+        |((id, evidence), judged)| match (&evidence.by, judged.worth) {
+            (By::Agent(agent), Worth::Counts) if its(id, evidence) => Some(agent.id.as_str()),
             _ => None,
         },
     ));
@@ -229,6 +272,7 @@ pub(crate) fn reviewers(record: &Record, verdict: &Verdict) -> Vec<(usize, Strin
 #[cfg(target_os = "macos")]
 pub use deliver::{Handover, Leftover, Merge, Shown};
 
+pub mod advance;
 #[cfg(target_os = "macos")]
 mod screenshot;
 #[cfg(target_os = "macos")]
@@ -251,6 +295,8 @@ mod fence;
 pub(crate) mod identity;
 #[cfg(target_os = "macos")]
 mod judge;
+#[cfg(target_os = "macos")]
+mod rebase;
 #[cfg(target_os = "macos")]
 pub(crate) mod review;
 #[cfg(target_os = "macos")]

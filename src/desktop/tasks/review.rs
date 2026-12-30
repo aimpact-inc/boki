@@ -2,6 +2,7 @@
 
 use nsh_core::prelude::*;
 
+use super::rebase::short;
 use super::work::{printed, worth_words};
 use super::{Desk, controls};
 use crate::managed::{REVIEWER, Work, WorkAction};
@@ -42,6 +43,8 @@ pub(super) fn worth(worth: Worth) -> &'static str {
         Worth::NotIndependent => "work.worthNotIndependent",
         Worth::NotOtherModel => "work.worthNotOtherModel",
         Worth::SameReviewer => "work.worthSameReviewer",
+        Worth::NotCarried => "work.worthNotCarried",
+        Worth::HandedOver => "work.worthHandedOver",
         _ => "work.worthNoAnswer",
     }
 }
@@ -93,11 +96,21 @@ fn answer<'a>(work: &'a Work, seat: &str) -> Option<(&'a str, &'a Evidence, &'a 
     all.last()
 }
 
+/// The answers about the version before that this one was given with its new base.
+fn carried(work: &Work) -> Vec<(&str, &Evidence)> {
+    let version = work.verdict.candidate.as_ref();
+    let ids = version.map_or(&[][..], |it| it.carried());
+    let all = work.basis.record.evidence();
+    all.filter(|(id, _)| ids.iter().any(|it| it == id))
+        .collect()
+}
+
 /// The ids of what the list of reviewers shows.
 pub(super) fn shown(work: &Work) -> Vec<&str> {
     let seats = seats(work);
     let all = seats.iter().filter_map(|seat| answer(work, &seat.id));
-    all.map(|(id, ..)| id).collect()
+    let carried = carried(work).into_iter().map(|(id, _)| id);
+    all.map(|(id, ..)| id).chain(carried).collect()
 }
 
 pub(super) fn is_open(work: &Work) -> bool {
@@ -109,15 +122,12 @@ pub(super) fn is_open(work: &Work) -> bool {
 pub(super) fn panel(d: Desk, work: &Work) -> Option<impl IntoElement> {
     let verdict = &work.verdict;
     let can_ask = verdict.steps.contains(&Step::AskReview);
-    let seats = seats(work);
+    let (seats, carried) = (seats(work), carried(work));
+    let nobody = seats.is_empty() && carried.is_empty();
     let implementer_unknown = verdict.missing.contains(&Missing::ImplementerModelUnknown);
     let reviewer_unknown = verdict.missing.contains(&Missing::ReviewerModelUnknown);
-    if !can_ask
-        && !implementer_unknown
-        && !reviewer_unknown
-        && seats.is_empty()
-        && work.reviewing.is_none()
-    {
+    let hopeless = implementer_unknown || reviewer_unknown;
+    if !can_ask && !hopeless && nobody && work.reviewing.is_none() {
         return None;
     }
     let task = work.basis.task.clone();
@@ -168,11 +178,7 @@ pub(super) fn panel(d: Desk, work: &Work) -> Option<impl IntoElement> {
         }
     }
     if can_ask {
-        let profiles = work
-            .basis
-            .rules
-            .as_ref()
-            .map(|rules| &rules.review_profiles);
+        let profiles = work.basis.rules.get().map(|rules| &rules.review_profiles);
         if let Some(profiles) = profiles.filter(|profiles| !profiles.is_empty()) {
             let profiles = crate::managed::reviewers(&work.basis.record, verdict)
                 .iter()
@@ -195,7 +201,9 @@ pub(super) fn panel(d: Desk, work: &Work) -> Option<impl IntoElement> {
     if verdict.stage == crate::tasks::Stage::Blocked {
         body = body.child(label(move || tr("work.reviewsLast")));
     }
-    if !seats.is_empty() {
+    if !nobody {
+        let carried = carried.iter();
+        let carried = carried.map(|(id, evidence)| line(d, work, id, evidence).into_element());
         let lines = seats.iter().map(|seat| match answer(work, &seat.id) {
             Some((id, evidence, _)) => line(d, work, id, evidence).into_element(),
             None if let Some(unkept) = work.unkept_reviews.iter().find(|it| it.seat == seat.id) => {
@@ -207,7 +215,7 @@ pub(super) fn panel(d: Desk, work: &Work) -> Option<impl IntoElement> {
                 line.into_element()
             }
         });
-        body = body.child(rows().children(lines.collect::<Vec<_>>()));
+        body = body.child(rows().children(carried.chain(lines).collect::<Vec<_>>()));
     }
     Some(section_with("work.reviews", action, body))
 }
@@ -267,9 +275,24 @@ pub(super) fn line(d: Desk, work: &Work, id: &str, evidence: &Evidence) -> impl 
     if !matches!(worth, Worth::Counts | Worth::NoAnswer) {
         words.push(tr(worth_words(worth)));
     }
+    // Of the version that the reviewer has seen, when it is not this one.
+    let mut before = carried(work).into_iter().filter(|(its, _)| *its == id);
+    let before = before.next().and_then(|(_, it)| {
+        let mut known = work.basis.record.candidates();
+        Some(short(&known.find(|known| known.id == it.candidate)?.commit))
+    });
+    if counts && before.is_some() {
+        words.push(tr("rebase.carriedShort"));
+    }
     let words: Vec<_> = words.iter().map(SharedString::as_str).collect();
     let said = (look, words.join(" · ").into());
-    let inside = whole(d, evidence.clone(), opinion, relation);
+    let inside = whole(
+        d,
+        evidence.clone(),
+        opinion,
+        relation,
+        before.filter(|_| counts),
+    );
     opens(d, work, id, reviewer, said, inside)
 }
 
@@ -332,6 +355,7 @@ fn whole(
     evidence: Evidence,
     opinion: Opinion,
     relation: Option<Relation>,
+    before: Option<String>,
 ) -> impl IntoElement {
     let path = evidence.artifact;
     let (kind, findings) = match opinion {
@@ -345,6 +369,9 @@ fn whole(
         .child(caption(say(&evidence.covers)));
     for limit in evidence.limits.lines() {
         about = about.child(caption(say(limit)));
+    }
+    if let Some(before) = before {
+        about = about.child(caption(move || trf!("rebase.carried", commit = before)));
     }
     if relation == Some(Relation::Unknown) {
         about = about.child(caption(move || tr("work.reviewModel")));
