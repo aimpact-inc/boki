@@ -530,6 +530,47 @@ fn the_inbox_shows_what_waits_in_many_projects() -> Result<(), String> {
 }
 
 #[test]
+fn a_later_result_stays_unread_until_the_terminal_shows_it() -> Result<(), String> {
+    let mut t = open(
+        vec![terminal("t1", Some("claude-code"), "done", "Earlier")],
+        |core| {
+            core.shows.push(frame(4, DATA, b"old result only"));
+        },
+    );
+    t.enter_code()?;
+    t.app.wait_for("id:code-inbox-row >> text:Earlier")?;
+    t.app.press("id:code-inbox-row >> text:Earlier")?;
+    t.app.wait_for("old result only")?;
+    t.core.tell(&status_at("t1", "working", 10));
+    t.core.tell(&status_at("t1", "done", 11));
+    t.core
+        .tell(&json!({"seq": 3, "terminal": "t1", "type": "title", "data": {"title": "Later"}}));
+    t.app.wait_for("Later")?;
+    t.app.press("id:code-back")?;
+    t.app.wait_for("id:code-inbox-page")?;
+    assert_eq!(inbox(&t.app, "Ready for you"), 1);
+
+    // Reattaching to a snapshot that still describes the earlier result is insufficient.
+    t.app.press("id:code-inbox-row >> text:Later")?;
+    t.app.wait_for("old result only")?;
+    t.app.press("id:code-back")?;
+    t.app.wait_for("id:code-inbox-page")?;
+    assert_eq!(inbox(&t.app, "Ready for you"), 1);
+
+    {
+        let mut core = t.core.lock();
+        core.terminals[0]["status_ms"] = json!(11);
+        core.shows = vec![frame(4, DATA, b"new result")];
+    }
+    t.app.press("id:code-inbox-row >> text:Later")?;
+    t.app.wait_for("new result")?;
+    t.app.press("id:code-back")?;
+    t.app.wait_for("id:code-inbox-page")?;
+    assert_eq!(inbox(&t.app, "Ready for you"), 0);
+    Ok(())
+}
+
+#[test]
 fn the_inbox_keeps_a_result_if_its_terminal_never_opens() -> Result<(), String> {
     let mut t = open(
         vec![terminal("t1", Some("codex"), "done", "Unseen")],

@@ -893,18 +893,6 @@ fn session_terminal(code: CodeStore, session: Memo<Option<Session>>, id: Id) -> 
             }
         });
     };
-    // Selection can outlive a failed attach. Only a viewer that has painted this terminal
-    // can acknowledge its results, including turns that finish while it stays open.
-    let painted = signal(false);
-    let viewing = id.clone();
-    effect(move || {
-        if painted.get()
-            && let Some(s) = session.get()
-            && s.id == viewing
-        {
-            untracked(|| code.look_at(&s));
-        }
-    });
     let lost = signal(false);
     let (tell_size, mut size) = watch::channel(None::<(u16, u16)>);
 
@@ -941,18 +929,26 @@ fn session_terminal(code: CodeStore, session: Memo<Option<Session>>, id: Id) -> 
                 }
                 input.replace(Some(stream.input.clone()));
                 lost.set(false);
+                let mut displayed = false;
                 while let Some(mut bytes) = stream.output.recv().await {
                     while let Ok(more) = stream.output.try_recv() {
                         bytes.extend(more);
                     }
                     api.write_bytes(&bytes);
-                    if !bytes.is_empty() && !painted.get_untracked() {
-                        painted.set(true);
+                    if !displayed && !bytes.is_empty() {
+                        // DATA has no turn identifier. Only the attach snapshot can say
+                        // which result this screen already contained when it was opened.
+                        if let Some(shown) = session
+                            .get_untracked()
+                            .filter(|s| s.id == id && stream.result_at_attach == Some(s.since))
+                        {
+                            code.look_at(&shown);
+                        }
+                        displayed = true;
                     }
                     let count = u32::try_from(bytes.len()).expect("no more than the credit");
                     let _ = stream.input.send(Input::Drawn(count));
                 }
-                painted.set(false);
                 input.replace(None);
                 again = true;
             }

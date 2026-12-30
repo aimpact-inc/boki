@@ -282,6 +282,8 @@ pub struct Viewer {
 }
 
 pub struct Stream {
+    /// The result that already existed when the terminal prepared its initial screen.
+    pub result_at_attach: Option<u64>,
     pub input: mpsc::UnboundedSender<Input>,
     /// Ends with the terminal or the connection. It holds no more than the credit allows.
     pub output: mpsc::UnboundedReceiver<Vec<u8>>,
@@ -294,6 +296,8 @@ pub async fn attach(socket: &Path, core: &str, id: &Id, viewer: &Viewer) -> Resu
     #[derive(Deserialize)]
     struct Opened {
         created_ms: u64,
+        status: Option<Status>,
+        status_ms: Option<u64>,
     }
     #[derive(Deserialize)]
     struct Attached {
@@ -307,6 +311,7 @@ pub async fn attach(socket: &Path, core: &str, id: &Id, viewer: &Viewer) -> Resu
             mut from, mut to, ..
         },
         channel,
+        result_at_attach,
     ) = within(async {
         let mut connection = Connection::open(socket, true).await?;
         if connection.core_id != core {
@@ -337,7 +342,12 @@ pub async fn attach(socket: &Path, core: &str, id: &Id, viewer: &Viewer) -> Resu
         if attached.terminal.created_ms != id.created {
             return Err(Fault::Refused);
         }
-        Ok((connection, attached.channel))
+        let result_at_attach = attached
+            .terminal
+            .status
+            .filter(|s| s.state == "done")
+            .and(attached.terminal.status_ms);
+        Ok((connection, attached.channel, result_at_attach))
     })
     .await?;
 
@@ -375,7 +385,11 @@ pub async fn attach(socket: &Path, core: &str, id: &Id, viewer: &Viewer) -> Resu
         let _ = to.shutdown().await;
         reader.abort();
     });
-    Ok(Stream { input, output })
+    Ok(Stream {
+        result_at_attach,
+        input,
+        output,
+    })
 }
 
 fn frame(channel: u32, kind: u8, payload: &[u8]) -> Vec<u8> {
