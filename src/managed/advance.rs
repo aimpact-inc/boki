@@ -314,7 +314,8 @@ pub fn next(it: &Snapshot) -> Next {
             attempt: attempt(it.intents.unwrap_or_default(), intent),
         };
     }
-    if !it.on && it.queue.is_none() {
+    let is_open = it.phase.is_some_and(Phase::is_open);
+    if !it.on && it.queue.is_none() && !is_open {
         return Nothing(Idle::Off);
     }
     if it.basis.task.state == TaskState::Cancelled {
@@ -335,7 +336,7 @@ pub fn next(it: &Snapshot) -> Next {
     else {
         return NeedsYou(None, Need::OtherBoki);
     };
-    if it.phase.is_some_and(Phase::is_open) {
+    if is_open {
         return Nothing(Idle::Running);
     }
     let Some(version) = &verdict.candidate else {

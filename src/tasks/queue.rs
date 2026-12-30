@@ -36,12 +36,13 @@ struct Allowed {
     project: u64,
 }
 
-/// It is only good for what the user saw. A start or another goal ends it without a write.
+/// It is only good for what the user saw. A start, or another folder or repository of the project,
+/// ends it without a write. An edit of the task writes it, so that the old words don't bring it back.
 #[derive(Default, Serialize, Deserialize)]
 struct Queued {
     on: bool,
-    /// The [`Brief::stamp`](super::Brief::stamp).
-    brief: String,
+    /// The [`Project::revision`].
+    project: u64,
     /// The [`Report::generation`](crate::managed::Report) of the last run. 0: there was none.
     run: u64,
 }
@@ -66,13 +67,18 @@ impl TaskStore {
 
     /// Whether the user has queued this task as it is now. `run` is the generation of its last run.
     #[cfg(target_os = "macos")]
-    pub(crate) async fn queued(&self, task: &Task, run: u64) -> Result<Switch, TaskError> {
+    pub(crate) async fn queued(
+        &self,
+        project: &Project,
+        task: &Task,
+        run: u64,
+    ) -> Result<Switch, TaskError> {
         let row = match self.load::<Queued>(QUEUED, &task.id).await {
             Err(TaskError::NeedsNewerBoki) => return Ok(Switch::default()),
             row => row?,
         };
         Ok(row.map_or_else(Switch::default, |row| Switch {
-            on: row.value.on && row.value.run == run && row.value.brief == task.brief.stamp(),
+            on: row.value.on && row.value.run == run && row.value.project == project.revision,
             revision: row.revision,
         }))
     }
@@ -88,6 +94,16 @@ impl TaskStore {
             }
         }
         Ok(all)
+    }
+
+    /// The pause, when it is off and something is on that it would hold back.
+    #[cfg(target_os = "macos")]
+    pub(crate) async fn may_begin(&self) -> Result<Option<Switch>, TaskError> {
+        let pause = self.paused().await?;
+        let is_on = !pause.on
+            && !(self.automatic_projects().await?.is_empty()
+                && self.starting_projects().await?.is_empty());
+        Ok(is_on.then_some(pause))
     }
 
     /// For the commit of a start: it takes one from what is allowed, and fails when the user has
@@ -155,6 +171,14 @@ impl TaskStore {
         Ok(said(project, now, change?, vec![]))
     }
 
+    /// For the commit of an edit. It is written also when the user has never queued the task: only so
+    /// does one of the two fail when they come at the same time.
+    pub(super) async fn out_of_queue(&self, task: &str) -> Result<RowChange, TaskError> {
+        let now = self.load::<Queued>(QUEUED, task).await?;
+        let now = now.map(|row| row.revision);
+        Ok(row(QUEUED, task, now, &Queued::default(), vec![])?)
+    }
+
     pub(super) async fn queue(
         &self,
         id: &str,
@@ -168,7 +192,10 @@ impl TaskStore {
         let after = match seen {
             None => Queued::default(),
             Some(seen) => {
-                if now.unwrap_or(0) != revision || task.revision != seen.task {
+                let project = self.project(&task.project).await?;
+                if now.unwrap_or(0) != revision
+                    || (task.revision, project.revision) != (seen.task, seen.project)
+                {
                     return Err(TaskError::Stale);
                 }
                 if task.state != TaskState::Todo {
@@ -177,7 +204,7 @@ impl TaskStore {
                 checks.push(check(&task));
                 Queued {
                     on: true,
-                    brief: task.brief.stamp(),
+                    project: seen.project,
                     run: seen.run,
                 }
             }

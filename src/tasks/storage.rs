@@ -694,7 +694,10 @@ impl TaskStore {
         }
         let (mut checks, mut rows) = (vec![], vec![]);
         match change {
-            TaskChange::Edit(brief) => task.brief = brief.checked()?,
+            TaskChange::Edit(brief) => {
+                task.brief = brief.checked()?;
+                rows.push(self.out_of_queue(id).await?);
+            }
             TaskChange::Move { after } => {
                 (task.order, checks, rows) = self.make_room(&task, after.as_deref()).await?;
             }

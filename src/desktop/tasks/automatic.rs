@@ -2,13 +2,14 @@
 //! pause for all of them, and on the page of a task what comes next and why, or why nothing does.
 
 use nsh_core::prelude::*;
+use nsh_design::{toast_error, toast_info};
 
 use super::{Desk, ask, project_name};
 use crate::managed::advance::{AutoStep, Due, Ground, Idle, Intent, Need, Next, TRIES_MAX, Waits};
 use crate::managed::{Action, Phase, Work};
 use crate::tasks::{
-    Allowance, Consent, Fact, Project, ReviewProfile, Shown, Starts, Switch, Task, TaskAction,
-    TaskQuery, TaskState, TaskView,
+    Allowance, Consent, Fact, Project, ReviewProfile, STARTS_MAX, Shown, Starts, Switch, Task,
+    TaskAction, TaskQuery, TaskState, TaskView,
 };
 use crate::trf;
 use crate::ui::{
@@ -18,8 +19,6 @@ use crate::ui::{
 
 /// More projects than this are a number.
 const NAMES_MAX: usize = 3;
-/// How many starts the user can allow at once.
-const STARTS: [u32; 5] = [1, 3, 5, 10, 20];
 
 impl Desk {
     /// It takes effect at once, and the page stays as it is, with what the user typed.
@@ -123,7 +122,12 @@ pub(super) fn queue_button(d: Desk, task: Task) -> impl IntoElement {
                 let run = d
                     .run
                     .with_untracked(|run| run.as_ref().map(|it| it.generation));
+                let project = d.work.with_untracked(|work| {
+                    let work = work.as_ref();
+                    work.map_or(0, |work| work.basis.project.revision)
+                });
                 let shown = Shown {
+                    project,
                     task: task.revision,
                     run: run.unwrap_or(0),
                 };
@@ -137,6 +141,58 @@ pub(super) fn queue_button(d: Desk, task: Task) -> impl IntoElement {
             })
         },
     )
+}
+
+/// On the page that has no project data: what Boki begins by itself can be held back before it finds
+/// GitHub and `hc` again.
+pub(super) fn safe_pause(d: Desk) -> impl IntoElement {
+    let held = signal(None::<Switch>);
+    let busy = signal(false);
+    let look = move || async move {
+        if let Ok(pause) = ask(|answer| d.store.may_begin(answer)).await {
+            held.set(pause);
+        }
+    };
+    spawn(look());
+    dynamic(move || {
+        let Some(pause) = held.get() else {
+            return view().into_element();
+        };
+        quiet_btn(
+            "code-pause-all",
+            move || tr("auto.pauseAllWork"),
+            busy,
+            move || {
+                let pause = TaskAction::PauseAll {
+                    revision: pause.revision,
+                    on: true,
+                };
+                let Some(command) = super::command(pause) else {
+                    return;
+                };
+                busy.set(true);
+                spawn(async move {
+                    let paused = ask(|answer| d.store.task_command(command, answer)).await;
+                    busy.set(false);
+                    match paused {
+                        Ok(receipt) => {
+                            // The board that comes back is the one from before.
+                            d.board.update(|board| {
+                                if let Some(board) = board {
+                                    let revision = receipt.revision;
+                                    board.pause = Switch { on: true, revision };
+                                }
+                            });
+                            toast_info(tr("auto.paused"))
+                        }
+                        Err(error) => toast_error(error),
+                    };
+                    look().await;
+                });
+            },
+        )
+        .into_element()
+    })
 }
 
 /// In the rules of a project: how many of its queued tasks Boki may start, and with which service.
@@ -194,7 +250,7 @@ pub(super) fn starts(d: Desk, project: Project) -> impl IntoElement {
                 move || !is_open.get(),
                 move || {
                     let id = id.clone();
-                    let counts = STARTS.map(|it| {
+                    let counts = (1..=STARTS_MAX).map(|it| {
                         let words = trf!("queue.count", count = it);
                         (it.to_string().into(), words)
                     });
@@ -220,7 +276,7 @@ pub(super) fn starts(d: Desk, project: Project) -> impl IntoElement {
                             choice_input(
                                 "project-starts-count",
                                 "queue.howMany",
-                                counts.into(),
+                                counts.collect(),
                                 count,
                             ),
                         ))

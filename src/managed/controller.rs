@@ -25,7 +25,9 @@ const ARCHIVE: &str = "boki.code_previous";
 const ACTIVE: &str = "active";
 const THREAD: &str = "thread";
 /// Any other shape of a [`Run`] needs the next number.
-const FORMAT: u32 = 3;
+const FORMAT: u32 = 4;
+/// The first one whose [`Run::owner`] counts.
+const WITH_OWNER: u32 = 3;
 
 pub(super) fn error(e: impl ToString) -> TaskError {
     TaskError::Execution(e.to_string())
@@ -45,6 +47,9 @@ pub(super) struct Run {
     pub core: String,
     pub launch: Option<Launch>,
     pub receipt: Option<Receipt>,
+    /// Boki has started it by itself, and may only do so with this one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service: Option<ReviewProfile>,
     /// The attempt in the record of the task, how far that was read for the prompt, and the version
     /// that was there then.
     pub attempt: u32,
@@ -195,7 +200,7 @@ impl Controller {
         // The first recoverable runs have no authority to remove a checkout.
         if !(2..=FORMAT).contains(&run.format)
             || run.task != id
-            || (run.format < FORMAT && run.owner.is_some())
+            || (run.format < WITH_OWNER && run.owner.is_some())
         {
             return Err(TaskError::OtherBoki);
         }
@@ -271,6 +276,10 @@ impl Controller {
         changes.extend(more);
         write_rows(&*self.db, &self.tenant, checks, changes).await?;
         run.version = Some(run.version.unwrap_or(0) + 1);
+        // Whoever has seen its end, the next one may have waited for it.
+        if !run.report.phase.is_active() {
+            self.driver.nudge();
+        }
         Ok(())
     }
 
@@ -511,6 +520,7 @@ impl Controller {
             owner: None,
             launch: None,
             receipt: None,
+            service: service.clone(),
             attempt: basis.record.attempt(),
             brief: facts.brief(),
             told: basis.record.revision(),
@@ -703,7 +713,7 @@ impl Controller {
         tokio::spawn(async move {
             let _live = live;
             let ended = match this.submit(&run).await {
-                Ok(()) => return this.driver.nudge(),
+                Ok(()) => return,
                 // Nothing would be different the next time.
                 Err(why @ (TaskError::Refused(_) | TaskError::Stale)) if is_final(&why) => {
                     (Phase::Failed, why)
@@ -794,6 +804,11 @@ impl Controller {
         revision: u64,
         action: Action,
     ) -> Result<Option<Report>, TaskError> {
+        // Boki is not closed half way through a start.
+        let _starting = match action {
+            Action::Start | Action::Retry(_) => Some(self.driver.start().await?),
+            _ => None,
+        };
         let guard = self.gate.lock().await;
         let task = self.tasks.task(id).await?;
         if revision != task.revision && !matches!(action, Action::Stop(_)) {
@@ -921,7 +936,11 @@ impl Controller {
         let mut view = self.tasks.with_runs(&ready, query, phases, stages).await?;
         for task in &view.tasks {
             let generation = generations.get(&task.id).copied().unwrap_or(0);
-            if task.state == TaskState::Todo && self.tasks.queued(task, generation).await?.on {
+            let Some(project) = view.projects.iter().find(|it| it.id == task.project) else {
+                continue;
+            };
+            let queued = self.tasks.queued(project, task, generation).await?;
+            if task.state == TaskState::Todo && queued.on {
                 view.queued.insert(task.id.clone());
             }
         }
@@ -966,6 +985,8 @@ impl Controller {
             if this.settle_left().await.is_err() {
                 log::warn!("A delivery that broke off was not looked at");
             }
+            // A task can wait for the one that it was of.
+            this.driver.nudge();
         });
         self.recover_checks().await?;
         self.recover_reviews(None).await?;

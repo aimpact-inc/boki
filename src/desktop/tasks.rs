@@ -1,7 +1,7 @@
 //! The desktop task board. Only the owning window may submit a command. A conversation
 //! contributes a draft; choosing its project and saving it are separate user actions.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use nsh_core::prelude::*;
@@ -1021,6 +1021,10 @@ impl Desk {
         })
     }
 
+    pub(super) fn safe_pause(self) -> impl IntoElement {
+        automatic::safe_pause(self)
+    }
+
     /// Capture the displayed attempt in the button. A later attempt must never receive
     /// a click that was meant for this one.
     pub fn safe_stop(self) -> impl IntoElement {
@@ -1773,16 +1777,20 @@ fn task_actions(d: Desk, task: Task) -> impl IntoElement {
                 )),
         )
         .child(dynamic(move || {
-            let peers = others.get();
+            let known = others.get().into_iter();
+            let mut peers: Vec<_> = known.map(|it| (it.id, it.brief.title)).collect();
+            // One that this Boki can't read is only known by its id, and can still be let go of.
+            let unread = task.dependencies.iter().cloned();
+            peers.extend(unread.map(|id| (id.clone(), id)));
+            let mut known = BTreeSet::new();
+            peers.retain(|(id, _)| known.insert(id.clone()));
             if peers.is_empty() {
                 return view().into_element();
             }
             let dependencies = task.dependencies.clone();
-            let rows = rows().children(peers.into_iter().map(|peer| {
-                let id = peer.id;
+            let rows = rows().children(peers.into_iter().map(|(id, title)| {
                 let current = dependencies.contains(&id);
                 let task = task.clone();
-                let title = peer.brief.title;
                 row().child(label(title.clone())).child(toggle_named(
                     "task-depend",
                     move || title.clone().into(),

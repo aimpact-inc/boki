@@ -13,7 +13,8 @@ use crate::tasks::TaskError;
 
 const INTENTS: &str = "boki.advance_step";
 const TASK: &str = "task";
-const PROJECT: &str = "project";
+pub(super) const PROJECT: &str = "project";
+pub(super) const STARTED: &str = "started";
 const STOPS: &str = "boki.advance_stop";
 /// Any new field, step or ground needs the next number. In 1 there was no run.
 const INTENT_FORMAT: u32 = 2;
@@ -65,7 +66,12 @@ impl Intent {
             group: group.into(),
             at: self.at,
         };
-        let places = vec![place(TASK, &self.task), place(PROJECT, &self.project)];
+        // An agent and a check don't take the turn of each other.
+        let turn = match self.step {
+            super::AutoStep::Run => STARTED,
+            _ => PROJECT,
+        };
+        let places = vec![place(TASK, &self.task), place(turn, &self.project)];
         let row = Row {
             format: INTENT_FORMAT,
             value: self,
@@ -96,14 +102,20 @@ impl Controller {
         Ok(row.is_some())
     }
 
-    /// When Boki last began something by itself in a project, if that was after `since`.
-    pub(super) async fn served(&self, project: &str, since: u64) -> Result<u64, TaskError> {
+    /// When Boki last did so in a project, if that was after `since`: a check for [`PROJECT`], an
+    /// agent for [`STARTED`].
+    pub(super) async fn served(
+        &self,
+        turn: &str,
+        project: &str,
+        since: u64,
+    ) -> Result<u64, TaskError> {
         let (mut after, mut last) = ((since, String::new()), 0);
         loop {
             let page = self.db.places(
                 &self.tenant,
                 INTENTS,
-                PROJECT,
+                turn,
                 project,
                 Some(&after),
                 STORE_PAGE,

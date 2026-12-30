@@ -133,18 +133,12 @@ pub enum Delivered {
     Yes,
 }
 
-impl super::Brief {
-    /// What the task asks for. The title is only its name.
-    pub(super) fn stamp(&self) -> String {
-        digest(&("brief-1", &self.goal, &self.criteria, &self.delivery))
-    }
-}
-
 impl Facts {
     /// The digest of what is reviewed and accepted. The title is no part of it. Kept for good, so it
     /// is spelled out.
     pub fn brief(&self) -> String {
-        self.task.brief.stamp()
+        let brief = &self.task.brief;
+        digest(&("brief-1", &brief.goal, &brief.criteria, &brief.delivery))
     }
 }
 

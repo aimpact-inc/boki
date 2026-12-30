@@ -1291,6 +1291,7 @@
   "auto.noResult": "沒有結果",
   "auto.version": "版本 %{commit}",
   "auto.sendBack": "退回",
+  "auto.pauseAllWork": "暫停 Boki 自己做的事",
   "queue.title": "排隊的任務",
   "queue.left": "Boki 還可以用 %{service} 開始 %{count} 項",
   "queue.may": "Boki 還可以開始的排隊任務：%{count}",
@@ -1303,7 +1304,7 @@
   "queue.add": "加入佇列",
   "queue.remove": "移出佇列",
   "queue.queued": "排隊中",
-  "queue.next": "Boki 接下來會開始這項任務",
+  "queue.next": "輪到時 Boki 就會開始這項任務",
   "queue.waitsTasks": "前面的任務都完成後就開始",
   "queue.waitsAgent": "沒有別的代理在工作時就開始",
   "queue.waitsAccess": "編碼終端機和 GitHub 都能用時就開始",
@@ -1384,5 +1385,6 @@
   "said.pullUnpublished": "這個版本基於 GitHub 分支上沒有的提交。請先自行推送那些提交，再試一次。",
   "said.startsCount": "請選擇 Boki 可以開始幾項任務。",
   "said.startsService": "請選擇 Boki 開始任務時使用的服務。",
-  "said.serviceChanged": "選定的服務已變更或無法使用，請重新選擇。"
+  "said.serviceChanged": "選定的服務已變更或無法使用，請重新選擇。",
+  "said.otherExecutor": "Boki 的任務指定了另一個服務。請為佇列選擇那一個，或更改設定。"
 }

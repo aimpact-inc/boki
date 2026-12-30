@@ -787,7 +787,8 @@ pub fn code_page(nav: Nav, code: CodeStore) -> impl IntoElement {
                         .child(content)
                         .child(last_confirmed(code))
                         .child(nav.tasks.safe_stop())
-                        .child(nav.tasks.safe_review_stop()),
+                        .child(nav.tasks.safe_review_stop())
+                        .child(nav.tasks.safe_pause()),
                 )
                 .into_element()
         })

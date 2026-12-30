@@ -9,6 +9,7 @@ use std::time::Duration;
 use byok_store::StoreError;
 use tokio::sync::{Notify, RwLock};
 
+use super::rows::{PROJECT, STARTED};
 use super::{
     AutoStep, Automation, Before, Ground, Intent, Next, Place, Queue, Ready, Snapshot, Waits,
     first, next,
@@ -89,6 +90,15 @@ impl Driver {
     /// Something is different now.
     pub fn nudge(&self) {
         self.wake.notify_one();
+    }
+
+    /// Held by whoever starts an agent, taken before the gate.
+    pub async fn start(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, TaskError> {
+        let starting = self.starting.lock().await;
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(TaskError::Updating);
+        }
+        Ok(starting)
     }
 
     /// Waits for a start that has begun, so that it is not cut off half way.
@@ -173,7 +183,10 @@ impl Controller {
             (report.thread, report.phase, report.generation)
         });
         let generation = run.as_ref().map_or(0, |(_, _, generation)| *generation);
-        let queued = self.tasks.queued(&basis.task, generation).await?;
+        let queued = self
+            .tasks
+            .queued(&basis.project, &basis.task, generation)
+            .await?;
         let before = match basis.record.candidate() {
             Some(_) => vec![],
             None => self.before(&basis.task).await?,
@@ -194,17 +207,19 @@ impl Controller {
 
     /// The tasks that this one still waits for.
     pub(in crate::managed) async fn before(&self, task: &Task) -> Result<Vec<Before>, TaskError> {
-        let (stages, _) = self.stages(task.dependencies.iter()).await?;
+        let (stages, unread) = self.stages(task.dependencies.iter()).await?;
         let mut before = vec![];
         for id in &task.dependencies {
-            if stages.get(id) == Some(&Stage::Finished) {
+            let task = ours(self.tasks.task(id).await)?;
+            let is_gone = unread.contains(id)
+                || task
+                    .as_ref()
+                    .is_none_or(|it| it.state == TaskState::Cancelled);
+            if !is_gone && stages.get(id) == Some(&Stage::Finished) {
                 continue;
             }
-            let task = ours(self.tasks.task(id).await)?;
             before.push(Before {
-                is_gone: task
-                    .as_ref()
-                    .is_none_or(|it| it.state == TaskState::Cancelled),
+                is_gone,
                 title: task.map_or_else(|| id.clone(), |it| it.brief.title),
             });
         }
@@ -510,7 +525,7 @@ impl Controller {
         let mut put_up = put_up.filter(|it| matches!(it.entry, Entry::Candidate(_)));
         let since = put_up.next().map_or(0, |it| it.at);
         let served = self
-            .served(&task.project, now.saturating_sub(LATELY))
+            .served(PROJECT, &task.project, now.saturating_sub(LATELY))
             .await?;
         let ready = Ready {
             task: task.id,
@@ -531,7 +546,9 @@ impl Controller {
             return Ok(None);
         };
         let generation = run.map_or(0, |run| run.report.generation);
-        if !self.tasks.queued(&task, generation).await?.on {
+        let project = self.tasks.project(&task.project).await?;
+        let queued = self.tasks.queued(&project, &task, generation).await?;
+        if !queued.on {
             return Ok(None);
         }
         let Some(basis) = ours(self.tasks.basis(&task.id).await)? else {
@@ -541,7 +558,7 @@ impl Controller {
         let next = self.automation(&basis, &verdict).await?.next;
         let lately = now().saturating_sub(LATELY);
         let ready = Ready {
-            served: self.served(&task.project, lately).await?,
+            served: self.served(STARTED, &task.project, lately).await?,
             task: task.id,
             project: task.project,
             is_begun: false,
@@ -559,10 +576,7 @@ impl Controller {
         admission: &RwLock<()>,
     ) -> Result<bool, TaskError> {
         let _permit = admission.try_read().map_err(|_| TaskError::Updating)?;
-        let _starting = self.driver.starting.lock().await;
-        if self.driver.closed.load(Ordering::SeqCst) {
-            return Ok(false);
-        }
+        let _starting = self.driver.start().await?;
         let guard = self.gate.lock().await;
         let basis = self.tasks.basis(task).await?;
         let known = self.known(&basis).await?;

@@ -9,6 +9,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use boki_app::board::{BoardAction, Control};
 use boki_app::bridge::PersonalHostBridge;
 use boki_app::managed::advance::{
     AutoStep, Before, Due, Ground, Idle, Intent, Need, Next, Place, Queue, Ready, Snapshot, Stop,
@@ -677,6 +678,11 @@ fn a_queued_task_starts_only_when_all_that_it_needs_is_there() {
         (
             "its agent works",
             queued().having(|it| it.phase = Some(Phase::Running)),
+            Nothing(Idle::Running),
+        ),
+        (
+            "its agent works, and that has used up the place in the queue",
+            queued().having(|it| (it.queue, it.phase) = (None, Some(Phase::Running))),
             Nothing(Idle::Running),
         ),
         (
@@ -2145,6 +2151,7 @@ async fn queue(host: &PersonalHostBridge, task: &TaskDone) -> TaskAction {
         revision: look(host, task).await.automatic.queued.revision,
         on: Some(Shown {
             task: task.revision,
+            project: look(host, task).await.basis.project.revision,
             run: report.unwrap().map_or(0, |it| it.generation),
         }),
     }
@@ -2259,6 +2266,27 @@ async fn a_queued_task_starts_once_when_the_one_before_it_is_finished() {
         counts.push(runs_of(&store, task).await);
     }
     assert_eq!(counts, [1, 1, 0, 0]);
+
+    // One that was cancelled after all is not what the user waited for.
+    let mut fourth = task("fourth").await;
+    let on = [first.id.clone()].into();
+    change(&host, &mut fourth, TaskChange::Depend { on }).await;
+    pause(&host, 0, true).await;
+    // One more is for the third, which still waits.
+    allow(&host, &project, 2).await;
+    enqueue(&host, &fourth).await;
+    let mut first = first;
+    change(&host, &mut first, TaskChange::Cancel).await;
+    // The first start by Boki has made the row of the pause.
+    pause(&host, 2, false).await;
+    rests().await;
+    let next = look(&host, &fourth).await.automatic.next;
+    assert_eq!(next, Next::NeedsYou(Some(AutoStep::Run), Need::Before));
+    let early = host
+        .manage(&fourth.id, fourth.revision, Action::Start)
+        .await;
+    assert!(refused(early).contains("waits for"));
+    assert_eq!(runs_of(&store, &fourth).await, 0);
     host.shutdown().await;
 }
 
@@ -2327,6 +2355,8 @@ async fn what_ends_a_place_in_the_queue_needs_nobody_else() {
     edit(&host, &mut edited, &[makes("a.txt", "other")]).await;
     let late = command(&host, "late", late).await;
     assert!(matches!(late, Err(TaskError::Stale)), "{late:?}");
+    // The words that they agreed to are back, and that is not the same as agreeing again.
+    edit(&host, &mut edited, &[makes("a.txt", "edited")]).await;
 
     // Taking one out needs neither hc nor GitHub. Putting one in does.
     let again = queue(&host, &edited).await;
@@ -2393,6 +2423,17 @@ async fn what_ends_a_place_in_the_queue_needs_nobody_else() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_queued_task_starts_only_with_the_service_that_the_user_chose() {
     let shop = Shop::new().await;
+    let (git, here) = (shop.root.join("bin/git"), shop.root.join("here"));
+    let (hold, go) = (shop.root.join("hold"), shop.root.join("go"));
+    program(
+        &git,
+        &format!(
+            "case \"$*\" in *' worktree add '*code-*) if [ -e {} ]; then touch {}; until [ -e {} ]; do sleep 0.02; done; fi;; esac\nexec /usr/bin/git \"$@\"",
+            hold.display(),
+            here.display(),
+            go.display()
+        ),
+    );
     let host = shop.open().await;
     let project = shop.project(&host).await;
     let store = SqliteStore::open(&shop.root.join("state/host/byok.sqlite")).unwrap();
@@ -2416,6 +2457,94 @@ async fn a_queued_task_starts_only_with_the_service_that_the_user_chose() {
     allow(&host, &project, 1).await;
     put_up_alone(&shop, &host, &task).await;
     assert!(shop.model.requests().is_empty() && !other.requests().is_empty());
+
+    // The name leads elsewhere again while the copy of the task is made, after Boki has looked.
+    write(&hold, "");
+    let before = other.requests().len();
+    let calls = [makes("b.txt", "b")];
+    let task = create(&host, &project, "next", Some("main"), &calls).await;
+    allow(&host, &project, 1).await;
+    enqueue(&host, &task).await;
+    until("the copy is made", async || here.exists().then_some(())).await;
+    let url = shop.model.serve().await;
+    host.save_provider("local", "openai-chat", &url, "test", KEY)
+        .unwrap();
+    write(&go, "");
+    let over = until("it is over", async || {
+        let run = inspect(&host, &task).await;
+        (!run.phase.is_open()).then_some(run)
+    })
+    .await;
+    assert_eq!(over.phase, Phase::Failed);
+    assert!(shop.model.requests().is_empty() && other.requests().len() == before);
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_that_comes_to_nothing_lets_the_next_task_start_and_is_not_repeated() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let project = shop.project(&host).await;
+    let store = SqliteStore::open(&shop.root.join("state/host/byok.sqlite")).unwrap();
+    pause(&host, 0, true).await;
+    allow(&host, &project, 5).await;
+    let nothing = create(&host, &project, "nothing", Some("main"), &[]).await;
+    let calls = [makes("a.txt", "a")];
+    let next = create(&host, &project, "next", Some("main"), &calls).await;
+    enqueue(&host, &nothing).await;
+    enqueue(&host, &next).await;
+    pause(&host, 1, false).await;
+    put_up_alone(&shop, &host, &next).await;
+    let failed = inspect(&host, &nothing).await;
+    assert_eq!(failed.phase, Phase::Failed, "{failed:?}");
+    host.shutdown().await;
+    drop(host);
+    let host = shop.open().await;
+    rests().await;
+    assert_eq!(runs_of(&store, &nothing).await, 1);
+    assert_eq!(board(&host).await.starts[&project].left, 3);
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_folder_ends_the_place_in_the_queue() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let project = shop.project(&host).await;
+    let store = SqliteStore::open(&shop.root.join("state/host/byok.sqlite")).unwrap();
+    pause(&host, 0, true).await;
+    let calls = [makes("a.txt", "a")];
+    let task = create(&host, &project, "task", None, &calls).await;
+    enqueue(&host, &task).await;
+    let folder = shop.root.join("moved");
+    let from = shop.repo.to_str().unwrap();
+    git(&shop.root, &["clone", "-q", from, folder.to_str().unwrap()]);
+    shop.code.connect(&folder, "sample/shop");
+    move_to(&host, &project, &folder).await;
+    allow(&host, &project, 1).await;
+    pause(&host, 1, false).await;
+    rests().await;
+    assert_eq!(runs_of(&store, &task).await, 0);
+    assert!(board(&host).await.queued.is_empty());
+
+    // The bot is set to another service. That is said before anything is used up.
+    let url = shop.model.serve().await;
+    host.save_provider("elsewhere", "openai-chat", &url, "test", KEY)
+        .unwrap();
+    host.board_action(BoardAction::Manage(Control::TaskModel {
+        bot: "boki".into(),
+        provider: Some("elsewhere".into()),
+    }))
+    .await
+    .unwrap();
+    enqueue(&host, &task).await;
+    let why = until("it could not begin", async || {
+        look(&host, &task).await.automatic.failed
+    })
+    .await;
+    assert!(why.contains("another service"), "{why}");
+    assert_eq!(runs_of(&store, &task).await, 0);
+    assert_eq!(board(&host).await.starts[&project].left, 1);
     host.shutdown().await;
 }
 
@@ -2450,6 +2579,7 @@ async fn a_crash_in_the_middle_of_a_start_costs_it_and_repeats_nothing() {
     assert_eq!(runs_of(&store, &task).await, 1);
     assert_eq!(board(&host).await.starts[&project].left, 2);
     assert_eq!(shop.model.requests(), Vec::<Value>::new());
+    assert_eq!(look(&host, &task).await.automatic.begun.len(), 1);
     host.shutdown().await;
 }
 
@@ -2513,6 +2643,9 @@ async fn is_called_off_at_every_moment(what: &str) {
             "{what} at call {at} of Git"
         );
         assert_eq!(shop.model.requests(), Vec::<Value>::new());
+        let left = if what == "allowance" { 0 } else { 5 };
+        assert_eq!(board(&host).await.starts[&project].left, left);
+        assert_eq!(look(&host, &task).await.automatic.begun, []);
         std::fs::remove_file(shop.root.join("at")).unwrap();
         moments += 1;
     }

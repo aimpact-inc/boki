@@ -2313,6 +2313,12 @@ impl boki_app::store::StoreBackend for BoardFixture {
         let _ = answer.send(Ok(value));
     }
 
+    fn may_begin(&self, answer: Answer<Option<Switch>>) {
+        let pause = self.paused.get();
+        let is_on = !pause.on && (self.automatic.get().on || self.starts.borrow().left > 0);
+        let _ = answer.send(Ok(is_on.then_some(pause)));
+    }
+
     fn active_code_task(&self, answer: Answer<Option<(String, u64, u64)>>) {
         let _ = answer.send(Ok(self.active.get().then(|| ("task1".into(), 1, 7))));
     }
@@ -2799,7 +2805,12 @@ impl boki_app::store::StoreBackend for BoardFixture {
             }
             TaskAction::Queue { task, revision, on } => {
                 assert!(
-                    on.is_none_or(|on| on == Shown { task: 1, run: 0 }),
+                    on.is_none_or(|on| on
+                        == Shown {
+                            task: 1,
+                            project: 1,
+                            run: 0
+                        }),
                     "{on:?}"
                 );
                 switch(&self.queued, revision, on.is_some());
@@ -3518,6 +3529,7 @@ fn the_user_allows_a_number_of_starts_and_queues_a_task() -> Result<(), String> 
             });
         });
     });
+    let access = ACCESS.lock().unwrap().take().unwrap();
     t.enter_code()?;
     t.app.press("id:code-board")?;
     t.app.wait_for("id:task-open")?;
@@ -3539,13 +3551,21 @@ fn the_user_allows_a_number_of_starts_and_queues_a_task() -> Result<(), String> 
     // It can be queued while it still waits, but not started.
     t.app.press("id:task-open")?;
     t.app
-        .wait_for("Waiting for 1 tasks. Review dependencies below.")?;
+        .wait_for("Unfinished tasks that come first: 1. You can change them below.")?;
     t.app.wait_for("Add to queue")?;
     assert!(!t.app.screen().matches("id:task-start")?);
     t.app.press("id:task-queue")?;
     t.app.wait_for("Take out of queue")?;
     t.app.press("id:board-back")?;
     t.app.wait_for("text:/In the queue/")?;
+
+    // It can be held back while GitHub is away, when the board can't be shown.
+    access.send_replace(Some(DependencyError::GhOffline));
+    t.app.wait_for("id:code-pause-all")?;
+    t.app.press("id:code-pause-all")?;
+    t.app.wait_for_gone("id:code-pause-all", SOON)?;
+    access.send_replace(None);
+    t.app.wait_for("Automatic progress is paused")?;
     Ok(())
 }
 

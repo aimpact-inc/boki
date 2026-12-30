@@ -214,7 +214,7 @@ pub enum TaskAction {
         allow: Option<Starts>,
     },
     /// Boki may start this task once, when its turn comes. It ends with the next run, whoever starts
-    /// that, and with another goal.
+    /// that, with an edit, and when the project gets another folder or repository.
     Queue {
         task: String,
         /// The [`Switch::revision`] that the user saw. Taking it out needs no certain one.
@@ -239,6 +239,8 @@ pub struct Starts {
 pub struct Shown {
     /// The [`Task::revision`].
     pub task: u64,
+    /// The [`Project::revision`].
+    pub project: u64,
     /// The [`Report::generation`](crate::managed::Report) of its last run. 0: it never ran.
     pub run: u64,
 }

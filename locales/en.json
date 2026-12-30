@@ -804,7 +804,7 @@
   "code.review": "Awaiting review",
   "code.startRun": "Start task",
   "code.stopActive": "Stop active task",
-  "code.waitsForTasks": "Waiting for %{count} tasks. Review dependencies below.",
+  "code.waitsForTasks": "Unfinished tasks that come first: %{count}. You can change them below.",
   "code.stopping": "Stopping…",
   "code.target": "Target branch",
   "code.targetHint": "Use the repository’s default branch",
@@ -1291,6 +1291,7 @@
   "auto.noResult": "No result",
   "auto.version": "Version %{commit}",
   "auto.sendBack": "Send back",
+  "auto.pauseAllWork": "Pause what Boki does by itself",
   "queue.title": "Queued tasks",
   "queue.left": "Boki may start %{count} more, with %{service}",
   "queue.may": "Queued tasks that Boki may start: %{count}",
@@ -1303,7 +1304,7 @@
   "queue.add": "Add to queue",
   "queue.remove": "Take out of queue",
   "queue.queued": "In the queue",
-  "queue.next": "Boki starts this task next",
+  "queue.next": "Boki starts this task in its turn",
   "queue.waitsTasks": "Starts when the tasks that it waits for are finished",
   "queue.waitsAgent": "Starts when no other agent is working",
   "queue.waitsAccess": "Starts when your coding terminals and GitHub are available",
@@ -1384,5 +1385,6 @@
   "said.pullUnpublished": "This version is based on commits that GitHub’s branch doesn’t have. Push those yourself first, then try again.",
   "said.startsCount": "Choose how many tasks Boki may start.",
   "said.startsService": "Choose the service for the tasks that Boki starts.",
-  "said.serviceChanged": "The chosen service has changed or is not available. Choose it again."
+  "said.serviceChanged": "The chosen service has changed or is not available. Choose it again.",
+  "said.otherExecutor": "Boki’s tasks are set to another service. Choose that one for the queue, or change the setting."
 }
