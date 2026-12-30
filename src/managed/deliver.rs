@@ -17,19 +17,21 @@ use super::checkout;
 use super::checks::Environment;
 use super::controller::{Controller, blocking};
 use super::judge::now;
-use crate::delivery::inspect::Left;
+use crate::delivery::inspect::{Left, compare};
 use crate::delivery::{
     self, Aim, Checkout, Close, Deliveries, Delivery, DeliveryError, Keep, Order, Outcome, Place,
     Preview,
 };
 use crate::tasks::{
-    Acceptance, Basis, Candidate, Delivered, Entry, Facts, Record, Seen, Stage, Step, Task,
-    TaskAction, TaskChange, TaskError, TaskState, TaskStore, UserStep, Verdict, decide,
+    Acceptance, Basis, Candidate, Delivered, Entry, Facts, Record, Reviews, Seen, Stage, Step,
+    Task, TaskAction, TaskChange, TaskError, TaskState, TaskStore, UserStep, Verdict, decide,
 };
 
 const NOT_KNOWN: &str =
     "Boki lost the answer of the merge, so it can’t say yet whether it was done. Look again.";
 const MERGING: &str = "Boki is still merging this version.";
+const TARGET_NOT_ALLOWED: &str =
+    "This project does not allow Boki to merge into that local branch.";
 
 const SHELL_WITHIN: Duration = Duration::from_secs(20);
 const END_WITHIN: Duration = Duration::from_secs(30);
@@ -74,6 +76,8 @@ pub struct Handover {
     pub unseen: bool,
     /// The local target couldn't be checked against GitHub.
     pub target_unverified: bool,
+    /// The project has not allowed local delivery to this branch.
+    pub target_not_allowed: bool,
     pub leftover: Option<Leftover>,
 }
 
@@ -208,6 +212,15 @@ fn aim(basis: &Basis, expected: &str, commit: &str) -> Option<Aim> {
     })
 }
 
+fn allows_delivery(basis: &Basis) -> bool {
+    basis.task.brief.delivery.as_ref().is_some_and(|branch| {
+        basis
+            .rules
+            .as_ref()
+            .is_some_and(|rules| rules.permits_delivery(branch))
+    })
+}
+
 /// The deliveries of the last acceptance.
 #[derive(Default)]
 struct Past {
@@ -262,6 +275,39 @@ impl Controller {
         let Some(version) = basis.record.candidate() else {
             return Ok(facts);
         };
+        if let Some(rules) = basis
+            .rules
+            .as_ref()
+            .filter(|it| !it.high_risk_paths.is_empty())
+            && let Some(policy) = facts.policy.as_mut()
+        {
+            let (tools, project) = (self.tools(), basis.project.clone());
+            let (base, commit) = (version.base.clone(), version.commit.clone());
+            let paths = rules.high_risk_paths.clone();
+            let touches = blocking(move || {
+                let git = checkout::git(&tools, &project, None)?;
+                let changes = compare(&git, Path::new(&project.root), &base, &commit)?;
+                Ok(changes.touches(&paths))
+            });
+            match touches.await {
+                Ok(true) => {
+                    policy.reviews = policy.reviews.take().map(|reviews| match reviews {
+                        Reviews::Needed { count, other_model } => Reviews::Needed {
+                            count: count.max(2),
+                            other_model,
+                        },
+                        Reviews::Waived { .. } => Reviews::Needed {
+                            count: 2,
+                            other_model: false,
+                        },
+                    });
+                }
+                Ok(false) => {}
+                Err(_) => policy
+                    .unclear
+                    .push("Boki could not verify the high-risk paths for this version.".into()),
+            }
+        }
         if accepted(&basis.record).is_some_and(|(_, it)| it.candidate == version.id) {
             facts.delivered = self.past(basis).await?.state();
         }
@@ -327,6 +373,10 @@ impl Controller {
             && facts.delivered == Delivered::No
             && basis.task.state == TaskState::Todo;
         if !wanted || handover.merging {
+            return Ok(Some(handover));
+        }
+        if !allows_delivery(basis) {
+            handover.target_not_allowed = true;
             return Ok(Some(handover));
         }
         let Some(aim) = aim(basis, &version.base, &version.commit) else {
@@ -479,6 +529,9 @@ impl Controller {
             return Err(TaskError::Stale);
         }
         let facts = self.verified_facts(&basis).await?;
+        if !allows_delivery(&basis) {
+            return Err(TaskError::Refused(TARGET_NOT_ALLOWED));
+        }
         let verdict = decide(&basis.record, &facts);
         let version = verdict.candidate.as_ref().filter(|it| it.id == candidate);
         let version = version.ok_or(TaskError::Stale)?;
@@ -549,6 +602,9 @@ impl Controller {
                     )
                 };
                 let basis = host.tasks.basis(&task).await.map_err(|_| changed())?;
+                if !allows_delivery(&basis) {
+                    return Err(DeliveryError::Refused(TARGET_NOT_ALLOWED));
+                }
                 if host.verified_tip(&basis).await.map_err(|_| changed())? != Some(expected) {
                     return Err(changed());
                 }

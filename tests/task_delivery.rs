@@ -179,6 +179,7 @@ impl Shop {
 fn rules() -> Rules {
     Rules {
         checks: vec![check("ok", "true")],
+        local_delivery: vec!["main".into()],
         reviews: Some(Reviews::Waived {
             ground: "Only a test".into(),
         }),

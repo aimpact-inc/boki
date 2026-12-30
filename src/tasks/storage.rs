@@ -17,6 +17,7 @@ use crate::rows::{MAX_CAS_RETRIES, json_change, keys};
 
 const REGISTRY: &str = "boki.project_registry";
 const PROJECT_FORMAT: u32 = 3;
+const RULES_FORMAT: u32 = 3;
 const TASKS: &str = "boki.task";
 const SOURCES: &str = "boki.task_source";
 const REQUESTS: &str = "boki.task_request";
@@ -726,7 +727,7 @@ impl TaskStore {
             return Ok(None);
         };
         let Format { format } = serde_json::from_str(&row.value).map_err(broken)?;
-        if format > format_for(area) {
+        if format > format_for(area) || (area == RULES && format == 2) {
             return Err(TaskError::NeedsNewerBoki);
         }
         Ok(Some(Versioned {
@@ -766,10 +767,10 @@ fn repository(folder: &str) -> Result<(String, String), TaskError> {
 struct Registry {}
 
 fn format_for(area: &str) -> u32 {
-    if area == PROJECTS {
-        PROJECT_FORMAT
-    } else {
-        FORMAT
+    match area {
+        PROJECTS => PROJECT_FORMAT,
+        RULES => RULES_FORMAT,
+        _ => FORMAT,
     }
 }
 

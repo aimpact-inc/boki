@@ -242,6 +242,10 @@ fn handed(d: Desk, work: &Work, handover: &Handover) -> Vec<AnyElement> {
         ));
         lines.push(line.into_element());
     }
+    if handover.target_not_allowed {
+        let title = trf!("deliver.cant", branch = name);
+        lines.push(line(StatusLook::ATTENTION, title, tr("deliver.notAllowed")).into_element());
+    }
     if handover.target_unverified {
         let title = trf!("deliver.cant", branch = name);
         lines.push(line(StatusLook::ATTENTION, title, tr("deliver.unverified")).into_element());

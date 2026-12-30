@@ -70,6 +70,8 @@ fn rules(id: &str) -> Rules {
             other_model: id == "other",
         }),
         valid_ms: None,
+        local_delivery: vec!["main".into()],
+        high_risk_paths: vec![],
         revision: 1,
     }
 }
