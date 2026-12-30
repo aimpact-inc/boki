@@ -577,7 +577,8 @@ async fn rules_that_change_after_the_press_still_stop_the_write() {
     other.checks[0].command = "true # again".into();
     set(&host, &project, 1, other).await;
     write(&shop.root.join("go"), "");
-    assert_eq!(outcome(&merged.await.unwrap().unwrap()), DELIVERED);
+    let merged = outcome(&merged.await.unwrap().unwrap());
+    assert!(matches!(merged, Outcome::Delivered { .. }), "{merged:?}");
     let refused = pressed.await.unwrap();
     let Err(TaskError::Execution(why)) = refused else {
         panic!("{refused:?}");
