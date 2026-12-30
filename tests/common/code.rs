@@ -34,6 +34,7 @@ pub struct CodeFixture {
     done: Arc<AtomicBool>,
     launches: Arc<AtomicUsize>,
     launch: Arc<Mutex<Launched>>,
+    terminals: Arc<Mutex<Vec<Terminal>>>,
 }
 
 /// What becomes of `terminal.run`.
@@ -41,7 +42,9 @@ pub struct CodeFixture {
 pub enum Launched {
     Answered,
     Refused,
-    /// It runs, and nobody hears of it.
+    /// Nothing runs, and there is no answer.
+    Silent,
+    /// It runs, and there is no answer.
     Lost,
 }
 
@@ -61,10 +64,17 @@ impl Terminal {
     }
 }
 
-fn answer(terminals: &mut Vec<Terminal>, method: &str, params: &Value) -> Value {
-    let place = params["terminal"].as_str().unwrap_or_default();
-    let place = place.trim_start_matches('t').parse::<usize>();
-    match method {
+/// None: there is no such terminal.
+fn answer(
+    terminals: &mut Vec<Terminal>,
+    launch: usize,
+    method: &str,
+    params: &Value,
+) -> Option<Value> {
+    let mut named = terminals
+        .iter_mut()
+        .filter(|it| it.facts["address"] == params["terminal"]);
+    Some(match method {
         "events.subscribe" => json!({"terminals":[]}),
         "terminal.run" => {
             let argv: Vec<_> = params["argv"].as_array().unwrap().iter().collect();
@@ -78,7 +88,7 @@ fn answer(terminals: &mut Vec<Terminal>, method: &str, params: &Value) -> Value 
                 .spawn()
                 .unwrap();
             let facts = json!({
-                "address": format!("t{}", terminals.len()), "created_ms": terminals.len() + 1,
+                "address": format!("t{launch}"), "created_ms": launch,
                 "pid": child.id(), "name": params["name"], "labels": params["labels"],
                 "cwd": params["cwd"], "state": "live", "exit_code": null,
             });
@@ -95,15 +105,15 @@ fn answer(terminals: &mut Vec<Terminal>, method: &str, params: &Value) -> Value 
             };
             json!({"terminals": all.filter(same).collect::<Vec<_>>()})
         }
-        "terminal.get" => terminals[place.unwrap()].now(),
+        "terminal.get" => named.next()?.now(),
         "terminal.kill" => {
-            let terminal = &mut terminals[place.unwrap()];
+            let terminal = named.next()?;
             let _ = terminal.child.kill();
             let _ = terminal.child.wait();
             terminal.now()
         }
         other => panic!("{other}"),
-    }
+    })
 }
 
 fn serve(
@@ -123,27 +133,34 @@ fn serve(
         let message: Value = serde_json::from_str(&line).unwrap();
         let method = message["method"].as_str().unwrap();
         let launch = *launch.lock().unwrap();
-        if method == "terminal.run" {
+        let run = method == "terminal.run";
+        if run {
             launches.fetch_add(1, Ordering::SeqCst);
-        }
-        if method == "terminal.run" && launch == Launched::Refused {
-            let error = json!({"code":-32000,"message":"launch refused"});
-            let error = json!({"jsonrpc":"2.0","id":1,"error":error});
-            let _ = writeln!(stream, "{error}");
-            break;
         }
         let result = if step == 0 {
             assert_eq!(method, "hello");
-            json!({
+            Some(json!({
                 "generation":1, "framed":false, "core":{"id":core},
                 "features":["framed","attach","events","status","automatic_input"]
-            })
+            }))
+        } else if run && launch == Launched::Silent {
+            break;
+        } else if run && launch == Launched::Refused {
+            None
         } else {
-            answer(&mut terminals.lock().unwrap(), method, &message["params"])
+            let mut terminals = terminals.lock().unwrap();
+            let count = launches.load(Ordering::SeqCst);
+            answer(&mut terminals, count, method, &message["params"])
         };
-        if method == "terminal.run" && launch == Launched::Lost {
+        if run && launch == Launched::Lost {
             break;
         }
+        let Some(result) = result else {
+            let error = json!({"code":-32000,"message":"refused"});
+            let error = json!({"jsonrpc":"2.0","id":1,"error":error});
+            let _ = writeln!(stream, "{error}");
+            break;
+        };
         let reply = json!({"jsonrpc":"2.0","id":1, "result":result});
         let _ = writeln!(stream, "{reply}");
     }
@@ -163,12 +180,13 @@ impl CodeFixture {
             done,
             launches: launches.clone(),
             launch: Arc::new(Mutex::new(Launched::Answered)),
+            terminals: Arc::default(),
         };
+        let terminals = fixture.terminals.clone();
         let launch = fixture.launch.clone();
         let socket = UnixListener::bind(fixture.socket()).unwrap();
         let done = fixture.done.clone();
         std::thread::spawn(move || {
-            let terminals = Arc::new(Mutex::new(vec![]));
             // Each on its own, as with `hc`: one that waits must not keep the others from an answer.
             for stream in socket.incoming().flatten() {
                 if done.load(Ordering::SeqCst) {
@@ -177,10 +195,6 @@ impl CodeFixture {
                 let (terminals, launches) = (terminals.clone(), launches.clone());
                 let launch = launch.clone();
                 std::thread::spawn(move || serve(stream, core, &terminals, &launches, &launch));
-            }
-            for terminal in terminals.lock().unwrap().iter_mut() {
-                let _ = terminal.child.kill();
-                let _ = terminal.child.wait();
             }
         });
         // A freshly generated executable can spend longer in macOS startup than the
@@ -209,6 +223,20 @@ impl CodeFixture {
 
     pub fn launches(&self) -> usize {
         self.launches.load(Ordering::SeqCst)
+    }
+
+    /// As when the computer shuts down.
+    pub fn end_terminals(&self) {
+        for terminal in self.terminals.lock().unwrap().iter_mut() {
+            let _ = terminal.child.kill();
+            let _ = terminal.child.wait();
+        }
+    }
+
+    /// As a core does a day after they have finished.
+    pub fn forget_terminals(&self) {
+        self.end_terminals();
+        self.terminals.lock().unwrap().clear();
     }
 
     pub fn socket(&self) -> PathBuf {
@@ -249,6 +277,7 @@ impl CodeFixture {
 
 impl Drop for CodeFixture {
     fn drop(&mut self) {
+        self.end_terminals();
         self.done.store(true, Ordering::SeqCst);
         let _ = UnixStream::connect(self.socket());
     }

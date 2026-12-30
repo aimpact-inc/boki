@@ -383,8 +383,16 @@ pub(crate) fn wait(child: &mut Child, within: Duration) -> Option<ExitStatus> {
 
 /// The processes of this user whose working folder is in there. One that only has a file open, or
 /// left for another folder, isn't seen.
-pub(crate) fn working_in(git: &Git, folder: &Path) -> Result<Vec<u32>, Fault> {
-    let mut command = git.plain(Path::new(LSOF), Path::new("/"));
+pub(crate) fn working_in(folder: &Path) -> Result<Vec<u32>, Fault> {
+    let mut command = Command::new(LSOF);
+    command
+        .env_clear()
+        .env("LC_ALL", "C")
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0);
     command.args(["-w", "-n", "-P", "-a", "-d", "cwd", "-Fpn"]);
     // Its exit code is 1 also when it only couldn't read some process.
     let answer = run(command, &[], PROCESSES_WITHIN, "KILL")?.out;

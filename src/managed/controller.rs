@@ -340,11 +340,7 @@ impl Controller {
             let copy = Path::new(&run.report.checkout);
             let git = checkout::git(&tools, &project, Some(copy))?;
             checkout::verify(&git, &run)?;
-            if idle {
-                checkout::idle(&git, copy)
-            } else {
-                Ok(())
-            }
+            if idle { checkout::idle(copy) } else { Ok(()) }
         })
         .await
     }
@@ -536,6 +532,7 @@ impl Controller {
             .thread(&self.tenant, &self.owner, &thread)
             .await
             .map_err(error)?;
+        let turn_open = tv.thread.running().is_some() || tv.thread.next().is_some();
         if let Some(launch) = &run.launch {
             match execution::inspect(launch).await.map_err(error)? {
                 Some(receipt) => {
@@ -557,14 +554,21 @@ impl Controller {
                     }
                 }
                 None if tv.thread.running().is_some() && run.receipt.is_none() => return Ok(()),
-                None => {
+                None if turn_open => {
                     return Err(error(
                         "The Worker receipt is missing. Do not restart this task yet.",
                     ));
                 }
+                // The core forgets only terminals that have finished, after a day. One that it
+                // does not list any more, or never made, cannot be at work.
+                None => {
+                    if let Some(receipt) = &mut run.receipt {
+                        receipt.finished = true;
+                    }
+                }
             }
         }
-        if tv.thread.running().is_some() || tv.thread.next().is_some() {
+        if turn_open {
             if tv.thread.next().is_some_and(|q| q.block.is_some()) {
                 return Err(error(
                     "Execution is blocked. Check your model or stop this task.",
@@ -572,7 +576,14 @@ impl Controller {
             }
             return Ok(());
         }
+        if run.launch.is_some() {
+            self.unused(run).await?;
+        }
         let Some(last) = tv.thread.last() else {
+            if run.launch.is_some() && run.report.phase == Phase::Stopping {
+                run.set(Phase::Stopped, "Stopped. The working copy is retained.");
+                return Ok(());
+            }
             return Err(error(
                 "No confirmed execution. Stop to close this request without replaying it.",
             ));
@@ -595,6 +606,13 @@ impl Controller {
             ),
         }
         Ok(())
+    }
+
+    /// The end of a turn does not prove that its processes have left the working copy. This asks
+    /// nothing of the copy itself, which Git may not be able to read.
+    async fn unused(&self, run: &Run) -> Result<(), TaskError> {
+        let dir = PathBuf::from(&run.report.checkout);
+        blocking(move || checkout::idle(&dir)).await
     }
 
     /// Makes the version of a run that ended well, beside everything else.
@@ -727,7 +745,9 @@ impl Controller {
             if run.launch.is_none() {
                 run.set(Phase::Stopped, "Stopped before execution.");
                 self.save(&mut run, None).await?;
-            } else if !cancelled && let (Some(launch), Some(receipt)) = (&run.launch, &run.receipt)
+            } else if !cancelled
+                && let (Some(launch), Some(receipt)) = (&run.launch, &run.receipt)
+                && execution::inspect(launch).await.map_err(error)?.is_some()
             {
                 execution::stop(launch, receipt).await.map_err(error)?;
             }

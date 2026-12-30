@@ -608,7 +608,7 @@ fn remove(git: &Git, project: &Project, copy: &Path) -> bool {
     let Some(name) = copy.to_str().filter(|_| is_ours) else {
         return false;
     };
-    if !working_in(git, copy).is_ok_and(|found| found.is_empty()) {
+    if !working_in(copy).is_ok_and(|found| found.is_empty()) {
         return false;
     }
     let root = Path::new(&project.root);

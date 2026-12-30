@@ -18,7 +18,7 @@ pub(super) fn reasons(tools: &Tools, left: &Cleanup) -> Vec<Keep> {
         return vec![Keep::NotChecked];
     };
     let mut reasons = BTreeSet::new();
-    match working_in(&git, folder) {
+    match working_in(folder) {
         Ok(found) if !found.is_empty() => _ = reasons.insert(Keep::InUse),
         Ok(_) => {}
         Err(Fault) => _ = reasons.insert(Keep::NotChecked),
