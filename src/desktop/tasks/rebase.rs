@@ -83,11 +83,12 @@ pub(super) fn facts(work: &Work) -> Option<AnyElement> {
     };
     let mut words = words.into_iter();
     let why = words.next().unwrap_or_default();
+    let mut line = line(StatusLook::ATTENTION, title, why);
     // Each on a line of its own, so that the sign stands beside the reason.
-    let more = view()
-        .app_class("w-full gap-1")
-        .children(words.map(caption));
-    let line = line(StatusLook::ATTENTION, title, why).child(more);
+    let more: Vec<_> = words.map(caption).collect();
+    if !more.is_empty() {
+        line = line.child(view().app_class("w-full gap-1").children(more));
+    }
     Some(line.into_element())
 }
 
