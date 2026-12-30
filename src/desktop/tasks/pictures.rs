@@ -79,7 +79,7 @@ fn image_of(picture: Picture, width: f32, height: f32) -> impl IntoElement {
     image(ImageSrc::rgba(w, h, picture.rgba))
         .w(px(w as f32 * scale))
         .h(px(h as f32 * scale))
-        .accessibility_label(move || Some(tr("work.screenshot")))
+        .accessible(false)
 }
 
 pub(super) fn preview(d: Desk, task: String, evidence: Option<String>) -> impl IntoElement {
