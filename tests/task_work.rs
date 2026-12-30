@@ -475,6 +475,32 @@ async fn pausing_does_not_stop_or_replace_the_running_attempt() {
             .find(|a| a.thread_id == start.thread)
     })
     .await;
+    let owners = async || {
+        host.tasks(TaskQuery {
+            approvals_only: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .approval_owners
+    };
+    let original = owners().await;
+    let owner = original.get(&start.thread).unwrap();
+    assert_eq!(owner.task.id, task.id);
+    assert_eq!(owner.attempt, ask.attempt_id);
+    let switch = async |account| {
+        shop.code.state(account);
+        host.preview_project(shop.repo.to_str().unwrap(), Some("origin"), None)
+            .await
+            .unwrap();
+    };
+    switch("account-b").await;
+    assert!(owners().await.is_empty());
+    switch("ok").await;
+    let refreshed = owners().await;
+    assert_ne!(refreshed[&start.thread].identity, owner.identity);
+    assert_eq!(refreshed[&start.thread].attempt, owner.attempt);
+
     let change = |revision, change| TaskAction::Change {
         task: task.id.clone(),
         revision,

@@ -203,7 +203,7 @@ impl Controller {
         // To begin what could not begin.
         let mut retry = None;
         while !self.driver.closed.load(Ordering::SeqCst) {
-            access.borrow_and_update();
+            let known = access.borrow_and_update().clone();
             is_new |= retry.is_some_and(|at| at <= now());
             let watch = self.round(is_new, &mut retry, &admission).await;
             let watch = watch.unwrap_or_else(|_| {
@@ -218,9 +218,13 @@ impl Controller {
                     None => std::future::pending().await,
                 }
             };
+            // Each look at `hc` and GitHub is published, also those that this makes itself.
+            let changed = async {
+                let _ = access.wait_for(|now| !now.is_as(&known)).await;
+            };
             is_new = tokio::select! {
                 () = self.driver.wake.notified() => true,
-                _ = access.changed() => true,
+                () = changed => true,
                 () = timer => false,
             };
         }

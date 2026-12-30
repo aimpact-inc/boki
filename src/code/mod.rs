@@ -53,7 +53,7 @@ pub enum Class {
 
 impl Class {
     /// Of a state as [`CodeStore::status`] tells it.
-    fn of(status: Option<ThreadStatus>) -> Self {
+    pub(crate) fn of(status: Option<ThreadStatus>) -> Self {
         match status {
             Some(ThreadStatus::NeedsYou) => Self::NeedsYou,
             Some(ThreadStatus::Failed) => Self::Failed,
@@ -414,9 +414,12 @@ pub struct CodeStore {
     /// Code mode was shown last, so settings go back to it.
     last: Signal<bool>,
     wire: Stored<Option<Rc<Wire>>>,
-    access: Signal<Option<DependencyError>>,
+    access: Signal<AccessCapture>,
     retry_access: Stored<Option<Arc<Notify>>>,
 }
+
+/// Last successful Host verification remains useful when a later check fails.
+type AccessCapture = (Option<DependencyError>, Option<u64>, u64);
 
 impl CodeStore {
     /// One that stays as it is.
@@ -434,7 +437,7 @@ impl CodeStore {
             left: signal(DesktopTab::Chat),
             last: signal(false),
             wire: stored(None),
-            access: signal(None),
+            access: signal((None, None, 0)),
             retry_access: stored(None),
         }
     }
@@ -445,10 +448,10 @@ impl CodeStore {
         mut access: watch::Receiver<Option<DependencyError>>,
     ) -> Self {
         let store = Self::observe(socket.into());
-        store.access.set(*access.borrow_and_update());
+        store.access.set((*access.borrow_and_update(), None, 0));
         spawn(async move {
             while access.changed().await.is_ok() {
-                store.access.set(*access.borrow_and_update());
+                store.access.set((*access.borrow_and_update(), None, 0));
             }
         });
         store
@@ -456,13 +459,21 @@ impl CodeStore {
 
     /// The same with what the Host lacks, for a page without a Host.
     pub fn lacking(self, what: Option<DependencyError>) -> Self {
-        self.access.set(what);
+        self.access.set((what, None, 0));
         self
     }
 
     /// What the Host lacks for tasks; none once hc and GitHub are both ready.
     pub fn lacks(self) -> Option<DependencyError> {
-        self.access.get()
+        self.access.with(|(reason, ..)| *reason)
+    }
+
+    pub(crate) fn last_confirmed(self) -> Option<u64> {
+        self.access.with(|(_, checked, _)| *checked)
+    }
+
+    pub(crate) fn identity(self) -> u64 {
+        self.access.with(|access| access.2)
     }
 
     /// Standalone viewer used by the isolated gallery.
@@ -633,11 +644,34 @@ impl CodeStore {
         })
     }
 
-    /// The user looks at what the session has now.
-    pub fn look_at(self, session: &Session) {
-        if Class::of(session.status) == Class::Result {
+    /// Whether this view is still backed by the same live subscription and selection.
+    pub(crate) fn still_viewing(self, id: &Id, core: &str) -> bool {
+        self.viewed_status_ms(id, core).is_some()
+    }
+
+    fn viewed_status_ms(self, id: &Id, core: &str) -> Option<u64> {
+        if self.selected.get_untracked().as_ref() != Some(id) {
+            return None;
+        }
+        let wire = self.wire.get()?;
+        let state = wire.state.borrow();
+        if state.link != Link::Ready || state.core != core {
+            return None;
+        }
+        state.session(id).map(|listed| listed.since)
+    }
+
+    /// The shown version comes from the attach snapshot. The subscription may learn it later.
+    pub(crate) fn saw_result(self, id: &Id, core: &str, version: u64) {
+        if self
+            .viewed_status_ms(id, core)
+            .is_some_and(|listed| listed <= version)
+            && !self
+                .seen
+                .with_untracked(|seen| seen.get(id).is_some_and(|seen| *seen >= version))
+        {
             self.seen.update(|seen| {
-                seen.insert(session.id.clone(), session.since);
+                seen.insert(id.clone(), version);
             });
         }
     }
@@ -696,27 +730,31 @@ impl CodeStore {
 /// A single Host readiness feed for the whole window, including keyboard entry.
 #[derive(Clone)]
 pub(crate) struct AccessFeed {
-    tx: watch::Sender<Option<DependencyError>>,
+    tx: watch::Sender<AccessCapture>,
     retry: Arc<Notify>,
     socket: CoreSocket,
 }
 
-pub(crate) struct Monitor(
-    tokio::task::JoinHandle<()>,
-    watch::Sender<Option<DependencyError>>,
-);
+pub(crate) struct Monitor(tokio::task::JoinHandle<()>, watch::Sender<AccessCapture>);
 
 impl Drop for Monitor {
     fn drop(&mut self) {
         self.0.abort();
-        self.1.send_replace(Some(DependencyError::Checking));
+        self.1
+            .send_modify(|(reason, ..)| *reason = Some(DependencyError::Checking));
     }
 }
 
 impl AccessFeed {
     pub(crate) fn open(socket: CoreSocket) -> (Self, CodeStore) {
-        let (tx, rx) = watch::channel(Some(DependencyError::Checking));
-        let code = CodeStore::follow_with_access(socket.clone(), rx);
+        let (tx, mut rx) = watch::channel((Some(DependencyError::Checking), None, 0));
+        let code = CodeStore::observe(socket.clone());
+        code.access.set(*rx.borrow_and_update());
+        spawn(async move {
+            while rx.changed().await.is_ok() {
+                code.access.set(*rx.borrow_and_update());
+            }
+        });
         let retry = Arc::new(Notify::new());
         code.retry_access.replace(Some(retry.clone()));
         (Self { tx, retry, socket }, code)
@@ -746,16 +784,17 @@ impl AccessFeed {
                     _=self.retry.notified()=>{dependencies.refresh().await;}
                     result=state.changed()=>if result.is_err(){break},
                 }
-                let reason = match &*state.borrow_and_update() {
-                    CodeAccess::Checking => Some(DependencyError::Checking),
-                    CodeAccess::Unavailable(error) => Some(*error),
-                    CodeAccess::Ready(_) => None,
+                let (reason, checked, identity) = match &*state.borrow_and_update() {
+                    CodeAccess::Checking => (Some(DependencyError::Checking), None, 0),
+                    CodeAccess::Unavailable(error) => (Some(*error), None, 0),
+                    CodeAccess::Ready(ready) => (None, Some(ready.checked_at), ready.identity),
                 };
                 self.tx.send_if_modified(|old| {
-                    if *old == reason {
+                    let next = (reason, checked.or(old.1), identity);
+                    if *old == next {
                         false
                     } else {
-                        *old = reason;
+                        *old = next;
                         true
                     }
                 });

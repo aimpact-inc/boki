@@ -558,6 +558,92 @@ async fn a_high_risk_directory_requires_two_reviews_even_with_a_waiver() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn waiting_for_the_gate_cannot_hide_an_account_switch_back_to_the_original() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let project = project(&host, &shop).await;
+    // Only the first repository lookup waits. It holds the controller gate,
+    // while the read-only previews can still refresh the active account.
+    shop.around(
+        "before",
+        r#"if mkdir "$here/held" 2>/dev/null; then
+        n=0; until [ -e "$here/go" ] || [ $n = 500 ]; do sleep 0.02; n=$((n + 1)); done
+    fi"#,
+    );
+    let action = TaskAction::Rules {
+        project,
+        revision: 1,
+        rules: rules(),
+    };
+    let switch = async {
+        until("repository lookup", async || {
+            shop.root.join("held").exists().then_some(())
+        })
+        .await;
+        let mut board = std::pin::pin!(host.tasks(TaskQuery::default()));
+        assert!(futures_util::poll!(&mut board).is_pending());
+        for (state, id) in [("account-b", 18), ("ok", 17)] {
+            shop.code.state(state);
+            let seen = host
+                .preview_project(shop.repo.to_str().unwrap(), Some("origin"), None)
+                .await
+                .unwrap();
+            assert_eq!(seen.binding.unwrap().account_id, id);
+        }
+        write(&shop.root.join("go"), "");
+        board.await
+    };
+    let (change, view) = tokio::join!(command(&host, "change-rules", action), switch);
+    assert!(
+        matches!(change, Err(TaskError::BindingChanged)),
+        "{change:?}"
+    );
+    assert!(matches!(view, Err(TaskError::BindingChanged)), "{view:?}");
+    shop.calm();
+    assert!(host.tasks(TaskQuery::default()).await.is_ok());
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_board_read_cannot_adopt_another_account_midway() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let project = project(&host, &shop).await;
+    let task = create(
+        &host,
+        &project,
+        "Switch",
+        Some("main"),
+        &[runs("echo a >a.txt")],
+    )
+    .await;
+    run(&host, &task, Action::Start).await;
+
+    // Stop the board in its stage lookup, before it loads the project list.
+    let wait = HOLD.replace(r"read-tree\ -m", "for-each-ref*refs/heads/main");
+    shop.around("before", &wait);
+    let switch = async {
+        until("reading the target", async || {
+            shop.root.join("held").exists().then_some(())
+        })
+        .await;
+        shop.code.state("account-b");
+        let preview = host
+            .preview_project(shop.repo.to_str().unwrap(), Some("origin"), None)
+            .await;
+        write(&shop.root.join("go"), "");
+        assert_eq!(preview.unwrap().binding.unwrap().account_id, 18);
+    };
+    let (board, ()) = tokio::join!(host.tasks(TaskQuery::default()), switch);
+    assert!(matches!(board, Err(TaskError::BindingChanged)), "{board:?}");
+
+    shop.calm();
+    let fresh = host.tasks(TaskQuery::default()).await.unwrap();
+    assert_eq!(fresh.projects_needing_verification, [project].into());
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn github_targets_that_have_not_been_joined_block_local_delivery() {
     let shop = Shop::new().await;
     let host = shop.open().await;

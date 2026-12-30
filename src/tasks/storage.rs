@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use byok_kernel::TenantId;
 use byok_store::runs::{Place, RowChange, RowCheck, RunStore as _, write_rows};
 use byok_store::{SqliteStore, StoreError, Versioned};
+use futures_util::{StreamExt as _, TryStreamExt as _, stream};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -17,6 +18,7 @@ use crate::rows::{MAX_CAS_RETRIES, json_change, keys};
 
 const REGISTRY: &str = "boki.project_registry";
 const PROJECT_FORMAT: u32 = 3;
+const TASK_FORMAT: u32 = 2;
 const RULES_FORMAT: u32 = 4;
 const TASKS: &str = "boki.task";
 const SOURCES: &str = "boki.task_source";
@@ -157,18 +159,46 @@ impl TaskStore {
         Err(StoreError::Conflict.into())
     }
 
+    pub async fn search(&self) -> Result<Vec<TaskSearchItem>, TaskError> {
+        let ready = self.deps.readable().await?;
+        let (tasks, _) = self.tasks(ALL, "").await?;
+        let (projects, _) = self.list::<Project>(PROJECTS, ALL, "").await?;
+        let projects: std::collections::BTreeMap<_, _> = projects
+            .into_iter()
+            .map(project)
+            .map(|p| {
+                let label = p.binding.map_or_else(|| p.root.clone(), |b| b.full_name);
+                (p.id, label)
+            })
+            .collect();
+        let found = tasks
+            .into_iter()
+            .filter_map(|task| {
+                Some(TaskSearchItem {
+                    id: task.id,
+                    title: task.brief.title,
+                    project: projects.get(&task.project)?.clone(),
+                })
+            })
+            .collect();
+        self.deps.still_current(&ready)?;
+        Ok(found)
+    }
+
     pub async fn view(&self, query: TaskQuery) -> Result<TaskView, TaskError> {
-        self.with_runs(query, Default::default(), Default::default())
+        let ready = self.deps.readable().await?;
+        self.with_runs(&ready, query, Default::default(), Default::default())
             .await
     }
 
     pub(crate) async fn with_runs(
         &self,
+        ready: &Ready,
         query: TaskQuery,
         phases: std::collections::BTreeMap<String, crate::managed::Phase>,
         stages: std::collections::BTreeMap<String, Stage>,
     ) -> Result<TaskView, TaskError> {
-        self.deps.readable().await?;
+        self.deps.still_current(ready)?;
         let (index, group) = match &query.project {
             Some(project) => (PROJECT, project.as_str()),
             None => (ALL, ""),
@@ -186,6 +216,26 @@ impl TaskStore {
         for project in &projects {
             automatic.insert(project.id.clone(), self.automatic(project).await?);
         }
+        let bound: Vec<_> = projects
+            .iter()
+            .filter(|project| project.binding.is_some())
+            .cloned()
+            .collect();
+        let projects_needing_verification = stream::iter(bound)
+            .map(|project| {
+                let ready = ready.clone();
+                async move {
+                    match self.verify(&ready, &project, None).await {
+                        Ok(_) => Ok(None),
+                        Err(error @ TaskError::Dependency(_)) => Err(error),
+                        Err(_) => Ok(Some(project.id)),
+                    }
+                }
+            })
+            .buffer_unordered(4)
+            .try_filter_map(|id| std::future::ready(Ok(id)))
+            .try_collect()
+            .await?;
         let mut totals = TaskTotals::default();
         for task in &tasks {
             let (phase, stage) = (phases.get(&task.id), stages.get(&task.id));
@@ -208,13 +258,16 @@ impl TaskStore {
         let limit = query.limit.clamp(1, PAGE_MAX);
         let next = (tasks.len() > limit).then(|| cursor(&tasks[limit - 1]));
         tasks.truncate(limit);
+        self.deps.still_current(ready)?;
         Ok(TaskView {
             phases,
             stages,
             active: None,
             automatic,
             pause: self.paused().await?,
+            approval_owners: Default::default(),
             projects,
+            projects_needing_verification,
             tasks,
             next,
             totals,
@@ -273,7 +326,28 @@ impl TaskStore {
                     id: format!("task-{}", &sha256_hex(request.as_bytes())[..32]),
                     project: project.clone(),
                     brief: brief.clone().checked()?,
-                    source: source.clone().map(Source::checked).transpose()?,
+                    source: match source {
+                        None => None,
+                        Some(Source::Message { thread, message }) => {
+                            if [thread, message]
+                                .iter()
+                                .any(|id| id.is_empty() || id.len() > ID_MAX)
+                            {
+                                return Err(TaskError::Refused(
+                                    "Boki can’t tell which message this is from.",
+                                ));
+                            }
+                            Some(Source::Message {
+                                thread: thread.clone(),
+                                message: message.clone(),
+                            })
+                        }
+                        Some(Source::GitHub(selected)) => Some(Source::GitHub(
+                            self.deps
+                                .github_object(ready, &owner, selected.number)
+                                .await?,
+                        )),
+                    },
                     parent: parent.clone(),
                     dependencies: BTreeSet::new(),
                     order: 0,
@@ -378,6 +452,21 @@ impl TaskStore {
             .ok_or(TaskError::NoProject)
     }
 
+    pub async fn remotes(&self, folder: &str) -> Result<Vec<String>, TaskError> {
+        let ready = self.deps.readable().await?;
+        let (root, common_dir) = Self::local_repository(folder).await?;
+        let names = self.deps.remotes((&root, &common_dir)).await?;
+        self.deps.still_current(&ready)?;
+        Ok(names)
+    }
+
+    async fn local_repository(folder: &str) -> Result<(String, String), TaskError> {
+        let folder = folder.to_owned();
+        tokio::task::spawn_blocking(move || repository(&folder))
+            .await
+            .map_err(|e| StoreError::Backend(e.into()))?
+    }
+
     pub async fn preview(
         &self,
         folder: &str,
@@ -395,10 +484,7 @@ impl TaskStore {
         remote: Option<&str>,
         target: Option<&str>,
     ) -> Result<Project, TaskError> {
-        let folder = folder.to_owned();
-        let (root, common_dir) = tokio::task::spawn_blocking(move || repository(&folder))
-            .await
-            .map_err(|e| StoreError::Backend(e.into()))??;
+        let (root, common_dir) = Self::local_repository(folder).await?;
         let (binding, target) = self
             .deps
             .repository(ready, (&root, &common_dir), remote, target)
@@ -802,6 +888,7 @@ struct Registry {}
 fn format_for(area: &str) -> u32 {
     match area {
         PROJECTS => PROJECT_FORMAT,
+        TASKS => TASK_FORMAT,
         RULES => RULES_FORMAT,
         _ => FORMAT,
     }
@@ -886,6 +973,13 @@ fn place(index: &str, group: &str, at: u64) -> Place {
 fn source_key(project: &str, source: &Source) -> Result<String, StoreError> {
     match source {
         Source::Message { thread, message } => digest(&("message", project, thread, message)),
+        Source::GitHub(object) => digest(&(
+            "github",
+            project,
+            &object.host,
+            object.repository_id,
+            &object.node_id,
+        )),
     }
 }
 

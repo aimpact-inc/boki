@@ -106,9 +106,32 @@ pub struct Brief {
 /// One source has at most one task in a project that is not cancelled.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Source {
+pub enum Source<G = GitHubObject> {
     /// A message of a chat in Boki.
     Message { thread: String, message: String },
+    #[serde(rename = "github")]
+    GitHub(G),
+}
+
+/// The owner picks a number in the chosen project. Only the Host can supply its identity.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct GitHubNumber {
+    pub number: i32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitHubObject {
+    pub host: String,
+    pub repository_id: u64,
+    pub node_id: String,
+    pub number: i32,
+    pub object_type: GitHubType,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GitHubType {
+    Issue,
+    PullRequest,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,7 +172,7 @@ pub enum TaskAction {
     Create {
         project: String,
         brief: Brief,
-        source: Option<Source>,
+        source: Option<Source<GitHubNumber>>,
         parent: Option<String>,
     },
     Change {
@@ -217,8 +240,18 @@ pub struct TaskDone {
     pub created: bool,
 }
 
+/// A task entry for the desktop command palette.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskSearchItem {
+    pub id: String,
+    pub title: String,
+    pub project: String,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct TaskQuery {
+    /// Fetch only the current approval owners and their project labels.
+    pub approvals_only: bool,
     /// None: all projects.
     pub project: Option<String>,
     pub state: Option<TaskState>,
@@ -235,6 +268,13 @@ pub struct TaskCursor {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApprovalOwner {
+    pub identity: u64,
+    pub task: Task,
+    pub attempt: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TaskView {
     /// How the last run of a task stands.
     pub phases: std::collections::BTreeMap<String, crate::managed::Phase>,
@@ -245,8 +285,12 @@ pub struct TaskView {
     pub automatic: std::collections::BTreeMap<String, Switch>,
     /// On: it does so in none of them.
     pub pause: Switch,
+    /// The registered task and attempt for each running managed thread, across all projects.
+    pub approval_owners: std::collections::BTreeMap<String, ApprovalOwner>,
     /// All of them, the oldest first.
     pub projects: Vec<Project>,
+    /// Bound projects whose repository or target could not be verified for this view.
+    pub projects_needing_verification: BTreeSet<String>,
     /// One page, in order.
     pub tasks: Vec<Task>,
     pub next: Option<TaskCursor>,
@@ -352,21 +396,6 @@ pub enum TaskError {
     Refused(&'static str),
     #[error(transparent)]
     Store(#[from] StoreError),
-}
-
-impl Source {
-    fn checked(self) -> Result<Self, TaskError> {
-        let Self::Message { thread, message } = &self;
-        if [thread, message]
-            .iter()
-            .any(|id| id.is_empty() || id.len() > ID_MAX)
-        {
-            return Err(TaskError::Refused(
-                "Boki can’t tell which message this is from.",
-            ));
-        }
-        Ok(self)
-    }
 }
 
 impl Brief {
