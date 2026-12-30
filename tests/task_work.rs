@@ -888,7 +888,7 @@ async fn a_run_of_another_version_of_boki_holds_up_only_its_own_task() {
     let mut old: Value = serde_json::from_str(&row().await.unwrap().value).unwrap();
     old["report"]["phase"] = json!("Running");
     let mut newer = old.clone();
-    newer["format"] = json!(3);
+    newer["format"] = json!(4);
     // As the first ones were.
     old["format"] = json!(1);
     old["report"]["check"] = json!("");

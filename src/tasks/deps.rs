@@ -17,6 +17,44 @@ use crate::command::Tools;
 const HOST: &str = "github.com";
 const TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Where the one core of this run listens. Everything of Code goes by it: the list, the terminals,
+/// and through [`Ready`] the tasks and their workers. It is said once, see
+/// `docs/adr/0008-hc-distribution.md`, point 9.
+#[derive(Clone, Debug)]
+pub struct CoreSocket(watch::Receiver<Option<PathBuf>>);
+
+/// Says where, once.
+pub struct Settle(watch::Sender<Option<PathBuf>>);
+
+impl CoreSocket {
+    /// For a Boki that still has to look.
+    pub fn settling() -> (Settle, Self) {
+        let (tell, socket) = watch::channel(None);
+        (Settle(tell), Self(socket))
+    }
+
+    fn now(&self) -> Option<PathBuf> {
+        self.0.borrow().clone()
+    }
+
+    /// Waits for it; none when nobody is left to say.
+    pub async fn settled(&mut self) -> Option<PathBuf> {
+        self.0.wait_for(Option::is_some).await.ok()?.clone()
+    }
+}
+
+impl From<PathBuf> for CoreSocket {
+    fn from(socket: PathBuf) -> Self {
+        Self(watch::channel(Some(socket)).1)
+    }
+}
+
+impl Settle {
+    pub fn at(self, socket: PathBuf) {
+        self.0.send_replace(Some(socket));
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ready {
     pub socket: PathBuf,
@@ -35,11 +73,14 @@ pub enum CodeAccess {
 
 #[derive(Clone, Copy, Debug, thiserror::Error, PartialEq, Eq)]
 pub enum DependencyError {
-    #[error("Set up the local terminal service to use Code.")]
+    /// Boki has not settled on a core yet, so nothing is known to be missing.
+    #[error("Checking coding terminals and GitHub…")]
+    Checking,
+    #[error("Set up coding terminals to use Code.")]
     CoreMissing,
-    #[error("The local terminal service is unavailable.")]
+    #[error("Start your coding terminals to continue.")]
     CoreUnavailable,
-    #[error("Update the local terminal service to use Code.")]
+    #[error("Update your coding terminals to continue.")]
     CoreOutdated,
     #[error("Install the GitHub CLI to connect GitHub.")]
     GhMissing,
@@ -54,6 +95,7 @@ pub enum DependencyError {
 impl DependencyError {
     pub fn key(&self) -> &'static str {
         match self {
+            Self::Checking => "code.checking",
             Self::CoreMissing => "code.coreMissing",
             Self::CoreUnavailable => "code.coreUnavailable",
             Self::CoreOutdated => "code.coreOutdated",
@@ -67,7 +109,7 @@ impl DependencyError {
 
 #[derive(Clone)]
 pub struct Dependencies {
-    socket: Option<PathBuf>,
+    socket: Option<CoreSocket>,
     gh: PathBuf,
     #[cfg(target_os = "macos")]
     pub(crate) tools: Arc<Tools>,
@@ -76,7 +118,7 @@ pub struct Dependencies {
 }
 
 impl Dependencies {
-    pub fn new(socket: Option<PathBuf>, gh: PathBuf) -> Self {
+    pub fn new(socket: Option<CoreSocket>, gh: PathBuf) -> Self {
         Self {
             socket,
             gh,
@@ -110,6 +152,7 @@ impl Dependencies {
         }
         let answer = match self.check().await {
             Ok(ready) => CodeAccess::Ready(ready),
+            Err(DependencyError::Checking) => return self.publish(CodeAccess::Checking),
             Err(error) => CodeAccess::Unavailable(error),
         };
         *last = Some(Instant::now());
@@ -134,13 +177,15 @@ impl Dependencies {
         match self.refresh().await {
             CodeAccess::Ready(ready) => Ok(ready),
             CodeAccess::Unavailable(error) => Err(error.into()),
-            CodeAccess::Checking => unreachable!("refresh waits for the check"),
+            // Not a wait: the caller may hold what a stop needs.
+            CodeAccess::Checking => Err(DependencyError::Checking.into()),
         }
     }
 
     async fn check(&self) -> Result<Ready, DependencyError> {
-        let socket = self.socket.as_deref().ok_or(DependencyError::CoreMissing)?;
-        let core_id = core_id(socket).await?;
+        let socket = self.socket.as_ref().ok_or(DependencyError::CoreMissing)?;
+        let socket = socket.now().ok_or(DependencyError::Checking)?;
+        let core_id = core_id(&socket).await?;
         #[derive(Deserialize)]
         struct Viewer {
             id: u64,
@@ -152,7 +197,7 @@ impl Dependencies {
         }
         Ok(Ready {
             core_id,
-            socket: socket.to_owned(),
+            socket,
             account_id: user.id,
             login: user.login,
         })

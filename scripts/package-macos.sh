@@ -3,6 +3,7 @@ set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 manifest="${repo_root}/scripts/pi-runtime-manifest.json"
+hc_manifest="${repo_root}/scripts/hc-manifest.json"
 out_dir="${repo_root}/.nsh/out"
 arch=""
 sign_id="-"
@@ -13,9 +14,11 @@ usage() {
 Usage: scripts/package-macos.sh [OPTIONS]
 
 Packages Boki.app via `nsh package --target macos`, bundles `boki-worker` and
-the SHA-256-pinned `pi-runtime` inside `Contents/MacOS/`, signs sidecars and
-the outer app inside-out with Hardened Runtime (and `--timestamp` for non-`-`
-identities), and verifies the signed app and its Boki.zip readback.
+the SHA-256-pinned `pi-runtime` inside `Contents/MacOS/`, puts the pinned
+`Herdr Core.app` (hc) into `Contents/Helpers/` with the signature of its maker,
+signs sidecars and the outer app inside-out with Hardened Runtime (and
+`--timestamp` for non-`-` identities), and verifies the signed app and its
+Boki.zip readback.
 
 Options:
   --out <DIR>        Output directory (default: .nsh/out)
@@ -90,14 +93,16 @@ if [[ -z "$sign_id" ]]; then
   exit 1
 fi
 
-if [[ ! -f "$manifest" ]]; then
-  echo "error: missing manifest: $manifest" >&2
-  exit 1
-fi
+for file in "$manifest" "$hc_manifest"; do
+  if [[ ! -f "$file" ]]; then
+    echo "error: missing manifest: $file" >&2
+    exit 1
+  fi
+done
 
 code_sha="$(jq -er --arg t "$rust_target" '.archives | to_entries[] | select(.value.target == $t) | .value.codeSha256' "$manifest")"
 
-for tool in jq shasum unzip curl codesign xattr nsh cargo ditto; do
+for tool in jq shasum unzip curl tar codesign xattr nsh cargo ditto; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "error: required tool not found in PATH: $tool" >&2
     exit 1
@@ -167,10 +172,68 @@ resolve_pi_runtime() {
   printf '%s\n' "$cached_bin"
 }
 
+hc_version="$(jq -er '.version' "$hc_manifest")"
+hc_field() {
+  jq -er --arg t "$rust_target" --arg f "$1" \
+    '.archives | to_entries[] | select(.value.target == $t) | if $f == "name" then .key else .value[$f] end' "$hc_manifest"
+}
+
+# Prints the path of the pinned hc archive; its hash is checked on every run.
+resolve_hc() {
+  local name url sha cache_dir archive_path got
+  name="$(hc_field name)"
+  url="$(hc_field url)"
+  sha="$(hc_field sha256)"
+  cache_dir="${HOME}/.cache/boki/herdr-core-${hc_version}-${rust_target}"
+  archive_path="${cache_dir}/${name}"
+  if [[ -f "$archive_path" ]]; then
+    got="$(sha256_of "$archive_path")"
+    if [[ "$got" == "$sha" ]]; then
+      printf '%s\n' "$archive_path"
+      return
+    fi
+    echo "warn: cached $name SHA-256 mismatch ($got != $sha); refreshing" >&2
+  fi
+  if [[ "$offline" -eq 1 ]]; then
+    echo "error: --offline set and verified hc v${hc_version} (${rust_target}) not found at $archive_path" >&2
+    exit 1
+  fi
+  mkdir -p "$cache_dir"
+  curl --fail --silent --show-error --location --retry 3 --output "$archive_path" "$url"
+  got="$(sha256_of "$archive_path")"
+  if [[ "$got" != "$sha" ]]; then
+    echo "error: archive SHA-256 mismatch for $name (expected $sha, got $got)" >&2
+    exit 1
+  fi
+  printf '%s\n' "$archive_path"
+}
+
+# The app is signed by Herdr, and is the pinned version. Boki checks the same signature before it
+# runs it (src/code/install.rs).
+verify_hc() {
+  local app="$1" identifier team got
+  identifier="$(jq -er '.identifier' "$hc_manifest")"
+  team="$(jq -er '.team' "$hc_manifest")"
+  codesign --verify --strict -R "=identifier \"$identifier\" and anchor apple generic and certificate leaf[subject.OU] = \"$team\"" "$app"
+  got="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")"
+  if [[ "$got" != "$hc_version" ]]; then
+    echo "error: $app is hc $got, not $hc_version" >&2
+    exit 1
+  fi
+}
+
 pi_bin="$(resolve_pi_runtime)"
+hc_archive="$(resolve_hc)"
 
 mkdir -p "$out_dir"
 out_dir="$(cd "$out_dir" && pwd)"
+scratch="$(mktemp -d "${out_dir}/.boki-verify.XXXXXXXX")"
+trap 'rm -rf -- "$scratch"' EXIT
+
+mkdir "$scratch/hc"
+tar -xzf "$hc_archive" -C "$scratch/hc"
+hc_app="$scratch/hc/Herdr Core.app"
+verify_hc "$hc_app"
 
 nsh_args=(package --target macos --arch "$arch" -o "$out_dir")
 cargo_args=(build --release --locked -p boki-worker --target "$rust_target")
@@ -234,6 +297,18 @@ if [[ "$sign_id" != "-" ]]; then
 fi
 codesign "${sign_flags[@]}" --sign "$sign_id" "${macos_dir}/pi-runtime"
 codesign "${sign_flags[@]}" --sign "$sign_id" "${macos_dir}/boki-worker"
+
+# Never signed again: its signature and its notarization ticket are Herdr's. The texts stand in
+# Resources because Helpers may only hold code.
+bundled_hc="${app_bundle}/Contents/Helpers/Herdr Core.app"
+hc_texts="${app_bundle}/Contents/Resources/licenses/herdr-core"
+rm -rf -- "$bundled_hc" "$hc_texts"
+mkdir -p "$(dirname "$bundled_hc")" "$hc_texts"
+ditto --norsrc --noextattr --noacl "$hc_app" "$bundled_hc"
+install -m 0644 "$scratch/hc/LICENSE" "$scratch/hc/THIRD-PARTY-NOTICES" "$hc_texts/"
+# Herdr's archive keeps its seals readable by their owner alone, and to another account of the
+# computer the copy would look damaged. A signature does not cover modes.
+chmod -R a+rX "$app_bundle"
 plist="$app_bundle/Contents/Info.plist"
 plutil -replace NSMicrophoneUsageDescription -string 'Boki listens while you dictate a message draft.' "$plist"
 plutil -replace NSSpeechRecognitionUsageDescription -string 'Boki uses system dictation to transcribe your draft.' "$plist"
@@ -243,10 +318,10 @@ codesign -d --entitlements :- "$app_bundle" 2>/dev/null | plutil -convert json -
 codesign --verify --strict --verbose=2 "${macos_dir}/pi-runtime"
 codesign --verify --strict --verbose=2 "${macos_dir}/boki-worker"
 codesign --verify --deep --strict --verbose=2 "$app_bundle"
+verify_hc "$bundled_hc"
+diff -r "$hc_app" "$bundled_hc"
 
 # Archive only after signing the complete tree. A bare NSH archive cannot run the agent.
-scratch="$(mktemp -d "${out_dir}/.boki-verify.XXXXXXXX")"
-trap 'rm -rf -- "$scratch"' EXIT
 # The updater extracts ZIP members literally. AppleDouble entries invalidate the seal.
 ditto -c -k --norsrc --noextattr --noacl --keepParent "$app_bundle" "$scratch/Boki.zip"
 unzip -q "$scratch/Boki.zip" -d "$scratch/check"
@@ -256,9 +331,18 @@ for file in "$bundle_exe_name" boki-worker pi-runtime; do
   test -x "$readback/Contents/MacOS/$file"
   cmp "$macos_dir/$file" "$readback/Contents/MacOS/$file"
 done
+verify_hc "$readback/Contents/Helpers/Herdr Core.app"
+diff -r "$hc_app" "$readback/Contents/Helpers/Herdr Core.app"
+test -x "$readback/Contents/Helpers/Herdr Core.app/Contents/MacOS/herdr-core"
+closed="$(find "$readback" \( ! -perm -444 -o -type d ! -perm -555 \) -print)"
+if [[ -n "$closed" ]]; then
+  echo "error: other accounts of the computer cannot read: $closed" >&2
+  exit 1
+fi
 mv "$scratch/Boki.zip" "$out_dir/Boki.zip"
 
 echo "Packaged: ${app_bundle}"
 echo "Executable: ${macos_dir}/${bundle_exe_name}"
 echo "Worker: ${macos_dir}/boki-worker"
 echo "Runtime: ${macos_dir}/pi-runtime (v${version}, codeSha256=${code_sha})"
+echo "hc: ${bundled_hc} (v${hc_version})"

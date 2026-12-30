@@ -508,6 +508,7 @@ impl Controller {
             place: merge.place,
             checkout: run.map(|run| Checkout {
                 id: run.report.thread,
+                owner: run.owner,
                 folder: run.report.checkout,
             }),
         };
@@ -652,24 +653,40 @@ impl Controller {
         let made = version.and_then(|it| record.worked_on(&it.id));
         let made = made.map_or(delivered, |it| &it.commit).to_owned();
         // A commit that somebody makes after the look then stops the clean-up.
-        let (tools, folder, of) = (self.tools(), checkout.folder.clone(), project.clone());
+        let (tools, first, of) = (self.tools(), checkout.clone(), project.clone());
         let head = blocking(move || {
-            let copy = Path::new(&folder);
+            if !first.owns(Path::new(&of.common_dir)) {
+                return Err(TaskError::BindingChanged);
+            }
+            let copy = Path::new(&first.folder);
             let git = checkout::git(&tools, &of, Some(copy))?;
             let head = git.read(copy, &["rev-parse", "--verify", "HEAD"])?;
             Ok(String::from_utf8_lossy(&head).trim_end().to_owned())
         });
         let head = head.await;
         let left = deliveries.cleanup(&checkout.id, &made, now()).await?;
-        if left.is_none_or(|it| !it.reasons.is_empty()) {
+        if left.is_none_or(|it| it.checkout != *checkout || !it.reasons.is_empty()) {
             return Ok(());
         }
         let head = head?;
         let version = made.clone();
-        let (tools, folder) = (self.tools(), checkout.folder.clone());
+        let (tools, original) = (self.tools(), checkout.clone());
         let removed = blocking(move || {
-            let copy = Path::new(&folder);
+            let copy = Path::new(&original.folder);
+            let verify = || {
+                original
+                    .owns(Path::new(&project.common_dir))
+                    .then_some(())
+                    .ok_or(TaskError::BindingChanged)
+            };
+            verify()?;
             let git = checkout::git(&tools, &project, Some(copy))?;
+            // Each Git process can outlive the checkout at this path.
+            let change = |cwd: &Path, args: &[&str], input: &[u8]| -> Result<(), TaskError> {
+                verify()?;
+                checkout::work(&git, cwd, args, &[], input)?.success()?;
+                Ok(())
+            };
             // A name without content, as after `git add -N`, would be in the way of the merge. Git
             // takes no entry out whose content is neither in the file nor in `HEAD`.
             let names = ["diff-files", "--diff-filter=A", "--name-only", "-z"];
@@ -683,16 +700,15 @@ impl Controller {
                     "--pathspec-from-file=-",
                     "--pathspec-file-nul",
                 ];
-                checkout::work(&git, copy, &out, &[], &names)?.success()?;
+                change(copy, &out, &names)?;
             }
             // In this order the look understands a clean-up that broke off in between.
             let files = ["read-tree", "-i", "-m", &head, &version];
-            checkout::work(&git, copy, &files, &[], &[])?.success()?;
+            change(copy, &files, &[])?;
             let detach = ["update-ref", "--no-deref", "HEAD", &version, &head];
-            checkout::work(&git, copy, &detach, &[], &[])?.success()?;
-            let remove = ["worktree", "remove", &folder];
-            checkout::work(&git, Path::new(&project.root), &remove, &[], &[])?;
-            Ok(())
+            change(copy, &detach, &[])?;
+            let remove = ["worktree", "remove", &original.folder];
+            change(Path::new(&project.root), &remove, &[])
         });
         // What came in meanwhile is on the page, and so is that there is nothing.
         let _ = removed.await;

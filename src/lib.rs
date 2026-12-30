@@ -79,8 +79,16 @@ fn provide_runtime_store() -> BokiStore {
             let store = BokiStore::new_with_state(BokiState::new_desktop_initializing());
             provide_context(store);
             #[cfg(target_os = "macos")]
-            if let Some(socket) = code::socket(data_dir().is_some()) {
-                let (feed, code) = code::AccessFeed::open(socket);
+            if let Some(data) = data_dir() {
+                if let Some(setup) = code::install::Setup::here() {
+                    let (settle, socket) = tasks::CoreSocket::settling();
+                    let (feed, code) = code::AccessFeed::open(socket);
+                    provide_context(feed);
+                    provide_context(code);
+                    provide_context(code::install::HcStore::follow(setup, data, code, settle));
+                }
+            } else if let Some(socket) = code::socket() {
+                let (feed, code) = code::AccessFeed::open(socket.into());
                 provide_context(feed);
                 provide_context(code);
             }

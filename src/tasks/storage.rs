@@ -83,7 +83,7 @@ impl TaskStore {
     pub fn new_with_socket(
         store: Arc<SqliteStore>,
         tenant: TenantId,
-        socket: Option<PathBuf>,
+        socket: Option<CoreSocket>,
         gh: PathBuf,
     ) -> Self {
         Self {

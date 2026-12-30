@@ -12,6 +12,8 @@ use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::mpsc;
 
+use super::Id;
+
 const GENERATION: u64 = 1;
 const NEEDED: [&str; 5] = ["framed", "attach", "events", "status", "automatic_input"];
 
@@ -286,10 +288,17 @@ pub struct Stream {
 }
 
 /// Opens a terminal to type into. It is let go when `input` is dropped; its program runs on.
-pub async fn attach(socket: &Path, address: &str, viewer: &Viewer) -> Result<Stream, Fault> {
+/// `core` is the one that listed it: another can answer at the same socket by now, and it has the same
+/// addresses. It must not even hear of the size.
+pub async fn attach(socket: &Path, core: &str, id: &Id, viewer: &Viewer) -> Result<Stream, Fault> {
+    #[derive(Deserialize)]
+    struct Opened {
+        created_ms: u64,
+    }
     #[derive(Deserialize)]
     struct Attached {
         channel: u32,
+        terminal: Opened,
         #[serde(default)]
         automatic_input: bool,
     }
@@ -300,10 +309,13 @@ pub async fn attach(socket: &Path, address: &str, viewer: &Viewer) -> Result<Str
         channel,
     ) = within(async {
         let mut connection = Connection::open(socket, true).await?;
+        if connection.core_id != core {
+            return Err(Fault::Refused);
+        }
         let asked = request(
             "terminal.attach",
             &json!({
-                "terminal": address,
+                "terminal": id.address,
                 "cols": viewer.cols,
                 "rows": viewer.rows,
                 "history": HISTORY,
@@ -320,6 +332,10 @@ pub async fn attach(socket: &Path, address: &str, viewer: &Viewer) -> Result<Str
         };
         if !attached.automatic_input {
             return Err(Fault::Outdated);
+        }
+        // The same core can have started anew, and its addresses with it.
+        if attached.terminal.created_ms != id.created {
+            return Err(Fault::Refused);
         }
         Ok((connection, attached.channel))
     })

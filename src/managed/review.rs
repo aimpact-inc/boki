@@ -381,7 +381,7 @@ impl Controller {
         if let Err(why) = self.tasks.verified_task(&asked.task).await {
             return Err(match why {
                 TaskError::Dependency(_) => {
-                    "The local terminal service or GitHub could not be reached, so this reviewer was not asked."
+                    "Your coding terminals or GitHub could not be reached, so this reviewer was not asked."
                 }
                 _ => CHANGED,
             });

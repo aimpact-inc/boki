@@ -381,7 +381,12 @@ impl Desk {
 }
 
 fn tasks(store: &Arc<SqliteStore>, code: &CodeFixture) -> TaskStore {
-    TaskStore::new_with_socket(store.clone(), tenant(), Some(code.socket()), code.gh())
+    TaskStore::new_with_socket(
+        store.clone(),
+        tenant(),
+        Some(code.socket().into()),
+        code.gh(),
+    )
 }
 
 /// The only task there is.

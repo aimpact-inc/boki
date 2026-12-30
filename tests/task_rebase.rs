@@ -642,9 +642,20 @@ async fn what_boki_cannot_do_right_is_refused_with_its_reason() {
     fs::remove_file(own).unwrap();
     back();
 
+    // Only GitHub has moved. The local branch is where the version is, so there is no new base.
+    shop.code.set_sha(&"9".repeat(40));
+    let before = stage.look(&task).await;
+    assert_eq!(before.on_new_base, None);
+    assert!(!before.verdict.allows(Step::Rebase));
+    refused(stage.rebase(&task, &old).await);
+    let after = stage.look(&task).await;
+    assert_eq!(
+        (versions(&after), now(&after)),
+        (versions(&before), old.clone())
+    );
+
     // As for a start, the branch has to have what GitHub has.
     stage.move_on(|repo| write(&repo.join("other.txt"), "1\n"));
-    shop.code.set_sha(&"9".repeat(40));
     let why = refused(stage.rebase(&task, &old).await);
     assert!(why.contains("behind GitHub"), "{why}");
     shop.code.set_sha(&start);

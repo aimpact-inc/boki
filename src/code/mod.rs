@@ -4,6 +4,7 @@
 //! phone. See `docs/adr/0005-code-mode-boundary.md`.
 
 pub mod hc;
+pub mod install;
 mod place;
 
 use std::collections::HashMap;
@@ -16,6 +17,7 @@ use nsh_core::prelude::*;
 use tokio::sync::{Notify, watch};
 
 use crate::store::{BokiStore, DesktopTab, ThreadStatus};
+use crate::tasks::{CoreSocket, DependencyError};
 use hc::{Event, Fault, Foreground, Status, Terminal};
 use place::Place;
 
@@ -175,6 +177,8 @@ pub struct CodeState {
     pub link: Link,
     /// By project, and in a project the oldest first.
     pub sessions: Vec<Session>,
+    /// The id of the core that told them.
+    pub core: String,
 }
 
 impl CodeState {
@@ -190,6 +194,7 @@ impl CodeState {
         Self {
             link: Link::Ready,
             sessions,
+            core: String::new(),
         }
     }
 
@@ -272,26 +277,13 @@ pub fn last(path: &str, parts: usize) -> String {
     }
 }
 
-/// Where `hc` listens, when this computer has it.
+/// Where the `hc` of a test listens.
 ///
 /// Without a data directory Boki is a headless test, which must not find the user's own terminals: it
 /// sees some only when told where they are. `HC_SOCKET` does not tell it, because `hc` sets that one
 /// in every terminal it starts, also in one that runs the tests.
-pub fn socket(installed: bool) -> Option<PathBuf> {
-    let set = |name| {
-        std::env::var_os(name)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    };
-    let socket = if installed {
-        set("HC_SOCKET").or_else(|| {
-            let state = set("XDG_STATE_HOME")
-                .or_else(|| Some(std::env::home_dir()?.join(".local/state")))?;
-            Some(state.join("herdr-core/default/default.sock"))
-        })
-    } else {
-        set("BOKI_HC_SOCKET")
-    }?;
+pub fn socket() -> Option<PathBuf> {
+    let socket = PathBuf::from(std::env::var_os("BOKI_HC_SOCKET").filter(|v| !v.is_empty())?);
     socket.parent()?.is_dir().then_some(socket)
 }
 
@@ -309,7 +301,7 @@ async fn follow(socket: PathBuf, state: watch::Sender<CodeState>, again: Arc<Not
             } else {
                 Link::Down
             },
-            sessions: Vec::new(),
+            ..CodeState::default()
         });
         tokio::select! {
             () = state.closed() => return,
@@ -320,8 +312,11 @@ async fn follow(socket: PathBuf, state: watch::Sender<CodeState>, again: Arc<Not
 }
 
 async fn read(socket: &Path, state: &watch::Sender<CodeState>, wait: &mut Duration) -> Fault {
-    let publish = |terminals: &[Terminal]| {
-        let next = CodeState::ready(terminals);
+    let publish = |terminals: &[Terminal], core: &str| {
+        let next = CodeState {
+            core: core.to_owned(),
+            ..CodeState::ready(terminals)
+        };
         state.send_if_modified(|now| {
             let new = *now != next;
             *now = next;
@@ -334,14 +329,14 @@ async fn read(socket: &Path, state: &watch::Sender<CodeState>, wait: &mut Durati
             Err(fault) => return fault,
         };
         *wait = FIRST_WAIT;
-        publish(&terminals);
+        publish(&terminals, events.core_id());
         loop {
             let event = match events.next().await {
                 Ok(event) => event,
                 Err(fault) => return fault,
             };
             match apply(&mut terminals, event) {
-                Some(true) => publish(&terminals),
+                Some(true) => publish(&terminals, events.core_id()),
                 Some(false) => {}
                 // A new subscription starts from a whole snapshot.
                 None => break,
@@ -386,6 +381,8 @@ fn apply(terminals: &mut [Terminal], event: Event) -> Option<bool> {
     Some(true)
 }
 
+/// The way to one core. A session is only good at the socket that its list came from, so neither is
+/// ever changed.
 struct Wire {
     socket: PathBuf,
     state: watch::Receiver<CodeState>,
@@ -417,7 +414,7 @@ pub struct CodeStore {
     /// Code mode was shown last, so settings go back to it.
     last: Signal<bool>,
     wire: Stored<Option<Rc<Wire>>>,
-    access: Signal<Option<String>>,
+    access: Signal<Option<DependencyError>>,
     retry_access: Stored<Option<Arc<Notify>>>,
 }
 
@@ -444,27 +441,34 @@ impl CodeStore {
 
     /// One that follows the `hc` behind `socket` for as long as the owner lives.
     pub fn follow_with_access(
-        socket: PathBuf,
-        mut access: watch::Receiver<Option<String>>,
+        socket: impl Into<CoreSocket>,
+        mut access: watch::Receiver<Option<DependencyError>>,
     ) -> Self {
-        let store = Self::observe(socket);
-        store.access.set(access.borrow_and_update().clone());
+        let store = Self::observe(socket.into());
+        store.access.set(*access.borrow_and_update());
         spawn(async move {
             while access.changed().await.is_ok() {
-                store.access.set(access.borrow_and_update().clone());
+                store.access.set(*access.borrow_and_update());
             }
         });
         store
     }
 
-    pub fn access_error(self) -> Option<String> {
-        self.access.get().map(|key| crate::ui::tr(&key).to_string())
+    /// The same with what the Host lacks, for a page without a Host.
+    pub fn lacking(self, what: Option<DependencyError>) -> Self {
+        self.access.set(what);
+        self
+    }
+
+    /// What the Host lacks for tasks; none once hc and GitHub are both ready.
+    pub fn lacks(self) -> Option<DependencyError> {
+        self.access.get()
     }
 
     /// Standalone viewer used by the isolated gallery.
     pub fn follow(socket: PathBuf) -> Self {
-        let deps = crate::tasks::Dependencies::new(Some(socket.clone()), "gh".into());
-        let (feed, code) = AccessFeed::open(socket);
+        let (feed, code) = AccessFeed::open(socket.into());
+        let deps = crate::tasks::Dependencies::new(Some(feed.socket()), "gh".into());
         spawn(async move {
             let _monitor = background(async move {
                 let _watch = feed.monitor(deps);
@@ -475,21 +479,31 @@ impl CodeStore {
         code
     }
 
-    fn observe(socket: PathBuf) -> Self {
+    /// One that connects once the socket is settled, and stays with it.
+    fn observe(mut socket: CoreSocket) -> Self {
         let store = Self::new(CodeState::default());
-        let (tell, mut state) = watch::channel(CodeState::default());
-        let again = Arc::new(Notify::new());
-        store.wire.replace(Some(Rc::new(Wire {
-            socket: socket.clone(),
-            state: state.clone(),
-            again: again.clone(),
-        })));
         spawn(async move {
+            let Some(socket) = socket.settled().await else {
+                return;
+            };
+            let (tell, mut state) = watch::channel(CodeState::default());
+            let again = Arc::new(Notify::new());
+            store.wire.replace(Some(Rc::new(Wire {
+                socket: socket.clone(),
+                state: state.clone(),
+                again: again.clone(),
+            })));
             // The task ends once every receiver is gone.
             let _task = background(follow(socket, tell, again));
             while state.changed().await.is_ok() {
                 let next = state.borrow_and_update().clone();
+                let came = next.link == Link::Ready
+                    && store.state.with_untracked(|s| s.link != Link::Ready);
                 store.state.set(next);
+                // The Host may have looked while nothing answered.
+                if came {
+                    store.check_access();
+                }
             }
         });
         store
@@ -651,12 +665,16 @@ impl CodeStore {
         self.last.get_untracked()
     }
 
-    pub fn try_again(self) {
-        self.retry_access.with(|x| {
-            if let Some(retry) = x {
-                retry.notify_one()
+    fn check_access(self) {
+        self.retry_access.with(|retry| {
+            if let Some(retry) = retry {
+                retry.notify_one();
             }
         });
+    }
+
+    pub fn try_again(self) {
+        self.check_access();
         if let Some(wire) = self.wire.get()
             && self.state.with_untracked(|s| s.link != Link::Ready)
         {
@@ -665,45 +683,60 @@ impl CodeStore {
         }
     }
 
-    /// The socket, and a wait for the session to be there; none once Code mode has ended.
-    pub(crate) async fn running(self, id: &Id) -> Option<PathBuf> {
+    /// The socket and the core that lists the session, and a wait for it to be there; none once Code
+    /// mode has ended.
+    pub(crate) async fn running(self, id: &Id) -> Option<(PathBuf, String)> {
         let wire = self.wire.get()?;
         let mut state = wire.state.clone();
-        state.wait_for(|s| s.session(id).is_some()).await.ok()?;
-        Some(wire.socket.clone())
+        let listed = state.wait_for(|s| s.session(id).is_some()).await.ok()?;
+        Some((wire.socket.clone(), listed.core.clone()))
     }
 }
 
 /// A single Host readiness feed for the whole window, including keyboard entry.
 #[derive(Clone)]
 pub(crate) struct AccessFeed {
-    tx: watch::Sender<Option<String>>,
+    tx: watch::Sender<Option<DependencyError>>,
     retry: Arc<Notify>,
+    socket: CoreSocket,
 }
 
-pub(crate) struct Monitor(tokio::task::JoinHandle<()>, watch::Sender<Option<String>>);
+pub(crate) struct Monitor(
+    tokio::task::JoinHandle<()>,
+    watch::Sender<Option<DependencyError>>,
+);
 
 impl Drop for Monitor {
     fn drop(&mut self) {
         self.0.abort();
-        self.1.send_replace(Some("code.checking".into()));
+        self.1.send_replace(Some(DependencyError::Checking));
     }
 }
 
 impl AccessFeed {
-    pub(crate) fn open(socket: PathBuf) -> (Self, CodeStore) {
-        let (tx, rx) = watch::channel(Some("code.checking".to_owned()));
-        let code = CodeStore::follow_with_access(socket, rx);
+    pub(crate) fn open(socket: CoreSocket) -> (Self, CodeStore) {
+        let (tx, rx) = watch::channel(Some(DependencyError::Checking));
+        let code = CodeStore::follow_with_access(socket.clone(), rx);
         let retry = Arc::new(Notify::new());
         code.retry_access.replace(Some(retry.clone()));
-        (Self { tx, retry }, code)
+        (Self { tx, retry, socket }, code)
+    }
+
+    /// The Host gets the same one as the list.
+    pub(crate) fn socket(&self) -> CoreSocket {
+        self.socket.clone()
     }
 
     pub(crate) fn monitor(self, dependencies: crate::tasks::Dependencies) -> Monitor {
         use crate::tasks::CodeAccess;
         let mut state = dependencies.subscribe();
         let reset = self.tx.clone();
+        let mut socket = self.socket;
         let handle = tokio::spawn(async move {
+            // Until then nobody can tell, and `Checking` stands.
+            if socket.settled().await.is_none() {
+                return;
+            }
             let mut refresh = tokio::time::interval(Duration::from_secs(45));
             refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
@@ -714,8 +747,8 @@ impl AccessFeed {
                     result=state.changed()=>if result.is_err(){break},
                 }
                 let reason = match &*state.borrow_and_update() {
-                    CodeAccess::Checking => Some("code.checking".to_owned()),
-                    CodeAccess::Unavailable(e) => Some(e.key().to_owned()),
+                    CodeAccess::Checking => Some(DependencyError::Checking),
+                    CodeAccess::Unavailable(error) => Some(*error),
                     CodeAccess::Ready(_) => None,
                 };
                 self.tx.send_if_modified(|old| {

@@ -1,15 +1,21 @@
 //! Code mode against a made-up `hc`. Its messages have the shapes that `hc` 0.1.23 sends.
 #![cfg(target_os = "macos")]
 
+mod common;
+
 use std::io::{BufRead as _, BufReader, Write as _};
+use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
+use boki_app::bridge::{PersonalHostConfig, RuntimeSource};
 use boki_app::code::CodeStore;
+use boki_app::code::install::{Env, Found, HcStore, Setup};
 use boki_app::desktop::desktop_shell;
 use boki_app::managed::{
     Action, Checking, OnNewBase, Phase, REVIEWER, Report, ReviewHandle, ReviewRecovery, Work,
@@ -17,9 +23,13 @@ use boki_app::managed::{
 };
 use boki_app::store::{
     ApprovalChoice, ApprovalTier, BokiState, BokiStore, DesktopTab, NeedsYouReason,
-    PendingApproval, ThreadKind, ThreadStatus, ThreadSummary, TurnId,
+    PendingApproval, StoreBackend, ThreadKind, ThreadStatus, ThreadSummary, TurnId,
 };
+use boki_app::tasks::{CoreSocket, DependencyError};
 use boki_app::ui::ensure_boki_theme;
+use byok_kernel::TenantId;
+use common::code::CodeFixture;
+use common::host::open_real_host;
 use nsh_core::geometry::{Points, Size};
 use nsh_core::platform::Os;
 use nsh_core::prelude::*;
@@ -61,6 +71,7 @@ fn terminal_in(folder: &str, address: &str, state: &str, title: &str) -> Value {
 
 #[derive(Default)]
 struct Core {
+    id: &'static str,
     terminals: Vec<Value>,
     features: Vec<&'static str>,
     listeners: Vec<UnixStream>,
@@ -72,6 +83,8 @@ struct Core {
     heard: Vec<(u8, Vec<u8>)>,
     /// Nobody answers.
     away: bool,
+    /// How many came.
+    met: usize,
 }
 
 #[derive(Clone)]
@@ -84,6 +97,7 @@ impl Fake {
 
     fn start(socket: &PathBuf, terminals: Vec<Value>) -> Self {
         let fake = Self(Arc::new(Mutex::new(Core {
+            id: "a",
             terminals,
             features: vec!["framed", "attach", "events", "status", "automatic_input"],
             ..Core::default()
@@ -100,6 +114,7 @@ impl Fake {
     }
 
     fn serve(&self, mut stream: UnixStream) -> Option<()> {
+        self.lock().met += 1;
         if self.lock().away {
             return None;
         }
@@ -110,7 +125,7 @@ impl Fake {
         let framed = hello["params"]["framed"] == true;
         let result = json!({
             "generation": 1, "version": "0.1.23", "framed": framed, "methods": [],
-            "core": {"id": "a", "name": "a"}, "features": self.lock().features,
+            "core": {"id": self.lock().id, "name": "a"}, "features": self.lock().features,
         });
         writeln!(
             stream,
@@ -215,8 +230,17 @@ fn read_frame(from: &mut impl std::io::Read) -> Option<(u8, Vec<u8>)> {
 
 /// The window finds its socket here, so one test runs at a time.
 static SOCKET: Mutex<Option<(PathBuf, bool)>> = Mutex::new(None);
+/// Where it looks for `hc`, and its data. Never this computer's own.
+static SETUP: Mutex<Option<(Setup, PathBuf)>> = Mutex::new(None);
+/// What the login shell says, none where it does not.
+static SHELL: Mutex<Option<Env>> = Mutex::new(None);
+/// How often it was asked.
+static ASKED: AtomicUsize = AtomicUsize::new(0);
+/// The core that the window settles on, for a Host beside it.
+static CORE: Mutex<Option<CoreSocket>> = Mutex::new(None);
 static TURN: Mutex<()> = Mutex::new(());
-static ACCESS: Mutex<Option<tokio::sync::watch::Sender<Option<String>>>> = Mutex::new(None);
+static ACCESS: Mutex<Option<tokio::sync::watch::Sender<Option<DependencyError>>>> =
+    Mutex::new(None);
 
 #[component]
 fn Window() -> impl IntoElement {
@@ -239,9 +263,15 @@ fn Window() -> impl IntoElement {
     }
     store.attach_backend(std::rc::Rc::new(board));
     provide_context(store);
-    if let Some((socket, _)) = socket {
-        let (access, events) = tokio::sync::watch::channel(cold.then(|| "code.ghOffline".into()));
-        *ACCESS.lock().unwrap() = Some(access);
+    let (access, events) = tokio::sync::watch::channel(cold.then_some(DependencyError::GhOffline));
+    *ACCESS.lock().unwrap() = Some(access);
+    if let Some((setup, data)) = SETUP.lock().unwrap().clone() {
+        let (settle, socket) = CoreSocket::settling();
+        *CORE.lock().unwrap() = Some(socket.clone());
+        let code = CodeStore::follow_with_access(socket, events);
+        provide_context(code);
+        provide_context(HcStore::follow(setup, data, code, settle));
+    } else if let Some((socket, _)) = socket {
         provide_context(CodeStore::follow_with_access(socket, events));
     }
     nsh_core::element::desktop::window()
@@ -268,6 +298,7 @@ fn open_with_task(terminals: Vec<Value>, prepare: impl FnOnce(&mut Core), cold: 
     let core = Fake::start(&socket, terminals);
     prepare(&mut core.lock());
     *SOCKET.lock().unwrap() = Some((socket, cold));
+    *SETUP.lock().unwrap() = None;
     let mut app = start();
     app.wait_for("id:home-page").expect("a window");
     Test {
@@ -293,16 +324,15 @@ fn start() -> Headless {
 const SOON: Duration = Duration::from_secs(5);
 
 impl Test {
-    /// Nothing is listed until `hc` and GitHub have answered.
+    /// Nothing is listed until `hc` has answered.
     fn enter_code(&mut self) -> Result<(), String> {
         let words: Value = serde_json::from_str(include_str!("../locales/en.json")).unwrap();
         let checking = words["code.checking"].as_str().unwrap();
         self.app.press("id:mode-code")?;
-        self.app
-            .wait_until("an answer of hc and GitHub", SOON, |screen| {
-                let mut texts = screen.texts().into_iter();
-                !texts.any(|it| it.contains(checking))
-            })
+        self.app.wait_until("an answer of hc", SOON, |screen| {
+            let mut texts = screen.texts().into_iter();
+            !texts.any(|it| it.contains(checking))
+        })
     }
 }
 
@@ -847,7 +877,8 @@ fn a_core_that_lacks_something_is_not_used() -> Result<(), String> {
         |core| core.features.retain(|f| *f != "automatic_input"),
     );
     t.enter_code()?;
-    t.app.wait_for("Your coding terminals need an update")?;
+    t.app
+        .wait_for("Update your coding terminals to continue.")?;
     assert_eq!(rows(&t.app), 0);
     Ok(())
 }
@@ -937,9 +968,609 @@ fn each_side_is_found_as_it_was_left() -> Result<(), String> {
 fn without_a_core_there_is_no_code_mode() -> Result<(), String> {
     let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
     *SOCKET.lock().unwrap() = None;
+    *SETUP.lock().unwrap() = None;
     let mut app = start();
     app.wait_for("id:home-page")?;
     assert!(app.screen().id("mode-code").is_err());
+    Ok(())
+}
+
+/// The system looks at a new program before its first run, which can take seconds.
+const FIRST_RUN: Duration = Duration::from_secs(30);
+
+/// A home without `hc`, and what Boki has in its bundle.
+struct Home {
+    dir: tempfile::TempDir,
+    _turn: MutexGuard<'static, ()>,
+}
+
+impl Home {
+    fn new(copy: bool) -> Self {
+        let turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+        let dir = tempfile::tempdir_in("/tmp").expect("a directory");
+        let home = dir.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let copy = copy.then(|| dir.path().join("Herdr Core.app"));
+        if let Some(copy) = &copy {
+            program(&copy.join("Contents/MacOS/herdr-core"), "9.9.9");
+        }
+        says(&[("PATH", "")]);
+        *SOCKET.lock().unwrap() = None;
+        *SETUP.lock().unwrap() = Some((
+            Setup {
+                home,
+                root: dir.path().join("root"),
+                copy,
+                own: Env::new(),
+                shell: || {
+                    ASKED.fetch_add(1, Ordering::SeqCst);
+                    SHELL.lock().unwrap().clone()
+                },
+                patience: FIRST_RUN,
+            },
+            dir.path().join("data"),
+        ));
+        Self { dir, _turn: turn }
+    }
+
+    /// What the made-up programs were asked to do.
+    fn asked(&self) -> String {
+        std::fs::read_to_string(self.dir.path().join("home/asked")).unwrap_or_default()
+    }
+
+    fn settings(&self) -> Result<Headless, String> {
+        let mut app = start();
+        app.wait_for("id:home-page")?;
+        app.press("id:open-settings")?;
+        app.wait_for("id:hc-row")?;
+        Ok(app)
+    }
+}
+
+/// The login shell answers with these.
+fn says(set: &[(&str, &str)]) {
+    let set = set.iter().map(|(name, value)| (name.into(), value.into()));
+    *SHELL.lock().unwrap() = Some(set.collect());
+}
+
+/// An `hc` that writes down what it is asked.
+fn program(at: &Path, version: &str) {
+    std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+    let script = format!(
+        "#!/bin/sh\n[ \"$1\" = --version ] && echo 'hc {version}' && exit\necho \"$@\" >> \"$HOME/asked\"\n"
+    );
+    std::fs::write(at, script).unwrap();
+    std::fs::set_permissions(at, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn a_copy_that_herdr_did_not_sign_is_never_run() -> Result<(), String> {
+    let home = Home::new(true);
+    let damaged = "Boki’s own copy is damaged. Install Boki again.";
+    // The first start installs by itself.
+    let mut app = home.settings()?;
+    app.wait_for_within(damaged, FIRST_RUN)?;
+    drop(app);
+    // The next one leaves it to the user.
+    let mut app = home.settings()?;
+    app.wait_for_within("Not installed. Code needs it.", FIRST_RUN)?;
+    app.press("id:hc-install")?;
+    app.wait_for_within(damaged, FIRST_RUN)?;
+    assert_eq!(home.asked(), "");
+    assert!(!home.dir.path().join("home/.local").exists());
+    Ok(())
+}
+
+#[test]
+fn an_hc_that_is_there_is_only_started() -> Result<(), String> {
+    let home = Home::new(true);
+    let own = home.dir.path().join("home/.local/bin/herdr-core");
+    program(&own, "0.0.9");
+    let before = std::fs::read(&own).unwrap();
+    let mut app = home.settings()?;
+    app.wait_for_within("hc 0.0.9 · Not running", FIRST_RUN)?;
+    assert_eq!(home.asked(), "");
+    app.press("id:hc-start")?;
+    app.wait_until("a start", FIRST_RUN, |_| home.asked() == "server status\n")?;
+    app.wait_for_within("hc 0.0.9 · Not running", FIRST_RUN)?;
+    assert_eq!(std::fs::read(&own).unwrap(), before);
+    Ok(())
+}
+
+#[test]
+fn a_build_without_a_copy_says_so_in_code() -> Result<(), String> {
+    let home = Home::new(false);
+    let mut app = start();
+    app.wait_for("id:home-page")?;
+    app.press("id:mode-code")?;
+    app.wait_for_within("Set up coding terminals to use Code.", FIRST_RUN)?;
+    app.wait_for("Not installed, and this version of Boki can’t install it.")?;
+    assert!(app.screen().id("hc-install").is_err());
+    // A later build that has one still gets its first start.
+    assert!(!home.dir.path().join("data").exists());
+    Ok(())
+}
+
+#[test]
+fn a_shell_that_says_nothing_leaves_the_install_to_the_user_until_it_does() -> Result<(), String> {
+    let home = Home::new(true);
+    let damaged = "Boki’s own copy is damaged. Install Boki again.";
+    *SHELL.lock().unwrap() = None;
+    let mut app = home.settings()?;
+    app.wait_for_within("text:/^Boki couldn’t read your shell settings/", FIRST_RUN)?;
+    app.screen().id("hc-install")?;
+    assert!(!home.dir.path().join("data").exists());
+    drop(app);
+    // The one try of its own, here with a copy that cannot be installed.
+    says(&[("PATH", "")]);
+    let mut app = home.settings()?;
+    app.wait_for_within(damaged, FIRST_RUN)?;
+    drop((app, home));
+
+    // Unless the user has pressed the button before.
+    let home = Home::new(true);
+    *SHELL.lock().unwrap() = None;
+    let mut app = home.settings()?;
+    app.wait_for_within("text:/^Boki couldn’t read your shell settings/", FIRST_RUN)?;
+    app.press("id:hc-install")?;
+    app.wait_for_within(damaged, FIRST_RUN)?;
+    drop(app);
+    says(&[("PATH", "")]);
+    let mut app = home.settings()?;
+    app.wait_for_within("Not installed. Code needs it.", FIRST_RUN)?;
+    Ok(())
+}
+
+#[test]
+fn a_link_to_a_disk_that_is_away_is_not_replaced() -> Result<(), String> {
+    let home = Home::new(true);
+    let link = home.dir.path().join("home/.local/bin/herdr-core");
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink("/Volumes/away/herdr-core", &link).unwrap();
+    let mut app = home.settings()?;
+    app.wait_for_within(
+        &format!(
+            "The link {} leads to nothing. Connect the disk it is on, or delete the link to install it again.",
+            link.display()
+        ),
+        FIRST_RUN,
+    )?;
+    assert!(app.screen().id("hc-install").is_err());
+    assert!(link.is_symlink());
+    Ok(())
+}
+
+#[test]
+fn code_follows_the_core_that_the_users_terminals_have() -> Result<(), String> {
+    let home = Home::new(true);
+    let state = home.dir.path().join("state");
+    let socket = state.join("herdr-core/default/default.sock");
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let _core = Fake::start(&socket, Vec::new());
+    says(&[("PATH", ""), ("XDG_STATE_HOME", state.to_str().unwrap())]);
+    // While the shell takes its time, Code only says that Boki looks.
+    let shell = SHELL.lock().unwrap();
+    let mut app = start();
+    app.wait_for("id:home-page")?;
+    app.press("id:mode-code")?;
+    app.wait_for("id:code-setting-up")?;
+    app.wait_for("Checking coding terminals and GitHub…")?;
+    drop(shell);
+    app.wait_for_within("No coding agent is running", FIRST_RUN)?;
+    Ok(())
+}
+
+/// ADR-0008, point 9. Every core gives out the same addresses.
+#[test]
+fn what_is_typed_reaches_the_core_that_listed_the_session() -> Result<(), String> {
+    let home = Home::new(true);
+    let at = |place: &str| home.dir.path().join(place);
+    let own = at("home/.local/state/herdr-core/default/default.sock");
+    let other = at("other/herdr-core/default/default.sock");
+    for socket in [&own, &other] {
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    }
+    let talk = |title| vec![terminal("t1", Some("claude-code"), "blocked", title)];
+    let first = Fake::start(&own, talk("OldTalk"));
+    let second = Fake::start(&other, talk("NewTalk"));
+    says(&[
+        ("PATH", ""),
+        ("XDG_STATE_HOME", at("other").to_str().unwrap()),
+    ]);
+    let mut app = start();
+    app.wait_for("id:home-page")?;
+    app.press("id:mode-code")?;
+    app.wait_for_within("OldTalk", FIRST_RUN)?;
+
+    // The first is not to be found for a while, though its connection holds.
+    std::fs::rename(&own, at("aside")).unwrap();
+    app.press("id:open-settings")?;
+    app.wait_until("a look at the second", FIRST_RUN, |_| second.lock().met > 0)?;
+    std::fs::rename(at("aside"), &own).unwrap();
+    first.tell(&json!({
+        "seq": 2, "type": "title", "terminal": "t1", "data": {"title": "OldTalk, still"},
+    }));
+    app.press("id:nav-tab-chat")?;
+    app.wait_for("OldTalk, still")?;
+    app.press("id:code-inbox-row")?;
+    app.wait_for("id:terminal")?;
+    app.wait_until("a terminal", FIRST_RUN, |_| {
+        !first.opened().is_empty() || !second.opened().is_empty()
+    })?;
+    app.type_text("label:OldTalk, still", "yes")?;
+    app.wait_until("the typing", SOON, |_| {
+        first.heard(DATA) == b"yes" || second.heard(DATA) == b"yes"
+    })?;
+    assert_eq!(first.heard(DATA), b"yes");
+    assert!(second.opened().is_empty());
+
+    // Once the first has ended, the second waits for the next start of Boki.
+    std::fs::remove_file(&own).unwrap();
+    first.lock().away = true;
+    first.hang_up();
+    app.press("id:open-settings")?;
+    app.wait_for_within("Another one is running. Restart Boki to use it.", FIRST_RUN)?;
+    assert!(app.screen().id("hc-start").is_err());
+    assert!(app.screen().id("hc-install").is_err());
+    drop(app);
+    let mut app = start();
+    app.wait_for("id:home-page")?;
+    app.press("id:mode-code")?;
+    app.wait_for_within("NewTalk", FIRST_RUN)?;
+    Ok(())
+}
+
+/// ADR-0008, point 9: the list, the Host with its tasks and the terminals have one core.
+#[test]
+fn the_list_the_tasks_and_the_terminals_go_to_the_settled_core() -> Result<(), String> {
+    const FIRST: &str = "home/.local/state";
+    const SECOND: &str = "other";
+    let github = CodeFixture::new();
+    // What Boki itself was started with comes before the shell, and a core that answers there
+    // before one that only the shell knows.
+    for (own, shell, settled) in [(Some(SECOND), None, SECOND), (None, Some(SECOND), FIRST)] {
+        let home = Home::new(true);
+        // The Host keeps its keys in no folder behind a link, as `/tmp` is.
+        let root = home.dir.path().canonicalize().unwrap();
+        let at = |place: &str| root.join(place);
+        let core = |state: &str, id, title| {
+            let socket = at(state).join("herdr-core/default/default.sock");
+            std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+            let fake = Fake::start(
+                &socket,
+                vec![terminal("t1", Some("codex"), "blocked", title)],
+            );
+            fake.lock().id = id;
+            fake
+        };
+        let first = core(FIRST, FIRST, "First talk");
+        let second = core(SECOND, SECOND, "Second talk");
+        let (used, other, title) = if settled == FIRST {
+            (&first, &second, "First talk")
+        } else {
+            (&second, &first, "Second talk")
+        };
+        if let Some(state) = own {
+            let mut setup = SETUP.lock().unwrap();
+            let own = &mut setup.as_mut().unwrap().0.own;
+            own.insert("XDG_STATE_HOME".into(), at(state).into());
+        }
+        let shell = shell.map(|state| at(state).to_str().unwrap().to_owned());
+        let shell = shell.iter().map(|state| ("XDG_STATE_HOME", state.as_str()));
+        says(&[("PATH", "")].into_iter().chain(shell).collect::<Vec<_>>());
+
+        let mut app = start();
+        app.wait_for("id:home-page")?;
+        app.press("id:mode-code")?;
+        app.wait_for_within(title, FIRST_RUN)?;
+
+        let shop = at("shop");
+        std::fs::create_dir(&shop).unwrap();
+        git(&shop, &["init", "-q"]);
+        github.connect(&shop, "sample/shop");
+        std::fs::create_dir(at("host")).unwrap();
+        let config = PersonalHostConfig::new(
+            at("host"),
+            "boki-desktop",
+            TenantId::new("tenant-boki").unwrap(),
+        )
+        .with_runtime_source(RuntimeSource::Disabled)
+        .with_code_socket(CORE.lock().unwrap().clone().expect("a window"))
+        .with_github_cli(github.gh());
+        let project = tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let host = open_real_host(config);
+            let register = TaskAction::Register {
+                folder: shop.to_str().unwrap().into(),
+                target: None,
+            };
+            host.task_command(TaskCommand {
+                request: "register".into(),
+                action: register,
+            })
+            .await
+            .expect("a project");
+            let view = host.tasks(TaskQuery::default()).await.expect("tasks");
+            host.shutdown().await;
+            view.projects[0].clone()
+        });
+        assert_eq!(project.core_id.as_deref(), Some(settled));
+
+        app.press("id:code-inbox-row")?;
+        app.wait_until("a terminal", FIRST_RUN, |_| {
+            !first.opened().is_empty() || !second.opened().is_empty()
+        })?;
+        assert_eq!(used.opened(), ["t1"]);
+        assert!(other.opened().is_empty());
+        assert!(other.lock().listeners.is_empty());
+    }
+    Ok(())
+}
+
+/// ADR-0007: the page says what helps with `hc`, and the board what helps with GitHub.
+#[test]
+fn code_starts_hc_in_place_and_the_board_waits_for_github() -> Result<(), String> {
+    let home = Home::new(true);
+    program(&home.dir.path().join("home/.local/bin/herdr-core"), "0.0.9");
+    let state = home.dir.path().join("home/.local/state/herdr-core/default");
+    std::fs::create_dir_all(&state).unwrap();
+    let mut app = start();
+    app.wait_for("id:home-page")?;
+    let access = ACCESS.lock().unwrap().take().unwrap();
+    access.send_replace(Some(DependencyError::GhLogin));
+    app.press("id:mode-code")?;
+    app.wait_for_within("Start your coding terminals to continue.", FIRST_RUN)?;
+    app.press("id:hc-start")?;
+    app.wait_until("a start", FIRST_RUN, |_| home.asked() == "server status\n")?;
+    let _core = Fake::start(&state.join("default.sock"), Vec::new());
+    app.wait_for_within("No coding agent is running", FIRST_RUN)?;
+    app.press("id:code-board")?;
+    app.wait_for("Sign in to GitHub with gh auth login.")?;
+    access.send_replace(None);
+    app.wait_for("id:task-board")?;
+    Ok(())
+}
+
+/// The socket file can change hands while the first core still tells its sessions: to another core, or
+/// to a new run of the same one.
+#[test]
+fn a_terminal_of_another_core_at_the_same_socket_is_not_opened() -> Result<(), String> {
+    for (core, asked) in [("another", false), ("a", true)] {
+        let home = Home::new(true);
+        let socket = home
+            .dir
+            .path()
+            .join("home/.local/state/herdr-core/default/default.sock");
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let first = Fake::start(
+            &socket,
+            vec![terminal("t1", Some("claude-code"), "blocked", "OldTalk")],
+        );
+        says(&[("PATH", "")]);
+        let mut app = start();
+        app.wait_for("id:home-page")?;
+        app.press("id:mode-code")?;
+        app.wait_for_within("OldTalk", FIRST_RUN)?;
+
+        std::fs::remove_file(&socket).unwrap();
+        let mut theirs = terminal("t1", Some("claude-code"), "blocked", "NewTalk");
+        theirs["created_ms"] = json!(2);
+        let second = Fake::start(&socket, vec![theirs]);
+        second.lock().id = core;
+        app.press("id:code-inbox-row")?;
+        app.wait_until("a try to open it", FIRST_RUN, |_| second.lock().met > 0)?;
+        app.wait_for("id:code-lost")?;
+        app.type_text("label:OldTalk", "yes")?;
+        app.wait_until("another try", FIRST_RUN, |_| second.lock().met > 2)?;
+        // Even the request would give the other core's terminal the size of this window.
+        assert_eq!(!second.opened().is_empty(), asked, "{core}");
+        assert_eq!(second.heard(DATA), b"");
+        assert!(first.opened().is_empty());
+    }
+    Ok(())
+}
+
+/// A folder on a disk of the network that is away can hold up a look for good.
+#[test]
+fn a_look_that_does_not_end_leaves_the_user_a_way_on() -> Result<(), String> {
+    let home = Home::new(true);
+    SETUP.lock().unwrap().as_mut().unwrap().0.patience = Duration::from_millis(300);
+    let state = home.dir.path().join("home/.local/state/herdr-core/default");
+    std::fs::create_dir_all(&state).unwrap();
+    // One is there. Whether it runs is not known, so nothing offers to start it.
+    program(&home.dir.path().join("home/.local/bin/herdr-core"), "1");
+    let shell = SHELL.lock().unwrap();
+    let mut app = start();
+    app.wait_for("id:home-page")?;
+    app.press("id:mode-code")?;
+    app.wait_for_within("Set up coding terminals to use Code.", FIRST_RUN)?;
+    assert!(!home.dir.path().join("data").exists());
+    // The Host has its answer too: where Boki's own environment leads.
+    let mut core = CORE.lock().unwrap().clone().expect("a window");
+    let settled = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(async { tokio::time::timeout(SOON, core.settled()).await });
+    assert_eq!(settled, Ok(Some(state.join("default.sock"))));
+    let _core = Fake::start(&state.join("default.sock"), Vec::new());
+    app.press("id:code-retry")?;
+    app.wait_for_within("No coding agent is running", FIRST_RUN)?;
+    drop(shell);
+    Ok(())
+}
+
+#[test]
+fn another_try_asks_the_shell_once() -> Result<(), String> {
+    let _home = Home::new(false);
+    let mut app = start();
+    app.wait_for("id:home-page")?;
+    app.press("id:mode-code")?;
+    app.wait_for_within("id:code-retry", FIRST_RUN)?;
+    let quiet = Duration::from_secs(1);
+    app.wait(quiet)?;
+    let before = ASKED.load(Ordering::SeqCst);
+    app.press("id:code-retry")?;
+    app.wait_until("a look", FIRST_RUN, |_| {
+        ASKED.load(Ordering::SeqCst) > before
+    })?;
+    app.wait(quiet)?;
+    assert_eq!(ASKED.load(Ordering::SeqCst), before + 1);
+    Ok(())
+}
+
+/// ADR-0008, point 3: whatever is here is found, so that nothing is installed in front of it.
+#[test]
+fn an_hc_is_found_wherever_the_user_keeps_it() {
+    let look = |prepare: &dyn Fn(&Path)| {
+        let home = Home::new(true);
+        let at = home.dir.path().to_owned();
+        prepare(&at);
+        let setup = SETUP.lock().unwrap().clone().unwrap().0;
+        (setup.settle().1, at)
+    };
+    let found = |place: &str, name: Option<&str>| {
+        let (found, at) = look(&|at| {
+            program(&at.join(place), "1");
+            if let Some(name) = name {
+                says(&[("PATH", ""), (name, at.join("own").to_str().unwrap())]);
+            }
+        });
+        assert_eq!(found, Found::Program(at.join(place)));
+    };
+    for folder in [
+        "home/.local/bin",
+        "home/.nix-profile/bin",
+        "home/.local/share/mise/shims",
+        "home/.cargo/bin",
+        "home/bin",
+        "root/opt/homebrew/bin",
+        "root/opt/local/bin",
+        "root/usr/local/bin",
+        "root/run/current-system/sw/bin",
+        "root/nix/var/nix/profiles/default/bin",
+        "home/.local/share/herdr-core/current/Contents/MacOS",
+        "home/.local/share/herdr-core/active/Herdr Core.app/Contents/MacOS",
+        "home/.local/share/herdr-core/Herdr Core.app/Contents/MacOS",
+    ] {
+        found(&format!("{folder}/herdr-core"), None);
+    }
+    for name in ["PATH", "HC_INSTALL_DIR"] {
+        found("own/herdr-core", Some(name));
+    }
+
+    // The `PATH` that Boki itself has, for a shell that says nothing.
+    let (own, at) = look(&|at| {
+        program(&at.join("own/herdr-core"), "1");
+        *SHELL.lock().unwrap() = None;
+        let mut setup = SETUP.lock().unwrap();
+        let own = &mut setup.as_mut().unwrap().0.own;
+        own.insert("PATH".into(), at.join("own").into());
+    });
+    assert_eq!(own, Found::Program(at.join("own/herdr-core")));
+
+    let link = |place: &'static str, to: &'static str| {
+        look(&move |at| {
+            let link = at.join(place);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(at.join(to), link).unwrap();
+        })
+    };
+    // The short name alone, as the link that Herdr makes and as somebody else's program.
+    let kept = |name: &'static str| {
+        look(&move |at| {
+            program(&at.join("kept").join(name), "1");
+            std::fs::create_dir_all(at.join("home/bin")).unwrap();
+            std::os::unix::fs::symlink(at.join("kept").join(name), at.join("home/bin/hc")).unwrap();
+        })
+        .0
+    };
+    assert!(matches!(kept("herdr-core"), Found::Program(_)));
+    assert_eq!(kept("herbstclient"), Found::Nothing);
+    for place in [
+        "home/.local/bin/herdr-core",
+        "home/bin/hc",
+        "root/opt/homebrew/bin/herdr-core",
+        "home/.local/share/herdr-core",
+        "home/.local/share/herdr-core/current",
+    ] {
+        let (found, at) = link(place, "away/herdr-core");
+        assert_eq!(found, Found::Broken(at.join(place)));
+    }
+
+    // A core that answers: where it listens by itself, and where the shell or the core says.
+    let state = "home/.local/state/herdr-core/default";
+    for (socket, name) in [
+        (format!("{state}/default.sock"), None),
+        (
+            "s/herdr-core/default/default.sock".into(),
+            Some("XDG_STATE_HOME"),
+        ),
+        ("s/herdr-core/default.sock".into(), Some("XDG_RUNTIME_DIR")),
+        ("s".into(), Some("HC_SOCKET")),
+        ("told.sock".into(), None),
+    ] {
+        let (found, _) = look(&|at| {
+            let path = at.join(&socket);
+            for folder in [path.parent().unwrap(), &at.join(state)] {
+                std::fs::create_dir_all(folder).unwrap();
+            }
+            // One that ran before leaves its name behind.
+            std::fs::write(
+                at.join(state).join("core.lock"),
+                at.join("told.sock").to_str().unwrap(),
+            )
+            .unwrap();
+            if let Some(name) = name {
+                says(&[("PATH", ""), (name, at.join("s").to_str().unwrap())]);
+            }
+            Fake::start(&path, Vec::new());
+        });
+        assert_eq!(found, Found::Running, "{socket}");
+    }
+
+    let (found, _) = look(&|_| {});
+    assert_eq!(found, Found::Nothing);
+    let (found, _) = look(&|_| *SHELL.lock().unwrap() = None);
+    assert_eq!(found, Found::Unknown);
+}
+
+/// The real thing in a home of its own: no `hc`, the install by itself, a core, and a second start
+/// that changes nothing. It installs into `$HOME`, so it runs only by hand, see ADR-0008.
+#[test]
+#[ignore = "needs HOME and XDG_STATE_HOME under /tmp, and BOKI_HC_APP"]
+fn the_bundled_hc_runs_the_terminals() -> Result<(), String> {
+    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    let var = |name| PathBuf::from(std::env::var_os(name).expect(name));
+    let (home, state) = (var("HOME"), var("XDG_STATE_HOME"));
+    for own in [&home, &state] {
+        assert!(own.starts_with("/tmp") || own.starts_with("/private/tmp"));
+    }
+    assert!(std::env::var_os("HC_SOCKET").is_none());
+    let mut setup = Setup::here().expect("a home");
+    assert!(setup.settle().0.socket.starts_with(&state));
+    setup.copy = Some(var("BOKI_HC_APP"));
+    *SETUP.lock().unwrap() = Some((setup, home.join("data")));
+
+    let mut app = start();
+    app.wait_for("id:home-page")?;
+    app.press("id:mode-code")?;
+    app.wait_for("id:code-setting-up")?;
+    app.wait_for_within("No coding agent is running", Duration::from_secs(60))?;
+    app.press("id:open-settings")?;
+    app.wait_for_within("text:/^hc [0-9.]+ · Running$/", SOON)?;
+    drop(app);
+
+    let installed = home.join(".local/bin/herdr-core");
+    let before = installed.canonicalize().unwrap();
+    let mut app = start();
+    app.wait_for("id:home-page")?;
+    app.press("id:open-settings")?;
+    app.wait_for_within("text:/^hc [0-9.]+ · Running$/", SOON)?;
+    assert_eq!(installed.canonicalize().unwrap(), before);
+    assert_eq!(
+        std::fs::read_dir(home.join(".local/share/herdr-core/versions"))
+            .unwrap()
+            .count(),
+        1
+    );
     Ok(())
 }
 
@@ -947,6 +1578,7 @@ fn without_a_core_there_is_no_code_mode() -> Result<(), String> {
 fn an_offline_restart_can_stop_the_attempt_without_opening_the_board() -> Result<(), String> {
     let mut t = open_with_task(vec![], |_| {}, true);
     t.app.press("id:mode-code")?;
+    t.app.press("id:code-board")?;
     t.app.wait_for("id:code-unavailable")?;
     t.app.wait_for("id:task-stop")?;
     assert!(t.app.screen().id("task-board").is_err());
@@ -956,27 +1588,59 @@ fn an_offline_restart_can_stop_the_attempt_without_opening_the_board() -> Result
     Ok(())
 }
 
+/// ADR-0007: the terminals of this computer need `hc` alone, tasks need GitHub as well.
 #[test]
-fn github_loss_hides_the_inbox_board_and_search_results() -> Result<(), String> {
-    let mut t = open(
-        vec![terminal("t1", Some("codex"), "blocked", "Separate project")],
-        |_| {},
-    );
-    let access = ACCESS.lock().unwrap().take().unwrap();
-    t.enter_code()?;
-    t.app.wait_for("id:code-inbox-page")?;
-    access.send_replace(Some("code.ghLogin".into()));
-    t.app.wait_for("id:code-unavailable")?;
-    assert!(!t.app.shows("Separate project"));
-    assert!(t.app.screen().id("code-board").is_err());
-    t.app.press_key("mod+k")?;
-    t.app.type_text("text:Go to…", "Separate project")?;
-    assert!(!t.app.shows("Separate project · alpha"));
-    t.app.press_key("escape")?;
-    access.send_replace(None);
-    t.app
-        .wait_for_within("id:code-inbox-row >> text:Separate project", SOON)?;
-    assert!(t.core.opened().is_empty());
+fn without_github_the_sessions_work_and_the_board_tells_why() -> Result<(), String> {
+    for (lacks, why) in [
+        (
+            DependencyError::GhLogin,
+            "Sign in to GitHub with gh auth login.",
+        ),
+        (
+            DependencyError::GhOffline,
+            "Can’t reach GitHub. Check your connection.",
+        ),
+    ] {
+        let mut t = open(
+            vec![terminal("t1", Some("claude-code"), "blocked", "Talk")],
+            |_| {},
+        );
+        let access = ACCESS.lock().unwrap().take().unwrap();
+        // It is there while GitHub is still being checked.
+        access.send_replace(Some(DependencyError::Checking));
+        t.app.press("id:mode-code")?;
+        t.app.wait_for("id:code-inbox-row")?;
+        access.send_replace(Some(lacks));
+        t.app.wait_for("id:mode-code >> text:1")?;
+        t.app.press_key("mod+k")?;
+        t.app.type_text("text:Go to…", "Talk")?;
+        t.app.press_key("enter")?;
+        t.app.wait_for("id:terminal")?;
+        assert!(t.app.screen().id("task-from-session").is_err());
+        t.app.type_text("label:Talk", "yes")?;
+        let core = t.core.clone();
+        t.app
+            .wait_until("the answer", SOON, |_| core.heard(DATA) == b"yes")?;
+
+        t.app.press("id:code-board")?;
+        t.app.wait_for(why)?;
+        t.app.wait_for("id:code-retry")?;
+        assert!(t.app.screen().id("task-new").is_err());
+        t.app.press("id:code-back")?;
+        t.app.wait_for("id:code-inbox-page")?;
+        assert!(!t.app.shows(why));
+        // No session waits, which says nothing of the tasks.
+        t.core.tell(&status("t1", "working"));
+        t.app.wait_for("No session needs you")?;
+        t.app.wait_for("id:mode-code >> text:?")?;
+
+        t.app.press("id:code-board")?;
+        t.app.wait_for(why)?;
+        access.send_replace(None);
+        t.app.wait_for("id:task-board")?;
+        t.app.wait_for("id:task-new")?;
+        t.app.wait_for_gone("id:mode-code >> text:?", SOON)?;
+    }
     Ok(())
 }
 
@@ -1184,8 +1848,9 @@ impl BoardFixture {
             serde_json::from_value(filed).unwrap()
         });
         record.entries = entries.collect();
+        let tasks = self.tasks.borrow();
         let basis = Basis {
-            task: self.tasks.borrow()[0].clone(),
+            task: tasks.iter().find(|t| t.id == "task1").unwrap().clone(),
             project: self.project.borrow().clone().unwrap(),
             rules: self.stored(),
             record,
@@ -1391,6 +2056,7 @@ impl boki_app::store::StoreBackend for BoardFixture {
             .borrow()
             .iter()
             .filter(|t| query.project.as_ref().is_none_or(|id| t.project == *id))
+            .take(query.limit)
             .cloned()
             .collect();
         let totals = TaskTotals {
@@ -1818,7 +2484,7 @@ fn a_session_becomes_a_task_only_after_the_owner_confirms_a_project() -> Result<
     assert!(t.app.screen().enabled("id:side-approve-reject")?);
     assert!(t.app.screen().id("task-edit").is_err());
     let access = ACCESS.lock().unwrap().take().unwrap();
-    access.send_replace(Some("code.ghOffline".into()));
+    access.send_replace(Some(DependencyError::GhOffline));
     t.app.wait_for("id:code-unavailable")?;
     assert!(t.app.screen().id("side-approve-once").is_err());
     t.app.press("id:task-stop")?;
@@ -2060,7 +2726,7 @@ fn an_offline_review_can_be_stopped_after_leaving_its_page() -> Result<(), Strin
     t.app.wait_for("id:task-reviews-stop")?;
     t.app.press("id:board-back")?;
     t.app.wait_for("id:task-open")?;
-    access.send_replace(Some("code.ghOffline".into()));
+    access.send_replace(Some(DependencyError::GhOffline));
     t.app.wait_for("id:code-stop-reviews")?;
     assert!(t.app.screen().id("task-board").is_err());
     assert!(!t.app.shows("Export dates") && !t.app.shows("Reviewer 1"));
@@ -2252,6 +2918,36 @@ fn a_managed_task_approval_waits_in_code_inbox_and_stays_out_of_boki_chats() -> 
     assert!(t.app.screen().id("code-clear").is_err());
     t.app.press("id:code-task-inbox-row")?;
     t.app.wait_for("id:task-detail")?;
+    t.app.wait_for("id:side-approval-bar")?;
+    assert!(t.app.screen().enabled("id:side-approve-once")?);
+    Ok(())
+}
+
+/// The board lists 30 tasks at first, and the one that waits can be an older one.
+#[test]
+fn a_waiting_task_beyond_the_first_page_opens_with_its_approval() -> Result<(), String> {
+    let mut t = open(vec![], |_| {
+        *BOARD.lock().unwrap() = Some(|board| {
+            board.put_up();
+            let newer = (0..30).map(|n| Task {
+                id: format!("newer{n}"),
+                ..new_task("test-project".into(), Brief::default())
+            });
+            board.tasks.borrow_mut().splice(0..0, newer);
+            board.manage(
+                "task1".into(),
+                1,
+                Action::Start,
+                tokio::sync::oneshot::channel().0,
+            );
+        });
+    });
+    t.enter_code()?;
+    t.app
+        .wait_for("id:code-task-inbox-row >> text:Export dates")?;
+    t.app.wait_for("id:code-task-inbox-row >> text:/widgets/")?;
+    t.app.press("id:code-task-inbox-row")?;
+    t.app.wait_for("id:task-detail >> text:Export dates")?;
     t.app.wait_for("id:side-approval-bar")?;
     assert!(t.app.screen().enabled("id:side-approve-once")?);
     Ok(())

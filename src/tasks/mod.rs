@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
 pub use automatic::Switch;
-pub use deps::{CodeAccess, Dependencies, DependencyError, Ready};
+pub use deps::{CodeAccess, CoreSocket, Dependencies, DependencyError, Ready, Settle};
 pub use evidence::{
     Acceptance, Agent, By, Candidate, Carried, Entry, Evidence, EvidenceStore, Fact, FailedCheck,
     Filed, Finding, HostStep, Kept, Opinion, Origin, Outcome, Rebase, Record, Repository, Round,

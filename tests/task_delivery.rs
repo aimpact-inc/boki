@@ -20,6 +20,7 @@ use boki_app::tasks::{
     TaskQuery, Worth,
 };
 use byok_store::SqliteStore;
+use byok_store::runs::RunStore as _;
 use common::shop::{
     PASS, accept, accept_and_merge, ask, asked, attempt, check, command, commit, create, finding,
     git, handover, inspect, left_of, look, merge, open, over, put, refused, runs, says, send_back,
@@ -1355,6 +1356,165 @@ async fn the_copy_of_a_run_goes_only_when_nothing_in_it_is_lost() {
         }
     }
     assert_eq!(shop.status(), "");
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_without_an_identity_can_deliver_but_cannot_remove_the_copy() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let project = project(&host, &shop).await;
+    let task = create(
+        &host,
+        &project,
+        "Earlier",
+        Some("main"),
+        &[runs("echo a >a.txt")],
+    )
+    .await;
+    let copy = run(&host, &task, Action::Start).await;
+    let work = checked(&host, &task).await;
+    let store = SqliteStore::open(&shop.root.join("state/host/byok.sqlite")).unwrap();
+    let area = "boki.code_run";
+    let row = store
+        .load_row(&common::shop::tenant(), area, &task.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut body: serde_json::Value = serde_json::from_str(&row.value).unwrap();
+    body["format"] = json!(2);
+    body.as_object_mut().unwrap().remove("owner");
+    put(&store, area, &task.id, &body, &[]).await;
+    press(&host, &task, accept_and_merge(&work, 1))
+        .await
+        .unwrap();
+    assert_eq!(
+        left_of(&host, &task).await,
+        Leftover::Kept {
+            folder: copy.to_str().unwrap().into(),
+            reasons: vec![Keep::NotAWorktree],
+        }
+    );
+    assert_eq!(shop.tip(), commit_of(&work));
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replacement_during_initialization_never_becomes_the_tasks_copy() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let project = project(&host, &shop).await;
+    let line = runs("echo task >task.txt");
+    let task = create(&host, &project, "Initialize", Some("main"), &[line]).await;
+    let repo = shop.repo.display();
+    shop.around(
+        "after",
+        &format!(
+            r#"case "$*" in *reset\ --hard\ --quiet*)
+           folder=$PWD; cd '{repo}' &&
+           /usr/bin/git worktree move "$folder" "$here/original" &&
+           /usr/bin/git worktree add -qb personal "$folder" HEAD &&
+           touch "$here/replaced";; esac"#
+        ),
+    );
+    let report = host
+        .manage(&task.id, task.revision, Action::Start)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(shop.root.join("replaced").exists());
+    assert_eq!(report.phase, Phase::Failed);
+    let copy = Path::new(&report.checkout);
+    assert_eq!(git(copy, &["branch", "--show-current"]), "personal");
+    assert_eq!(git(copy, &["status", "--porcelain"]), "");
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replacement_at_the_same_commit_survives_cleanup_after_restart() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let project = project(&host, &shop).await;
+    let line = runs("echo a >a.txt; mkdir ignored; echo mine >ignored/key");
+    let task = create(&host, &project, "Replace", Some("main"), &[line]).await;
+    let copy = run(&host, &task, Action::Start).await;
+    let work = checked(&host, &task).await;
+    press(&host, &task, accept_and_merge(&work, 1))
+        .await
+        .unwrap();
+    let folder = copy.to_str().unwrap();
+    let kept = |reason| Leftover::Kept {
+        folder: folder.into(),
+        reasons: vec![reason],
+    };
+    assert_eq!(left_of(&host, &task).await, kept(Keep::Ignored));
+    host.shutdown().await;
+    drop(host);
+
+    let moved = shop.root.join("original");
+    git(
+        &shop.repo,
+        &["worktree", "move", folder, moved.to_str().unwrap()],
+    );
+    git(
+        &shop.repo,
+        &[
+            "worktree",
+            "add",
+            "-qb",
+            "personal",
+            folder,
+            &commit_of(&work),
+        ],
+    );
+    let host = shop.open().await;
+    press(&host, &task, WorkAction::ClearCopy).await.unwrap();
+    assert_eq!(left_of(&host, &task).await, kept(Keep::NotAWorktree));
+    assert_eq!(git(&copy, &["branch", "--show-current"]), "personal");
+    assert_eq!(git(&copy, &["status", "--porcelain"]), "");
+    assert_eq!(read(&moved.join("ignored/key")), "mine\n");
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replacement_after_detaching_is_not_removed() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let project = project(&host, &shop).await;
+    let task = create(
+        &host,
+        &project,
+        "Swap",
+        Some("main"),
+        &[runs("echo a >a.txt")],
+    )
+    .await;
+    let copy = run(&host, &task, Action::Start).await;
+    let work = checked(&host, &task).await;
+    let folder = copy.to_str().unwrap();
+    let repo = shop.repo.display();
+    shop.around(
+        "after",
+        &format!(
+            r#"case "$*" in *update-ref\ --no-deref\ HEAD*) cd '{repo}' &&
+           /usr/bin/git worktree move '{folder}' "$here/original" &&
+           /usr/bin/git worktree add -q --detach '{folder}' HEAD &&
+           touch "$here/replaced";; esac"#
+        ),
+    );
+    press(&host, &task, accept_and_merge(&work, 1))
+        .await
+        .unwrap();
+    let left = left_of(&host, &task).await;
+    assert!(shop.root.join("replaced").exists());
+    assert_eq!(
+        left,
+        Leftover::Kept {
+            folder: folder.into(),
+            reasons: vec![Keep::NotAWorktree],
+        }
+    );
+    assert_eq!(git(&copy, &["rev-parse", "HEAD"]), commit_of(&work));
     host.shutdown().await;
 }
 

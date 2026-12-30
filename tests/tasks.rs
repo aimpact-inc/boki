@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use boki_app::bridge::{PersonalHostBridge, PersonalHostConfig, RuntimeSource};
 use boki_app::tasks::{
-    Brief, Source, TaskAction, TaskChange, TaskCommand, TaskDone, TaskError, TaskQuery, TaskState,
-    TaskStore, TaskTotals, TaskView,
+    Brief, CoreSocket, DependencyError, Source, TaskAction, TaskChange, TaskCommand, TaskDone,
+    TaskError, TaskQuery, TaskState, TaskStore, TaskTotals, TaskView,
 };
 use byok_kernel::TenantId;
 use byok_remote::{
@@ -337,7 +337,7 @@ async fn a_new_task_goes_last_whatever_the_clock_says() {
         TaskStore::new_with_socket(
             Arc::new(store),
             Home::tenant(),
-            Some(home.code.socket()),
+            Some(home.code.socket().into()),
             home.code.gh(),
         )
     };
@@ -761,7 +761,6 @@ async fn a_phone_hears_nothing_about_tasks() {
 
 #[tokio::test]
 async fn a_host_without_either_dependency_cannot_write_tasks() {
-    use boki_app::tasks::DependencyError;
     let home = Home::new();
     let repo = home.repository("local");
     let config =
@@ -1002,6 +1001,33 @@ async fn real_hc_and_github_verify_a_project_before_the_host_registers_it() {
     assert_eq!(view.tasks[0].project, saved.id);
     assert_eq!(view.tasks[0].id, task.id);
     reopened.shutdown().await;
+}
+
+/// ADR-0008, point 9: the Host starts before Boki has settled on a core, and stays with that one.
+#[tokio::test]
+async fn a_host_goes_on_with_the_settled_core_once_it_runs() {
+    let home = Home::new();
+    let repo = home.repository("shop");
+    let (settle, socket) = CoreSocket::settling();
+    let config = PersonalHostConfig::new(home.root.join("data"), "boki-desktop", Home::tenant())
+        .with_runtime_source(RuntimeSource::Disabled)
+        .with_code_socket(socket)
+        .with_github_cli(home.code.gh());
+    let host = open_real_host(config);
+    host.snapshot().await.unwrap();
+    let refused = async || match run(&host, register(&repo)).await {
+        Err(TaskError::Dependency(why)) => why,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(refused().await, DependencyError::Checking);
+    let later = home.code.socket().with_file_name("later.sock");
+    settle.at(later.clone());
+    assert_eq!(refused().await, DependencyError::CoreUnavailable);
+    std::fs::rename(home.code.socket(), later).unwrap();
+    run(&host, register(&repo)).await.unwrap();
+    let projects = all(&host).await.projects;
+    assert_eq!(projects[0].core_id.as_deref(), Some("fixture"));
+    host.shutdown().await;
 }
 
 #[tokio::test]

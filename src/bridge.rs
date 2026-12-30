@@ -758,7 +758,7 @@ pub enum RuntimeSource {
 /// Configuration for the in-process Desktop Personal Host bridge.
 #[derive(Debug, Clone)]
 pub struct PersonalHostConfig {
-    code_socket: Option<PathBuf>,
+    code_socket: Option<crate::tasks::CoreSocket>,
     github_cli: PathBuf,
     user_environment: Option<BTreeMap<OsString, OsString>>,
     pub storage_root: PathBuf,
@@ -807,8 +807,8 @@ impl PersonalHostConfig {
         self
     }
 
-    pub fn with_code_socket(mut self, socket: PathBuf) -> Self {
-        self.code_socket = Some(socket);
+    pub fn with_code_socket(mut self, socket: impl Into<crate::tasks::CoreSocket>) -> Self {
+        self.code_socket = Some(socket.into());
         self
     }
 

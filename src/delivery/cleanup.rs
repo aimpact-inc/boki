@@ -14,7 +14,7 @@ const LOOK_WITHIN: Duration = Duration::from_secs(60);
 
 pub(super) fn reasons(tools: &Tools, left: &Cleanup, made: &str) -> Vec<Keep> {
     let folder = Path::new(&left.checkout.folder);
-    if !is_worktree(folder, Path::new(&left.common_dir)) {
+    if !left.checkout.owns(Path::new(&left.common_dir)) {
         return vec![Keep::NotAWorktree];
     }
     let Ok(git) = tools.outside(&left.root, &left.common_dir, &[&left.checkout.folder]) else {
@@ -33,13 +33,16 @@ pub(super) fn reasons(tools: &Tools, left: &Cleanup, made: &str) -> Vec<Keep> {
     reasons.into_iter().collect()
 }
 
-/// From the files of Git, before a command runs there: whoever worked in the folder can have pointed
-/// it to a repository with settings of its own.
-fn is_worktree(folder: &Path, common: &Path) -> bool {
-    fs::canonicalize(folder).is_ok_and(|real| real == folder)
-        && crate::git::repository(folder).is_some_and(|found| {
-            found.copy.as_deref() == Some(folder) && found.git_dir().as_deref() == Some(common)
-        })
+impl Checkout {
+    pub(crate) fn owns(&self, common: &Path) -> bool {
+        let folder = Path::new(&self.folder);
+        self.owner
+            .as_ref()
+            .is_some_and(|owner| owner.matches(folder))
+            && crate::git::repository(folder).is_some_and(|found| {
+                found.copy.as_deref() == Some(folder) && found.git_dir().as_deref() == Some(common)
+            })
+    }
 }
 
 /// What is in there and nowhere else. An agent wrote the folder, so nothing that it could have set
