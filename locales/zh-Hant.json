@@ -773,6 +773,8 @@
   "code.firstTask": "還沒有任務。新增任務，或從訊息建立。",
   "code.folder": "儲存庫資料夾",
   "code.goal": "目標",
+  "code.waitForBoard": "請等待目前的操作結束，再開啟任務。",
+  "said.objectLookup": "請核對儲存庫存取權限和 Issue 或 PR 編號。",
   "code.hostGone": "桌面服務已停止。請重新連線，檢查任務後再試。",
   "code.loadMore": "顯示更多任務",
   "code.moveAfter": "移至以下任務之後…",

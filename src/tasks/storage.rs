@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use byok_kernel::TenantId;
 use byok_store::runs::{Place, RowChange, RowCheck, RunStore as _, write_rows};
 use byok_store::{SqliteStore, StoreError, Versioned};
-use futures_util::{StreamExt as _, stream};
+use futures_util::{StreamExt as _, TryStreamExt as _, stream};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -212,16 +212,18 @@ impl TaskStore {
             .map(|project| {
                 let ready = ready.clone();
                 async move {
-                    self.verify(&ready, &project, None)
-                        .await
-                        .err()
-                        .map(|_| project.id)
+                    match self.verify(&ready, &project, None).await {
+                        Ok(_) => Ok(None),
+                        Err(error @ TaskError::Dependency(_)) => Err(error),
+                        Err(_) => Ok(Some(project.id)),
+                    }
                 }
             })
             .buffer_unordered(4)
-            .filter_map(std::future::ready)
-            .collect()
-            .await;
+            .try_filter_map(|id| std::future::ready(Ok(id)))
+            .try_collect()
+            .await?;
+        self.deps.still_current(&ready)?;
         let mut totals = TaskTotals::default();
         for task in &tasks {
             let (phase, stage) = (phases.get(&task.id), stages.get(&task.id));

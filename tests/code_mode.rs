@@ -2097,16 +2097,22 @@ impl boki_app::store::StoreBackend for BoardFixture {
                         .cloned()
                 })
                 .flatten()
-                .map(|task| {
-                    (
-                        "code-123".into(),
-                        boki_app::tasks::ApprovalOwner {
-                            task,
-                            attempt: "attempt-1".into(),
-                        },
-                    )
-                })
                 .into_iter()
+                .flat_map(|task| {
+                    [
+                        ("code-123", "attempt-1"),
+                        ("code-old", "replacement-attempt"),
+                    ]
+                    .map(|(thread, attempt)| {
+                        (
+                            thread.into(),
+                            boki_app::tasks::ApprovalOwner {
+                                task: task.clone(),
+                                attempt: attempt.into(),
+                            },
+                        )
+                    })
+                })
                 .collect(),
             phases,
             projects,
@@ -2846,28 +2852,36 @@ fn a_managed_task_approval_waits_in_code_inbox_and_stays_out_of_boki_chats() -> 
 /// The board lists 30 tasks at first, and the one that waits can be an older one.
 #[test]
 fn a_waiting_task_beyond_the_first_page_opens_with_its_approval() -> Result<(), String> {
-    let mut t = open(vec![], |_| {
-        *BOARD.lock().unwrap() = Some(|board| {
-            board.put_up();
-            let newer = (0..30).map(|n| Task {
-                id: format!("newer{n}"),
-                ..new_task("test-project".into(), Brief::default())
+    let mut t = open(
+        vec![terminal(
+            "t1",
+            Some("claude-code"),
+            "blocked",
+            "Local question",
+        )],
+        |_| {
+            *BOARD.lock().unwrap() = Some(|board| {
+                board.put_up();
+                let newer = (0..30).map(|n| Task {
+                    id: format!("newer{n}"),
+                    ..new_task("test-project".into(), Brief::default())
+                });
+                board.tasks.borrow_mut().splice(0..0, newer);
+                board.manage(
+                    "task1".into(),
+                    1,
+                    Action::Start,
+                    tokio::sync::oneshot::channel().0,
+                );
+                board.store.update(|state| {
+                    let mut old = state.pending_approvals["code-123"].clone();
+                    old.attempt_id = "old-attempt".into();
+                    old.target = "Wrong attempt".into();
+                    state.pending_approvals.insert("code-old".into(), old);
+                });
             });
-            board.tasks.borrow_mut().splice(0..0, newer);
-            board.manage(
-                "task1".into(),
-                1,
-                Action::Start,
-                tokio::sync::oneshot::channel().0,
-            );
-            board.store.update(|state| {
-                let mut old = state.pending_approvals["code-123"].clone();
-                old.attempt_id = "old-attempt".into();
-                old.target = "Wrong attempt".into();
-                state.pending_approvals.insert("code-old".into(), old);
-            });
-        });
-    });
+        },
+    );
     t.enter_code()?;
     t.app
         .wait_for("id:code-task-inbox-row >> text:Export dates")?;
@@ -2881,6 +2895,13 @@ fn a_waiting_task_beyond_the_first_page_opens_with_its_approval() -> Result<(), 
             .count("id:code-task-inbox-row >> text:/Wrong attempt/")?,
         0
     );
+    let access = ACCESS.lock().unwrap().take().unwrap();
+    access.send_replace(Some(DependencyError::GhOffline));
+    t.app.wait_for_gone("id:code-task-inbox-row", SOON)?;
+    t.app.wait_for("id:code-inbox-row >> text:Local question")?;
+    access.send_replace(None);
+    t.app
+        .wait_for("id:code-task-inbox-row >> text:Export dates")?;
     t.app.press("id:code-task-inbox-row")?;
     t.app.wait_for("id:task-detail >> text:Export dates")?;
     t.app.wait_for("id:side-approval-bar")?;

@@ -810,11 +810,12 @@ impl Controller {
         query: crate::tasks::TaskQuery,
     ) -> Result<crate::tasks::TaskView, TaskError> {
         let guard = self.gate.lock().await;
-        self.tasks.dependencies().readable().await?;
+        let ready = self.tasks.dependencies().readable().await?;
         let mut active = None;
         let mut approval_owners = BTreeMap::new();
         let (mut phases, mut other_runs) = (BTreeMap::new(), vec![]);
-        for id in keys(&*self.db, &self.tenant, AREA, "runs", "").await? {
+        let index = if query.approvals_only { ACTIVE } else { "runs" };
+        for id in keys(&*self.db, &self.tenant, AREA, index, "").await? {
             let mut run = match self.load(&id).await {
                 Ok(Some(run)) => run,
                 Ok(None) => continue,
@@ -824,7 +825,9 @@ impl Controller {
                 }
                 Err(error) => return Err(error),
             };
-            self.reconcile(&mut run).await?;
+            if !query.approvals_only {
+                self.reconcile(&mut run).await?;
+            }
             if run.report.phase.is_active() {
                 active = Some((run.task.clone(), run.revision, run.report.generation));
             }
@@ -848,6 +851,24 @@ impl Controller {
             phases.insert(id, run.report.phase);
         }
         drop(guard);
+        // A slow or unavailable unrelated repository must not hide a pending approval.
+        // Actual approval always rechecks the task, project, live attempt and worktree.
+        if query.approvals_only {
+            let mut projects = BTreeMap::new();
+            for owner in approval_owners.values() {
+                let id = &owner.task.project;
+                if !projects.contains_key(id) {
+                    let project = self.tasks.project(id).await?;
+                    projects.insert(id.clone(), project);
+                }
+            }
+            self.tasks.dependencies().still_current(&ready)?;
+            return Ok(crate::tasks::TaskView {
+                approval_owners,
+                projects: projects.into_values().collect(),
+                ..Default::default()
+            });
+        }
         let stages = self.stages(phases.keys()).await?;
         let mut view = self.tasks.with_runs(query, phases, stages).await?;
         view.active = active;

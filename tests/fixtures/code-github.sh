@@ -12,6 +12,10 @@ case "$5" in
 user) printf '{"id":17,"login":"fixture"}' ;;
 graphql)
   [ "$(cat state)" != revoked ] || exit 1
+  if [ "$(cat state)" = changed-viewer ]; then
+    echo '{"data":{"viewer":{"databaseId":18},"repository":null}}'
+    exit 0
+  fi
   number=
   for arg in "$@"; do
     case "$arg" in

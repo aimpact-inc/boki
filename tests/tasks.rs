@@ -877,6 +877,11 @@ async fn a_host_without_either_dependency_cannot_write_tasks() {
     assert_eq!(all(&host).await.tasks[0].id, task.id);
     home.code.state("ok");
     assert!(all(&host).await.projects_needing_verification.is_empty());
+    home.code.state("changed-viewer");
+    assert!(matches!(
+        host.tasks(TaskQuery::default()).await,
+        Err(TaskError::Dependency(DependencyError::GhLogin))
+    ));
 }
 
 #[tokio::test]

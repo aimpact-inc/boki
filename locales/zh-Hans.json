@@ -773,6 +773,8 @@
   "code.firstTask": "还没有任务。新建任务，或从消息创建。",
   "code.folder": "仓库目录",
   "code.goal": "目标",
+  "code.waitForBoard": "请等待当前操作结束，再打开任务。",
+  "said.objectLookup": "请核对仓库访问权限和 Issue 或 PR 编号。",
   "code.hostGone": "桌面服务已停止。请重新连接，检查任务后再重试。",
   "code.loadMore": "显示更多任务",
   "code.moveAfter": "移到以下任务之后…",

@@ -174,6 +174,20 @@ impl Dependencies {
         self.require().await
     }
 
+    pub(crate) fn still_current(&self, previous: &Ready) -> Result<(), TaskError> {
+        match &*self.state.borrow() {
+            CodeAccess::Ready(current)
+                if current.account_id == previous.account_id
+                    && current.socket == previous.socket
+                    && current.core_id == previous.core_id =>
+            {
+                Ok(())
+            }
+            CodeAccess::Unavailable(error) => Err((*error).into()),
+            _ => Err(TaskError::BindingChanged),
+        }
+    }
+
     pub async fn require(&self) -> Result<Ready, TaskError> {
         match self.refresh().await {
             CodeAccess::Ready(ready) => Ok(ready),
@@ -300,7 +314,7 @@ impl Dependencies {
         };
         if graph.viewer.database_id != ready.account_id {
             self.publish(CodeAccess::Unavailable(DependencyError::GhLogin));
-            return Err(TaskError::BindingChanged);
+            return Err(DependencyError::GhLogin.into());
         }
         graph.repository.ok_or(TaskError::RepositoryUnavailable)
     }
@@ -337,7 +351,13 @@ impl Dependencies {
                     &format!("number={number}"),
                 ],
             )
-            .await?;
+            .await
+            .map_err(|error| match error {
+                TaskError::RepositoryUnavailable => TaskError::Refused(
+                    "Check repository access and the issue or pull request number.",
+                ),
+                other => other,
+            })?;
         if repo.database_id != binding.repository_id {
             return Err(TaskError::BindingChanged);
         }

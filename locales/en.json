@@ -773,6 +773,8 @@
   "code.firstTask": "No tasks yet. Create one or choose a message to get started.",
   "code.folder": "Repository folder",
   "code.goal": "Goal",
+  "code.waitForBoard": "Wait for the current task action to finish, then open the task again.",
+  "said.objectLookup": "Check repository access and the issue or pull request number.",
   "code.hostGone": "The desktop host stopped. Reconnect and check the task before retrying.",
   "code.loadMore": "Show more tasks",
   "code.moveAfter": "Move after…",

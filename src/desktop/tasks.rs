@@ -328,6 +328,7 @@ impl Desk {
                             view.stages = old.stages;
                         }
                         self.active.set(view.active.clone());
+                        self.remember_approvals(&view);
                         self.board.set(Some(view));
                     }
                     Err(error) => self.failure.set(Some(error)),
@@ -506,8 +507,19 @@ impl Desk {
         rest.unwrap_or(&reason).trim().to_owned()
     }
 
+    fn can_open_task(self, code: CodeStore) -> bool {
+        if !untracked(|| super::code::tasks_ready(code)) {
+            return false;
+        }
+        if self.pending.get_untracked() {
+            toast_info(tr("code.waitForBoard"));
+            return false;
+        }
+        true
+    }
+
     pub(super) fn open_found_task(self, code: CodeStore, id: String) {
-        if self.pending.get_untracked() || !untracked(|| super::code::tasks_ready(code)) {
+        if !self.can_open_task(code) {
             return;
         }
         let generation = self.generation.get();
@@ -715,33 +727,56 @@ impl Desk {
         })
     }
 
+    fn remember_approvals(self, view: &TaskView) {
+        self.approval_projects.set(
+            view.projects
+                .iter()
+                .map(|p| (p.id.clone(), p.root.clone()))
+                .collect(),
+        );
+        self.approval_owners.set(view.approval_owners.clone());
+    }
+
     pub(super) fn track_approvals(self, code: CodeStore) {
         let pending = computed(move || self.pending_approval_threads());
         let ready = computed(move || super::code::tasks_ready(code));
+        let requests = stored(0u64);
         effect(move || {
             let expected = pending.get();
+            let request = requests.get() + 1;
+            requests.replace(request);
             if expected.is_empty() || !ready.get() {
+                self.approval_owners.set(BTreeMap::new());
+                self.approval_projects.set(BTreeMap::new());
                 return;
             }
             self.owner.run(|| {
                 spawn(async move {
-                    let answer = ask(|answer| {
-                        self.store.tasks(
-                            TaskQuery {
-                                limit: 1,
-                                ..TaskQuery::default()
-                            },
-                            answer,
-                        )
-                    })
-                    .await;
-                    if pending.get_untracked() != expected || !ready.get_untracked() {
-                        return;
-                    }
-                    if let Ok(view) = answer {
-                        self.approval_projects
-                            .set(view.projects.into_iter().map(|p| (p.id, p.root)).collect());
-                        self.approval_owners.set(view.approval_owners);
+                    let current = || {
+                        requests.get() == request
+                            && pending.get_untracked() == expected
+                            && ready.get_untracked()
+                    };
+                    while current() {
+                        let answer = ask(|answer| {
+                            self.store.tasks(
+                                TaskQuery {
+                                    approvals_only: true,
+                                    limit: 1,
+                                    ..Default::default()
+                                },
+                                answer,
+                            )
+                        })
+                        .await;
+                        if !current() {
+                            return;
+                        }
+                        if let Ok(view) = answer {
+                            self.remember_approvals(&view);
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_secs(5)).await;
                     }
                 })
             });
@@ -838,7 +873,7 @@ impl Desk {
                                 crate::ui::icon_tile("square-kanban"),
                                 view(),
                                 move || {
-                                    if self.pending.get_untracked() {
+                                    if !self.can_open_task(code) {
                                         return;
                                     }
                                     code.to_inbox();

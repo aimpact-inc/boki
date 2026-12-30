@@ -223,6 +223,8 @@ pub struct TaskSearchItem {
 
 #[derive(Clone, Debug, Default)]
 pub struct TaskQuery {
+    /// Fetch only the current approval owners and their project labels.
+    pub approvals_only: bool,
     /// None: all projects.
     pub project: Option<String>,
     pub state: Option<TaskState>,
@@ -244,7 +246,7 @@ pub struct ApprovalOwner {
     pub attempt: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TaskView {
     /// How the last run of a task stands.
     pub phases: std::collections::BTreeMap<String, crate::managed::Phase>,

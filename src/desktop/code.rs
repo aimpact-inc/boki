@@ -532,9 +532,14 @@ fn inbox(nav: Nav, code: CodeStore) -> impl IntoElement {
                                 "status.needsYou",
                                 view()
                                     .app_class("gap-0.5")
-                                    .child(
-                                        view().app_class("-mx-2").child(nav.tasks.inbox_rows(code)),
-                                    )
+                                    .child(when(
+                                        move || task_waits.get(),
+                                        move || {
+                                            view()
+                                                .app_class("-mx-2")
+                                                .child(nav.tasks.inbox_rows(code))
+                                        },
+                                    ))
                                     .child(when(move || asks.with(|all| !all.is_empty()), {
                                         let from = from.clone();
                                         move || inbox_rows(code, asks, from.clone())
