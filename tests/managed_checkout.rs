@@ -1146,18 +1146,18 @@ async fn managed_task_runs_in_one_real_terminal_and_survives_restart() {
     );
     if !live {
         use boki_app::tasks::TaskError;
-        // Without GitHub nothing is judged, and nothing is lost.
+        // Without GitHub nothing new begins. What is on record shows on, and nothing is lost.
         fixture.state("offline");
         let run = WorkAction::RunChecks {
             candidate: candidate.id.clone(),
         };
-        for action in [run, WorkAction::Look] {
-            let missed = reopened.work(&task.id, action).await;
-            assert!(
-                matches!(missed, Err(TaskError::Dependency(_))),
-                "{missed:?}"
-            );
-        }
+        let missed = reopened.work(&task.id, run).await;
+        assert!(
+            matches!(missed, Err(TaskError::Dependency(_))),
+            "{missed:?}"
+        );
+        let shown = reopened.work(&task.id, WorkAction::Look).await.unwrap();
+        assert_eq!(shown.verdict, work.verdict);
         fixture.state("ok");
         let rechecked = reopened
             .manage(&task.id, task.revision, Action::Inspect)
