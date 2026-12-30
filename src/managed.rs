@@ -334,6 +334,8 @@ mod judge;
 #[cfg(target_os = "macos")]
 mod pull;
 #[cfg(target_os = "macos")]
+mod waits;
+#[cfg(target_os = "macos")]
 pub use pull::{Failed, Pending, Pull, PullWork, Words};
 #[cfg(target_os = "macos")]
 mod rebase;

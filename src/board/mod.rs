@@ -661,6 +661,8 @@ pub fn topic_effective_status(topic: &TopicRow) -> TopicStatus {
 }
 
 /// Five-tier priority ordering for deterministic BBS delta projection (ADR-0022 §3.3).
+mod code_counts;
+pub use code_counts::*;
 mod delta;
 pub use delta::*;
 mod query;

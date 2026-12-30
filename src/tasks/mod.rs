@@ -201,6 +201,15 @@ pub enum TaskAction {
         /// None: switch it off.
         on: Option<Consent>,
     },
+    /// Whether the Chief hears how much waits for the user in this project, as numbers. It ends when
+    /// the project gets another folder or repository.
+    TellChief {
+        project: String,
+        /// The [`Switch::revision`] that the user saw. Switching it off needs no certain one.
+        revision: u64,
+        /// The [`Project::revision`] that the page showed. None: switch it off.
+        on: Option<u64>,
+    },
     /// Boki begins nothing by itself, in no project. What runs goes on. The revision is as in
     /// [`Self::Automatic`], and only going on again needs a certain one.
     PauseAll { revision: u64, on: bool },
@@ -278,8 +287,8 @@ pub enum TaskChange {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskDone {
-    /// The project of [`TaskAction::Register`], [`TaskAction::Rules`], [`TaskAction::Automatic`] and
-    /// [`TaskAction::AllowStarts`], otherwise the task.
+    /// The project of [`TaskAction::Register`], [`TaskAction::Rules`], [`TaskAction::Automatic`],
+    /// [`TaskAction::TellChief`] and [`TaskAction::AllowStarts`], otherwise the task.
     pub id: String,
     pub revision: u64,
     /// False when the project, or a task of this source, was there before, and for a change.
@@ -331,6 +340,8 @@ pub struct TaskView {
     pub automatic: std::collections::BTreeMap<String, Switch>,
     /// On: it does so in none of them.
     pub pause: Switch,
+    /// Whether the Chief hears how much waits, for each of `projects`.
+    pub chief: std::collections::BTreeMap<String, Switch>,
     /// What Boki may start by itself, for each of `projects`.
     pub starts: std::collections::BTreeMap<String, Allowance>,
     /// Those of `tasks` that wait for Boki to start them.

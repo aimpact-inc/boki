@@ -33,6 +33,10 @@ impl Desk {
                         let on = on.is_some();
                         board.automatic.insert(project, Switch { on, revision });
                     }
+                    TaskAction::TellChief { project, on, .. } => {
+                        let on = on.is_some();
+                        board.chief.insert(project, Switch { on, revision });
+                    }
                     TaskAction::PauseAll { on, .. } => board.pause = Switch { on, revision },
                     TaskAction::AllowStarts { project, allow, .. } => {
                         let now = Allowance {
@@ -86,7 +90,7 @@ impl Desk {
             self.board.update(|board| {
                 if let Some(board) = board {
                     (board.automatic, board.pause) = (now.automatic, now.pause);
-                    board.starts = now.starts;
+                    (board.starts, board.chief) = (now.starts, now.chief);
                 }
             });
         }
@@ -371,6 +375,41 @@ pub(super) fn switch(d: Desk, project: Project) -> impl IntoElement {
             )
             .child(label(move || tr("auto.consent")))
             .child(caption(move || trf!("auto.limits", max = TRIES_MAX))),
+    )
+}
+
+/// In the rules of a project: whether whoever reports to the user hears how much waits there.
+pub(super) fn chief(d: Desk, project: Project) -> impl IntoElement {
+    let (project, shown) = (project.id, project.revision);
+    let of = project.clone();
+    let now = computed(move || {
+        d.board
+            .with(|board| board.as_ref()?.chief.get(&of).copied())
+    });
+    section(
+        "chief.title",
+        panel("project-chief")
+            .child(
+                view()
+                    .app_class("flex-row items-center justify-between gap-3")
+                    .child(label(move || tr("chief.switch")))
+                    .child(toggle(
+                        "project-chief-switch",
+                        "chief.switch",
+                        move || now.get().is_some_and(|it| it.on),
+                        move || d.pending.get() || now.get().is_none(),
+                        move |on| {
+                            if let Some(seen) = now.get_untracked() {
+                                d.switch(TaskAction::TellChief {
+                                    project: project.clone(),
+                                    revision: seen.revision,
+                                    on: on.then_some(shown),
+                                });
+                            }
+                        },
+                    )),
+            )
+            .child(label(move || tr("chief.consent"))),
     )
 }
 

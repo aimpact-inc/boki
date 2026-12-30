@@ -1919,6 +1919,8 @@ struct BoardFixture {
     /// The switch of the project, the pause, and what Boki does by itself.
     automatic: std::cell::Cell<Switch>,
     paused: std::cell::Cell<Switch>,
+    /// Whether the Chief hears about the project.
+    chief: std::cell::Cell<Switch>,
     /// What Boki may start, whether the task is queued, and what that waits for.
     starts: std::cell::RefCell<Allowance>,
     queued: std::cell::Cell<Switch>,
@@ -2396,6 +2398,10 @@ impl boki_app::store::StoreBackend for BoardFixture {
             },
             automatic,
             pause: self.paused.get(),
+            chief: projects
+                .iter()
+                .map(|it| (it.id.clone(), self.chief.get()))
+                .collect(),
             stages: if self
                 .record
                 .borrow()
@@ -2819,6 +2825,15 @@ impl boki_app::store::StoreBackend for BoardFixture {
                 let shown = Consent { project: 1, rules };
                 assert!(on.is_none_or(|on| on == shown), "{on:?}");
                 switch(&self.automatic, revision, on.is_some());
+                project
+            }
+            TaskAction::TellChief {
+                project,
+                revision,
+                on,
+            } => {
+                assert!(on.is_none_or(|shown| shown == 1), "{on:?}");
+                switch(&self.chief, revision, on.is_some());
                 project
             }
             TaskAction::PauseAll { revision, on } => {
@@ -3525,6 +3540,19 @@ fn the_user_lets_a_project_go_on_by_itself_and_holds_it_back() -> Result<(), Str
     assert_eq!(is_on(&t)?, Some(nsh_core::Checked::True));
     let typed = t.app.screen().input_field_text("id:rules-name")?;
     assert_eq!(typed, Some("Tests on Linux"));
+
+    // What the bot that reports to them hears is a decision of its own.
+    let hears = |t: &Test| {
+        let state = t
+            .app
+            .screen()
+            .accessibility_state("id:project-chief-switch");
+        state.map(|state| state.checked)
+    };
+    assert_eq!(hears(&t)?, Some(nsh_core::Checked::False));
+    t.app.press("id:project-chief-switch")?;
+    t.app.settle();
+    assert_eq!(hears(&t)?, Some(nsh_core::Checked::True));
     t.app.press("id:board-back")?;
     t.app.wait_for("main · Checks run automatically")?;
     t.app
