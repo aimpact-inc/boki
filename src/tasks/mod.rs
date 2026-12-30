@@ -230,6 +230,9 @@ pub struct Starts {
     /// Up to [`STARTS_MAX`].
     pub count: u32,
     pub service: ReviewProfile,
+    /// Also for a version that fails its checks, in any task of the project, see
+    /// [`FIXES_MAX`](crate::managed::advance::FIXES_MAX).
+    pub fixes: bool,
     /// The [`Project::revision`].
     pub project: u64,
 }

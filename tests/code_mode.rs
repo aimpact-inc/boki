@@ -2835,6 +2835,7 @@ impl boki_app::store::StoreBackend for BoardFixture {
                 self.starts.replace(Allowance {
                     left: allow.count,
                     service: Some(allow.service),
+                    fixes: allow.fixes,
                     revision: 1,
                 });
                 project
@@ -3579,10 +3580,12 @@ fn the_user_allows_a_number_of_starts_and_queues_a_task() -> Result<(), String> 
     t.app.press("text:/Main/")?;
     t.app.press("id:project-starts-count")?;
     t.app.press("Up to 3")?;
+    t.app.press("id:project-starts-fixes")?;
     t.app.press("id:project-starts-allow")?;
-    t.app.wait_for("Boki may start 3 more, with Main")?;
+    t.app
+        .wait_for("Boki may start 3 more, repairs included, with Main")?;
     t.app.press("id:board-back")?;
-    t.app.wait_for("Queued tasks that Boki may start: 3")?;
+    t.app.wait_for("Starts that Boki has left: 3")?;
 
     // It can be queued while it still waits, but not started.
     t.app.press("id:task-open")?;

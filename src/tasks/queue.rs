@@ -1,6 +1,7 @@
 //! Which tasks Boki may start by itself, and how many. The user says both: so many starts for a
-//! project, with one service, and each task on its own. Both are only for a command of the user, see
-//! [`TaskAction`].
+//! project, with one service, and each task on its own. Beside that
+//! they can let Boki use the same starts to put right what fails its checks. All of it is only for a
+//! command of the user, see [`TaskAction`].
 
 use byok_store::runs::{RowChange, RowCheck};
 use serde::{Deserialize, Serialize};
@@ -11,7 +12,7 @@ use super::{
     TaskStore,
 };
 
-const ALLOWANCE: &str = "boki.project_starts";
+pub(super) const ALLOWANCE: &str = "boki.project_starts";
 const QUEUED: &str = "boki.task_queued";
 
 /// The most that the user can allow at once.
@@ -24,6 +25,8 @@ pub struct Allowance {
     pub left: u32,
     /// The only one that Boki may start an agent with.
     pub service: Option<ReviewProfile>,
+    /// Boki may also use them to put right what fails its checks, in any task of the project.
+    pub fixes: bool,
     /// What a change that allows more has to name. 0: nobody has said anything yet.
     pub revision: u64,
 }
@@ -32,6 +35,9 @@ pub struct Allowance {
 struct Allowed {
     left: u32,
     service: Option<ReviewProfile>,
+    /// Nobody was asked this in format 1.
+    #[serde(default)]
+    fixes: bool,
     /// As in [`super::automatic`]: for another folder or repository the user has said nothing.
     project: u64,
 }
@@ -61,6 +67,7 @@ impl TaskStore {
         Ok(Allowance {
             left: if is_for_this { row.value.left } else { 0 },
             service: row.value.service.filter(|_| is_for_this),
+            fixes: row.value.fixes && is_for_this,
             revision: row.revision,
         })
     }
@@ -107,26 +114,30 @@ impl TaskStore {
     }
 
     /// For the commit of a start: it takes one from what is allowed, and fails when the user has
-    /// changed that, or taken the task out of the queue.
+    /// changed that.
     #[cfg(target_os = "macos")]
     pub(crate) fn take_start(
         project: &Project,
         allowed: &Allowance,
-        task: &Task,
-        queued: Switch,
-    ) -> Result<(RowCheck, RowChange), TaskError> {
+    ) -> Result<RowChange, TaskError> {
         let after = Allowed {
             left: allowed.left.checked_sub(1).ok_or(TaskError::Stale)?,
             service: allowed.service.clone(),
+            fixes: allowed.fixes,
             project: project.revision,
         };
-        let queued = RowCheck {
+        let before = Some(allowed.revision);
+        Ok(row(ALLOWANCE, &project.id, before, &after, vec![])?)
+    }
+
+    /// For the commit of a start: it fails when the user has taken the task out of the queue.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn still_queued(task: &Task, queued: Switch) -> RowCheck {
+        RowCheck {
             area: QUEUED.into(),
             key: task.id.clone(),
             revision: queued.revision,
-        };
-        let before = Some(allowed.revision);
-        Ok((queued, row(ALLOWANCE, &project.id, before, &after, vec![])?))
+        }
     }
 
     pub(super) async fn allow_starts(
@@ -141,6 +152,7 @@ impl TaskStore {
             None => Allowed {
                 left: 0,
                 service: None,
+                fixes: false,
                 project: owner.revision,
             },
             Some(allow) => {
@@ -158,6 +170,7 @@ impl TaskStore {
                 Allowed {
                     left: allow.count,
                     service: Some(allow.service.clone()),
+                    fixes: allow.fixes,
                     project: owner.revision,
                 }
             }

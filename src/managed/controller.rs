@@ -1,3 +1,4 @@
+use super::advance::AutoStep;
 use super::candidate::Made;
 use super::{Action, Phase, Report, candidate, checkout};
 use crate::bridge::CodeHost;
@@ -81,6 +82,7 @@ pub(super) struct Grant {
     pub service: ReviewProfile,
     pub checks: Vec<RowCheck>,
     pub rows: Vec<RowChange>,
+    /// To send the present version back is a part of the start.
     pub intent: super::advance::Intent,
 }
 
@@ -460,7 +462,7 @@ impl Controller {
         host: &CodeHost,
         task: &Task,
         previous: Option<Run>,
-        grant: Option<Grant>,
+        mut grant: Option<Grant>,
     ) -> Result<Run, TaskError> {
         if task.state != TaskState::Todo {
             return Err(error("Resume the task before starting it."));
@@ -482,11 +484,25 @@ impl Controller {
         if current.revision != task.revision {
             return Err(TaskError::Stale);
         }
-        let basis = self.tasks.basis(&task.id).await?;
+        let mut basis = self.tasks.basis(&task.id).await?;
         if !basis.record.unread.is_empty() {
             return Err(TaskError::OtherBoki);
         }
+        let mut token = [0u8; 16];
+        getrandom::fill(&mut token).map_err(error)?;
+        let thread = format!("code-{:032x}", u128::from_le_bytes(token));
         let facts = basis.facts(None, super::judge::now())?;
+        if let Some(grant) = &mut grant
+            && grant.intent.step == AutoStep::SendBack
+        {
+            if basis.record.revision() != grant.intent.record {
+                return Err(TaskError::Stale);
+            }
+            let request = format!("back-{thread}");
+            let (check, rows) = basis.record.send_back(&request, &facts)?;
+            grant.checks.push(check);
+            grant.rows.extend(rows);
+        }
         let verdict = decide(&basis.record, &facts);
         if verdict.candidate.is_some() {
             return Err(TaskError::Refused("Send this version back first."));
@@ -506,9 +522,6 @@ impl Controller {
         let more = self
             .instructions(&basis, &verdict, given.as_ref(), &project, &base)
             .await?;
-        let mut token = [0u8; 16];
-        getrandom::fill(&mut token).map_err(error)?;
-        let thread = format!("code-{:032x}", u128::from_le_bytes(token));
         let path = self
             .root
             .canonicalize()

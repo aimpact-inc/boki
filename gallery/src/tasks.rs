@@ -770,6 +770,7 @@ fn work(id: &str) -> Work {
             before: &before,
             has_room: true,
         }),
+        fixes: None,
         paused: PAUSED.with(|it| it.get().on),
         stop: (id == "auto-stopped").then_some(&stop),
         thread: None,
@@ -871,6 +872,7 @@ thread_local! {
         (ON.into(), Allowance {
             left: 3,
             service: Some(ReviewProfile { name: "work".into(), hash: "gallery-work".into() }),
+            fixes: true,
             revision: 1,
         }),
     ]));
@@ -940,6 +942,7 @@ impl StoreBackend for Tasks {
                     let known = all.entry(project.clone()).or_default();
                     *known = Allowance {
                         left: allow.as_ref().map_or(0, |it| it.count),
+                        fixes: allow.as_ref().is_some_and(|it| it.fixes),
                         service: allow.map(|it| it.service),
                         revision: known.revision + 1,
                     };

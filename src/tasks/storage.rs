@@ -10,6 +10,7 @@ use futures_util::{StreamExt as _, TryStreamExt as _, stream};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use super::queue::ALLOWANCE;
 use super::rules::{PROJECTS, RULES};
 use super::*;
 use crate::board::sha256_hex;
@@ -20,6 +21,7 @@ const REGISTRY: &str = "boki.project_registry";
 const PROJECT_FORMAT: u32 = 3;
 const TASK_FORMAT: u32 = 2;
 const RULES_FORMAT: u32 = 7;
+const ALLOWANCE_FORMAT: u32 = 2;
 const TASKS: &str = "boki.task";
 const SOURCES: &str = "boki.task_source";
 const REQUESTS: &str = "boki.task_request";
@@ -906,6 +908,7 @@ fn format_for(area: &str) -> u32 {
         PROJECTS => PROJECT_FORMAT,
         TASKS => TASK_FORMAT,
         RULES => RULES_FORMAT,
+        ALLOWANCE => ALLOWANCE_FORMAT,
         _ => FORMAT,
     }
 }

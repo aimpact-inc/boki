@@ -5,12 +5,12 @@
 use std::sync::Arc;
 
 use byok_kernel::TenantId;
-use byok_store::runs::{Place, RowCheck, RunStore as _, write_rows};
+use byok_store::runs::{Place, RowChange, RowCheck, RunStore as _, write_rows};
 use byok_store::{SqliteStore, StoreError};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use super::verdict::{Facts, Relation, Rounds, Step, carries, decide};
+use super::verdict::{CheckGap, Facts, Missing, Relation, Rounds, Step, carries, decide};
 use super::{ID_MAX, TEXT_MAX, Task, TaskError, names_a_check, text};
 use crate::board::sha256_hex;
 use crate::rows::{MAX_CAS_RETRIES, json_change, keys};
@@ -247,7 +247,8 @@ pub struct FailedCheck {
     pub check: String,
     /// The id of its result.
     pub evidence: String,
-    /// The fingerprint of each error, so that two attempts can be compared.
+    /// What two attempts can be compared by. Boki doesn't read the output, so all that it knows of
+    /// an error is what ran: the definition of the check.
     pub errors: Vec<String>,
 }
 
@@ -629,6 +630,86 @@ impl Record {
             Entry::SentBack { .. } => Some(None),
             _ => None,
         })?
+    }
+
+    /// What Boki has sent back by itself, the newest last.
+    pub fn fixes(&self) -> impl DoubleEndedIterator<Item = &[FailedCheck]> {
+        self.entries.iter().filter_map(|filed| match &filed.entry {
+            Entry::SentBack {
+                by: Sender::Boki { failed },
+                ..
+            } => Some(failed.as_slice()),
+            _ => None,
+        })
+    }
+
+    /// Sends the present version back because of the checks that failed, for the commit of the run
+    /// that puts it right: without that, nobody would work on it. The rows fail when anything was
+    /// added since. Afterwards this is the record as they leave it.
+    pub(crate) fn send_back(
+        &mut self,
+        request: &str,
+        facts: &Facts,
+    ) -> Result<(RowCheck, Vec<RowChange>), TaskError> {
+        let verdict = decide(self, facts);
+        let version = self.candidate().ok_or(TaskError::Stale)?;
+        let definition = |id: &str| {
+            let (_, evidence) = self.evidence().find(|(known, _)| *known == id)?;
+            match &evidence.fact {
+                Fact::Check { definition, .. } => Some(definition.clone()),
+                _ => None,
+            }
+        };
+        let failed = verdict.missing.iter().filter_map(|missing| match missing {
+            Missing::Check {
+                check,
+                why: CheckGap::Failed { evidence },
+            } => Some(FailedCheck {
+                check: check.clone(),
+                errors: vec![definition(evidence)?],
+                evidence: evidence.clone(),
+            }),
+            _ => None,
+        });
+        let failed: Vec<_> = failed.collect();
+        if failed.is_empty() || !verdict.allows(Step::SendBack) || !self.unread.is_empty() {
+            return Err(TaskError::Stale);
+        }
+        let by = Sender::Boki { failed };
+        let filed = Filed {
+            request: request.to_owned(),
+            input: digest(&by),
+            at: facts.now,
+            entry: Entry::SentBack {
+                candidate: version.id.clone(),
+                reason: String::new(),
+                by,
+            },
+        };
+        let rows = self.rows(&facts.task.id, &filed)?;
+        self.revision += 1;
+        self.entries.push(filed);
+        Ok((unchanged(&facts.task), rows))
+    }
+
+    /// Of two that decided on the same record only one moves the head.
+    fn rows(&self, task: &str, filed: &Filed) -> Result<Vec<RowChange>, StoreError> {
+        let before = (self.revision > 0).then_some(self.revision);
+        let head = Head { format: FORMAT };
+        let head = json_change(HEADS, task.to_owned(), before, &head, vec![])?;
+        let revision = self.revision + 1;
+        let row = Row {
+            format: FORMAT,
+            filed,
+        };
+        let place = Place {
+            index: TASK.into(),
+            group: task.to_owned(),
+            at: revision,
+        };
+        let key = format!("{task}/{revision}");
+        let row = json_change(ENTRIES, key, None, &row, vec![place])?;
+        Ok(vec![head, row])
     }
 
     /// All of them, the newest last.
@@ -1074,31 +1155,16 @@ impl EvidenceStore {
                 at: facts.now,
                 entry,
             };
-            // Of two that decided on the same record only one moves the head, and the other decides
-            // again.
-            let before = (record.revision > 0).then_some(record.revision);
-            let head = Head { format: FORMAT };
-            let head = json_change(HEADS, task.id.clone(), before, &head, vec![])?;
-            let revision = record.revision + 1;
-            let row = Row {
-                format: FORMAT,
-                filed: &filed,
-            };
-            let place = Place {
-                index: TASK.into(),
-                group: task.id.clone(),
-                at: revision,
-            };
-            let key = format!("{}/{revision}", task.id);
-            let row = json_change(ENTRIES, key, None, &row, vec![place])?;
-            match write_rows(&*self.store, &self.tenant, checks, vec![head, row]).await {
+            let rows = record.rows(&task.id, &filed)?;
+            match write_rows(&*self.store, &self.tenant, checks, rows).await {
                 Ok(()) => {
                     return Ok(Kept {
                         id: filed.id().to_owned(),
-                        revision,
+                        revision: record.revision + 1,
                         new: true,
                     });
                 }
+                // Somebody else was faster, so it decides again.
                 Err(StoreError::Conflict) => {}
                 Err(error) => return Err(error.into()),
             }
