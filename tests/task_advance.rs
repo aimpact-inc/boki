@@ -1474,13 +1474,14 @@ async fn what_could_not_begin_is_tried_again_while_an_agent_waits_for_the_user()
     host.shutdown().await;
 }
 
-/// Git and GitHub stand still at the call whose number is in `at`, until there is `go`.
+/// Git and GitHub stand still at the call whose number is in `at`, until there is `go`, or the test
+/// is over.
 fn stands_still(shop: &Shop) {
     let here = shop.root.display();
     let holds = format!(
         "if [ -e {here}/at ]; then echo >>{here}/calls; \
          if [ $(wc -l <{here}/calls) -eq $(cat {here}/at) ]; then touch {here}/held; \
-         until [ -e {here}/go ]; do sleep 0.02; done; fi; fi"
+         until [ -e {here}/go ] || [ ! -d {here} ]; do sleep 0.02; done; fi; fi"
     );
     let git = format!("{holds}\nexec /usr/bin/git \"$@\"");
     program(&shop.root.join("bin/git"), &git);
@@ -1579,7 +1580,8 @@ async fn a_stop_holds_at_every_moment_of_a_press(waits: bool, on: bool) {
     };
     let (project, task, version) = another(&shop, &host, 2).await;
     let ran = shop.root.join("ran");
-    let slow = check("slow", &format!("sleep 0.5; echo >>{}", ran.display()));
+    // Long enough that a stop always ends it, also on a busy computer.
+    let slow = check("slow", &format!("sleep 5; echo >>{}", ran.display()));
     command(&host, "rules", rules_of(vec![slow], &project))
         .await
         .unwrap();
@@ -1627,8 +1629,9 @@ async fn a_stop_holds_at_every_moment_of_a_press(waits: bool, on: bool) {
             Some(tokio::spawn(press))
         };
         let is_held = until("it stands still or is past it", async || {
+            let is_held = shop.root.join("held").exists();
             let has_run = lines(&ran) > 0;
-            (shop.root.join("held").exists() || has_run).then_some(!has_run)
+            (is_held || has_run).then_some(!has_run)
         })
         .await;
         if !is_held {
