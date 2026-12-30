@@ -59,16 +59,17 @@ impl Index {
     /// On a disk that doesn't tell upper from lower case Git keeps the names of the base. They get
     /// the case that they have on the disk.
     fn rename(&self, git: &Git, dir: &Path, base: &str) -> Result<(), TaskError> {
+        let base = git.read(dir, &["ls-tree", "-r", "-z", "--name-only", base])?;
+        let mut disk = Disk::of(entries(&base).map(path));
         let all = self
             .run(git, dir, &["ls-files", "--stage", "-z"])?
             .success()?;
-        let mut disk = Disk::default();
-        let (mut removed, mut added, mut names) = (vec![], vec![], vec![]);
+        let (mut removed, mut added) = (vec![], vec![]);
         for entry in entries(&all) {
             // Mode, id and stage, a tab, and the name.
             let tab = entry.iter().position(|b| *b == b'\t').ok_or(Fault)?;
             let (about, old) = (&entry[..tab], &entry[tab + 1..]);
-            let new = disk.name(dir, path(old));
+            let new = disk.name(dir, &path(old))?;
             let new = new.as_os_str().as_bytes();
             if new == old {
                 continue;
@@ -76,18 +77,9 @@ impl Index {
             let id = about.split(|b| *b == b' ').nth(1).ok_or(Fault)?;
             removed.extend([b"0 ", &*vec![b'0'; id.len()], b"\t", old, b"\0"].concat());
             added.extend([about, b"\t", new, b"\0"].concat());
-            names.extend([old, new].map(path));
         }
-        if names.is_empty() {
+        if removed.is_empty() {
             return Ok(());
-        }
-        let known = git.read(dir, &["ls-tree", "-r", "-z", "--name-only", base])?;
-        let known: HashSet<_> = entries(&known).map(path).collect();
-        if names
-            .chunks(2)
-            .any(|pair| pair.iter().all(|it| known.contains(it)))
-        {
-            return Err(TaskError::Refused(NOT_EVERY_FILE));
         }
         removed.extend(added);
         let change = ["update-index", "-z", "--index-info"];
@@ -96,28 +88,54 @@ impl Index {
     }
 }
 
-/// The names in each folder of a working copy, as far as they were asked for.
-#[derive(Default)]
-struct Disk(HashMap<PathBuf, HashSet<OsString>>);
+/// How the names of the base are written on the disk.
+struct Disk {
+    /// The files of the base and all their folders.
+    base: HashSet<PathBuf>,
+    /// The names in each folder of the working copy, as far as they were asked for.
+    folders: HashMap<PathBuf, HashSet<OsString>>,
+}
 
 impl Disk {
-    /// The name of a file with the case that it has on the disk.
-    fn name(&mut self, dir: &Path, name: PathBuf) -> PathBuf {
-        let mut found = PathBuf::new();
-        for part in &name {
-            let there = self.0.entry(found.clone()).or_insert_with(|| {
-                let names = fs::read_dir(dir.join(&found)).into_iter().flatten();
+    fn of(files: impl Iterator<Item = PathBuf>) -> Self {
+        let mut base = HashSet::new();
+        for file in files {
+            for part in file.ancestors() {
+                if !base.insert(part.to_owned()) {
+                    break;
+                }
+            }
+        }
+        Self {
+            base,
+            folders: HashMap::new(),
+        }
+    }
+
+    /// The name of a file with the case that it has now.
+    fn name(&mut self, dir: &Path, name: &Path) -> Result<PathBuf, TaskError> {
+        let (mut new, mut there) = (PathBuf::new(), PathBuf::new());
+        for part in name {
+            let names = self.folders.entry(there.clone()).or_insert_with(|| {
+                let names = fs::read_dir(dir.join(&there)).into_iter().flatten();
                 names.filter_map(|it| Some(it.ok()?.file_name())).collect()
             });
             let lower = |name: &OsStr| name.to_string_lossy().to_lowercase();
-            let other = if there.contains(part) {
+            let other = if names.contains(part) {
                 None
             } else {
-                there.iter().find(|it| lower(it) == lower(part))
+                names.iter().find(|it| lower(it) == lower(part))
             };
-            found.push(other.map_or(part, |it| it));
+            there.push(other.map_or(part, |it| it));
+            // The base can have both names of a folder. Then nobody has renamed it.
+            let renamed = other.filter(|_| !self.base.contains(&there));
+            new.push(renamed.map_or(part, |it| it));
         }
-        found
+        // Two files of the base that are one on this disk.
+        if there != name && self.base.contains(&there) && self.base.contains(name) {
+            return Err(TaskError::Refused(NOT_EVERY_FILE));
+        }
+        Ok(new)
     }
 }
 

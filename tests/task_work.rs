@@ -660,15 +660,25 @@ async fn a_name_that_changes_only_its_case_is_a_change() {
     let made = version(&host, &task, Action::Start).await;
     assert!(names(&made).contains("foo.txt"));
 
-    // Of two such names this disk has only one. Neither may be lost without a word.
+    // Files of two folders that are one on this disk: nobody has renamed them.
     let id = git(&shop.repo, &["rev-parse", "HEAD:price.txt"]);
-    let entry = format!("100644,{id},Price.txt");
-    git(
-        &shop.repo,
-        &["update-index", "--add", "--cacheinfo", &entry],
-    );
-    git(&shop.repo, &["commit", "-q", "-m", "two"]);
-    shop.code.set_sha(&shop.tip());
+    let also = |names: &[&str]| {
+        for name in names {
+            let entry = format!("100644,{id},{name}");
+            let add = ["update-index", "--add", "--cacheinfo", &entry];
+            git(&shop.repo, &add);
+        }
+        git(&shop.repo, &["commit", "-q", "-m", "more"]);
+        shop.code.set_sha(&shop.tip());
+    };
+    also(&["old/in/c.txt", "Old/In/d.txt"]);
+    let task = create(&host, &project, "Both", None, &[makes("a.txt", "a")]).await;
+    let made = version(&host, &task, Action::Start).await;
+    let changed = ["diff", "--name-status", &made.base, &made.commit];
+    assert_eq!(git(&shop.repo, &changed), "A\ta.txt");
+
+    // Of two such files this disk has only one. Neither may be lost without a word.
+    also(&["Price.txt"]);
     let task = create(&host, &project, "Two", None, &[makes("a.txt", "a")]).await;
     let report = attempt(&host, &task, Action::Start).await;
     assert_eq!(report.phase, Phase::Held, "{report:?}");
