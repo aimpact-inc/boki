@@ -4,7 +4,9 @@
 use serde::{Deserialize, Serialize};
 
 use super::Phase;
-use crate::tasks::{Basis, CheckGap, Entry, Missing, Stage, Step, TaskState, Verdict, Worth};
+use crate::tasks::{
+    Allowance, Basis, CheckGap, Entry, Missing, Stage, Step, Switch, TaskState, Verdict, Worth,
+};
 
 #[cfg(target_os = "macos")]
 mod drive;
@@ -38,6 +40,8 @@ pub enum Ground {
     Unfinished,
     /// The project has changed the check since its last result.
     OtherDefinition,
+    /// The user has queued the task.
+    Queued,
 }
 
 /// Kept before Boki does something by itself, for good. The attempts are counted from these.
@@ -51,7 +55,7 @@ pub struct Intent {
     pub step: AutoStep,
     pub ground: Ground,
     pub at: u64,
-    /// Also the id of its result in the record.
+    /// Also the id of its result in the record. For a run it is the thread.
     #[serde(skip)]
     pub request: String,
 }
@@ -77,6 +81,24 @@ pub enum Place {
     Other,
 }
 
+/// A task that another one waits for, and that is not finished.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Before {
+    pub title: String,
+    /// It was cancelled, or only a newer Boki can read it. Waiting would be for nothing.
+    pub is_gone: bool,
+}
+
+/// What the start of a task that the user has queued depends on.
+#[derive(Clone, Copy, Debug)]
+pub struct Queue<'a> {
+    /// How many starts the project has left.
+    pub left: u32,
+    pub before: &'a [Before],
+    /// No other agent works.
+    pub is_free: bool,
+}
+
 /// All that the decision about one task depends on.
 #[derive(Clone, Debug)]
 pub struct Snapshot<'a> {
@@ -86,6 +108,8 @@ pub struct Snapshot<'a> {
     pub phase: Option<Phase>,
     /// See [`TaskAction::Automatic`](crate::tasks::TaskAction).
     pub on: bool,
+    /// None: the user has not queued it as it is now.
+    pub queue: Option<Queue<'a>>,
     /// See [`TaskAction::PauseAll`](crate::tasks::TaskAction).
     pub paused: bool,
     /// What the user has stopped last.
@@ -130,6 +154,10 @@ pub struct Due {
 pub enum Waits {
     /// Another check runs.
     Turn,
+    /// Another agent works.
+    Agent,
+    /// For the tasks that come first.
+    Tasks,
     /// For `hc` or GitHub.
     Access,
     /// It could not begin. This is when Boki tries again.
@@ -146,6 +174,10 @@ pub enum Need {
     Unkept,
     /// It takes model use, which nobody has allowed.
     CostsModel,
+    /// It is queued, and the project has no start left.
+    Starts,
+    /// It is queued behind a task that will not be finished.
+    Before,
     /// A result is too old. Doing it again before anybody looks would only make another old one.
     Expired,
     Rules,
@@ -181,7 +213,15 @@ pub enum Idle {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Automation {
     pub on: bool,
+    /// Whether the user has queued it.
+    pub queued: Switch,
+    /// What Boki may start in its project.
+    pub starts: Allowance,
+    /// The tasks that this one waits for. Empty once it has a version.
+    pub before: Vec<Before>,
     pub next: Next,
+    /// Why the last try could not begin, until one does.
+    pub failed: Option<String>,
     /// All that it has begun so far, the oldest first.
     pub begun: Vec<Intent>,
 }
@@ -223,6 +263,39 @@ impl Stop {
     }
 }
 
+/// What the start of a queued task still needs.
+fn start(it: &Snapshot, queue: Queue) -> Next {
+    let needs = |why| Next::NeedsYou(Some(AutoStep::Run), why);
+    if it.verdict.missing.contains(&Missing::RecordFull) {
+        return Next::NeedsYou(None, Need::RecordFull);
+    }
+    if !it.verdict.allows(Step::Submit) {
+        return Next::NeedsYou(None, Need::Look);
+    }
+    if queue.left == 0 {
+        return needs(Need::Starts);
+    }
+    if queue.before.iter().any(|it| it.is_gone) {
+        return needs(Need::Before);
+    }
+    let due = Due {
+        step: AutoStep::Run,
+        ground: Ground::Queued,
+        attempt: 1,
+    };
+    if !queue.before.is_empty() {
+        Next::Waits(due, Waits::Tasks)
+    } else if !it.ready {
+        Next::Waits(due, Waits::Access)
+    } else if it.now < it.not_before {
+        Next::Waits(due, Waits::Until(it.not_before))
+    } else if !queue.is_free {
+        Next::Waits(due, Waits::Agent)
+    } else {
+        Next::Now(due)
+    }
+}
+
 pub fn next(it: &Snapshot) -> Next {
     use Next::{NeedsYou, Nothing};
     let verdict = it.verdict;
@@ -241,7 +314,7 @@ pub fn next(it: &Snapshot) -> Next {
             attempt: attempt(it.intents.unwrap_or_default(), intent),
         };
     }
-    if !it.on {
+    if !it.on && it.queue.is_none() {
         return Nothing(Idle::Off);
     }
     if it.basis.task.state == TaskState::Cancelled {
@@ -269,11 +342,16 @@ pub fn next(it: &Snapshot) -> Next {
         return match it.phase {
             _ if verdict.stage == Stage::Blocked => NeedsYou(None, Need::Blocked),
             Some(Phase::Held) => NeedsYou(None, Need::Look),
+            // They queued it after anything that they stopped.
+            _ if let Some(queue) = it.queue => start(it, queue),
             Some(Phase::Stopped) => NeedsYou(Some(AutoStep::Run), Need::Stopped),
             _ if is_stopped => NeedsYou(Some(AutoStep::Run), Need::Stopped),
             _ => costs(AutoStep::Run),
         };
     };
+    if !it.on {
+        return Nothing(Idle::Off);
+    }
     if it.place == Place::User {
         return Nothing(Idle::Checking);
     }
@@ -407,14 +485,14 @@ pub fn next(it: &Snapshot) -> Next {
     )
 }
 
-/// A task whose [`Next::Now`] waits for the one place.
+/// A task whose [`Next::Now`] waits for the one place, that for checks or that for agents.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ready {
     pub task: String,
     pub project: String,
     /// A check of this version has a result that counts, and the next one is not a retry.
     pub is_begun: bool,
-    /// Since when there is this version.
+    /// Since when there is this version, or the place of a task that has none among the tasks.
     pub since: u64,
     /// When Boki last began something by itself in this project. 0: not lately.
     pub served: u64,

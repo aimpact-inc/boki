@@ -28,6 +28,13 @@ pub struct ReviewProfile {
     pub hash: String,
 }
 
+impl ReviewProfile {
+    pub(super) fn is_well_formed(&self) -> bool {
+        byok_wire::v9::common::ProviderProfileRef::new(&self.name).is_ok()
+            && byok_wire::v9::common::ContentHash::new(&self.hash).is_ok()
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rules {
     pub checks: Vec<Check>,
@@ -151,11 +158,10 @@ impl Rules {
         };
         let mut chosen = BTreeSet::new();
         if self.review_profiles.len() != required
-            || self.review_profiles.iter().any(|profile| {
-                !chosen.insert(&profile.name)
-                    || byok_wire::v9::common::ProviderProfileRef::new(&profile.name).is_err()
-                    || byok_wire::v9::common::ContentHash::new(&profile.hash).is_err()
-            })
+            || self
+                .review_profiles
+                .iter()
+                .any(|profile| !chosen.insert(&profile.name) || !profile.is_well_formed())
         {
             return refused("Choose distinct provider profiles for cross-model review.");
         }

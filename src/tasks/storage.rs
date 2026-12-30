@@ -213,8 +213,10 @@ impl TaskStore {
             return Err(TaskError::NoProject);
         }
         let mut automatic = std::collections::BTreeMap::new();
+        let mut starts = std::collections::BTreeMap::new();
         for project in &projects {
             automatic.insert(project.id.clone(), self.automatic(project).await?);
+            starts.insert(project.id.clone(), self.allowance(project).await?);
         }
         let bound: Vec<_> = projects
             .iter()
@@ -265,6 +267,8 @@ impl TaskStore {
             active: None,
             automatic,
             pause: self.paused().await?,
+            starts,
+            queued: BTreeSet::new(),
             approval_owners: Default::default(),
             projects,
             projects_needing_verification,
@@ -305,8 +309,11 @@ impl TaskStore {
             }
             TaskAction::Create { project, .. }
             | TaskAction::Rules { project, .. }
-            | TaskAction::Automatic { project, .. } => project.clone(),
-            TaskAction::Change { task, .. } => self.task(task).await?.project,
+            | TaskAction::Automatic { project, .. }
+            | TaskAction::AllowStarts { project, .. } => project.clone(),
+            TaskAction::Change { task, .. } | TaskAction::Queue { task, .. } => {
+                self.task(task).await?.project
+            }
             TaskAction::PauseAll { .. } => return self.switch(action).await,
         };
         let owner = self.project(&project_id).await?;
@@ -369,7 +376,10 @@ impl TaskStore {
                 revision,
                 rules,
             } => self.set_rules(project, *revision, rules.clone()).await,
-            TaskAction::Automatic { .. } | TaskAction::PauseAll { .. } => self.switch(action).await,
+            TaskAction::Automatic { .. }
+            | TaskAction::PauseAll { .. }
+            | TaskAction::AllowStarts { .. }
+            | TaskAction::Queue { .. } => self.switch(action).await,
         }?;
         decision.checks.push(RowCheck {
             area: PROJECTS.into(),
@@ -932,7 +942,7 @@ fn cursor(task: &Task) -> TaskCursor {
     }
 }
 
-fn check(task: &Task) -> RowCheck {
+pub(super) fn check(task: &Task) -> RowCheck {
     RowCheck {
         area: TASKS.into(),
         key: task.id.clone(),

@@ -353,6 +353,8 @@ impl Desk {
                             view.phases = old.phases;
                             old.stages.append(&mut view.stages);
                             view.stages = old.stages;
+                            old.queued.append(&mut view.queued);
+                            view.queued = old.queued;
                         }
                         self.active.set(view.active.clone());
                         self.board.set(Some(view));
@@ -1338,7 +1340,13 @@ fn list(d: Desk) -> impl IntoElement {
                             (stage, phase) => phase.map(|(_, word)| word).or(stage),
                         };
                         let other = board.other_runs.contains(&t.id);
-                        let state = if other { Some("code.otherBoki") } else { state };
+                        let state = if other {
+                            Some("code.otherBoki")
+                        } else if board.queued.contains(&t.id) {
+                            Some("queue.queued")
+                        } else {
+                            state
+                        };
                         let detail = if let Some(state) = state {
                             format!("{} · {}", tr(state), project).into()
                         } else if t.pause_reason.is_empty() {
@@ -1605,10 +1613,14 @@ fn detail(d: Desk, task: Task) -> impl IntoElement {
     }) {
         top = top.child(caption(project_name(&p)));
     }
-    if !task.dependencies.is_empty() {
-        let count = task.dependencies.len();
-        top = top.child(caption(move || trf!("code.waitsForTasks", count = count)));
-    }
+    let before = computed(move || {
+        d.work
+            .with(|it| it.as_ref().map_or(0, |it| it.automatic.before.len()))
+    });
+    top = top.child(when(
+        move || before.get() > 0,
+        move || caption(move || trf!("code.waitsForTasks", count = before.get())),
+    ));
     if !task.brief.goal.is_empty() {
         top = top.child(label(task.brief.goal.clone()));
     }
@@ -1822,11 +1834,18 @@ fn may_run(work: &Work) -> bool {
     work.verdict.candidate.is_none() && work.verdict.steps.contains(&Step::Submit)
 }
 
+/// All tasks that this one waits for are finished.
+fn before_is_done(d: Desk) -> bool {
+    d.work
+        .with(|it| it.as_ref().is_some_and(|it| it.automatic.before.is_empty()))
+}
+
 fn run_panel(d: Desk, task: Task) -> impl IntoElement {
     let inspect = task.clone();
     let run = task.clone();
     let again = task.clone();
-    let available = task.state == TaskState::Todo && task.dependencies.is_empty();
+    let available = task.state == TaskState::Todo;
+    let queue = task.clone();
     let report = computed(move || d.run.get());
     // A version is sent back first.
     let is_free = computed(move || {
@@ -1834,6 +1853,7 @@ fn run_panel(d: Desk, task: Task) -> impl IntoElement {
             && d.inspected.get()
             && !d.running()
             && !d.active.with(Option::is_some)
+            && before_is_done(d)
             && d.work.with(|it| it.as_ref().is_some_and(may_run))
     });
     let next = computed(move || {
@@ -1895,6 +1915,7 @@ fn run_panel(d: Desk, task: Task) -> impl IntoElement {
                         )
                     },
                 ))
+                .child(automatic::queue_button(d, queue))
                 .child(when(move || d.running(), move || d.safe_stop()))
                 .child(quiet_btn(
                     "task-inspect",

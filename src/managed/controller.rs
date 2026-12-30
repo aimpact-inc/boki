@@ -1,17 +1,18 @@
 use super::candidate::Made;
 use super::{Action, Phase, Report, candidate, checkout};
-use crate::bridge::PersonalHostBridge;
+use crate::bridge::CodeHost;
 use crate::command::Tools;
 use crate::execution::{self, Launch, Receipt};
 use crate::rows::{json_change, keys};
 use crate::tasks::{
-    Agent, By, Project, Step, Task, TaskAction, TaskChange, TaskError, TaskState, TaskStore, decide,
+    Agent, By, Project, ReviewProfile, Step, Task, TaskAction, TaskChange, TaskError, TaskState,
+    TaskStore, decide,
 };
 use byok_bot_collaboration::{PersonId, ThreadId, rules::Ending, views::Views};
 use byok_kernel::TenantId;
 use byok_store::{
     SqliteStore,
-    runs::{Place, RunStore, write_rows},
+    runs::{Place, RowChange, RowCheck, RunStore, write_rows},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -65,6 +66,15 @@ pub(super) struct Content {
     pub base: String,
     /// Who worked on it, as far as no version tells.
     pub makers: Vec<By>,
+}
+
+/// What lets Boki start a run by itself, for the commit that makes it.
+pub(super) struct Grant {
+    /// The only one that the user has allowed for it.
+    pub service: ReviewProfile,
+    pub checks: Vec<RowCheck>,
+    pub rows: Vec<RowChange>,
+    pub intent: super::advance::Intent,
 }
 
 impl Run {
@@ -207,6 +217,15 @@ impl Controller {
         run: &mut Run,
         previous: Option<&Run>,
     ) -> Result<(), TaskError> {
+        self.save_with(run, previous, (vec![], vec![])).await
+    }
+
+    async fn save_with(
+        &self,
+        run: &mut Run,
+        previous: Option<&Run>,
+        (checks, more): (Vec<RowCheck>, Vec<RowChange>),
+    ) -> Result<(), TaskError> {
         let mut index = vec![
             Place {
                 index: "runs".into(),
@@ -249,7 +268,8 @@ impl Controller {
                 vec![],
             )?);
         }
-        write_rows(&*self.db, &self.tenant, vec![], changes).await?;
+        changes.extend(more);
+        write_rows(&*self.db, &self.tenant, checks, changes).await?;
         run.version = Some(run.version.unwrap_or(0) + 1);
         Ok(())
     }
@@ -290,10 +310,7 @@ impl Controller {
         action: &TaskAction,
     ) -> Result<Option<MutexGuard<'_, ()>>, TaskError> {
         // What only touches the switches waits for nobody.
-        if matches!(
-            action,
-            TaskAction::Automatic { .. } | TaskAction::PauseAll { .. }
-        ) {
+        if action.is_switch() {
             return Ok(None);
         }
         let guard = self.gate.lock().await;
@@ -320,14 +337,12 @@ impl Controller {
         Ok(Some(guard))
     }
 
-    /// Whether the run is still for this task and this project. Its base may be behind by now: that
-    /// is for the verdict, and must not hold up the work on it.
+    /// Whether the run is still for this task and this project. Its base may be behind by now, and
+    /// what came first can be open again: that must not hold up the work on it.
     async fn verify_run(&self, run: &Run) -> Result<(Task, Project, PathBuf, String), TaskError> {
         let (task, project, ready, github) = self.tasks.verified_task(&run.task).await?;
-        if task.state != TaskState::Todo || !task.dependencies.is_empty() {
-            return Err(TaskError::Refused(
-                "Resume the task and resolve its dependencies first.",
-            ));
+        if task.state != TaskState::Todo {
+            return Err(TaskError::Refused("Resume the task first."));
         }
         if ready.core_id != run.core
             || project.revision != run.project_revision
@@ -421,20 +436,21 @@ impl Controller {
         Ok(Some(guard))
     }
 
-    /// `guard` is given back before the working copy is made.
-    async fn prepare(
+    /// `guard` is given back before the working copy is made. Without a `grant` the user starts it.
+    pub(super) async fn prepare(
         self: &Arc<Self>,
         guard: MutexGuard<'_, ()>,
-        host: &PersonalHostBridge,
+        host: &CodeHost,
         task: &Task,
         previous: Option<Run>,
+        grant: Option<Grant>,
     ) -> Result<Run, TaskError> {
         if task.state != TaskState::Todo {
             return Err(error("Resume the task before starting it."));
         }
-        if !task.dependencies.is_empty() {
-            return Err(error(
-                "Resolve this task’s dependencies before starting it.",
+        if !self.before(task).await?.is_empty() {
+            return Err(TaskError::Refused(
+                "Finish the tasks that this one waits for first.",
             ));
         }
         for mut prior in self.pending().await? {
@@ -445,7 +461,8 @@ impl Controller {
                 ));
             }
         }
-        host.require_code_worker().await?;
+        let service = grant.as_ref().map(|grant| grant.service.clone());
+        host.require_code_worker(service.as_ref()).await?;
         let (current, project, ready, github) = self.tasks.verified_task(&task.id).await?;
         if current.revision != task.revision {
             return Err(TaskError::Stale);
@@ -520,7 +537,15 @@ impl Controller {
             return Err(TaskError::Stale);
         };
         // Commit the intent before creating a directory. Recovery never repeats a launch.
-        self.save(&mut run, previous.as_ref()).await?;
+        let beside = match grant {
+            None => (vec![], vec![]),
+            Some(mut grant) => {
+                grant.intent.request = run.report.thread.clone();
+                grant.rows.push(grant.intent.row()?);
+                (grant.checks, grant.rows)
+            }
+        };
+        self.save_with(&mut run, previous.as_ref(), beside).await?;
         drop(guard);
         let tools = self.tools();
         let opened = blocking(move || checkout::open(&tools, &project, &path, &begins_at)).await;
@@ -537,7 +562,7 @@ impl Controller {
                 run.set(Phase::Preparing, "Waiting for the Device");
                 self.save(&mut run, None).await?;
                 if let Err(e) = host
-                    .start_code_thread(&run.report.thread, task, &more)
+                    .start_code_thread(&run.report.thread, task, &more, service)
                     .await
                 {
                     run.set(Phase::Uncertain, e.to_string());
@@ -764,7 +789,7 @@ impl Controller {
 
     pub(crate) async fn manage(
         self: &Arc<Self>,
-        host: &PersonalHostBridge,
+        host: &CodeHost,
         id: &str,
         revision: u64,
         action: Action,
@@ -786,7 +811,7 @@ impl Controller {
         if action == Action::Start && open.is_none()
             || matches!(action, Action::Retry(_)) && open == Some(false)
         {
-            let run = self.prepare(guard, host, &task, previous).await?;
+            let run = self.prepare(guard, host, &task, previous, None).await?;
             self.driver.nudge();
             return Ok(Some(run.report));
         }
@@ -844,6 +869,7 @@ impl Controller {
         let mut approval_owners = BTreeMap::new();
         let mut approval_projects = BTreeMap::new();
         let (mut phases, mut others) = (BTreeMap::new(), vec![]);
+        let mut generations = BTreeMap::new();
         let index = if query.approvals_only { ACTIVE } else { "runs" };
         for id in keys(&*self.db, &self.tenant, AREA, index, "").await? {
             let mut run = match self.load(&id).await {
@@ -877,6 +903,7 @@ impl Controller {
                     },
                 );
             }
+            generations.insert(id.clone(), run.report.generation);
             phases.insert(id, run.report.phase);
         }
         drop(guard);
@@ -892,6 +919,12 @@ impl Controller {
         }
         let (stages, unread) = self.stages(phases.keys()).await?;
         let mut view = self.tasks.with_runs(&ready, query, phases, stages).await?;
+        for task in &view.tasks {
+            let generation = generations.get(&task.id).copied().unwrap_or(0);
+            if task.state == TaskState::Todo && self.tasks.queued(task, generation).await?.on {
+                view.queued.insert(task.id.clone());
+            }
+        }
         view.active = active;
         view.approval_owners = approval_owners;
         others.extend(unread);

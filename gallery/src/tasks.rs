@@ -1,11 +1,11 @@
 //! Made-up tasks in every state that their page can show. The verdicts are the real ones.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use boki_app::managed::advance::{
-    AutoStep, Automation, Ground, Intent, Place, Snapshot, Stop, Waits,
+    AutoStep, Automation, Before, Ground, Intent, Place, Queue, Snapshot, Stop, Waits,
 };
 use boki_app::managed::{
     Action, Checking, OnNewBase, Phase, Picture, REVIEWER, Report, Reviewing, UnkeptReview, Work,
@@ -13,8 +13,8 @@ use boki_app::managed::{
 };
 use boki_app::store::StoreBackend;
 use boki_app::tasks::{
-    Agent, Answer, Basis, Brief, By, Candidate, Carried, Check, Entry, Evidence, Fact, Finding,
-    GitHubBinding, Opinion, Origin, Outcome, Project, Record, Repository, Reviews, Round, Rules,
+    Agent, Allowance, Answer, Basis, Brief, By, Candidate, Carried, Check, Entry, Evidence, Fact, Finding,
+    GitHubBinding, Opinion, Origin, Outcome, Project, Record, Repository, ReviewProfile, Reviews, Round, Rules,
     Seat, Sender, Stage, StoredRules, Switch, Task, TaskAction, TaskCommand, TaskDone, TaskQuery,
     TaskState, TaskTotals, TaskView, decide,
 };
@@ -41,7 +41,7 @@ const ON: &str = "till";
 
 fn project_of(id: &str) -> Project {
     let mut project = project();
-    if id.starts_with("auto-") {
+    if id.starts_with("auto-") || matches!(id, "queue-behind" | "queue-failed") {
         project.id = ON.into();
         project.root = "/work/till".into();
         project.binding.as_mut().expect("a repository").full_name = "sample/till".into();
@@ -101,7 +101,7 @@ fn rules(id: &str) -> Rules {
     }
 }
 
-const TASKS: [(&str, &str, Option<Phase>); 47] = [
+const TASKS: [(&str, &str, Option<Phase>); 50] = [
     ("new", "Show prices with tax", None),
     (
         "running",
@@ -241,7 +241,13 @@ const TASKS: [(&str, &str, Option<Phase>); 47] = [
         "打印小票时合并相同的商品",
         Some(Phase::Ended),
     ),
+    ("queue-behind", "Send the day’s report by mail", None),
+    ("queue-failed", "把退款单独列在日报里", Some(Phase::Failed)),
+    ("queue-spent", "Colour the product groups", None),
 ];
+
+/// Those that wait for Boki to start them. The last one is in the project where it may start none.
+const QUEUED: [&str; 3] = ["queue-behind", "queue-failed", "queue-spent"];
 
 fn task(at: usize) -> Task {
     let (id, title, _) = TASKS[at];
@@ -736,11 +742,31 @@ fn work(id: &str) -> Work {
         candidate: Some("version-1".into()),
         run: None,
     };
+    let before = match id {
+        "queue-behind" => vec![Before {
+            title: "Count the coins at the end of a day".into(),
+            is_gone: false,
+        }],
+        _ => vec![],
+    };
+    let starts = STARTS.with_borrow(|all| all[&basis.project.id].clone());
+    let queued = QUEUED_NOW.with_borrow(|all| Switch {
+        on: all.iter().any(|it| it == id),
+        revision: 1,
+    });
     let snapshot = Snapshot {
         basis: &basis,
         verdict: &verdict,
-        phase: Some(Phase::Ended),
+        phase: match id {
+            id if id.starts_with("queue-") => TASKS.iter().find(|it| it.0 == id).and_then(|it| it.2),
+            _ => Some(Phase::Ended),
+        },
         on,
+        queue: queued.on.then_some(Queue {
+            left: starts.left,
+            before: &before,
+            is_free: true,
+        }),
         paused: PAUSED.with(|it| it.get().on),
         stop: (id == "auto-stopped").then_some(&stop),
         thread: None,
@@ -756,16 +782,22 @@ fn work(id: &str) -> Work {
         },
         intents: Some(&intents),
         ready: id != "auto-access",
-        not_before: if id == "auto-later" {
-            now() + 24 * 60 * MINUTE
-        } else {
-            0
+        not_before: match id {
+            "auto-later" => now() + 24 * 60 * MINUTE,
+            "queue-failed" => now() + 5 * MINUTE,
+            _ => 0,
         },
         now: now(),
     };
     let automatic = Automation {
         on,
         next: boki_app::managed::advance::next(&snapshot),
+        failed: (id == "queue-failed").then(|| {
+            "The local delivery branch is behind GitHub. Update it first.".to_owned()
+        }),
+        queued,
+        starts,
+        before,
         begun: intents.clone(),
     };
     let unkept_reviews = match id {
@@ -830,6 +862,15 @@ thread_local! {
     static SHOP_ON: Cell<Switch> = const { Cell::new(Switch { on: false, revision: 0 }) };
     static ON_NOW: Cell<Switch> = const { Cell::new(Switch { on: true, revision: 1 }) };
     static PAUSED: Cell<Switch> = const { Cell::new(Switch { on: false, revision: 0 }) };
+    static STARTS: RefCell<BTreeMap<String, Allowance>> = RefCell::new(BTreeMap::from([
+        ("shop".into(), Allowance::default()),
+        (ON.into(), Allowance {
+            left: 3,
+            service: Some(ReviewProfile { name: "work".into(), hash: "gallery-work".into() }),
+            revision: 1,
+        }),
+    ]));
+    static QUEUED_NOW: RefCell<Vec<String>> = RefCell::new(QUEUED.map(Into::into).into());
 }
 
 pub struct Tasks;
@@ -848,6 +889,8 @@ impl StoreBackend for Tasks {
                 (ON.into(), ON_NOW.with(Cell::get)),
             ]),
             pause: PAUSED.with(Cell::get),
+            starts: STARTS.with_borrow(Clone::clone),
+            queued: QUEUED_NOW.with_borrow(|all| all.iter().cloned().collect()),
             tasks: (0..TASKS.len()).map(task).collect(),
             phases: phases.collect(),
             stages,
@@ -882,7 +925,35 @@ impl StoreBackend for Tasks {
     }
 
     fn task_command(&self, command: TaskCommand, answer: Answer<TaskDone>) {
+        let done = |id: String, revision| TaskDone {
+            id,
+            revision,
+            created: false,
+        };
         let (switch, now) = match command.action {
+            TaskAction::AllowStarts { project, allow, .. } => {
+                let revision = STARTS.with_borrow_mut(|all| {
+                    let known = all.entry(project.clone()).or_default();
+                    *known = Allowance {
+                        left: allow.as_ref().map_or(0, |it| it.count),
+                        service: allow.map(|it| it.service),
+                        revision: known.revision + 1,
+                    };
+                    known.revision
+                });
+                let _ = answer.send(Ok(done(project, revision)));
+                return;
+            }
+            TaskAction::Queue { task, on, .. } => {
+                QUEUED_NOW.with_borrow_mut(|all| {
+                    all.retain(|it| *it != task);
+                    if on.is_some() {
+                        all.push(task.clone());
+                    }
+                });
+                let _ = answer.send(Ok(done(task, 1)));
+                return;
+            }
             TaskAction::Automatic { project, on, .. } if project == ON => (&ON_NOW, on.is_some()),
             TaskAction::Automatic { on, .. } => (&SHOP_ON, on.is_some()),
             TaskAction::PauseAll { on, .. } => (&PAUSED, on),
@@ -893,11 +964,7 @@ impl StoreBackend for Tasks {
             it.set(Switch { on: now, revision });
             revision
         });
-        let _ = answer.send(Ok(TaskDone {
-            id: String::new(),
-            revision,
-            created: false,
-        }));
+        let _ = answer.send(Ok(done(String::new(), revision)));
     }
 
     fn check_output(&self, task: String, evidence: String, answer: Answer<String>) {

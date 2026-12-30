@@ -11,15 +11,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use boki_app::bridge::PersonalHostBridge;
 use boki_app::managed::advance::{
-    AutoStep, Due, Ground, Idle, Intent, Need, Next, Place, Ready, Snapshot, Stop, TRIES_MAX,
-    Waits, first, next,
+    AutoStep, Before, Due, Ground, Idle, Intent, Need, Next, Place, Queue, Ready, Snapshot, Stop,
+    TRIES_MAX, Waits, first, next,
 };
 use boki_app::managed::{Action, Phase, WorkAction};
 use boki_app::tasks::{
     Acceptance, Agent, Basis, Brief, By, Candidate, Check, Consent, Delivered, Entry, Evidence,
-    Fact, GitHubBinding, HostStep, Opinion, Origin, Outcome, Project, Record, Repository, Reviews,
-    Round, Rules, Seat, Stage, StoredRules, Submission, Task, TaskAction, TaskDone, TaskError,
-    TaskQuery, TaskState, decide,
+    Fact, GitHubBinding, HostStep, Opinion, Origin, Outcome, Project, Record, Repository,
+    ReviewProfile, Reviews, Round, Rules, Seat, Shown, Stage, Starts, StoredRules, Submission,
+    Task, TaskAction, TaskChange, TaskDone, TaskError, TaskQuery, TaskState, decide,
 };
 use byok_store::SqliteStore;
 use byok_store::runs::RunStore as _;
@@ -39,6 +39,8 @@ struct Case {
     delivered: Delivered,
     phase: Option<Phase>,
     on: bool,
+    /// How many starts are left, what comes first, and whether no agent works.
+    queue: Option<(u32, Vec<Before>, bool)>,
     paused: bool,
     /// The version, or the run, that the user stopped.
     stop: Option<Stop>,
@@ -158,6 +160,7 @@ impl Case {
             delivered: Delivered::No,
             phase: Some(Phase::Ended),
             on: true,
+            queue: None,
             paused: false,
             stop: None,
             place: Place::Free,
@@ -280,6 +283,11 @@ impl Case {
             verdict: &decide(&basis.record, &facts),
             phase: self.phase,
             on: self.on,
+            queue: self.queue.as_ref().map(|(left, before, is_free)| Queue {
+                left: *left,
+                before,
+                is_free: *is_free,
+            }),
             paused: self.paused,
             stop: self.stop.as_ref(),
             thread: self.phase.map(|_| "run"),
@@ -586,6 +594,99 @@ fn one_decision_for_every_state_of_a_task() {
     ] {
         let case = accepted().having(|it| it.delivered = delivered);
         assert_eq!(case.next(), Nothing(idle));
+    }
+}
+
+#[test]
+fn a_queued_task_starts_only_when_all_that_it_needs_is_there() {
+    use Next::{NeedsYou, Nothing, Now, Waits as Waiting};
+    let before = |is_gone| {
+        vec![Before {
+            title: "first".into(),
+            is_gone,
+        }]
+    };
+    // The checks of the project are not switched on: that is another consent.
+    let queued = || {
+        Case::new().having(|it| {
+            (it.record, it.phase, it.on) = (vec![], None, false);
+            it.queue = Some((1, vec![], true));
+        })
+    };
+    let run = || Due {
+        step: AutoStep::Run,
+        ground: Ground::Queued,
+        attempt: 1,
+    };
+    let needs = |why| NeedsYou(Some(AutoStep::Run), why);
+    let cases: Vec<(&str, Case, Next)> = vec![
+        ("its turn", queued(), Now(run())),
+        (
+            "a run before failed, and then the user queued it",
+            queued().having(|it| it.phase = Some(Phase::Failed)),
+            Now(run()),
+        ),
+        (
+            "they stopped a run before that",
+            queued().having(|it| {
+                it.phase = Some(Phase::Stopped);
+                it.stop = stop(None, Some("run"));
+            }),
+            Now(run()),
+        ),
+        (
+            "no start is left",
+            queued().having(|it| it.queue = Some((0, vec![], true))),
+            needs(Need::Starts),
+        ),
+        (
+            "another task comes first",
+            queued().having(|it| it.queue = Some((1, before(false), true))),
+            Waiting(run(), Waits::Tasks),
+        ),
+        (
+            "what comes first was cancelled",
+            queued().having(|it| it.queue = Some((1, before(true), true))),
+            needs(Need::Before),
+        ),
+        (
+            "another agent works",
+            queued().having(|it| it.queue = Some((1, vec![], false))),
+            Waiting(run(), Waits::Agent),
+        ),
+        (
+            "GitHub is away",
+            queued().having(|it| it.ready = false),
+            Waiting(run(), Waits::Access),
+        ),
+        (
+            "it could not begin",
+            queued().having(|it| it.not_before = NOW + 1),
+            Waiting(run(), Waits::Until(NOW + 1)),
+        ),
+        (
+            "everything is held back",
+            queued().having(|it| it.paused = true),
+            Nothing(Idle::AllPaused),
+        ),
+        (
+            "the task is paused",
+            queued().having(|it| it.task = TaskState::Paused),
+            Nothing(Idle::TaskPaused),
+        ),
+        (
+            "its agent works",
+            queued().having(|it| it.phase = Some(Phase::Running)),
+            Nothing(Idle::Running),
+        ),
+        (
+            "nobody queued it",
+            queued().having(|it| it.queue = None),
+            Nothing(Idle::Off),
+        ),
+    ];
+    for (name, case, expected) in cases {
+        assert_eq!(case.next(), expected, "{name}");
     }
 }
 
@@ -2007,4 +2108,429 @@ async fn of_26_projects_one_check_runs_and_every_project_gets_its_turn() {
     expected.extend([0, 0]);
     assert_eq!(ran, expected);
     host.shutdown().await;
+}
+
+// --- Queued tasks ---
+
+fn service(host: &PersonalHostBridge) -> ReviewProfile {
+    let mut all = host.providers().list().unwrap().into_iter().flatten();
+    let found = all.find(|it| it.binding.profile_ref.as_str() == "local");
+    ReviewProfile {
+        name: "local".into(),
+        hash: found.unwrap().binding.profile_hash.as_str().into(),
+    }
+}
+
+/// Boki may start so many queued tasks of the project.
+async fn allow(host: &PersonalHostBridge, project: &str, count: u32) {
+    let revision = board(host).await.starts[project].revision;
+    let action = TaskAction::AllowStarts {
+        project: project.into(),
+        revision,
+        allow: Some(Starts {
+            count,
+            service: service(host),
+            project: project_of(host, project).await.revision,
+        }),
+    };
+    let request = format!("allow-{project}-{revision}");
+    command(host, &request, action).await.unwrap();
+}
+
+/// As the page of the task sends it.
+async fn queue(host: &PersonalHostBridge, task: &TaskDone) -> TaskAction {
+    let report = host.manage(&task.id, task.revision, Action::Inspect).await;
+    TaskAction::Queue {
+        task: task.id.clone(),
+        revision: look(host, task).await.automatic.queued.revision,
+        on: Some(Shown {
+            task: task.revision,
+            run: report.unwrap().map_or(0, |it| it.generation),
+        }),
+    }
+}
+
+async fn enqueue(host: &PersonalHostBridge, task: &TaskDone) {
+    let action = queue(host, task).await;
+    let TaskAction::Queue { revision, .. } = &action else {
+        unreachable!()
+    };
+    let request = format!("queue-{}-{revision}", task.id);
+    command(host, &request, action).await.unwrap();
+}
+
+async fn change(host: &PersonalHostBridge, task: &mut TaskDone, change: TaskChange) {
+    let action = TaskAction::Change {
+        task: task.id.clone(),
+        revision: task.revision,
+        change,
+    };
+    let request = format!("change-{}-{}", task.id, task.revision);
+    *task = command(host, &request, action).await.unwrap();
+}
+
+/// How many runs there are of a task, as Boki keeps them.
+async fn runs_of(store: &SqliteStore, task: &TaskDone) -> u64 {
+    let run = row_of(store, "boki.code_run", &task.id).await;
+    run.map_or(0, |run| run["report"]["generation"].as_u64().unwrap())
+}
+
+/// Says yes to every agent, and never looks at a task.
+async fn put_up_alone(shop: &Shop, host: &PersonalHostBridge, task: &TaskDone) -> Candidate {
+    until("a version is there", async || {
+        approve(host).await;
+        record(shop, task).await.candidate().cloned()
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_queued_task_starts_once_when_the_one_before_it_is_finished() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let project = shop.project(&host).await;
+    let rules = Rules {
+        checks: vec![check("ok", "true")],
+        reviews: Some(Reviews::Waived {
+            ground: "small".into(),
+        }),
+        local_delivery: vec!["main".into()],
+        ..Rules::default()
+    };
+    let action = TaskAction::Rules {
+        project: project.clone(),
+        revision: 0,
+        rules,
+    };
+    command(&host, "rules", action).await.unwrap();
+    let task = async |title: &str| {
+        let calls = [makes(&format!("{title}.txt"), title)];
+        create(&host, &project, title, Some("main"), &calls).await
+    };
+    let first = task("first").await;
+    let mut second = task("second").await;
+    let (alone, third) = (task("alone").await, task("third").await);
+    let on = [first.id.clone()].into();
+    change(&host, &mut second, TaskChange::Depend { on }).await;
+
+    // Neither the queue nor the number is enough without the other, and nothing asks a model.
+    enqueue(&host, &second).await;
+    rests().await;
+    let next = look(&host, &second).await.automatic.next;
+    assert_eq!(
+        next,
+        Next::NeedsYou(Some(AutoStep::Run), Need::Starts),
+        "{next:?}"
+    );
+    allow(&host, &project, 1).await;
+    rests().await;
+    let next = look(&host, &second).await.automatic.next;
+    assert!(matches!(next, Next::Waits(_, Waits::Tasks)), "{next:?}");
+    let early = host
+        .manage(&second.id, second.revision, Action::Start)
+        .await;
+    assert!(refused(early).contains("waits for"));
+    assert_eq!(shop.model.requests(), Vec::<Value>::new());
+    let view = board(&host).await;
+    assert!(view.queued.contains(&second.id) && view.queued.len() == 1);
+
+    let made = version(&host, &first, Action::Start).await;
+    let work = checked(&host, &first, &made).await;
+    assert_eq!(work.verdict.stage, Stage::ToAccept);
+    rests().await;
+    let store = SqliteStore::open(&shop.root.join("state/host/byok.sqlite")).unwrap();
+    assert_eq!(runs_of(&store, &second).await, 0);
+    let work = host.work(&first.id, accept_and_merge(&work, 1)).await;
+    work.unwrap();
+    let next = put_up_alone(&shop, &host, &second).await;
+    assert_eq!(next.base, made.commit);
+
+    // The one start is used up. The other in the queue waits, and nobody has queued the last one.
+    enqueue(&host, &third).await;
+    rests().await;
+    assert_eq!(board(&host).await.starts[&project].left, 0);
+    let work = look(&host, &second).await;
+    let begun: Vec<_> = work.automatic.begun.iter().map(|it| &it.step).collect();
+    assert_eq!(begun, [&AutoStep::Run]);
+    assert!(!work.automatic.queued.on);
+    let all = [&first, &second, &third, &alone];
+    let mut counts = vec![];
+    for task in all {
+        counts.push(runs_of(&store, task).await);
+    }
+    assert_eq!(counts, [1, 1, 0, 0]);
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_agent_works_at_a_time_and_the_next_project_has_its_turn_alone() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    pause(&host, 0, true).await;
+    let mut tasks = vec![];
+    for n in [0, 0, 1] {
+        let (project, ..) = another(&shop, &host, n).await;
+        let title = format!("queued-{}", tasks.len());
+        let calls = [makes(&format!("{title}.txt"), "x")];
+        let task = create(&host, &project, &title, None, &calls).await;
+        enqueue(&host, &task).await;
+        tasks.push(task);
+        if board(&host).await.starts[&project].left == 0 {
+            allow(&host, &project, 3).await;
+        }
+    }
+    let store = SqliteStore::open(&shop.root.join("state/host/byok.sqlite")).unwrap();
+    pause(&host, 1, false).await;
+    until("an agent asks", async || {
+        let asks = host.snapshot().await.unwrap().pending_approvals;
+        (!asks.is_empty()).then_some(())
+    })
+    .await;
+    rests().await;
+    let mut counts = vec![];
+    for task in &tasks {
+        counts.push(runs_of(&store, task).await);
+    }
+    assert_eq!(counts, [1, 0, 0]);
+    let next = look(&host, &tasks[2]).await.automatic.next;
+    assert!(matches!(next, Next::Waits(_, Waits::Agent)), "{next:?}");
+
+    for task in &tasks {
+        put_up_alone(&shop, &host, task).await;
+    }
+    // The other project came before the second task of the first one.
+    let mut begun = vec![];
+    for task in &tasks {
+        begun.push(look(&host, task).await.automatic.begun[0].at);
+    }
+    assert!(begun[0] < begun[2] && begun[2] < begun[1], "{begun:?}");
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_ends_a_place_in_the_queue_needs_nobody_else() {
+    let shop = Shop::new().await;
+    let mut host = shop.open().await;
+    let project = shop.project(&host).await;
+    let store = SqliteStore::open(&shop.root.join("state/host/byok.sqlite")).unwrap();
+    pause(&host, 0, true).await;
+    allow(&host, &project, 5).await;
+    let task = async |host: &PersonalHostBridge, title: &str| {
+        let calls = [makes("a.txt", title)];
+        let task = create(host, &project, title, Some("main"), &calls).await;
+        enqueue(host, &task).await;
+        task
+    };
+    let out = task(&host, "out").await;
+    let mut edited = task(&host, "edited").await;
+    let late = queue(&host, &edited).await;
+    edit(&host, &mut edited, &[makes("a.txt", "other")]).await;
+    let late = command(&host, "late", late).await;
+    assert!(matches!(late, Err(TaskError::Stale)), "{late:?}");
+
+    // Taking one out needs neither hc nor GitHub. Putting one in does.
+    let again = queue(&host, &edited).await;
+    shop.code.state("offline");
+    let action = TaskAction::Queue {
+        task: out.id.clone(),
+        revision: 0,
+        on: None,
+    };
+    command(&host, "out-of-it", action).await.unwrap();
+    let again = command(&host, "again", again).await;
+    assert!(matches!(again, Err(TaskError::Dependency(_))), "{again:?}");
+    shop.code.state("ok");
+    pause(&host, 1, false).await;
+    rests().await;
+    assert_eq!(
+        (runs_of(&store, &out).await, runs_of(&store, &edited).await),
+        (0, 0)
+    );
+    assert_eq!(board(&host).await.starts[&project].left, 5);
+
+    // One that ended without a version is not started again, not even after a restart.
+    let stopped = task(&host, "stopped").await;
+    until("it asks", async || {
+        let asks = host.snapshot().await.unwrap().pending_approvals;
+        (!asks.is_empty()).then_some(())
+    })
+    .await;
+    let run = inspect(&host, &stopped).await;
+    let stop = Action::Stop(run.generation);
+    host.manage(&stopped.id, stopped.revision, stop)
+        .await
+        .unwrap();
+    let over = until("it is over", async || {
+        let run = inspect(&host, &stopped).await;
+        (!run.phase.is_open()).then_some(run)
+    })
+    .await;
+    assert_eq!(over.phase, Phase::Stopped);
+    host.shutdown().await;
+    drop(host);
+    host = shop.open().await;
+    rests().await;
+    assert_eq!(runs_of(&store, &stopped).await, 1);
+    assert_eq!(board(&host).await.starts[&project].left, 4);
+
+    // Nothing more may be started, also without GitHub.
+    pause(&host, 2, true).await;
+    let last = task(&host, "last").await;
+    shop.code.state("offline");
+    let action = TaskAction::AllowStarts {
+        project: project.clone(),
+        revision: 0,
+        allow: None,
+    };
+    command(&host, "no-more", action).await.unwrap();
+    shop.code.state("ok");
+    pause(&host, 3, false).await;
+    rests().await;
+    assert_eq!(runs_of(&store, &last).await, 0);
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_queued_task_starts_only_with_the_service_that_the_user_chose() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let project = shop.project(&host).await;
+    let store = SqliteStore::open(&shop.root.join("state/host/byok.sqlite")).unwrap();
+    allow(&host, &project, 1).await;
+    // The same name leads elsewhere now.
+    let other = common::model::Model::default();
+    let url = other.serve().await;
+    host.save_provider("local", "openai-chat", &url, "test", KEY)
+        .unwrap();
+    let calls = [makes("a.txt", "a")];
+    let task = create(&host, &project, "task", Some("main"), &calls).await;
+    enqueue(&host, &task).await;
+    let why = until("it could not begin", async || {
+        look(&host, &task).await.automatic.failed
+    })
+    .await;
+    assert!(why.contains("Choose it again"), "{why}");
+    assert_eq!(runs_of(&store, &task).await, 0);
+    assert_eq!(board(&host).await.starts[&project].left, 1);
+
+    allow(&host, &project, 1).await;
+    put_up_alone(&shop, &host, &task).await;
+    assert!(shop.model.requests().is_empty() && !other.requests().is_empty());
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_crash_in_the_middle_of_a_start_costs_it_and_repeats_nothing() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let project = shop.project(&host).await;
+    pause(&host, 0, true).await;
+    allow(&host, &project, 3).await;
+    let calls = [makes("a.txt", "a")];
+    let task = create(&host, &project, "task", Some("main"), &calls).await;
+    enqueue(&host, &task).await;
+    host.shutdown().await;
+    drop(host);
+    let store = SqliteStore::open(&shop.root.join("state/host/byok.sqlite")).unwrap();
+    let go_on = json!({"format": 1, "on": false});
+    put(&store, "boki.advance_pause", "all", &go_on, &[]).await;
+
+    // The run is on record, and has no copy to work in.
+    let (git, here) = (shop.root.join("bin/git"), shop.root.join("here"));
+    let stops = format!(
+        "case \"$*\" in *' worktree add '*code-*) touch {}; while kill -0 $PPID; do sleep 0.02; done; exit 1;; esac\nexec /usr/bin/git \"$@\"",
+        here.display()
+    );
+    program(&git, &stops);
+    shop.crash(&task, None, || here.exists()).await;
+    std::fs::remove_file(git).unwrap();
+
+    let host = shop.open().await;
+    rests().await;
+    assert_eq!(runs_of(&store, &task).await, 1);
+    assert_eq!(board(&host).await.starts[&project].left, 2);
+    assert_eq!(shop.model.requests(), Vec::<Value>::new());
+    host.shutdown().await;
+}
+
+/// The user calls the start off while Boki is about to make it, at every call of Git and GitHub on
+/// the way.
+async fn is_called_off_at_every_moment(what: &str) {
+    let shop = Shop::new().await;
+    stands_still(&shop);
+    let host = shop.open().await;
+    let project = shop.project(&host).await;
+    let store = SqliteStore::open(&shop.root.join("state/host/byok.sqlite")).unwrap();
+    let calls = [makes("a.txt", "a")];
+    let task = create(&host, &project, "task", Some("main"), &calls).await;
+    let held = shop.root.join("held");
+    let (mut paused, mut moments) = (0, 0);
+    for at in 1.. {
+        pause(&host, paused, true).await;
+        allow(&host, &project, 5).await;
+        enqueue(&host, &task).await;
+        stand_still_at(&shop, at);
+        pause(&host, paused + 1, false).await;
+        paused += 2;
+        let is_held = until("it stands still or is past it", async || {
+            let is_over = runs_of(&store, &task).await > 0;
+            (held.exists() || is_over).then_some(!is_over)
+        })
+        .await;
+        if !is_held {
+            write(&shop.root.join("go"), "");
+            break;
+        }
+        match what {
+            "pause" => {
+                pause(&host, paused, true).await;
+                paused += 1;
+            }
+            "allowance" => {
+                let action = TaskAction::AllowStarts {
+                    project: project.clone(),
+                    revision: 0,
+                    allow: None,
+                };
+                let request = format!("off-{at}");
+                command(&host, &request, action).await.unwrap();
+            }
+            _ => {
+                let action = TaskAction::Queue {
+                    task: task.id.clone(),
+                    revision: 0,
+                    on: None,
+                };
+                let request = format!("off-{at}");
+                command(&host, &request, action).await.unwrap();
+            }
+        }
+        write(&shop.root.join("go"), "");
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert_eq!(
+            runs_of(&store, &task).await,
+            0,
+            "{what} at call {at} of Git"
+        );
+        assert_eq!(shop.model.requests(), Vec::<Value>::new());
+        std::fs::remove_file(shop.root.join("at")).unwrap();
+        moments += 1;
+    }
+    assert!(moments > 1, "{what}: {moments}");
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pause_calls_off_a_start_at_every_moment() {
+    is_called_off_at_every_moment("pause").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn taking_the_starts_back_calls_off_a_start_at_every_moment() {
+    is_called_off_at_every_moment("allowance").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn taking_a_task_out_of_the_queue_calls_off_its_start_at_every_moment() {
+    is_called_off_at_every_moment("queue").await;
 }

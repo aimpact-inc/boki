@@ -240,6 +240,7 @@ pub(super) fn page(d: Desk, project: Project) -> impl IntoElement {
     let form = d.rules;
     let name = super::project_name(&project);
     let automatic = automatic::switch(d, project.clone());
+    let starts = automatic::starts(d, project.clone());
     let id = project.id;
     let add = move || {
         let check = Check {
@@ -359,6 +360,7 @@ pub(super) fn page(d: Desk, project: Project) -> impl IntoElement {
             },
         ))
         .child(automatic)
+        .child(starts)
 }
 
 fn check(d: Desk, at: usize, line: Line) -> impl IntoElement {
@@ -421,6 +423,22 @@ fn switch(
         .child(caption(move || tr(hint)))
 }
 
+/// The services that can take work now, by the hash of their profile.
+pub(super) fn services(d: Desk) -> Vec<(SharedString, SharedString)> {
+    d.store.read(|s| {
+        s.providers
+            .iter()
+            .filter(|p| p.enabled && p.key_state != crate::store::ProviderKeyState::Missing)
+            .map(|p| {
+                (
+                    p.profile_hash.clone(),
+                    SharedString::from(format!("{} · {}", p.name, p.model)),
+                )
+            })
+            .collect()
+    })
+}
+
 fn reviewer_profiles(d: Desk, form: Form) -> impl IntoElement {
     const IDS: [&str; 5] = [
         "review-profile-1",
@@ -430,18 +448,7 @@ fn reviewer_profiles(d: Desk, form: Form) -> impl IntoElement {
         "review-profile-5",
     ];
     dynamic(move || {
-        let choices = d.store.read(|s| {
-            s.providers
-                .iter()
-                .filter(|p| p.enabled && p.key_state != crate::store::ProviderKeyState::Missing)
-                .map(|p| {
-                    (
-                        p.profile_hash.clone(),
-                        SharedString::from(format!("{} · {}", p.name, p.model)),
-                    )
-                })
-                .collect::<Vec<_>>()
-        });
+        let choices = services(d);
         let mut panel = view().app_class("gap-2");
         for (index, id) in IDS.iter().enumerate().take(form.seat_count()) {
             let field = form.profiles[index];

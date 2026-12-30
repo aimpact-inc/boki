@@ -2972,7 +2972,7 @@ pub struct PersonalHostBridge {
     bootstrap_lock: tokio::sync::Mutex<()>,
     bootstrapped: AtomicBool,
     runtime_handles: Mutex<Option<RuntimeHandles>>,
-    workers: Mutex<Option<Workers>>,
+    workers: Arc<Mutex<Option<Workers>>>,
     /// The search for the agents of this computer.
     looking: Mutex<Option<Looking>>,
     relay_active: AtomicBool,
@@ -3291,7 +3291,7 @@ impl PersonalHostBridge {
             bootstrap_lock: tokio::sync::Mutex::new(()),
             bootstrapped: AtomicBool::new(false),
             runtime_handles: Mutex::new(None),
-            workers: Mutex::new(None),
+            workers: Arc::default(),
             looking: Mutex::new(None),
             relay_active: AtomicBool::new(false),
             lan_direct_active: AtomicBool::new(false),
@@ -3488,11 +3488,12 @@ impl PersonalHostBridge {
         {
             let managed = self.managed.clone();
             let admission = self.remote_handler.admission.clone();
+            let host = self.code_host();
             tokio::spawn(async move {
                 if managed.recover().await.is_err() {
                     log::warn!("The work on Code tasks that broke off was not looked at");
                 }
-                managed.advance(admission).await;
+                managed.advance(host, admission).await;
             });
         }
         // 3. Embedded in-process `byok-device` runner unless disabled or auto-worker absent.
@@ -5547,7 +5548,8 @@ impl PersonalHostBridge {
                 .admission
                 .try_read()
                 .map_err(|_| TaskError::Updating)?;
-            self.managed.manage(self, task, revision, action).await
+            let host = self.code_host();
+            self.managed.manage(&host, task, revision, action).await
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -6629,10 +6631,24 @@ pub fn decide_send_once(
     Ok((decision, reply))
 }
 
+/// All of the Host that a start of a Code task needs, also by Boki itself.
+#[cfg(target_os = "macos")]
+pub(crate) struct CodeHost {
+    remote: Arc<HostRemoteHandler>,
+    seat: Arc<BokiSeat>,
+    bot: BotId,
+    workers: Arc<Mutex<Option<Workers>>>,
+}
+
 #[cfg(target_os = "macos")]
 impl PersonalHostBridge {
-    pub(crate) async fn require_code_worker(&self) -> Result<(), TaskError> {
-        self.code_seat(None).await.map(drop)
+    fn code_host(&self) -> CodeHost {
+        CodeHost {
+            remote: self.remote_handler.clone(),
+            seat: self.seat.clone(),
+            bot: self.bot_id.clone(),
+            workers: self.workers.clone(),
+        }
     }
 
     /// The model that works on tasks, for a question of its own. The profile and its key are read
@@ -6642,7 +6658,7 @@ impl PersonalHostBridge {
         profile: Option<&crate::tasks::ReviewProfile>,
     ) -> Result<crate::managed::review::Model, TaskError> {
         let failed = |error: String| TaskError::Execution(error);
-        let seat = self.code_seat(profile).await?;
+        let seat = self.code_host().code_seat(profile).await?;
         let target = HarnessTarget {
             harness_id: HarnessId::new(&seat.runtime).map_err(|e| failed(e.to_string()))?,
             selection: seat.selection,
@@ -6672,12 +6688,23 @@ impl PersonalHostBridge {
             records: self.device_dir.join("review-processes"),
         })
     }
+}
 
+#[cfg(target_os = "macos")]
+impl CodeHost {
+    pub(crate) async fn require_code_worker(
+        &self,
+        only: Option<&crate::tasks::ReviewProfile>,
+    ) -> Result<(), TaskError> {
+        self.code_seat(only).await.map(drop)
+    }
+
+    /// None: the one that the user has chosen for the bot.
     async fn code_seat(
         &self,
-        review_profile: Option<&crate::tasks::ReviewProfile>,
+        only: Option<&crate::tasks::ReviewProfile>,
     ) -> Result<Seat, TaskError> {
-        if !self.config.host_approves
+        if !self.remote.host_approves
             || self
                 .workers
                 .lock()
@@ -6688,12 +6715,12 @@ impl PersonalHostBridge {
                 "Start the local Boki Worker with tool approvals first.",
             ));
         }
-        let wanted = match review_profile {
+        let wanted = match only {
             Some(profile) => Some(profile.name.clone()),
             None => {
                 self.seat
                     .board
-                    .model_and_basis(&self.bot_id, false, None)
+                    .model_and_basis(&self.bot, false, None)
                     .await
                     .map_err(|e| TaskError::Execution(e.to_string()))?
                     .0
@@ -6703,13 +6730,13 @@ impl PersonalHostBridge {
             .seat
             .seat(wanted.as_deref())?
             .map_err(TaskError::Execution)?;
-        if let Some(profile) = review_profile
+        if let Some(profile) = only
             && !matches!(&chosen.selection, HarnessSelection::ByokProfile { provider_profile, .. }
                 if provider_profile.profile_ref.as_str() == profile.name
                     && provider_profile.profile_hash.as_str() == profile.hash)
         {
             return Err(TaskError::Refused(
-                "Select an available provider profile for each reviewer.",
+                "The chosen service has changed or is not available. Choose it again.",
             ));
         }
         if chosen.runtime != "pi" {
@@ -6725,19 +6752,21 @@ impl PersonalHostBridge {
         id: &str,
         task: &crate::tasks::Task,
         more: &str,
+        only: Option<crate::tasks::ReviewProfile>,
     ) -> Result<(), TaskError> {
-        let now = self.app.environment.now();
+        let now = self.remote.app.environment.now();
         let call = BotCall::of_host(Intent::OpenThread {
-            bot: self.bot_id.clone(),
+            bot: self.bot.clone(),
             id: ThreadId::new(id).map_err(|e| TaskError::Execution(e.to_string()))?,
             routine: false,
             title: Title::new("Code task".to_string())
                 .map_err(|e| TaskError::Execution(e.to_string()))?,
-            provider: None,
+            provider: only.map(|service| service.name),
             availability: byok_bot_collaboration::rules::ProviderAvailability::Available,
         });
-        self.turns
-            .command(&self.config.tenant_id, &self.owner_id, &call, now)
+        self.remote
+            .turns
+            .command(&self.remote.tenant, &self.remote.owner_id, &call, now)
             .await
             .map_err(|e| TaskError::Execution(e.to_string()))?;
         let b = &task.brief;
@@ -6747,7 +6776,7 @@ impl PersonalHostBridge {
             b.goal,
             b.criteria.join("\n")
         );
-        self.remote_handler
+        self.remote
             .submit_owner_message_inner(id, id, None, &prompt, now)
             .await
             .map_err(|e| TaskError::Execution(e.to_string()))?;
@@ -6755,7 +6784,7 @@ impl PersonalHostBridge {
     }
 
     pub(crate) async fn stop_code_thread(&self, id: &str) -> Result<bool, TaskError> {
-        match self.remote_handler.cancel_turn_inner(id, None).await {
+        match self.remote.cancel_turn_inner(id, None).await {
             Ok((_, result)) => Ok(result == "cancelled"),
             Err(BridgeError::Collaboration(BotStoreError::NotFound)) => Ok(false),
             Err(error) => Err(TaskError::Execution(error.to_string())),

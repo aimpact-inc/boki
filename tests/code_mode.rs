@@ -1863,14 +1863,16 @@ use boki_app::delivery::{
     Aim, Blocked, Change, Delivery, FolderNow, Kind, Outcome as CameOfIt, Place, Preview, Unclear,
     Verdict as Merges,
 };
-use boki_app::managed::advance::{AutoStep, Automation, Ground, Idle, Intent, Need, Next, Waits};
+use boki_app::managed::advance::{
+    AutoStep, Automation, Before, Ground, Idle, Intent, Need, Next, Waits,
+};
 use boki_app::managed::{Handover, Leftover, Merge, Pull, PullWork};
 use boki_app::tasks::{
-    Acceptance, Agent, Answer, Basis, Brief, By, Candidate, Carried, Check, Consent, Delivered,
-    Entry, Evidence, Fact, Finding, Gap, GitHubBinding, Method, Opinion, Origin, Outcome, Project,
-    PullSeen, PullStatus, Record, Repository, Reviews, Round, Rules, Seat, Sender, StoredRules,
-    Switch, Task, TaskAction, TaskCommand, TaskDone, TaskError, TaskQuery, TaskState, TaskTotals,
-    TaskView, decide,
+    Acceptance, Agent, Allowance, Answer, Basis, Brief, By, Candidate, Carried, Check, Consent,
+    Delivered, Entry, Evidence, Fact, Finding, Gap, GitHubBinding, Method, Opinion, Origin,
+    Outcome, Project, PullSeen, PullStatus, Record, Repository, Reviews, Round, Rules, Seat,
+    Sender, Shown, StoredRules, Switch, Task, TaskAction, TaskCommand, TaskDone, TaskError,
+    TaskQuery, TaskState, TaskTotals, TaskView, decide,
 };
 
 #[derive(Default)]
@@ -1898,6 +1900,10 @@ struct BoardFixture {
     /// The switch of the project, the pause, and what Boki does by itself.
     automatic: std::cell::Cell<Switch>,
     paused: std::cell::Cell<Switch>,
+    /// What Boki may start, whether the task is queued, and what that waits for.
+    starts: std::cell::RefCell<Allowance>,
+    queued: std::cell::Cell<Switch>,
+    before: std::cell::RefCell<Vec<Before>>,
     /// Those who read the rules get no answer.
     is_reading: std::cell::Cell<bool>,
     readers: std::cell::RefCell<Vec<Answer<StoredRules>>>,
@@ -2126,6 +2132,10 @@ impl BoardFixture {
         });
         let nothing = Automation {
             on: false,
+            queued: self.queued.get(),
+            starts: self.starts.borrow().clone(),
+            before: self.before.borrow().clone(),
+            failed: None,
             next: Next::Nothing(Idle::Off),
             begun: vec![],
         };
@@ -2342,6 +2352,15 @@ impl boki_app::store::StoreBackend for BoardFixture {
             .into_iter()
             .collect();
         let _ = answer.send(Ok(TaskView {
+            starts: projects
+                .iter()
+                .map(|it| (it.id.clone(), self.starts.borrow().clone()))
+                .collect(),
+            queued: if self.queued.get().on {
+                ["task1".into()].into()
+            } else {
+                Default::default()
+            },
             automatic,
             pause: self.paused.get(),
             stages: if self
@@ -2763,6 +2782,28 @@ impl boki_app::store::StoreBackend for BoardFixture {
             TaskAction::PauseAll { revision, on } => {
                 switch(&self.paused, revision, on);
                 "all".into()
+            }
+            TaskAction::AllowStarts {
+                project,
+                revision,
+                allow,
+            } => {
+                let allow = allow.expect("the test only allows some");
+                assert_eq!((revision, allow.project), (0, 1));
+                self.starts.replace(Allowance {
+                    left: allow.count,
+                    service: Some(allow.service),
+                    revision: 1,
+                });
+                project
+            }
+            TaskAction::Queue { task, revision, on } => {
+                assert!(
+                    on.is_none_or(|on| on == Shown { task: 1, run: 0 }),
+                    "{on:?}"
+                );
+                switch(&self.queued, revision, on.is_some());
+                task
             }
             _ => panic!("the owner did not request this command"),
         };
@@ -3453,6 +3494,62 @@ fn the_user_lets_a_project_go_on_by_itself_and_holds_it_back() -> Result<(), Str
 }
 
 #[test]
+fn the_user_allows_a_number_of_starts_and_queues_a_task() -> Result<(), String> {
+    let mut t = open(vec![], |_| {
+        *BOARD.lock().unwrap() = Some(|board| {
+            board.put_up();
+            board.record.borrow_mut().clear();
+            board.before.replace(vec![Before {
+                title: "First".into(),
+                is_gone: false,
+            }]);
+            board.store.update(|state| {
+                state.providers.push(boki_app::store::ProviderRecord {
+                    profile_hash: "fixture-Main".into(),
+                    id: "Main".into(),
+                    name: "Main".into(),
+                    model: "alias".into(),
+                    protocol: "openai-chat".into(),
+                    base_url: "http://localhost".into(),
+                    enabled: true,
+                    key_state: boki_app::store::ProviderKeyState::Stored,
+                    answer_limit: None,
+                });
+            });
+        });
+    });
+    t.enter_code()?;
+    t.app.press("id:code-board")?;
+    t.app.wait_for("id:task-open")?;
+    t.app.press("id:board-project")?;
+    t.app.press("text:/smith.widgets/")?;
+    t.app.press("id:project-rules")?;
+    t.app.wait_for("id:project-starts-allow")?;
+    // Nothing is chosen for the user.
+    assert!(!t.app.screen().enabled("id:project-starts-allow")?);
+    t.app.press("id:project-starts-service")?;
+    t.app.press("text:/Main/")?;
+    t.app.press("id:project-starts-count")?;
+    t.app.press("Up to 3")?;
+    t.app.press("id:project-starts-allow")?;
+    t.app.wait_for("Boki may start 3 more, with Main")?;
+    t.app.press("id:board-back")?;
+    t.app.wait_for("Queued tasks that Boki may start: 3")?;
+
+    // It can be queued while it still waits, but not started.
+    t.app.press("id:task-open")?;
+    t.app
+        .wait_for("Waiting for 1 tasks. Review dependencies below.")?;
+    t.app.wait_for("Add to queue")?;
+    assert!(!t.app.screen().matches("id:task-start")?);
+    t.app.press("id:task-queue")?;
+    t.app.wait_for("Take out of queue")?;
+    t.app.press("id:board-back")?;
+    t.app.wait_for("text:/In the queue/")?;
+    Ok(())
+}
+
+#[test]
 fn the_board_opens_the_original_screenshot_with_its_commit() -> Result<(), String> {
     let mut t = open(vec![], |_| {
         *BOARD.lock().unwrap() = Some(|board| {
@@ -3520,6 +3617,10 @@ fn a_task_says_what_boki_does_by_itself_and_why_it_stopped() -> Result<(), Strin
             };
             board.does.replace(Some(Automation {
                 on: true,
+                queued: Switch::default(),
+                starts: Allowance::default(),
+                before: vec![],
+                failed: None,
                 next: Next::NeedsYou(Some(AutoStep::AskReviews), Need::CostsModel),
                 begun: vec![intent(0, Ground::NotRun), intent(1, Ground::Unfinished)],
             }));
