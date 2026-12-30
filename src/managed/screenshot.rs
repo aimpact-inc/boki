@@ -54,7 +54,7 @@ impl Screenshot {
 }
 
 /// A decoded picture for one view. No local path reaches the renderer.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Picture {
     pub evidence: String,
     pub commit: String,
