@@ -736,6 +736,7 @@
   "said.codeStoppingWorker": "Stopping the Worker",
   "said.codeStoppedBefore": "Stopped before execution.",
   "said.codeVerifyCopyFailed": "Cannot verify the working copy. Refresh or retry. %{value}",
+  "said.codeCopyUnread": "Cannot read the working copy. %{value}",
   "said.codeCopyChanged": "The working copy changed after verification. Previous evidence is stale.",
   "said.codeNoPackagedWorker": "No packaged Worker.",
   "said.codeNoCheckout": "This attempt does not hold the checkout.",
