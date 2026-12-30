@@ -173,9 +173,13 @@ pub(super) fn panel(d: Desk, work: &Work) -> Option<impl IntoElement> {
 }
 
 fn waits(work: &Work, seat: &Seat) -> (StatusLook, SharedString) {
-    match &work.reviewing {
-        Some(now) if now.seat == seat.id => {
-            let since = when_at(now.since);
+    match work
+        .reviewing
+        .as_ref()
+        .and_then(|now| now.reading.get(&seat.id))
+    {
+        Some(since) => {
+            let since = when_at(*since);
             (StatusLook::BUSY, trf!("work.reviewReads", time = since))
         }
         _ if work.seats_held.contains(&seat.id) => (StatusLook::QUIET, tr("work.reviewWaits")),

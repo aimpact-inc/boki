@@ -117,14 +117,13 @@ pub struct Checking {
     pub since: u64,
 }
 
-/// The reviewer who works now, on any version of the task. The others wait, see
+/// The reviewers reading a version of this task. The others wait, see
 /// [`Missing::OpenReview`](crate::tasks::Missing).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reviewing {
     pub candidate: String,
-    /// See [`Seat::id`](crate::tasks::Seat).
-    pub seat: String,
-    pub since: u64,
+    /// When each [`Seat::id`](crate::tasks::Seat) started reading.
+    pub reading: std::collections::BTreeMap<String, u64>,
 }
 
 /// A reviewer who came to an end, and Boki could not put that on record. What there is of an answer

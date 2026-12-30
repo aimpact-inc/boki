@@ -253,10 +253,27 @@ async fn each_of_two_reviewers_counts_and_the_second_round_is_the_last() {
     let calls = [makes("a.txt", "one"), makes("same.txt", "untouched")];
     let Ready { task, made, .. } = ready(&host, &shop, 2, &calls).await;
     ask(&host, &task, &made).await.unwrap();
+    // Neither model can finish until both requests have arrived.
+    let questions = asked(&shop, 2).await;
+    let together = look(&host, &task).await;
+    let reading = &together.reviewing.as_ref().unwrap().reading;
+    assert_eq!(reading.len(), 2);
+    assert!(
+        open_seats(&together)
+            .iter()
+            .all(|s| reading.contains_key(&s.id))
+    );
+    assert!(reviews(&together).is_empty());
     shop.model
         .say(says("pass", &[finding(false, "the first one's remark")]));
-    let questions = asked(&shop, 2).await;
-    let work = look(&host, &task).await;
+    let work = until("the first answer is on record", async || {
+        let work = look(&host, &task).await;
+        (reviews(&work).len() == 1).then_some(work)
+    })
+    .await;
+    let still_reading = &work.reviewing.as_ref().unwrap().reading;
+    assert_eq!(still_reading.len(), 1);
+    assert!(still_reading.contains_key(&open_seats(&work)[0].id));
     // One passed, and that is not enough while the other one reads.
     assert_eq!((reviews(&work).len(), open_seats(&work).len()), (1, 1));
     assert_eq!(work.verdict.stage, Stage::InReview);
@@ -328,19 +345,21 @@ async fn each_of_two_reviewers_counts_and_the_second_round_is_the_last() {
 async fn who_can_change_nothing_any_more_is_not_asked() {
     let shop = Shop::new().await;
     let host = shop.open().await;
-    let Ready { task, made, .. } = ready(&host, &shop, 2, &[makes("a.txt", "one")]).await;
+    let Ready { task, made, .. } = ready(&host, &shop, 3, &[makes("a.txt", "one")]).await;
     let blocks = says("block", &[finding(true, "one is wrong")]);
     shop.model.say(&blocks);
+    shop.model.say(PASS);
     shop.model.say(PASS);
     ask(&host, &task, &made).await.unwrap();
     over(&host, &task).await;
     let second = next(&host, &task, &[makes("a.txt", "two")]).await;
     checked(&host, &task, &second).await;
     shop.model.say(&blocks);
+    shop.model.say(PASS);
     ask(&host, &task, &second).await.unwrap();
     let work = over(&host, &task).await;
     assert_eq!(work.verdict.stage, Stage::Blocked);
-    assert_eq!(shop.model.questions().len(), 3);
+    assert_eq!(shop.model.questions().len(), 5);
     let (opinion, evidence, _) = reviews(&work).pop().unwrap();
     assert_eq!(opinion, Opinion::Ended);
     let why = "Another reviewer asked for changes in the last round, so this one was not asked.";
@@ -661,43 +680,49 @@ async fn an_answer_stays_with_what_was_asked() {
         project,
         task,
         made,
-    } = ready(&host, &shop, 2, &[makes("a.txt", "a")]).await;
+    } = ready(&host, &shop, 3, &[makes("a.txt", "a")]).await;
     ask(&host, &task, &made).await.unwrap();
-    asked(&shop, 1).await;
+    asked(&shop, 2).await;
     // A second press asks nobody.
     refused(ask(&host, &task, &made).await);
     let second = next(&host, &task, &[makes("b.txt", "b")]).await;
     checked(&host, &task, &second).await;
     shop.model.say(PASS);
+    shop.model.say(PASS);
     let work = over(&host, &task).await;
     let all = reviews(&work);
     assert!(all.iter().all(|(_, it, _)| it.candidate == made.id));
     assert_eq!(all[0].2, Worth::OtherCandidate);
-    // The version was replaced before the other one began.
-    assert_eq!(all[1].0, Opinion::Ended);
-    assert_eq!(shop.model.questions().len(), 1);
+    assert_eq!(all[1].2, Worth::OtherCandidate);
+    // The third reviewer is still queued when the first two see their version replaced.
+    assert_eq!(all[2].0, Opinion::Ended);
+    assert_eq!(shop.model.questions().len(), 2);
     assert!(work.verdict.allows(Step::AskReview));
 
     ask(&host, &task, &second).await.unwrap();
-    asked(&shop, 2).await;
-    rules(&host, &project, 1, 2, "test -f b.txt").await;
+    asked(&shop, 4).await;
+    rules(&host, &project, 1, 3, "test -f b.txt").await;
+    shop.model.say(PASS);
     shop.model.say(PASS);
     let work = over(&host, &task).await;
-    assert_eq!(reviews(&work)[2].2, Worth::OtherPolicy);
-    assert_eq!(shop.model.questions().len(), 2);
+    assert_eq!(reviews(&work)[3].2, Worth::OtherPolicy);
+    assert_eq!(reviews(&work)[4].2, Worth::OtherPolicy);
+    assert_eq!(reviews(&work)[5].0, Opinion::Ended);
+    assert_eq!(shop.model.questions().len(), 4);
 
-    // GitHub is gone between the two: the first answer is kept, and nobody else is asked.
+    // A lost GitHub connection holds the queue. Both answers already in flight are kept.
     let work = checked(&host, &task, &second).await;
     assert!(work.verdict.allows(Step::AskReview));
     ask(&host, &task, &second).await.unwrap();
-    asked(&shop, 3).await;
+    asked(&shop, 6).await;
     shop.code.state("offline");
     shop.model.say(PASS);
-    until("both are on record", async || {
+    shop.model.say(PASS);
+    until("all three are on record", async || {
         let record = shop.evidence().record(&task.id).await.unwrap();
         let answers = record.evidence();
         let answers = answers.filter(|(_, it)| matches!(it.fact, Fact::Review { .. }));
-        (answers.count() == 6).then_some(())
+        (answers.count() == 9).then_some(())
     })
     .await;
     shop.code.state("ok");
@@ -705,10 +730,11 @@ async fn an_answer_stays_with_what_was_asked() {
         host.work(&task.id, WorkAction::Look).await.ok()
     })
     .await;
-    let last = &reviews(&work)[4..];
+    let last = &reviews(&work)[6..];
     assert_eq!(last[0].2, Worth::Counts);
-    assert!(last[1].1.limits.contains("could not be reached"));
-    assert_eq!(shop.model.questions().len(), 3);
+    assert_eq!(last[1].2, Worth::Counts);
+    assert!(last[2].1.limits.contains("could not be reached"));
+    assert_eq!(shop.model.questions().len(), 6);
     host.shutdown().await;
 }
 
@@ -716,9 +742,9 @@ async fn an_answer_stays_with_what_was_asked() {
 async fn who_is_stopped_gave_no_answer() {
     let shop = Shop::new().await;
     let host = shop.open().await;
-    let Ready { task, made, .. } = ready(&host, &shop, 2, &[makes("a.txt", "a")]).await;
+    let Ready { task, made, .. } = ready(&host, &shop, 3, &[makes("a.txt", "a")]).await;
     ask(&host, &task, &made).await.unwrap();
-    asked(&shop, 1).await;
+    asked(&shop, 2).await;
     host.work(&task.id, WorkAction::StopReviews).await.unwrap();
     let work = over(&host, &task).await;
     let limits: Vec<_> = reviews(&work)
@@ -729,17 +755,18 @@ async fn who_is_stopped_gave_no_answer() {
         })
         .collect();
     assert!(limits[0].contains("stopped before it was done"));
-    assert!(limits[1].contains("stopped before this reviewer was asked"));
-    assert_eq!(shop.model.questions().len(), 1);
+    assert!(limits[1].contains("stopped before it was done"));
+    assert!(limits[2].contains("stopped before this reviewer was asked"));
+    assert_eq!(shop.model.questions().len(), 2);
 
-    // Boki quits while one works.
+    // Boki quits with a pair in flight and one waiting.
     ask(&host, &task, &made).await.unwrap();
-    asked(&shop, 2).await;
+    asked(&shop, 4).await;
     host.shutdown().await;
     drop(host);
     let host = shop.open().await;
     let work = look(&host, &task).await;
-    assert_eq!((reviews(&work).len(), open_seats(&work)), (4, vec![]));
+    assert_eq!((reviews(&work).len(), open_seats(&work)), (6, vec![]));
     assert!(work.verdict.allows(Step::AskReview));
     host.shutdown().await;
 }
@@ -867,10 +894,10 @@ async fn a_crash_asks_nobody_twice_and_loses_no_answer() {
     for answered in [false, true] {
         let shop = Shop::new().await;
         let host = shop.open().await;
-        let Ready { task, made, .. } = ready(&host, &shop, 2, &[makes("a.txt", "a")]).await;
+        let Ready { task, made, .. } = ready(&host, &shop, 3, &[makes("a.txt", "a")]).await;
         host.shutdown().await;
         drop(host);
-        let is_asked = || !shop.model.questions().is_empty();
+        let is_asked = || shop.model.questions().len() == 2;
         shop.crash(&task, Some(&made), is_asked).await;
         let record = shop.evidence().record(&task.id).await.unwrap();
         let seats = record.rounds().next().unwrap().seats.clone();
@@ -885,7 +912,7 @@ async fn a_crash_asks_nobody_twice_and_loses_no_answer() {
         let row = newer(&store, "review-0").await;
         // Boki died another time just before it asked, so no record leads to this input.
         let area = "boki.review_run";
-        let unasked = store.load_row(&tenant(), area, &seats[1].id).await;
+        let unasked = store.load_row(&tenant(), area, &seats[2].id).await;
         let mut unasked: Value = serde_json::from_str(&unasked.unwrap().unwrap().value).unwrap();
         (unasked["seat"], unasked["input"]) = (json!("review-1"), json!("unasked"));
         put(&store, area, "review-1", &unasked, &[("open", "")]).await;
@@ -915,8 +942,15 @@ async fn a_crash_asks_nobody_twice_and_loses_no_answer() {
         }
         let (opinion, evidence, _) = of(&seats[1]);
         assert_eq!(*opinion, Opinion::Ended);
+        assert!(
+            evidence
+                .limits
+                .contains("not known whether the model answered")
+        );
+        let (opinion, evidence, _) = of(&seats[2]);
+        assert_eq!(*opinion, Opinion::Ended);
         assert!(evidence.limits.contains("before this reviewer was asked"));
-        assert_eq!(shop.model.questions().len(), 1);
+        assert_eq!(shop.model.questions().len(), 2);
         let input = inputs.join(format!("{}.json", seats[0].input));
         assert_eq!(files(&inputs), [input]);
         assert_eq!(
@@ -925,12 +959,13 @@ async fn a_crash_asks_nobody_twice_and_loses_no_answer() {
         );
 
         // Only the user asks again, and only for what is missing.
-        shop.model.say(PASS);
-        shop.model.say(PASS);
+        for _ in 0..if answered { 2 } else { 3 } {
+            shop.model.say(PASS);
+        }
         ask(&host, &task, &made).await.unwrap();
         let work = over(&host, &task).await;
         assert_eq!(work.verdict.stage, Stage::ToAccept);
-        let again = if answered { 2 } else { 3 };
+        let again = if answered { 4 } else { 5 };
         assert_eq!(shop.model.questions().len(), again);
         assert_eq!(inspect(&host, &task).await.phase, Phase::Ended);
         let kept = store
