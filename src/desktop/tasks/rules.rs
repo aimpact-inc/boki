@@ -25,6 +25,9 @@ pub(super) struct Form {
     reviews: Signal<SharedString>,
     other_model: Signal<bool>,
     carry: Signal<bool>,
+    local_delivery: Signal<SharedString>,
+    high_risk_paths: Signal<SharedString>,
+    incremental_review: Signal<bool>,
     ground: Signal<SharedString>,
     /// Days, or [`NONE`].
     valid: Signal<SharedString>,
@@ -71,6 +74,9 @@ impl Form {
             reviews: field(),
             other_model: signal(false),
             carry: signal(false),
+            local_delivery: field(),
+            high_risk_paths: field(),
+            incremental_review: signal(false),
             ground: field(),
             valid: signal(NONE.into()),
             from: signal(None),
@@ -92,6 +98,11 @@ impl Form {
         self.reviews.set(reviews.into());
         self.other_model.set(other_model);
         self.carry.set(rules.carry_reviews);
+        self.local_delivery
+            .set(rules.local_delivery.join("\n").into());
+        self.high_risk_paths
+            .set(rules.high_risk_paths.join("\n").into());
+        self.incremental_review.set(rules.incremental_review);
         self.ground.set(ground.to_owned().into());
         let days = rules.valid_ms.map(|ms| ms.div_ceil(DAY_MS).to_string());
         self.valid.set(days.unwrap_or_else(|| NONE.into()).into());
@@ -115,16 +126,28 @@ impl Form {
                 other_model: self.other_model.get(),
             })
         };
+        let lines = |input: Signal<SharedString>| {
+            input.with(|content| {
+                content
+                    .lines()
+                    .filter(|line| !line.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+        };
         Some(Rules {
             checks: checks?,
             carry_reviews: self.carry.get() && matches!(reviews, Some(Reviews::Needed { .. })),
             reviews,
+            local_delivery: lines(self.local_delivery),
+            high_risk_paths: lines(self.high_risk_paths),
             valid_ms: self
                 .valid
                 .get()
                 .parse::<u64>()
                 .ok()
                 .map(|days| days * DAY_MS),
+            incremental_review: self.incremental_review.get(),
             revision: self.revision.get()?,
         })
     }
@@ -219,6 +242,35 @@ pub(super) fn page(d: Desk, project: Project) -> impl IntoElement {
                             })),
                     ))
                     .child(section("rules.reviews", reviews(form)))
+                    .child(section(
+                        "rules.delivery",
+                        panel("rules-delivery-panel")
+                            .child(form_field(
+                                "rules.allowedBranches",
+                                text_area(
+                                    "rules-local-delivery",
+                                    "rules.allowedBranches",
+                                    "rules.allowedBranchesHint",
+                                    form.local_delivery,
+                                )
+                                .auto_correct(false),
+                            ))
+                            .child(caption(move || tr("rules.deliveryHint"))),
+                    ))
+                    .child(section(
+                        "rules.highRiskPaths",
+                        panel("rules-risk-panel")
+                            .child(
+                                text_area(
+                                    "rules-high-risk-paths",
+                                    "rules.highRiskPaths",
+                                    "rules.highRiskPathsHint",
+                                    form.high_risk_paths,
+                                )
+                                .auto_correct(false),
+                            )
+                            .child(caption(move || tr("rules.highRiskHint"))),
+                    ))
                     .child(section(
                         "rules.valid",
                         panel("rules-valid-panel").child(choice_input(
@@ -342,6 +394,12 @@ fn reviews(form: Form) -> impl IntoElement {
                         "rules.otherModel",
                         "rules.otherModelHint",
                         form.other_model,
+                    ))
+                    .child(switch(
+                        "rules-incremental-review",
+                        "rules.incrementalReview",
+                        "rules.incrementalReviewHint",
+                        form.incremental_review,
                     ))
                     .child(switch(
                         "rules-carry",

@@ -149,9 +149,9 @@ impl Case {
                     count: 1,
                     other_model: false,
                 }),
-                carry_reviews: false,
                 valid_ms: Some(1_000),
                 revision: 1,
+                ..Rules::default()
             }),
             task: TaskState::Todo,
             tip: Some(BASE.into()),
@@ -237,6 +237,7 @@ impl Case {
         let round = Entry::Asked(Round {
             candidate: "v1".into(),
             since: None,
+            incremental_policy: None,
             policy: facts.policy.as_ref().unwrap().fingerprint(),
             brief: facts.brief(),
             count: 1,
@@ -253,6 +254,7 @@ impl Case {
                 candidate: "v1".into(),
                 fact: Fact::Review {
                     review: "seat".into(),
+                    full_input: opinion != Opinion::Ended,
                     opinion,
                 },
                 by: By::Agent(Agent {
@@ -1362,6 +1364,7 @@ async fn from_the_run_to_the_merge_the_user_only_decides() {
         reviews: Some(Reviews::Waived {
             ground: "Only a test".into(),
         }),
+        local_delivery: vec!["main".into()],
         ..Rules::default()
     };
     let rules = TaskAction::Rules {

@@ -146,7 +146,11 @@ fn check(candidate: &str, at: u64, outcome: Outcome) -> Evidence {
 
 fn answer(candidate: &str, by: Agent, review: &str, opinion: Opinion) -> Evidence {
     let review = review.into();
-    let fact = Fact::Review { review, opinion };
+    let fact = Fact::Review {
+        review,
+        full_input: opinion != Opinion::Ended,
+        opinion,
+    };
     evidence(candidate, By::Agent(by), 100, fact)
 }
 
@@ -192,6 +196,7 @@ impl Desk {
                 tip: delivery.map(|_| BASE.into()),
                 delivered: Default::default(),
                 now: 100,
+                attests_reviewer_model: true,
             },
             code,
             tmp,
@@ -232,14 +237,14 @@ impl Desk {
                     "boki.task_evidence_head",
                     task.clone(),
                     Some(n - 1),
-                    json!({ "format": 2 }),
+                    json!({ "format": 4 }),
                 ),
                 (
                     "boki.task_evidence",
                     format!("{task}/{n}"),
                     None,
                     json!({
-                        "format": 2, "request": format!("fill-{n}"), "input": "", "at": 1,
+                        "format": 4, "request": format!("fill-{n}"), "input": "", "at": 1,
                         "entry": {
                             "kind": "evidence", "candidate": candidate,
                             "fact": { "kind": "screenshot" }, "by": { "kind": "boki" },
@@ -332,8 +337,14 @@ impl Desk {
     }
 
     async fn ask(&mut self, candidate: &str, seats: Vec<Seat>) -> Result<Kept, TaskError> {
+        let since = self.verdict().await.since;
         let candidate = candidate.into();
-        self.host(HostStep::Ask { candidate, seats }).await
+        self.host(HostStep::Ask {
+            candidate,
+            since,
+            seats,
+        })
+        .await
     }
 
     /// Asks one reviewer, who answers.
@@ -507,6 +518,7 @@ async fn work_that_passes_in_round_1_is_accepted_and_then_waits_for_its_delivery
 #[tokio::test]
 async fn a_finding_is_fixed_in_round_2_which_reads_the_fix() {
     let mut desk = Desk::new(Some("main")).await;
+    desk.facts.policy.as_mut().unwrap().incremental_review = true;
     let one = desk.verified(FIRST).await;
     let found = desk.review(&one, "r1", blocks("Wrong zone")).await;
     let verdict = desk.verdict().await;
@@ -576,6 +588,7 @@ async fn what_round_2_still_finds_stops_the_work() {
 #[tokio::test]
 async fn a_round_that_was_cut_short_is_neither_used_up_nor_forgotten() {
     let mut desk = Desk::new(Some("main")).await;
+    desk.facts.policy.as_mut().unwrap().incremental_review = true;
     let one = desk.verified(FIRST).await;
     desk.ask(&one, vec![seat("r1", reader())]).await.unwrap();
     // The work changes while the reviewer still reads, so the next one reads all of it.
@@ -596,6 +609,7 @@ async fn a_round_that_was_cut_short_is_neither_used_up_nor_forgotten() {
 /// The second version of a task whose first one was blocked and sent back. Its review is open.
 async fn in_round_2() -> (Desk, String) {
     let mut desk = Desk::new(Some("main")).await;
+    desk.facts.policy.as_mut().unwrap().incremental_review = true;
     let one = desk.verified(FIRST).await;
     desk.review(&one, "r1", blocks("Wrong zone")).await;
     desk.send_back(&one).await.unwrap();
@@ -724,6 +738,7 @@ async fn a_late_answer_does_not_change_a_round_that_is_over() {
 #[tokio::test]
 async fn a_finding_that_comes_while_the_work_goes_on_is_handed_over_with_the_next_version() {
     let mut desk = Desk::new(Some("main")).await;
+    desk.facts.policy.as_mut().unwrap().incremental_review = true;
     let one = desk.verified(FIRST).await;
     desk.ask(&one, vec![seat("r1", reader())]).await.unwrap();
     desk.send_back(&one).await.unwrap();
@@ -839,6 +854,7 @@ async fn nobody_sends_back_a_finding_that_they_have_not_seen() {
 async fn only_what_was_read_as_strictly_is_not_read_again() {
     // A stricter policy between the rounds.
     let mut desk = Desk::new(Some("main")).await;
+    desk.facts.policy.as_mut().unwrap().incremental_review = true;
     let one = desk.verified(FIRST).await;
     desk.review(&one, "r1", blocks("Wrong zone")).await;
     desk.send_back(&one).await.unwrap();
@@ -1284,6 +1300,24 @@ async fn a_new_base_puts_no_finding_right() {
 }
 
 #[tokio::test]
+async fn a_review_of_what_changed_goes_on_counting_for_the_same_patch() {
+    let mut desk = Desk::new(Some("main")).await;
+    desk.facts.policy.as_mut().unwrap().incremental_review = true;
+    desk.carry(true);
+    let one = desk.verified(FIRST).await;
+    desk.review(&one, "r1", blocks("Wrong currency")).await;
+    desk.send_back(&one).await.unwrap();
+    let two = desk.verified(SECOND).await;
+    let said = desk.review(&two, "r2", passes()).await;
+    assert_eq!(desk.scopes().await.last(), Some(&Some(one)));
+    let three = desk.rebase(&two, MOVED, THIRD, true).await.unwrap().id;
+    desk.report(check(&three, 100, Outcome::Passed)).await;
+    let verdict = desk.verdict().await;
+    assert_eq!(worth(&verdict, &said), Worth::Counts);
+    assert_eq!(verdict.stage, Stage::ToAccept);
+}
+
+#[tokio::test]
 async fn a_version_that_passed_with_a_review_from_before_uses_up_no_round() {
     let mut desk = Desk::new(Some("main")).await;
     desk.facts.policy.as_mut().unwrap().reviews = Some(needed(2));
@@ -1302,6 +1336,7 @@ async fn a_version_that_passed_with_a_review_from_before_uses_up_no_round() {
         100,
         Fact::Review {
             review: "r3".into(),
+            full_input: false,
             opinion: Opinion::Ended,
         },
     ))
@@ -1394,7 +1429,7 @@ async fn a_version_that_boki_sent_back_begins_another_attempt_and_uses_up_no_rou
         ..RowChange::default()
     };
     let entry = json!({
-        "format": 2, "request": "boki-1", "input": "", "at": 1,
+        "format": 4, "request": "boki-1", "input": "", "at": 1,
         "entry": {
             "kind": "sent_back", "candidate": one,
             "by": { "kind": "boki", "failed": [
@@ -1407,7 +1442,7 @@ async fn a_version_that_boki_sent_back_begins_another_attempt_and_uses_up_no_rou
             "boki.task_evidence_head",
             task.clone(),
             Some(n - 1),
-            json!({ "format": 2 }),
+            json!({ "format": 4 }),
             vec![],
         ),
         row(
@@ -1667,6 +1702,7 @@ async fn an_acceptance_under_another_policy_does_not_go_out() {
         checks: vec![rule("tests", "v1"), rule("lint", "v1"), rule("tests", "v1")],
         reviews: Some(other_models(2)),
         valid_ms: Some(10),
+        incremental_review: false,
         unclear: vec!["Is this risky?".into()],
         ..Policy::default()
     };
@@ -1714,6 +1750,114 @@ async fn a_target_that_is_changed_and_changed_back_keeps_what_is_known() {
     let record = desk.kept.record(&desk.facts.task.id).await.unwrap();
     let mut entries = record.entries.iter();
     assert!(entries.any(|filed| matches!(filed.entry, Entry::SentBack { .. })));
+}
+
+#[tokio::test]
+async fn a_known_implementer_does_not_make_an_unattested_reviewer_available() {
+    let mut desk = Desk::new(Some("main")).await;
+    desk.facts.policy.as_mut().unwrap().reviews = Some(other_models(1));
+    desk.facts.attests_reviewer_model = false;
+    let one = desk.verified(FIRST).await;
+    let verdict = desk.verdict().await;
+    assert_eq!(verdict.stage, Stage::InReview);
+    assert!(verdict.missing.contains(&Missing::ReviewerModelUnknown));
+    assert!(!verdict.allows(Step::AskReview));
+    assert!(refused(desk.ask(&one, vec![seat("r1", reader())]).await));
+    desk.facts.attests_reviewer_model = true;
+    desk.ask(&one, vec![seat("r1", reader())]).await.unwrap();
+    desk.facts.attests_reviewer_model = false;
+    let response = desk.report(answer(&one, reader(), "r1", passes())).await;
+    let after = desk.verdict().await;
+    assert_eq!(worth(&after, &response), Worth::NotOtherModel);
+    assert!(after.missing.contains(&Missing::ReviewerModelUnknown));
+    assert!(!after.allows(Step::Accept));
+}
+
+#[tokio::test]
+async fn round_two_reads_everything_without_current_full_coverage() {
+    for mode in [
+        "not permitted",
+        "no usage",
+        "expired",
+        "new checks",
+        "new lifetime",
+    ] {
+        let mut desk = Desk::new(Some("main")).await;
+        let policy = desk.facts.policy.as_mut().unwrap();
+        policy.incremental_review = mode != "not permitted";
+        policy.valid_ms = Some(10);
+        let first = desk.verified(FIRST).await;
+        desk.ask(&first, vec![seat("r1", reader())]).await.unwrap();
+        let mut review = answer(&first, reader(), "r1", blocks("Wrong zone"));
+        if mode == "no usage"
+            && let Fact::Review { full_input, .. } = &mut review.fact
+        {
+            *full_input = false;
+        }
+        desk.report(review).await;
+        desk.send_back(&first).await.unwrap();
+        let second = desk.submit(SECOND, dev()).await.unwrap().id;
+        let policy = desk.facts.policy.as_mut().unwrap();
+        if mode == "new checks" {
+            policy.checks.push(rule("style", "v2"));
+        }
+        if mode == "new lifetime" {
+            policy.valid_ms = Some(60);
+        }
+        desk.facts.now = if mode == "expired" { 111 } else { 100 };
+        let now = desk.facts.now;
+        desk.report(check(&second, now, Outcome::Passed)).await;
+        if mode == "new checks" {
+            let mut style = check(&second, now, Outcome::Passed);
+            if let Fact::Check {
+                check, definition, ..
+            } = &mut style.fact
+            {
+                *check = "style".into();
+                *definition = "v2".into();
+            }
+            desk.report(style).await;
+        }
+        let verdict = desk.verdict().await;
+        assert!(verdict.allows(Step::AskReview), "{mode}: {verdict:?}");
+        assert_eq!(verdict.since, None, "{mode}");
+        desk.review(&second, "r2", blocks("Still wrong")).await;
+        let verdict = desk.verdict().await;
+        assert_eq!(
+            (verdict.round, verdict.stage),
+            (Some(2), Stage::Blocked),
+            "{mode}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_incremental_pass_loses_its_weight_when_earlier_coverage_expires() {
+    let mut desk = Desk::new(Some("main")).await;
+    let policy = desk.facts.policy.as_mut().unwrap();
+    policy.incremental_review = true;
+    policy.valid_ms = Some(10);
+    let one = desk.verified(FIRST).await;
+    desk.review(&one, "r1", blocks("Wrong zone")).await;
+    desk.send_back(&one).await.unwrap();
+    desk.facts.now = 105;
+    let two = desk.verified(SECOND).await;
+    desk.ask(&two, vec![seat("r2", reader())]).await.unwrap();
+    let accepted = desk.scopes().await;
+    assert_eq!(accepted.last(), Some(&Some(one)));
+    let mut answer = answer(&two, reader(), "r2", passes());
+    answer.at = 105;
+    let for_two = desk.report(answer).await;
+    assert_eq!(desk.stage().await, Stage::ToAccept);
+    desk.facts.now = 111;
+    desk.report(check(&two, 111, Outcome::Passed)).await;
+    let verdict = desk.verdict().await;
+    assert_eq!(worth(&verdict, &for_two), Worth::CoverageUnknown);
+    assert!(verdict.allows(Step::AskReview));
+    assert!(!verdict.allows(Step::Accept));
+    desk.review(&two, "r3", blocks("Still wrong")).await;
+    assert_eq!(desk.verdict().await.round, Some(2));
+    assert_eq!(desk.stage().await, Stage::Blocked);
 }
 
 #[tokio::test]
@@ -1867,7 +2011,7 @@ async fn what_a_newer_boki_added_is_kept_shown_and_never_passed_over() {
     let area = "boki.task_evidence";
     let at = desk.seen().await.record + 1;
     let key = format!("{task}/{at}");
-    let body = json!({ "format": 3, "entry": { "kind": "objection" } }).to_string();
+    let body = json!({ "format": 5, "entry": { "kind": "objection" } }).to_string();
     let row = RowChange {
         area: area.into(),
         key: key.clone(),
@@ -1897,7 +2041,7 @@ async fn what_a_newer_boki_added_is_kept_shown_and_never_passed_over() {
         area: "boki.task_evidence_head".into(),
         key: desk.facts.task.id.clone(),
         expected: Some(2),
-        body: json!({ "format": 3 }).to_string(),
+        body: json!({ "format": 5 }).to_string(),
         ..RowChange::default()
     };
     write_rows(&*desk.store, &tenant(), vec![], vec![head])

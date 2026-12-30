@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::evidence::{Record, Repository, digest};
 use super::verdict::{CheckRule, Delivered, Facts, Policy, Reviews};
-use super::{Project, Task, TaskError, names_a_check, text};
+use super::{Project, Task, TaskError, git_ref, names_a_check, text};
 
 pub(super) const RULES: &str = "boki.project_policy";
 pub(super) const PROJECTS: &str = "boki.project";
@@ -18,6 +18,8 @@ pub(super) const NO_RULES: &str = "Set the rules of this project first.";
 const CHECKS_MAX: usize = 20;
 const COMMAND_MAX: usize = 4_000;
 const REVIEWS_MAX: u8 = 5;
+const BRANCHES_MAX: usize = 20;
+const RISK_PATHS_MAX: usize = 50;
 /// A day.
 const LIMIT_MAX: u64 = 24 * 60 * 60;
 
@@ -28,8 +30,16 @@ pub struct Rules {
     pub reviews: Option<Reviews>,
     /// See [`Policy::carry_reviews`].
     pub carry_reviews: bool,
+    /// Exact local branches this project permits Boki to fast-forward.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_delivery: Vec<String>,
+    /// Project-relative files or directories that each require at least two reviewers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub high_risk_paths: Vec<String>,
     /// How long a pass is good for. None: for as long as nothing else changes.
     pub valid_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub incremental_review: bool,
     /// What a change of them has to name. 0: there are none yet.
     #[serde(skip)]
     pub revision: u64,
@@ -125,7 +135,43 @@ impl Rules {
         if self.valid_ms == Some(0) {
             return refused("Choose how long a result counts.");
         }
+        if self.local_delivery.len() > BRANCHES_MAX || self.high_risk_paths.len() > RISK_PATHS_MAX {
+            return refused("Set fewer delivery branches or high-risk paths.");
+        }
+        for branch in &self.local_delivery {
+            git_ref(branch.clone())?;
+            if branch.ends_with('.')
+                || branch.contains("..")
+                || branch.contains("@{")
+                || branch.contains(|c: char| "~^:?*[\\\"".contains(c))
+                || branch
+                    .split('/')
+                    .any(|part| part.is_empty() || part.starts_with('.') || part.ends_with(".lock"))
+            {
+                return refused("Choose another branch.");
+            }
+        }
+        for path in &self.high_risk_paths {
+            if path.len() > 1024
+                || path.trim() != path
+                || path.contains(['*', '?', '[', ']'])
+                || path.contains(char::is_control)
+                || path.split('/').any(|part| matches!(part, "" | "." | ".."))
+            {
+                return refused(
+                    "Use exact project-relative paths without patterns or surrounding spaces.",
+                );
+            }
+        }
+        self.local_delivery.sort();
+        self.local_delivery.dedup();
+        self.high_risk_paths.sort();
+        self.high_risk_paths.dedup();
         Ok(self)
+    }
+
+    pub(crate) fn permits_delivery(&self, branch: &str) -> bool {
+        self.local_delivery.iter().any(|name| name == branch)
     }
 
     pub fn policy(&self) -> Policy {
@@ -138,6 +184,7 @@ impl Rules {
             reviews: self.reviews.clone(),
             carry_reviews: self.carry_reviews,
             valid_ms: self.valid_ms,
+            incremental_review: self.incremental_review,
             unclear: vec![],
         }
     }
@@ -166,6 +213,8 @@ impl Basis {
             },
             tip,
             delivered: Delivered::No,
+            // The pinned BYOK runtime doesn't report the model that served each response.
+            attests_reviewer_model: false,
             now,
         })
     }

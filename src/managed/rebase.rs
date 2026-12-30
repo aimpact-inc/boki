@@ -257,12 +257,13 @@ impl Controller {
     }
 
     pub(super) async fn rebase(&self, task: &str, candidate: &str) -> Result<(), TaskError> {
-        let (.., github) = self.tasks.verified_task(task).await?;
         let basis = self.tasks.basis(task).await?;
         let version = basis.record.candidate().ok_or(TaskError::Stale)?.clone();
-        let facts = self.facts(&basis).await?;
+        let onto = self.verified_tip(&basis).await?;
+        let onto = onto.ok_or(TaskError::Refused(NOT_NOW))?;
+        let facts = self.facts_at(&basis, Some(onto.clone())).await?;
         // Another window was faster.
-        if version.is_of(candidate) && facts.tip.as_ref() == Some(&version.base) {
+        if version.is_of(candidate) && onto == version.base {
             return Ok(());
         }
         if version.id != candidate {
@@ -272,8 +273,6 @@ impl Controller {
         if !allowed || self.is_merging(task) {
             return Err(TaskError::Refused(NOT_NOW));
         }
-        let onto = self.base(&basis.task, &basis.project, github).await?;
-
         let (tools, project) = (self.tools(), basis.project.clone());
         let known: Vec<_> = basis.record.candidates().cloned().collect();
         let back: Vec<_> = basis.record.sent_back().cloned().collect();

@@ -17,7 +17,7 @@ use crate::rows::{MAX_CAS_RETRIES, json_change, keys};
 
 const REGISTRY: &str = "boki.project_registry";
 const PROJECT_FORMAT: u32 = 3;
-const RULES_FORMAT: u32 = 2;
+const RULES_FORMAT: u32 = 4;
 const TASKS: &str = "boki.task";
 const SOURCES: &str = "boki.task_source";
 const REQUESTS: &str = "boki.task_request";

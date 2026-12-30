@@ -155,6 +155,7 @@ impl Shop {
 fn rules() -> Rules {
     Rules {
         checks: vec![check("ok", "true")],
+        local_delivery: vec!["main".into()],
         reviews: Some(Reviews::Waived {
             ground: "Only a test".into(),
         }),
@@ -467,6 +468,165 @@ async fn an_accepted_version_waits_and_only_what_still_holds_is_merged() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn acceptance_does_not_grant_permission_to_move_a_local_branch() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let task = shop.ready(&host, "Permission", "a.txt").await;
+    let work = look(&host, &task).await;
+    let project = &work.basis.project.id;
+    let prepared = merge(&work, "not-allowed").unwrap();
+    let base = shop.tip();
+    for (revision, allowed) in [(1, vec![]), (2, vec!["main-backup".into()])] {
+        set(
+            &host,
+            project,
+            revision,
+            Rules {
+                local_delivery: allowed,
+                ..rules()
+            },
+        )
+        .await;
+        let shown = look(&host, &task).await;
+        assert!(handover(&shown).target_not_allowed);
+        assert!(handover(&shown).preview.is_none());
+        if revision == 1 {
+            assert!(shown.verdict.allows(Step::Accept));
+            press(&host, &task, accept(&shown, "accept-only", None))
+                .await
+                .unwrap();
+        }
+        let seen = look(&host, &task).await;
+        let action = WorkAction::Merge {
+            candidate: seen.verdict.candidate.as_ref().unwrap().id.clone(),
+            shown: seen.shown(),
+            merge: prepared.clone(),
+        };
+        assert!(matches!(
+            press(&host, &task, action).await,
+            Err(TaskError::Refused(_))
+        ));
+        assert_eq!(shop.tip(), base);
+        assert_eq!(acceptances(&look(&host, &task).await), 1);
+    }
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_high_risk_directory_requires_two_reviews_even_with_a_waiver() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let project = project(&host, &shop).await;
+    for (i, path) in ["billing/**", " billing"].iter().enumerate() {
+        let action = TaskAction::Rules {
+            project: project.clone(),
+            revision: 1,
+            rules: Rules {
+                high_risk_paths: vec![path.to_string()],
+                ..rules()
+            },
+        };
+        assert!(matches!(
+            command(&host, &format!("invalid-{i}"), action).await,
+            Err(TaskError::Refused(_))
+        ));
+    }
+    set(
+        &host,
+        &project,
+        1,
+        Rules {
+            high_risk_paths: vec!["billing".into()],
+            ..rules()
+        },
+    )
+    .await;
+    let line = runs("mkdir billing; echo one >billing/change.txt");
+    let task = create(&host, &project, "Risk", Some("main"), &[line]).await;
+    run(&host, &task, Action::Start).await;
+    let work = checked(&host, &task).await;
+    assert_eq!(work.verdict.stage, Stage::InReview);
+    assert!(work.verdict.missing.contains(&Missing::Reviews {
+        needed: 2,
+        have: 0,
+        other_model: false
+    }));
+    assert!(!work.verdict.allows(Step::Accept));
+    let other = shop.ready(&host, "Ordinary", "billing.txt").await;
+    assert!(look(&host, &other).await.verdict.allows(Step::Accept));
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn github_targets_that_have_not_been_joined_block_local_delivery() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let task = shop.ready(&host, "Task", "a.txt").await;
+    let work = look(&host, &task).await;
+    let (base, advance) = shop.work("remote.txt", "on GitHub");
+    shop.code.set_sha(&advance);
+    assert!(matches!(
+        press(&host, &task, accept_and_merge(&work, 1)).await,
+        Err(TaskError::Refused(_))
+    ));
+    assert_eq!(shop.tip(), base);
+    assert_eq!(acceptances(&look(&host, &task).await), 0);
+    shop.code.set_sha(&base);
+    let accepted = press(&host, &task, accept(&work, "accept-remote", None))
+        .await
+        .unwrap();
+    let prepared = only_merge(&accepted, "merge-remote");
+
+    for remote in [advance, "9".repeat(40)] {
+        shop.code.set_sha(&remote);
+        let shown = look(&host, &task).await;
+        assert!(handover(&shown).target_unverified && handover(&shown).preview.is_none());
+        assert!(matches!(
+            press(&host, &task, prepared.clone()).await,
+            Err(TaskError::Refused(_))
+        ));
+        assert_eq!(shop.tip(), base);
+        assert_eq!(shop.writes(), 0);
+        assert_eq!(acceptances(&look(&host, &task).await), 1);
+    }
+    // A local target can be ahead of GitHub, as long as it contains the current remote target.
+    let previous = git(&shop.repo, &["rev-parse", "HEAD^"]);
+    shop.code.set_sha(&previous);
+    let done = press(&host, &task, prepared).await.unwrap();
+    assert_eq!(shop.tip(), commit_of(&done));
+    assert_eq!(outcome(&done), DELIVERED);
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clearing_a_copy_waits_for_the_project_to_be_verified_again() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let project = project(&host, &shop).await;
+    let line = runs("echo a >a.txt; mkdir ignored; echo keep >ignored/key");
+    let task = create(&host, &project, "Task", Some("main"), &[line]).await;
+    let copy = run(&host, &task, Action::Start).await;
+    let work = checked(&host, &task).await;
+    press(&host, &task, accept_and_merge(&work, 1))
+        .await
+        .unwrap();
+    assert!(matches!(left_of(&host, &task).await, Leftover::Kept { .. }));
+    fs::remove_dir_all(copy.join("ignored")).unwrap();
+
+    shop.code.state("offline");
+    assert!(matches!(
+        press(&host, &task, WorkAction::ClearCopy).await,
+        Err(TaskError::Dependency(_))
+    ));
+    assert!(copy.is_dir());
+
+    shop.code.state("ok");
+    press(&host, &task, WorkAction::ClearCopy).await.unwrap();
+    assert_eq!(left_of(&host, &task).await, Leftover::Removed);
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_changed_since_the_page_was_drawn_stops_the_press() {
     let shop = Shop::new().await;
     let host = shop.open().await;
@@ -550,6 +710,11 @@ async fn rules_that_change_after_the_press_still_stop_the_write() {
     let host = shop.open().await;
     let task = shop.ready(&host, "Task", "a.txt").await;
     let project = project(&host, &shop).await;
+    let both = |rules| Rules {
+        local_delivery: vec!["main".into(), "release".into()],
+        ..rules
+    };
+    set(&host, &project, 1, both(rules())).await;
     git(&shop.repo, &["branch", "release"]);
     let first = create(&host, &project, "First", Some("release"), &[]).await;
     let first_work = shop.put_up(&host, &first, "b.txt").await;
@@ -573,9 +738,9 @@ async fn rules_that_change_after_the_press_still_stop_the_write() {
         handover(&look(&host, &task).await).merging.then_some(())
     })
     .await;
-    let mut other = rules();
+    let mut other = both(rules());
     other.checks[0].command = "true # again".into();
-    set(&host, &project, 1, other).await;
+    set(&host, &project, 2, other).await;
     write(&shop.root.join("go"), "");
     let merged = outcome(&merged.await.unwrap().unwrap());
     assert!(matches!(merged, Outcome::Delivered { .. }), "{merged:?}");
@@ -973,7 +1138,7 @@ async fn a_version_that_reviewers_let_pass_is_accepted_and_merged_in_one_press()
     assert_eq!(work.verdict.stage, Stage::InReview);
     let second = work.verdict.candidate.clone().unwrap();
     assert_ne!(second.commit, first.commit);
-    shop.model.say(PASS);
+    shop.model.say_after(4096, PASS);
     ask(&host, &task, &second).await.unwrap();
     let work = over(&host, &task).await;
     assert_eq!(
@@ -1004,7 +1169,7 @@ async fn a_version_that_reviewers_let_pass_is_accepted_and_merged_in_one_press()
     let work = checked(&host, &other).await;
     let third = work.verdict.candidate.clone().unwrap();
     assert_eq!(third.base, second.commit);
-    shop.model.say(PASS);
+    shop.model.say_after(4096, PASS);
     ask(&host, &other, &third).await.unwrap();
     let work = over(&host, &other).await;
     let done = press(&host, &other, accept_and_merge(&work, 2))
@@ -1048,7 +1213,7 @@ async fn while_a_review_is_open_nothing_is_accepted_or_merged() {
     set(&host, &project, 2, rules()).await;
     let work = look(&host, &task).await;
     refused(press(&host, &task, accept(&work, "accept-1", None)).await);
-    shop.model.say(PASS);
+    shop.model.say_after(4096, PASS);
     let work = over(&host, &task).await;
     let accepted = press(&host, &task, accept(&work, "accept-1", None))
         .await
@@ -1077,8 +1242,8 @@ async fn while_a_review_is_open_nothing_is_accepted_or_merged() {
     };
     refused(press(&host, &task, early).await);
     assert_eq!((acceptances(&work), shop.tip()), (1, base));
-    shop.model.say(PASS);
-    shop.model.say(PASS);
+    shop.model.say_after(4096, PASS);
+    shop.model.say_after(4096, PASS);
     let work = over(&host, &task).await;
     let done = press(&host, &task, only_merge(&work, "merge-2"))
         .await

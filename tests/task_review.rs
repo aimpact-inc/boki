@@ -133,8 +133,9 @@ async fn one_bot_with_one_model_gets_a_review_from_text_alone() {
     shop.model.say(&said);
     ask(&host, &task, &made).await.unwrap();
     let work = over(&host, &task).await;
-    assert_eq!(work.verdict.stage, Stage::ToAccept);
-    let [(opinion, evidence, Worth::Counts)] = &reviews(&work)[..] else {
+    assert_eq!(work.verdict.stage, Stage::InReview);
+    assert!(!work.verdict.allows(Step::Accept));
+    let [(opinion, evidence, Worth::CoverageUnknown)] = &reviews(&work)[..] else {
         panic!("{work:#?}")
     };
     assert!(matches!(opinion, Opinion::Passes { remarks } if remarks.len() == 1));
@@ -202,7 +203,20 @@ async fn each_of_two_reviewers_counts_and_the_second_round_is_the_last() {
     let shop = Shop::new().await;
     let host = shop.open().await;
     let calls = [makes("a.txt", "one"), makes("same.txt", "untouched")];
-    let Ready { task, made, .. } = ready(&host, &shop, 2, &calls).await;
+    let Ready {
+        project,
+        task,
+        made,
+    } = ready(&host, &shop, 2, &calls).await;
+    let rules = host.project_rules(&project).await.unwrap();
+    let mut rules = rules.get().unwrap().clone();
+    rules.incremental_review = true;
+    let change = TaskAction::Rules {
+        project,
+        revision: rules.revision,
+        rules,
+    };
+    command(&host, "enable-incremental", change).await.unwrap();
     ask(&host, &task, &made).await.unwrap();
     // Neither model can finish until both requests have arrived.
     let questions = asked(&shop, 2).await;
@@ -215,8 +229,10 @@ async fn each_of_two_reviewers_counts_and_the_second_round_is_the_last() {
             .all(|s| reading.contains_key(&s.id))
     );
     assert!(reviews(&together).is_empty());
-    shop.model
-        .say(says("pass", &[finding(false, "the first one's remark")]));
+    shop.model.say_after(
+        2048,
+        says("pass", &[finding(false, "the first one's remark")]),
+    );
     let work = until("the first answer is on record", async || {
         let work = look(&host, &task).await;
         (reviews(&work).len() == 1).then_some(work)
@@ -233,7 +249,7 @@ async fn each_of_two_reviewers_counts_and_the_second_round_is_the_last() {
     assert_eq!(read_by(&questions[0]), read_by(&questions[1]));
 
     let blocks = [finding(true, "one is wrong"), finding(false, "a mere wish")];
-    shop.model.say(says("block", &blocks));
+    shop.model.say_after(2048, says("block", &blocks));
     let work = over(&host, &task).await;
     assert!(!work.verdict.allows(Step::Accept) && !work.verdict.allows(Step::AskReview));
     let blocking = work.verdict.missing.iter().filter_map(|it| match it {
@@ -440,6 +456,13 @@ async fn an_answer_to_a_part_of_the_text_is_none() {
     assert_eq!((opinion, worth), (Opinion::Ended, Worth::NoAnswer));
     let only_a_part = "The model read only a part of the text.";
     assert!(evidence.limits.contains(only_a_part), "{evidence:?}");
+    assert!(matches!(
+        evidence.fact,
+        Fact::Review {
+            full_input: false,
+            ..
+        }
+    ));
     assert_eq!(work.verdict.stage, Stage::InReview);
 
     let question = &shop.model.questions()[0];
@@ -465,7 +488,22 @@ async fn a_service_that_counts_in_its_own_way_can_review() {
     shop.model.say_with(12, 1500, PASS);
     ask(&host, &task, &made).await.unwrap();
     let work = over(&host, &task).await;
-    assert_eq!(work.verdict.stage, Stage::ToAccept, "{work:#?}");
+    assert_eq!(work.verdict.stage, Stage::InReview, "{work:#?}");
+    assert!(!work.verdict.allows(Step::Accept));
+    assert_eq!(
+        reviews(&work)
+            .iter()
+            .filter(|(_, _, worth)| *worth == Worth::CoverageUnknown)
+            .count(),
+        1
+    );
+    assert_eq!(
+        reviews(&work)
+            .iter()
+            .filter(|(_, _, worth)| *worth == Worth::Counts)
+            .count(),
+        1
+    );
     let unsaid = reviews(&work)
         .into_iter()
         .filter(|(_, evidence, _)| evidence.limits.contains("didn’t say how much"));
@@ -495,7 +533,7 @@ async fn an_answer_that_the_record_does_not_take_is_shown_and_not_lost() {
             };
             (0..900).map(one).collect()
         } else {
-            vec![json!({"format": 3})]
+            vec![json!({"format": 5})]
         };
         let write = async |places: &[(&str, &str)]| {
             for (at, row) in rows.iter().enumerate() {
@@ -535,7 +573,9 @@ async fn an_answer_that_the_record_does_not_take_is_shown_and_not_lost() {
         write(&[]).await;
         let stop = WorkAction::StopReviews;
         let work = host.work(&task.id, stop).await.unwrap();
-        assert_eq!(work.verdict.stage, Stage::ToAccept, "{work:?}");
+        // Recovered text remains inspectable, but is not proof of input coverage.
+        assert_eq!(work.verdict.stage, Stage::InReview, "{work:?}");
+        assert_eq!(reviews(&work)[0].2, Worth::CoverageUnknown);
         assert_eq!(work.unkept_reviews, vec![]);
         assert_eq!(shop.model.questions().len(), 1);
         host.shutdown().await;
@@ -580,6 +620,8 @@ async fn the_change_is_data_and_nothing_in_it_is_hidden() {
     let outside = outside(&prompt, &mark);
     assert!(!outside.contains(order), "{outside}");
 
+    assert_eq!(reviews(&work)[0].2, Worth::CoverageUnknown);
+    assert!(!work.verdict.allows(Step::Accept));
     let limits = &reviews(&work)[0].1.limits;
     for named in [
         "it isn’t text: blob.bin",
@@ -671,8 +713,8 @@ async fn an_answer_stays_with_what_was_asked() {
     ask(&host, &task, &second).await.unwrap();
     asked(&shop, 6).await;
     shop.code.state("offline");
-    shop.model.say(PASS);
-    shop.model.say(PASS);
+    shop.model.say_after(4096, PASS);
+    shop.model.say_after(4096, PASS);
     until("all three are on record", async || {
         let record = shop.evidence().record(&task.id).await.unwrap();
         let answers = record.evidence();
@@ -754,7 +796,7 @@ async fn an_answer_counts_however_long_the_names_are_that_it_lacks() {
     let host = shop.open().await;
     let moves = format!("cd {folder}; for f in *.txt; do mv $f new-$f; done");
     let Ready { task, made, .. } = ready(&host, &shop, 1, &[runs(&moves)]).await;
-    shop.model.say(PASS);
+    shop.model.say_after(4096, PASS);
     ask(&host, &task, &made).await.unwrap();
     let work = over(&host, &task).await;
     assert_eq!(work.verdict.stage, Stage::ToAccept);
@@ -798,7 +840,7 @@ async fn nobody_is_asked_where_another_model_is_wanted() {
         task,
         made,
     } = ready(&host, &shop, 1, &[makes("a.txt", "a")]).await;
-    shop.model.say(PASS);
+    shop.model.say_after(4096, PASS);
     ask(&host, &task, &made).await.unwrap();
     assert_eq!(over(&host, &task).await.verdict.stage, Stage::ToAccept);
 
@@ -817,7 +859,13 @@ async fn nobody_is_asked_where_another_model_is_wanted() {
         "{missing:?}"
     );
     assert!(!work.verdict.allows(Step::AskReview));
-    refused(ask(&host, &task, &made).await);
+    assert!(
+        work.verdict
+            .missing
+            .contains(&Missing::ReviewerModelUnknown)
+    );
+    let why = refused(ask(&host, &task, &made).await);
+    assert!(why.contains("reports which model answered"), "{why}");
     assert_eq!(shop.model.questions().len(), 1);
     host.shutdown().await;
 }
@@ -925,15 +973,17 @@ async fn a_crash_asks_nobody_twice_and_loses_no_answer() {
             Vec::<PathBuf>::new()
         );
 
-        // Only the user asks again, and only for what is missing.
-        for _ in 0..if answered { 2 } else { 3 } {
-            shop.model.say(PASS);
+        // A saved answer without an input receipt cannot fill a seat.
+        if answered {
+            assert_eq!(of(&seats[0]).2, Worth::CoverageUnknown);
+        }
+        for _ in 0..3 {
+            shop.model.say_after(4096, PASS);
         }
         ask(&host, &task, &made).await.unwrap();
         let work = over(&host, &task).await;
         assert_eq!(work.verdict.stage, Stage::ToAccept);
-        let again = if answered { 4 } else { 5 };
-        assert_eq!(shop.model.questions().len(), again);
+        assert_eq!(shop.model.questions().len(), 5);
         assert_eq!(inspect(&host, &task).await.phase, Phase::Ended);
         let kept = store
             .load_row(&tenant(), "boki.review_run", "review-0")

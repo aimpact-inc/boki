@@ -56,6 +56,7 @@ pub(super) fn worth_words(worth: Worth) -> &'static str {
         | Worth::NotOtherModel
         | Worth::SameReviewer
         | Worth::NoAnswer
+        | Worth::CoverageUnknown
         | Worth::NotCarried
         | Worth::HandedOver => review::worth(worth),
     }
@@ -77,6 +78,7 @@ fn missing(missing: &Missing) -> Option<SharedString> {
         | Missing::TargetMoved { .. } => delivery::missing(missing)?,
         Missing::OpenReview(_)
         | Missing::ImplementerModelUnknown
+        | Missing::ReviewerModelUnknown
         | Missing::Blocking(_)
         | Missing::Reviews { .. } => review::missing(missing)?,
     })

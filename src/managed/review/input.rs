@@ -25,6 +25,10 @@ pub(super) struct Input {
     pub covers: String,
     #[serde(skip)]
     pub limits: Vec<String>,
+    #[serde(skip)]
+    pub since: Option<String>,
+    #[serde(skip)]
+    pub full_diff: bool,
 }
 
 /// What the next message to the reviewer is made of.
@@ -58,13 +62,17 @@ impl Input {
     ) -> Result<Self, TaskError> {
         let root = Path::new(&basis.project.root);
         let whole = change(git, root, &candidate.base, &candidate.commit)?;
-        let before = verdict.since.as_ref().and_then(|since| {
-            let mut all = basis.record.candidates();
-            all.find(|known| known.id == *since)
+        let delta = verdict.since.as_ref().and_then(|since| {
+            let before = basis.record.candidates().find(|known| known.id == *since)?;
+            if !whole.hidden.is_empty() {
+                return None;
+            }
+            let delta = change(git, root, &before.commit, &candidate.commit).ok()?;
+            delta.hidden.is_empty().then_some((before, delta))
         });
 
         let fence = Fence::new()?;
-        let instructions = instructions(&fence.mark, before.is_some());
+        let instructions = instructions(&fence.mark, delta.is_some());
         let mut parts = Parts {
             fence,
             text: String::new(),
@@ -101,11 +109,10 @@ impl Input {
         }
         let mut limits = vec![];
         let mut covers = "The goal, the conditions, the project rules, the check results and all changes of this version, as text.".to_owned();
-        if let Some(before) = before {
-            let since = change(git, root, &before.commit, &candidate.commit)?;
+        if let Some((before, delta)) = &delta {
             parts.add(
                 "What changed since the version that was reviewed before.",
-                &since.text,
+                &delta.text,
             );
             covers = format!(
                 "What changed since version {}, what that touches, and the earlier findings. All changes were there to read.",
@@ -134,6 +141,8 @@ impl Input {
             prompt: parts.text,
             covers,
             limits,
+            full_diff: whole.hidden.is_empty(),
+            since: delta.map(|(before, _)| before.id.clone()),
         })
     }
 

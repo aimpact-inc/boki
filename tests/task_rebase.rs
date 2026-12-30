@@ -68,6 +68,7 @@ impl Bench {
             checks: vec![check("ok", "test -f list.txt || test -f items.txt")],
             reviews: Some(reviews),
             carry_reviews,
+            local_delivery: vec!["main".into()],
             ..Rules::default()
         };
         let action = TaskAction::Rules {
@@ -93,7 +94,7 @@ impl Bench {
     }
 
     async fn passes(&self, task: &TaskDone) -> Work {
-        self.shop.model.say(PASS);
+        self.shop.model.say_after(4096, PASS);
         ask(&self.host, task, &now(&self.look(task).await))
             .await
             .unwrap();
@@ -414,7 +415,7 @@ async fn whoever_read_it_on_the_old_base_is_not_the_second_reviewer() {
     let stage = Bench::new(2, true).await;
     let task = stage.ready("Task", EDIT).await;
     let one = now(&stage.look(&task).await);
-    stage.shop.model.say(PASS);
+    stage.shop.model.say_after(4096, PASS);
     stage.shop.model.say("It looks good to me.");
     ask(&stage.host, &task, &one).await.unwrap();
     over(&stage.host, &task).await;
@@ -443,7 +444,7 @@ async fn answers_that_come_after_the_new_base_stay_with_the_old_one() {
     refused(ask(&stage.host, &task, &two).await);
 
     for _ in 0..2 {
-        stage.shop.model.say(PASS);
+        stage.shop.model.say_after(4096, PASS);
     }
     let work = over(&stage.host, &task).await;
     assert_eq!(now(&work), two);
@@ -452,7 +453,7 @@ async fn answers_that_come_after_the_new_base_stay_with_the_old_one() {
     assert_eq!(worths.collect::<Vec<_>>(), [Worth::OtherBase; 2]);
     assert_eq!(work.verdict.stage, Stage::InReview);
 
-    stage.shop.model.say(PASS);
+    stage.shop.model.say_after(4096, PASS);
     let work = stage.passes(&task).await;
     assert_eq!(work.verdict.stage, Stage::ToAccept);
     stage.end().await;
@@ -727,7 +728,7 @@ async fn what_was_sent_back_does_not_come_back_with_an_old_base() {
         let task = stage.ready("Task", EDIT).await;
         let work = if blocked {
             let findings = [finding(true, "Too short")];
-            stage.shop.model.say(says("block", &findings));
+            stage.shop.model.say_after(4096, says("block", &findings));
             let one = now(&stage.look(&task).await);
             ask(&stage.host, &task, &one).await.unwrap();
             over(&stage.host, &task).await
@@ -767,9 +768,9 @@ async fn a_version_that_boki_sent_back_is_not_put_into_the_mouth_of_the_user() {
     let work = stage.look(&task).await;
     let n = work.basis.record.revision() + 1;
     let store = SqliteStore::open(&stage.shop.root.join("state/host/byok.sqlite")).unwrap();
-    let head = json!({"format": 2});
+    let head = json!({"format": 4});
     let entry = json!({
-        "format": 2, "request": "boki-1", "input": "", "at": 1,
+        "format": 4, "request": "boki-1", "input": "", "at": 1,
         "entry": {
             "kind": "sent_back", "candidate": now(&work).id,
             "by": { "kind": "boki", "failed": [
@@ -829,7 +830,7 @@ async fn a_record_of_another_version_of_boki_concerns_only_its_own_task() {
     }
 
     // An older one, a newer one, and one that has the number of this one and not its shape.
-    for (format, whole) in [(1, true), (3, true), (2, false)] {
+    for (format, whole) in [(3, true), (5, true), (4, false)] {
         let store = stage.store();
         let mut now = vec![];
         for (body, key) in &kept {
@@ -912,8 +913,8 @@ async fn older_rules_can_be_replaced_and_newer_ones_stay() {
         command(&stage.host, request, action).await
     };
     for (format, stored) in [
-        (3, StoredRules::Newer),
-        (1, StoredRules::Older { revision: 3 }),
+        (5, StoredRules::Newer),
+        (3, StoredRules::Older { revision: 3 }),
     ] {
         body["format"] = json!(format);
         put(&stage.store(), RULES, &stage.project, &body, &[]).await;

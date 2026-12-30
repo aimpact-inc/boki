@@ -104,6 +104,13 @@ fn accept(d: Desk, work: &Work, with: Option<Preview>) -> impl Fn() + 'static {
 pub(super) fn actions(d: Desk, work: &Work) -> Option<impl IntoElement> {
     let steps = &work.verdict.steps;
     let all = controls();
+    if work
+        .handover
+        .as_ref()
+        .is_some_and(|it| it.target_unverified)
+    {
+        return None;
+    }
     let preview = open(work).cloned();
     if steps.contains(&Step::Accept) {
         let Some(preview) = preview.filter(|_| work.handover.is_some()) else {
@@ -239,6 +246,14 @@ fn handed(d: Desk, work: &Work, handover: &Handover) -> Vec<AnyElement> {
             move || d.look_at((*other).clone()),
         ));
         lines.push(line.into_element());
+    }
+    if handover.target_not_allowed {
+        let title = trf!("deliver.cant", branch = name);
+        lines.push(line(StatusLook::ATTENTION, title, tr("deliver.notAllowed")).into_element());
+    }
+    if handover.target_unverified {
+        let title = trf!("deliver.cant", branch = name);
+        lines.push(line(StatusLook::ATTENTION, title, tr("deliver.unverified")).into_element());
     }
     if handover.unseen {
         let title = trf!("deliver.cant", branch = name);

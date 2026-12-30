@@ -440,10 +440,7 @@ impl Controller {
             let _turn = turn;
             let mut next = Some(begun);
             while let Some((basis, started)) = next.take() {
-                if !this.run_to_end(&basis, started, &stop).await
-                    || stop.load(Ordering::SeqCst)
-                    || this.tasks.verified_task(&press.task).await.is_err()
-                {
+                if !this.run_to_end(&basis, started, &stop).await || stop.load(Ordering::SeqCst) {
                     return;
                 }
                 next = this.begin(&mut press).await.ok().flatten();
@@ -491,7 +488,7 @@ impl Controller {
         let (task, candidate) = (press.task.as_str(), press.candidate.as_str());
         let _guard = self.gate.lock().await;
         let basis = self.tasks.basis(task).await?;
-        let verdict = decide(&basis.record, &self.facts(&basis).await?);
+        let verdict = decide(&basis.record, &self.verified_facts(&basis).await?);
         let Some(version) = verdict.candidate.as_ref().filter(|it| it.id == candidate) else {
             return Err(TaskError::Stale);
         };

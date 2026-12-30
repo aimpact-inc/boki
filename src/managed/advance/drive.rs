@@ -400,7 +400,11 @@ impl Controller {
         if !matches!(self.automation(&basis, &verdict).await?.next, Next::Now(_)) {
             return Ok(false);
         }
-        self.tasks.verified_task(task).await?;
+        let tip = match self.verified_tip(&basis).await {
+            // The user has just changed it, and that is looked at anew.
+            Err(TaskError::Stale) => return Ok(false),
+            tip => tip?,
+        };
         let _permit = admission.try_read().map_err(|_| TaskError::Updating)?;
         let Some((turn, stop)) = self.checks.enter(task, Who::Boki) else {
             return Ok(false);
@@ -408,7 +412,7 @@ impl Controller {
         self.recover_checks().await?;
         let mut begun = Err(StoreError::Conflict.into());
         for _ in 0..MAX_CAS_RETRIES {
-            begun = self.begin_intent(task).await;
+            begun = self.begin_intent(task, &tip).await;
             if !matches!(begun, Err(TaskError::Store(StoreError::Conflict))) {
                 break;
             }
@@ -425,12 +429,20 @@ impl Controller {
     }
 
     /// Decides again on what is stored now. The intent, the check that it begins and all that the
-    /// decision came from are one commit.
-    async fn begin_intent(&self, task: &str) -> Result<Option<(Basis, Started)>, TaskError> {
+    /// decision came from are one commit. `tip` is the target that has all that GitHub has.
+    async fn begin_intent(
+        &self,
+        task: &str,
+        tip: &Option<String>,
+    ) -> Result<Option<(Basis, Started)>, TaskError> {
         let _guard = self.gate.lock().await;
         let basis = self.tasks.basis(task).await?;
         let known = self.known(&basis).await?;
-        let verdict = decide(&basis.record, &self.facts(&basis).await?);
+        let facts = self.facts(&basis).await?;
+        if facts.tip != *tip {
+            return Ok(None);
+        }
+        let verdict = decide(&basis.record, &facts);
         let Next::Now(due) = self.decided(&basis, &verdict, &known, Place::Free) else {
             return Ok(None);
         };

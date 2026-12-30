@@ -6,7 +6,7 @@ use nsh_core::prelude::*;
 use super::Desk;
 use super::delivery::{branch, line, named};
 use crate::managed::{OnNewBase, Work, WorkAction};
-use crate::tasks::{Missing, Origin, Reviews};
+use crate::tasks::{Missing, Origin};
 use crate::trf;
 use crate::ui::{StatusLook, caption, primary_btn, say, tr};
 
@@ -45,12 +45,17 @@ pub(super) fn facts(work: &Work) -> Option<AnyElement> {
     let (title, words) = match work.on_new_base.as_ref()? {
         OnNewBase::Fits { reviews, .. } => {
             let mut words = vec![tr("rebase.fits"), tr("rebase.checks")];
-            let rules = work.basis.rules.get();
-            if let Some(Reviews::Needed { count, .. }) = rules.and_then(|it| it.reviews.as_ref()) {
+            let mut missing = work.verdict.missing.iter();
+            // None that was given counts where the branch is now.
+            let needed = missing.find_map(|it| match it {
+                Missing::Reviews { needed, .. } => Some(usize::from(*needed)),
+                _ => None,
+            });
+            if let Some(needed) = needed {
                 if *reviews > 0 {
                     words.push(trf!("rebase.keepsReviews", count = reviews));
                 }
-                if *reviews < usize::from(*count) {
+                if *reviews < needed {
                     words.push(tr("rebase.reviews"));
                 }
             }

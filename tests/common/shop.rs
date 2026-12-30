@@ -286,6 +286,7 @@ pub fn check(name: &str, line: &str) -> Check {
 
 pub async fn set(host: &PersonalHostBridge, project: &str, revision: u64, checks: Vec<Check>) {
     let rules = Rules {
+        local_delivery: vec!["main".into()],
         checks,
         reviews: Some(Reviews::Needed {
             count: 1,
