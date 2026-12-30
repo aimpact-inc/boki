@@ -22,7 +22,7 @@ use boki_app::managed::{
 };
 use boki_app::store::{
     ApprovalChoice, ApprovalTier, BokiState, BokiStore, DesktopTab, NeedsYouReason,
-    PendingApproval, ThreadKind, ThreadStatus, ThreadSummary, TurnId,
+    PendingApproval, StoreBackend, ThreadKind, ThreadStatus, ThreadSummary, TurnId,
 };
 use boki_app::tasks::{CoreSocket, DependencyError};
 use boki_app::ui::ensure_boki_theme;
@@ -1807,8 +1807,9 @@ impl BoardFixture {
             serde_json::from_value(filed).unwrap()
         });
         record.entries = entries.collect();
+        let tasks = self.tasks.borrow();
         let basis = Basis {
-            task: self.tasks.borrow()[0].clone(),
+            task: tasks.iter().find(|t| t.id == "task1").unwrap().clone(),
             project: self.project.borrow().clone().unwrap(),
             rules: self.rules.borrow().clone(),
             record,
@@ -2002,6 +2003,7 @@ impl boki_app::store::StoreBackend for BoardFixture {
             .borrow()
             .iter()
             .filter(|t| query.project.as_ref().is_none_or(|id| t.project == *id))
+            .take(query.limit)
             .cloned()
             .collect();
         let totals = TaskTotals {
@@ -2703,6 +2705,36 @@ fn a_managed_task_approval_waits_in_code_inbox_and_stays_out_of_boki_chats() -> 
     assert!(t.app.screen().id("code-clear").is_err());
     t.app.press("id:code-task-inbox-row")?;
     t.app.wait_for("id:task-detail")?;
+    t.app.wait_for("id:side-approval-bar")?;
+    assert!(t.app.screen().enabled("id:side-approve-once")?);
+    Ok(())
+}
+
+/// The board lists 30 tasks at first, and the one that waits can be an older one.
+#[test]
+fn a_waiting_task_beyond_the_first_page_opens_with_its_approval() -> Result<(), String> {
+    let mut t = open(vec![], |_| {
+        *BOARD.lock().unwrap() = Some(|board| {
+            board.put_up();
+            let newer = (0..30).map(|n| Task {
+                id: format!("newer{n}"),
+                ..new_task("test-project".into(), Brief::default())
+            });
+            board.tasks.borrow_mut().splice(0..0, newer);
+            board.manage(
+                "task1".into(),
+                1,
+                Action::Start,
+                tokio::sync::oneshot::channel().0,
+            );
+        });
+    });
+    t.enter_code()?;
+    t.app
+        .wait_for("id:code-task-inbox-row >> text:Export dates")?;
+    t.app.wait_for("id:code-task-inbox-row >> text:/widgets/")?;
+    t.app.press("id:code-task-inbox-row")?;
+    t.app.wait_for("id:task-detail >> text:Export dates")?;
     t.app.wait_for("id:side-approval-bar")?;
     assert!(t.app.screen().enabled("id:side-approve-once")?);
     Ok(())

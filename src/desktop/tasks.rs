@@ -95,6 +95,8 @@ pub struct Desk {
     opened: Signal<Option<(String, Option<Printed>)>>,
     rules: rules::Form,
     active: Signal<Option<(String, u64, u64)>>,
+    /// The active task when the board does not list it.
+    beyond: Signal<Option<Box<(Task, Project)>>>,
     inspected: Signal<bool>,
     generation: Stored<u64>,
 }
@@ -159,6 +161,7 @@ impl Desk {
             opened: signal(None),
             rules: rules::Form::new(),
             active: signal(None),
+            beyond: signal(None),
             inspected: signal(false),
             generation: stored(0),
         }
@@ -306,6 +309,10 @@ impl Desk {
                         }
                         self.active.set(view.active.clone());
                         self.board.set(Some(view));
+                        if untracked(|| self.waiting() > 0) {
+                            // Without its title the row still leads to it.
+                            let _ = self.look_beyond().await;
+                        }
                     }
                     Err(error) => self.failure.set(Some(error)),
                 }
@@ -632,17 +639,37 @@ impl Desk {
         })
     }
 
-    fn active_project_root(self) -> Option<String> {
-        let (task_id, _, _) = self.active.get()?;
-        self.board.with(|board| {
+    fn active_task(self) -> Option<(Task, Project)> {
+        let (id, _, _) = self.active.get()?;
+        let listed = self.board.with(|board| {
             let board = board.as_ref()?;
-            let task = board.tasks.iter().find(|t| t.id == task_id)?;
-            board
-                .projects
-                .iter()
-                .find(|p| p.id == task.project)
-                .map(|p| p.root.clone())
+            let task = board.tasks.iter().find(|t| t.id == id)?;
+            let project = board.projects.iter().find(|p| p.id == task.project)?;
+            Some((task.clone(), project.clone()))
+        });
+        listed.or_else(|| {
+            self.beyond
+                .with(|it| it.as_deref().filter(|(task, _)| task.id == id).cloned())
         })
+    }
+
+    /// The board lists one page of the tasks, of one project at times. Asks for the active task when
+    /// it is not there.
+    async fn look_beyond(self) -> Result<(), SharedString> {
+        let Some((id, _, _)) = self.active.get_untracked() else {
+            return Ok(());
+        };
+        if untracked(|| self.active_task().is_some()) {
+            return Ok(());
+        }
+        let work = ask(|answer| self.store.work(id, WorkAction::Look, answer)).await?;
+        let found = (work.basis.task, work.basis.project);
+        self.beyond.set(Some(Box::new(found)));
+        Ok(())
+    }
+
+    fn active_project_root(self) -> Option<String> {
+        self.active_task().map(|(_, project)| project.root)
     }
 
     pub(super) fn waiting_in_filter(self, project: Option<String>) -> bool {
@@ -671,10 +698,10 @@ impl Desk {
         if self.board.with_untracked(Option::is_none) {
             self.load(false);
         }
-        if self.active.with_untracked(Option::is_none) {
-            let generation = self.generation.get();
-            self.owner.run(|| {
-                spawn(async move {
+        let generation = self.generation.get();
+        self.owner.run(|| {
+            spawn(async move {
+                if self.active.with_untracked(Option::is_none) {
                     let Ok(active) = ask(|answer| self.store.active_code_task(answer)).await else {
                         return;
                     };
@@ -683,22 +710,21 @@ impl Desk {
                     {
                         self.active.set(active);
                     }
-                })
-            });
-        }
+                }
+                // A board that is still to come looks by itself.
+                if self.board.with_untracked(Option::is_some) {
+                    let _ = self.look_beyond().await;
+                }
+            })
+        });
     }
 
     pub fn open_waiting(self, code: CodeStore) {
         code.to_inbox();
         self.open.set(true);
         self.store.set_desktop_tab(DesktopTab::Code);
-        let existing = self.active.get_untracked().and_then(|(id, _, _)| {
-            self.board
-                .with_untracked(|b| b.as_ref()?.tasks.iter().find(|t| t.id == id).cloned())
-        });
-        if let Some(task) = existing {
-            self.go(Screen::Detail(Box::new(task.clone())));
-            self.manage(task, Action::Inspect);
+        if let Some((task, _)) = untracked(|| self.active_task()) {
+            self.look_at(task);
             return;
         }
         if self.pending.get_untracked() {
@@ -724,29 +750,32 @@ impl Desk {
                 if self.generation.get() != generation {
                     return;
                 }
-                self.pending.set(false);
                 if let Ok(active) = active {
                     self.active.set(active);
                 }
-                match board {
-                    Ok(view) => {
-                        let target = self
-                            .active
-                            .get_untracked()
-                            .or_else(|| view.active.clone())
-                            .and_then(|(id, _, _)| view.tasks.iter().find(|t| t.id == id).cloned());
-                        if view.active.is_some() {
-                            self.active.set(view.active.clone());
-                        }
-                        self.board.set(Some(view));
-                        if let Some(task) = target {
-                            self.go(Screen::Detail(Box::new(task.clone())));
-                            self.manage(task, Action::Inspect);
-                        } else {
-                            self.go(Screen::Board);
-                        }
+                let view = match board {
+                    Ok(view) => view,
+                    Err(error) => {
+                        self.pending.set(false);
+                        self.failure.set(Some(error));
+                        return;
                     }
-                    Err(error) => self.failure.set(Some(error)),
+                };
+                if view.active.is_some() {
+                    self.active.set(view.active.clone());
+                }
+                self.board.set(Some(view));
+                let looked = self.look_beyond().await;
+                if self.generation.get() != generation {
+                    return;
+                }
+                self.pending.set(false);
+                match untracked(|| self.active_task()) {
+                    Some((task, _)) => self.look_at(task),
+                    None => {
+                        self.go(Screen::Board);
+                        self.failure.set(looked.err());
+                    }
                 }
             })
         });
@@ -757,22 +786,8 @@ impl Desk {
             move || super::code::tasks_ready(code) && self.waiting_in_filter(code.project()),
             move || {
                 let title = computed(move || {
-                    let active = self.active.get();
-                    self.board
-                        .with(|b| {
-                            let (id, _, _) = active.as_ref()?;
-                            Some(
-                                b.as_ref()?
-                                    .tasks
-                                    .iter()
-                                    .find(|t| t.id == *id)?
-                                    .brief
-                                    .title
-                                    .clone()
-                                    .into(),
-                            )
-                        })
-                        .unwrap_or_else(|| tr("code.task"))
+                    self.active_task()
+                        .map_or_else(|| tr("code.task"), |(task, _)| task.brief.title.into())
                 });
                 let detail = computed(move || {
                     let mut parts = vec![tr("status.needsYou").to_string()];
