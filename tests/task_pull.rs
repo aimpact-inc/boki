@@ -257,7 +257,7 @@ async fn nothing_is_merged_while_github_names_anything_in_the_way() {
     let odd = rollup(1, vec![run("b", "COMPLETED", "SOMETHING_NEW")]);
     let many = rollup(101, vec![run("a", "COMPLETED", "SUCCESS")]);
     let names = || vec!["b".to_owned()];
-    let cases: Vec<(Vec<(&str, &str)>, Vec<Gap>)> = vec![
+    let cases = vec![
         (vec![("draft", "true")], vec![Gap::Draft]),
         (vec![("status", "DIRTY")], vec![Gap::Conflict]),
         (vec![("status", "BEHIND")], vec![Gap::Behind]),
@@ -267,23 +267,23 @@ async fn nothing_is_merged_while_github_names_anything_in_the_way() {
         (vec![("permission", "READ")], vec![Gap::NotAllowed]),
         (vec![("base", "next")], vec![Gap::OtherBase]),
         (
-            vec![("status", "UNSTABLE"), ("checks", &failed)],
+            vec![("status", "UNSTABLE"), ("checks", failed.as_str())],
             vec![Gap::ChecksFailed { names: names() }],
         ),
         // GitHub would let these go.
         (
-            vec![("checks", &failed)],
+            vec![("checks", failed.as_str())],
             vec![Gap::ChecksFailed { names: names() }],
         ),
         (
-            vec![("checks", &waits)],
+            vec![("checks", waits.as_str())],
             vec![Gap::ChecksPending { names: names() }],
         ),
         (
-            vec![("checks", &odd)],
+            vec![("checks", odd.as_str())],
             vec![Gap::ChecksFailed { names: names() }],
         ),
-        (vec![("checks", &many)], vec![Gap::Unknown]),
+        (vec![("checks", many.as_str())], vec![Gap::Unknown]),
         (
             vec![("review", "\"CHANGES_REQUESTED\"")],
             vec![Gap::ChangesRequested],

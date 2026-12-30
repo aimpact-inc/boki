@@ -20,7 +20,7 @@ use boki_app::tasks::{
 };
 use serde_json::{from_value, json};
 
-use crate::delivery;
+use crate::{delivery, pull};
 
 const MINUTE: u64 = 60_000;
 const BASE: &str = "3f1c9a7e52d04b8896aa1c5f0e7d2b4c6a8f9013";
@@ -93,13 +93,14 @@ fn rules(id: &str) -> Rules {
         carry_reviews: true,
         valid_ms: None,
         local_delivery: vec!["main".into()],
+        pull_requests: vec![],
         high_risk_paths: vec![],
         incremental_review: false,
         revision: 1,
     }
 }
 
-const TASKS: [(&str, &str, Option<Phase>); 41] = [
+const TASKS: [(&str, &str, Option<Phase>); 47] = [
     ("new", "Show prices with tax", None),
     (
         "running",
@@ -189,6 +190,32 @@ const TASKS: [(&str, &str, Option<Phase>); 41] = [
     (
         "own-filter",
         "Replace the picture of the shop",
+        Some(Phase::Ended),
+    ),
+    ("pull-open", "Pay with a gift card", Some(Phase::Ended)),
+    (
+        "pull-failed",
+        "Translate the return label",
+        Some(Phase::Ended),
+    ),
+    (
+        "pull-gaps",
+        "把配送时间换算成顾客所在的时区，并注明夏令时",
+        Some(Phase::Ended),
+    ),
+    (
+        "pull-ready",
+        "Keep the filters after a reload",
+        Some(Phase::Ended),
+    ),
+    (
+        "pull-unknown",
+        "Ask for the floor of the address",
+        Some(Phase::Ended),
+    ),
+    (
+        "pull-merged",
+        "Show who packed the parcel",
         Some(Phase::Ended),
     ),
     (
@@ -766,6 +793,7 @@ fn work(id: &str) -> Work {
         unkept: None,
         unkept_reviews,
         handover,
+        pull: pull::work(id, now()),
         on_new_base,
         rebased: id.ends_with("rebased").then(|| {
             " src/price.rs | 3 +++\n\n@@ -40,2 +40,5 @@\n+    if price.is_zero() {\n+        warn(price);\n+    }".into()
