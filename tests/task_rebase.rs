@@ -12,13 +12,13 @@ use boki_app::bridge::PersonalHostBridge;
 use boki_app::delivery::Keep;
 use boki_app::managed::{Action, Leftover, OnNewBase, Phase, Work, WorkAction};
 use boki_app::tasks::{
-    By, Candidate, Lapse, Missing, Origin, Reviews, Rules, Stage, Step, TaskAction, TaskDone,
-    TaskError, Worth,
+    By, Candidate, Lapse, Missing, Origin, Reviews, Rules, Stage, Step, StoredRules, TaskAction,
+    TaskDone, TaskError, TaskQuery, TaskView, Worth,
 };
 use byok_store::SqliteStore;
-use byok_store::runs::{Place, RowChange, write_rows};
+use byok_store::runs::{Place, RowChange, RunStore as _, write_rows};
 use common::shop::*;
-use serde_json::json;
+use serde_json::{Value, json};
 
 /// Thirty lines, so that two tasks can change the file in different places.
 fn list() -> String {
@@ -131,6 +131,40 @@ impl Bench {
             git(repo, &["ls-files", "--stage"]),
             git(repo, &["symbolic-ref", "HEAD"]),
         ]
+    }
+
+    async fn board(&self) -> TaskView {
+        let query = TaskQuery {
+            limit: 10,
+            ..TaskQuery::default()
+        };
+        self.host.tasks(query).await.unwrap()
+    }
+
+    fn store(&self) -> SqliteStore {
+        SqliteStore::open(&self.shop.root.join("state/host/byok.sqlite")).unwrap()
+    }
+
+    async fn row(&self, area: &str, key: &str) -> Value {
+        let row = self.store().load_row(&tenant(), area, key).await.unwrap();
+        serde_json::from_str(&row.unwrap().value).unwrap()
+    }
+
+    /// Boki is closed and opened.
+    async fn again(self) -> Self {
+        let Self {
+            shop,
+            host,
+            project,
+        } = self;
+        host.shutdown().await;
+        drop(host);
+        let host = shop.open().await;
+        Self {
+            shop,
+            host,
+            project,
+        }
     }
 
     async fn end(self) {
@@ -452,6 +486,9 @@ async fn no_program_of_the_project_runs_and_no_setting_changes_the_result() {
         write(&repo.join(".gitattributes"), "*.txt merge=mine\n");
     });
     git(repo, &["config", "--unset", "core.hooksPath"]);
+    // As when it is ended while a program merges.
+    let left = r#"case "$*" in *merge-tree*) : >.merge_file_left;; esac"#;
+    shop.around("after", left);
     let work = stage.look(&task).await;
     let conflict = OnNewBase::Conflict {
         files: vec!["list.txt".into()],
@@ -461,6 +498,9 @@ async fn no_program_of_the_project_runs_and_no_setting_changes_the_result() {
     assert_eq!(work.on_new_base, Some(conflict));
     refused(stage.rebase(&task, &old).await);
     assert!(!ran.exists());
+    assert!(repo.join(".git/.merge_file_left").exists());
+    assert_eq!(git(repo, &["status", "--porcelain", "--ignored"]), "");
+    shop.calm();
 
     // Without it the change follows the file to its new name, whatever the settings say.
     for (name, value) in [
@@ -486,9 +526,6 @@ async fn no_program_of_the_project_runs_and_no_setting_changes_the_result() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    // As when it is ended while a program merges.
-    let left = r#"case "$*" in *merge-tree*) : >.merge_file_left;; esac"#;
-    shop.around("after", left);
 async fn what_boki_cannot_do_right_is_refused_with_its_reason() {
     let stage = Bench::new(0, false).await;
     let (shop, repo) = (&stage.shop, &stage.shop.repo);
@@ -498,9 +535,6 @@ async fn what_boki_cannot_do_right_is_refused_with_its_reason() {
     let start = shop.tip();
     let back = || git(repo, &["reset", "-q", "--hard", &start]);
 
-    assert!(repo.join(".git/.merge_file_left").exists());
-    assert_eq!(git(repo, &["status", "--porcelain", "--ignored"]), "");
-    shop.calm();
     stage.move_on(|repo| write(&repo.join("other.txt"), "1\n"));
     shop.around("before", r#"case "$*" in *merge-tree*) exit 129;; esac"#);
     let why = "Boki needs Git 2.41 or newer to put this change on the new base.";
@@ -659,9 +693,9 @@ async fn a_version_that_boki_sent_back_is_not_put_into_the_mouth_of_the_user() {
     let work = stage.look(&task).await;
     let n = work.basis.record.revision() + 1;
     let store = SqliteStore::open(&stage.shop.root.join("state/host/byok.sqlite")).unwrap();
-    let head = json!({"format": 1});
+    let head = json!({"format": 2});
     let entry = json!({
-        "format": 1, "request": "boki-1", "input": "", "at": 1,
+        "format": 2, "request": "boki-1", "input": "", "at": 1,
         "entry": {
             "kind": "sent_back", "candidate": now(&work).id,
             "by": { "kind": "boki", "failed": [
@@ -691,6 +725,145 @@ async fn a_version_that_boki_sent_back_is_not_put_into_the_mouth_of_the_user() {
     let told = prompt(&stage.shop.model);
     assert!(told.contains("This continues earlier work"), "{told}");
     assert!(!told.contains("user sent it back"), "{told}");
+    stage.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_record_of_another_version_of_boki_concerns_only_its_own_task() {
+    const ENTRIES: &str = "boki.task_evidence";
+    const HEADS: &str = "boki.task_evidence_head";
+    const REVIEWS: &str = "boki.review_run";
+    const CHECKS: &str = "boki.check_run";
+    let mut stage = Bench::new(1, false).await;
+    let one = stage.ready("One", EDIT).await;
+    let other = stage.ready("Other", "echo b >b.txt").await;
+    let work = stage.passes(&one).await;
+    let version = now(&work).id;
+    let again = Action::Retry(inspect(&stage.host, &one).await.generation);
+    let seat = work.basis.record.rounds().next().unwrap().seats[0].clone();
+    let input = format!("state/review-input/{}.json", seat.input);
+    let input = stage.shop.root.join(input);
+    assert!(input.exists());
+    let review = stage.row(REVIEWS, &seat.id).await;
+    let mut checks = work.basis.record.evidence();
+    let ran = checks.find(|(_, it)| it.by == By::Boki).unwrap().0;
+    let check = stage.row(CHECKS, ran).await;
+    let mut kept = vec![];
+    for n in 1..=work.basis.record.revision() {
+        let key = format!("{}/{n}", one.id);
+        kept.push((stage.row(ENTRIES, &key).await, key));
+    }
+
+    // An older one, a newer one, and one that has the number of this one and not its shape.
+    for (format, whole) in [(1, true), (3, true), (2, false)] {
+        let store = stage.store();
+        let mut now = vec![];
+        for (body, key) in &kept {
+            let mut body = body.clone();
+            body["format"] = json!(format);
+            if !whole && body["entry"]["kind"] == "candidate" {
+                body["entry"].as_object_mut().unwrap().remove("origin");
+            }
+            put(&store, ENTRIES, key, &body, &[("task", &one.id)]).await;
+            now.push((ENTRIES, key.clone(), body));
+        }
+        let head = json!({ "format": format });
+        put(&store, HEADS, &one.id, &head, &[]).await;
+        now.push((HEADS, one.id.clone(), head));
+        // Boki broke off before the end of a review and of a check was on record.
+        put(&store, REVIEWS, &seat.id, &review, &[("open", "")]).await;
+        put(&store, CHECKS, ran, &check, &[("open", "")]).await;
+        drop(store);
+        stage = stage.again().await;
+
+        let board = stage.board().await;
+        assert_eq!(board.tasks.len(), 2);
+        assert_eq!(board.other_runs, [one.id.as_str()]);
+        let stages: Vec<_> = board.stages.keys().map(String::as_str).collect();
+        assert_eq!(stages, [other.id.as_str()]);
+        let work = stage.look(&one).await;
+        assert!(work.verdict.missing.contains(&Missing::OtherBoki));
+        assert_eq!(work.verdict.steps, []);
+        let begun = stage.host.manage(&one.id, one.revision, again).await;
+        assert!(matches!(begun, Err(TaskError::OtherBoki)), "{begun:?}");
+        let back = WorkAction::SendBack {
+            request: "back".into(),
+            candidate: version.clone(),
+            reason: String::new(),
+            seen: work.seen(),
+        };
+        let back = stage.host.work(&one.id, back).await;
+        assert!(matches!(back, Err(TaskError::OtherBoki)), "{back:?}");
+        for (area, key, body) in now {
+            assert_eq!(stage.row(area, &key).await, body, "{key}");
+        }
+        // Nobody can tell whether it was asked, so what it was given stays.
+        let left = until("the start has looked at it", async || {
+            let row = stage.row(REVIEWS, &seat.id).await;
+            row["unkept"].is_object().then_some(row)
+        });
+        left.await;
+        assert!(input.exists());
+        // The check has proved nothing, and does not keep the project where it is.
+        let root = stage.shop.repo.to_str().unwrap();
+        let confirmed = stage.host.preview_project(root, None, None).await.unwrap();
+        let rebind = TaskAction::Rebind {
+            project: stage.project.clone(),
+            revision: board.projects[0].revision,
+            confirmed,
+        };
+        let request = format!("rebind-{format}");
+        command(&stage.host, &request, rebind).await.unwrap();
+    }
+    let work = stage.passes(&other).await;
+    assert_eq!(work.verdict.stage, Stage::ToAccept);
+    let work = stage.press(&other, accept_and_merge(&work, 1)).await;
+    assert_eq!(work.verdict.stage, Stage::Finished);
+    stage.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn older_rules_can_be_replaced_and_newer_ones_stay() {
+    const RULES: &str = "boki.project_policy";
+    let stage = Bench::new(0, false).await;
+    let task = stage.ready("Task", EDIT).await;
+    assert_eq!(stage.look(&task).await.verdict.stage, Stage::ToAccept);
+    let mut body = stage.row(RULES, &stage.project).await;
+    let set = async |request: &str, revision| {
+        let action = TaskAction::Rules {
+            project: stage.project.clone(),
+            revision,
+            rules: Rules::default(),
+        };
+        command(&stage.host, request, action).await
+    };
+    for (format, stored) in [
+        (3, StoredRules::Newer),
+        (1, StoredRules::Older { revision: 3 }),
+    ] {
+        body["format"] = json!(format);
+        put(&stage.store(), RULES, &stage.project, &body, &[]).await;
+        assert_eq!(stage.board().await.tasks.len(), 1);
+        let rules = stage.host.project_rules(&stage.project).await.unwrap();
+        assert_eq!(rules, stored);
+        let work = stage.look(&task).await;
+        assert_eq!(work.basis.rules, stored);
+        assert!(work.verdict.missing.contains(&Missing::NoPolicy));
+        assert!(!work.verdict.allows(Step::Accept));
+        // As if there were none.
+        assert!(set(&format!("none-{format}"), 0).await.is_err());
+        assert_eq!(stage.row(RULES, &stage.project).await, body);
+        if stored == StoredRules::Newer {
+            let refused = set("newer", 2).await;
+            assert!(
+                matches!(refused, Err(TaskError::NeedsNewerBoki)),
+                "{refused:?}"
+            );
+            assert_eq!(stage.row(RULES, &stage.project).await, body);
+        }
+    }
+    stage.rules(3, 0, false).await;
+    assert_eq!(stage.look(&task).await.verdict.stage, Stage::ToAccept);
     stage.end().await;
 }
 

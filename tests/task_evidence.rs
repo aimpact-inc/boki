@@ -232,14 +232,14 @@ impl Desk {
                     "boki.task_evidence_head",
                     task.clone(),
                     Some(n - 1),
-                    json!({ "format": 1 }),
+                    json!({ "format": 2 }),
                 ),
                 (
                     "boki.task_evidence",
                     format!("{task}/{n}"),
                     None,
                     json!({
-                        "format": 1, "request": format!("fill-{n}"), "input": "", "at": 1,
+                        "format": 2, "request": format!("fill-{n}"), "input": "", "at": 1,
                         "entry": {
                             "kind": "evidence", "candidate": candidate,
                             "fact": { "kind": "screenshot" }, "by": { "kind": "boki" },
@@ -1389,7 +1389,7 @@ async fn a_version_that_boki_sent_back_begins_another_attempt_and_uses_up_no_rou
         ..RowChange::default()
     };
     let entry = json!({
-        "format": 1, "request": "boki-1", "input": "", "at": 1,
+        "format": 2, "request": "boki-1", "input": "", "at": 1,
         "entry": {
             "kind": "sent_back", "candidate": one,
             "by": { "kind": "boki", "failed": [
@@ -1402,7 +1402,7 @@ async fn a_version_that_boki_sent_back_begins_another_attempt_and_uses_up_no_rou
             "boki.task_evidence_head",
             task.clone(),
             Some(n - 1),
-            json!({ "format": 1 }),
+            json!({ "format": 2 }),
             vec![],
         ),
         row(
@@ -1862,7 +1862,7 @@ async fn what_a_newer_boki_added_is_kept_shown_and_never_passed_over() {
     let area = "boki.task_evidence";
     let at = desk.seen().await.record + 1;
     let key = format!("{task}/{at}");
-    let body = json!({ "format": 2, "entry": { "kind": "objection" } }).to_string();
+    let body = json!({ "format": 3, "entry": { "kind": "objection" } }).to_string();
     let row = RowChange {
         area: area.into(),
         key: key.clone(),
@@ -1875,13 +1875,13 @@ async fn what_a_newer_boki_added_is_kept_shown_and_never_passed_over() {
         .unwrap();
 
     let record = desk.kept.record(&task).await.unwrap();
-    assert_eq!(record.newer, [key.as_str()]);
+    assert_eq!(record.unread, [key.as_str()]);
     assert_eq!(record.entries.len(), 4);
     let verdict = desk.verdict().await;
-    assert_eq!(verdict.missing, [Missing::NewerBoki]);
+    assert_eq!(verdict.missing, [Missing::OtherBoki]);
     assert_eq!(verdict.steps, []);
     let refused = desk.accept(&one).await;
-    assert!(matches!(refused, Err(TaskError::NeedsNewerBoki)));
+    assert!(matches!(refused, Err(TaskError::OtherBoki)));
     let kept = desk.store.load_row(&tenant(), area, &key).await.unwrap();
     assert_eq!(kept.unwrap().value, body);
 
@@ -1892,17 +1892,17 @@ async fn what_a_newer_boki_added_is_kept_shown_and_never_passed_over() {
         area: "boki.task_evidence_head".into(),
         key: desk.facts.task.id.clone(),
         expected: Some(2),
-        body: json!({ "format": 2 }).to_string(),
+        body: json!({ "format": 3 }).to_string(),
         ..RowChange::default()
     };
     write_rows(&*desk.store, &tenant(), vec![], vec![head])
         .await
         .unwrap();
     let verdict = desk.verdict().await;
-    assert!(verdict.missing.contains(&Missing::NewerBoki));
+    assert!(verdict.missing.contains(&Missing::OtherBoki));
     let late = HostStep::Report(check(&one, 100, Outcome::Failed));
     let late = desk.host(late).await;
-    assert!(matches!(late, Err(TaskError::NeedsNewerBoki)));
+    assert!(matches!(late, Err(TaskError::OtherBoki)));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

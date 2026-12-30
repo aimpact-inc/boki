@@ -33,6 +33,39 @@ pub struct Rules {
     pub revision: u64,
 }
 
+/// What is stored of the rules of a project.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StoredRules {
+    /// The user hasn't set any.
+    None,
+    Rules(Rules),
+    /// This Boki can't read them. The user can set new ones in their place, and has to name the
+    /// revision.
+    Older {
+        revision: u64,
+    },
+    /// They stay as they are.
+    Newer,
+}
+
+impl StoredRules {
+    pub fn get(&self) -> Option<&Rules> {
+        match self {
+            Self::Rules(rules) => Some(rules),
+            _ => None,
+        }
+    }
+
+    /// 0: there is nothing that a change could name.
+    pub fn revision(&self) -> u64 {
+        match self {
+            Self::Rules(rules) => rules.revision,
+            Self::Older { revision } => *revision,
+            Self::None | Self::Newer => 0,
+        }
+    }
+}
+
 /// A command that says with its exit code whether a version is good.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Check {
@@ -113,7 +146,7 @@ impl Rules {
 pub struct Basis {
     pub task: Task,
     pub project: Project,
-    pub rules: Option<Rules>,
+    pub rules: StoredRules,
     pub record: Record,
 }
 
@@ -124,7 +157,7 @@ impl Basis {
         let binding = binding.ok_or(TaskError::BindingChanged)?;
         Ok(Facts {
             task: self.task.clone(),
-            policy: self.rules.as_ref().map(Rules::policy),
+            policy: self.rules.get().map(Rules::policy),
             repository: Repository {
                 host: binding.host.clone(),
                 id: binding.repository_id,
@@ -138,8 +171,13 @@ impl Basis {
     /// For the commit of whoever acts on the verdict, such as a delivery. It fails when the record,
     /// the task, the rules or the project have changed since. The record must not be empty.
     pub fn checks(&self) -> Result<Vec<RowCheck>, TaskError> {
-        let rules = self.rules.as_ref();
-        let rules = rules.ok_or(TaskError::Refused("Set the rules of this project first."))?;
+        let rules = match &self.rules {
+            StoredRules::Rules(rules) => rules,
+            StoredRules::Newer => return Err(TaskError::NeedsNewerBoki),
+            StoredRules::None | StoredRules::Older { .. } => {
+                return Err(TaskError::Refused("Set the rules of this project first."));
+            }
+        };
         let mut checks = Vec::from(self.record.checks(&self.task));
         for (area, revision) in [(RULES, rules.revision), (PROJECTS, self.project.revision)] {
             checks.push(RowCheck {

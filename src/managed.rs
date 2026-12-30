@@ -171,7 +171,7 @@ impl Work {
         Shown {
             seen: self.seen(),
             project: self.basis.project.revision,
-            rules: self.basis.rules.as_ref().map_or(0, |it| it.revision),
+            rules: self.basis.rules.revision(),
         }
     }
 }

@@ -19,7 +19,7 @@ pub use evidence::{
     Seat, Seen, Sender, Submission, UserStep,
 };
 pub(crate) use evidence::{RECORD_FULL, SAME_AGAIN};
-pub use rules::{Basis, Check, Rules};
+pub use rules::{Basis, Check, Rules, StoredRules};
 pub use storage::TaskStore;
 pub(crate) use verdict::carries;
 pub use verdict::{
@@ -223,8 +223,8 @@ pub struct TaskView {
     /// Ids of what only a newer Boki can read. They are in no other field.
     pub newer_projects: Vec<String>,
     pub newer_tasks: Vec<String>,
-    /// Ids of the tasks whose last run only another version of Boki can read, a newer or an older
-    /// one. They have no phase here.
+    /// Ids of the tasks whose last run or record only another version of Boki can read, a newer or an
+    /// older one. Such a run has no phase here, and such a record no stage.
     pub other_runs: Vec<String>,
 }
 
@@ -293,7 +293,9 @@ pub enum TaskError {
     Updating,
     #[error("This was saved by a newer Boki. Update Boki to change it.")]
     NeedsNewerBoki,
-    #[error("Another version of Boki ran this task last. Use that one to go on with it.")]
+    #[error(
+        "Another version of Boki worked on this task last, and this one can’t read all of its record. Go on with that version, or make a new task."
+    )]
     OtherBoki,
     #[error("This task has changed since you opened it. Check it, then try again.")]
     Stale,

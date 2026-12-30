@@ -926,7 +926,7 @@ async fn a_result_that_is_not_kept_is_named_and_holds_nobody_up() {
     };
     refused(command(&host, "longer", more).await);
 
-    // A newer Boki adds to the record while a check runs.
+    // Another version of Boki adds to the record while a check runs.
     let go = shop.root.join("go");
     let wait = format!("until [ -e {} ]; do sleep 0.05; done", go.display());
     set(&host, &project, 1, vec![check("wait", &wait)]).await;
@@ -938,14 +938,14 @@ async fn a_result_that_is_not_kept_is_named_and_holds_nobody_up() {
         &store,
         area,
         &key,
-        &json!({"format": 2}),
+        &json!({"format": 3}),
         &[("task", &task.id)],
     )
     .await;
     write(&go, "");
     let work = rested(&host, &task).await;
     assert!(!results(&work).contains_key("wait"));
-    assert!(work.unkept.unwrap().contains("a newer Boki"));
+    assert!(work.unkept.unwrap().contains("Another version of Boki"));
 
     // Neither that check nor one that only a newer Boki can read keeps another from its own.
     let newer = json!({"format": 9});

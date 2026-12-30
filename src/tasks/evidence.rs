@@ -7,6 +7,7 @@ use std::sync::Arc;
 use byok_kernel::TenantId;
 use byok_store::runs::{Place, RowCheck, RunStore as _, write_rows};
 use byok_store::{SqliteStore, StoreError};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use super::verdict::{Asks, Facts, Relation, Rounds, Step, carries, decide};
@@ -21,9 +22,10 @@ const HEADS: &str = "boki.task_evidence_head";
 const TASKS: &str = "boki.task";
 const TASK: &str = "task";
 
-/// The format of the entries that this build writes, and the newest one that it reads. Any new field
-/// or kind needs the next number. A task with a newer entry is shown, and nothing is added to it.
-const FORMAT: u32 = 1;
+/// The format of the entries that this build writes, and the only one that it reads. Any new field
+/// or kind needs the next number. A task with an entry of another one is shown, and nothing is added
+/// to it.
+const FORMAT: u32 = 2;
 const REQUEST_MAX: usize = 128;
 const REFERENCE_MAX: usize = 1_024;
 const ENTRIES_MAX: usize = 1_000;
@@ -256,8 +258,9 @@ pub struct Filed {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Record {
     pub entries: Vec<Filed>,
-    /// Keys of entries that only a newer Boki can read. They are not in `entries`.
-    pub newer: Vec<String>,
+    /// Keys of what only another version of Boki can read, a newer or an older one. None of it is in
+    /// `entries`, so it may hold anything, also a failure.
+    pub unread: Vec<String>,
     revision: u64,
 }
 
@@ -924,19 +927,17 @@ impl EvidenceStore {
         let mut record = Record::default();
         let head = self.store.load_row(&self.tenant, HEADS, task).await?;
         if let Some(head) = head
-            && format(&head.value)? > FORMAT
+            && read::<Head>(&head.value).is_none()
         {
-            record.newer.push(task.to_owned());
+            record.unread.push(task.to_owned());
         }
         for key in keys(&*self.store, &self.tenant, ENTRIES, TASK, task).await? {
             let row = self.store.load_row(&self.tenant, ENTRIES, &key).await?;
             let Some(row) = row else { continue };
             record.revision += 1;
-            if format(&row.value)? > FORMAT {
-                record.newer.push(key);
-            } else {
-                let filed = serde_json::from_str(&row.value).map_err(broken)?;
-                record.entries.push(filed);
+            match read(&row.value) {
+                Some(filed) => record.entries.push(filed),
+                None => record.unread.push(key),
             }
         }
         Ok(record)
@@ -983,8 +984,8 @@ impl EvidenceStore {
         let task = &facts.task;
         for _ in 0..MAX_CAS_RETRIES {
             let record = self.record(&task.id).await?;
-            if !record.newer.is_empty() {
-                return Err(TaskError::NeedsNewerBoki);
+            if !record.unread.is_empty() {
+                return Err(TaskError::OtherBoki);
             }
             let mut before = record.entries.iter().zip(1..);
             if let Some((known, revision)) = before.find(|(known, _)| known.request == request) {
@@ -1104,12 +1105,11 @@ pub(super) fn digest<T: Serialize>(value: &T) -> String {
     sha256_hex(&value)
 }
 
-/// Of any row here. A newer one may have nothing else that this build knows.
-fn format(row: &str) -> Result<u32, StoreError> {
-    let Head { format } = serde_json::from_str(row).map_err(broken)?;
-    Ok(format)
-}
-
-fn broken(error: serde_json::Error) -> StoreError {
-    StoreError::Backend(error.into())
+/// None: another version of Boki wrote it.
+fn read<T: DeserializeOwned>(row: &str) -> Option<T> {
+    let Head { format } = serde_json::from_str(row).ok()?;
+    if format != FORMAT {
+        return None;
+    }
+    serde_json::from_str(row).ok()
 }

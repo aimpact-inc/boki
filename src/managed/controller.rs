@@ -402,6 +402,9 @@ impl Controller {
             return Err(TaskError::Stale);
         }
         let basis = self.tasks.basis(&task.id).await?;
+        if !basis.record.unread.is_empty() {
+            return Err(TaskError::OtherBoki);
+        }
         let facts = basis.facts(None, super::judge::now())?;
         let verdict = decide(&basis.record, &facts);
         if verdict.candidate.is_some() {
@@ -737,13 +740,13 @@ impl Controller {
         let guard = self.gate.lock().await;
         self.tasks.dependencies().readable().await?;
         let mut active = None;
-        let (mut phases, mut other_runs) = (BTreeMap::new(), vec![]);
+        let (mut phases, mut others) = (BTreeMap::new(), vec![]);
         for id in keys(&*self.db, &self.tenant, AREA, "runs", "").await? {
             let mut run = match self.load(&id).await {
                 Ok(Some(run)) => run,
                 Ok(None) => continue,
                 Err(TaskError::OtherBoki) => {
-                    other_runs.push(id);
+                    others.push(id);
                     continue;
                 }
                 Err(error) => return Err(error),
@@ -755,10 +758,11 @@ impl Controller {
             phases.insert(id, run.report.phase);
         }
         drop(guard);
-        let stages = self.stages(phases.keys()).await?;
+        let (stages, unread) = self.stages(phases.keys()).await?;
         let mut view = self.tasks.with_runs(query, phases, stages).await?;
         view.active = active;
-        view.other_runs = other_runs;
+        others.extend(unread);
+        view.other_runs = others;
         Ok(view)
     }
 

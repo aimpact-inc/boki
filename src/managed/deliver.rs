@@ -715,6 +715,6 @@ impl Shown {
     fn is_of(&self, basis: &Basis) -> bool {
         self.seen.task == basis.task.revision
             && self.project == basis.project.revision
-            && self.rules == basis.rules.as_ref().map_or(0, |it| it.revision)
+            && self.rules == basis.rules.revision()
     }
 }

@@ -962,8 +962,8 @@ use boki_app::managed::{Handover, Leftover, Merge};
 use boki_app::tasks::{
     Acceptance, Agent, Answer, Basis, Brief, By, Candidate, Carried, Check, Delivered, Entry,
     Evidence, Fact, Finding, GitHubBinding, Opinion, Origin, Outcome, Project, Record, Repository,
-    Reviews, Round, Rules, Seat, Sender, Task, TaskAction, TaskCommand, TaskDone, TaskError,
-    TaskQuery, TaskState, TaskTotals, TaskView, decide,
+    Reviews, Round, Rules, Seat, Sender, StoredRules, Task, TaskAction, TaskCommand, TaskDone,
+    TaskError, TaskQuery, TaskState, TaskTotals, TaskView, decide,
 };
 
 #[derive(Default)]
@@ -978,6 +978,8 @@ struct BoardFixture {
     /// The seat of who is asked, before they read.
     seat: std::cell::RefCell<Option<String>>,
     rules: std::cell::RefCell<Option<Rules>>,
+    /// Another version of Boki saved them.
+    older_rules: std::cell::Cell<bool>,
     handover: std::cell::RefCell<Option<Handover>>,
     /// The branch has moved, and this is what became of the version there.
     on_new_base: std::cell::RefCell<Option<OnNewBase>>,
@@ -1129,6 +1131,14 @@ impl BoardFixture {
         self.record.borrow_mut().push(stopped);
     }
 
+    fn stored(&self) -> StoredRules {
+        if self.older_rules.get() {
+            return StoredRules::Older { revision: 3 };
+        }
+        let rules = self.rules.borrow().clone();
+        rules.map_or(StoredRules::None, StoredRules::Rules)
+    }
+
     fn look(&self) -> Work {
         let mut record = Record::default();
         let kept = self.record.borrow();
@@ -1140,7 +1150,7 @@ impl BoardFixture {
         let basis = Basis {
             task: self.tasks.borrow()[0].clone(),
             project: self.project.borrow().clone().unwrap(),
-            rules: self.rules.borrow().clone(),
+            rules: self.stored(),
             record,
         };
         let handover = self.handover.borrow().clone();
@@ -1560,9 +1570,9 @@ impl boki_app::store::StoreBackend for BoardFixture {
         }));
     }
 
-    fn project_rules(&self, project: String, answer: Answer<Option<Rules>>) {
+    fn project_rules(&self, project: String, answer: Answer<StoredRules>) {
         assert_eq!(project, "test-project");
-        let _ = answer.send(Ok(self.rules.borrow().clone()));
+        let _ = answer.send(Ok(self.stored()));
     }
 
     fn preview_project(
@@ -1601,7 +1611,8 @@ impl boki_app::store::StoreBackend for BoardFixture {
                 revision,
                 rules,
             } => {
-                assert_eq!(revision, 0);
+                assert_eq!(revision, self.stored().revision());
+                self.older_rules.set(false);
                 self.rules.replace(Some(Rules {
                     revision: 1,
                     ..rules
@@ -1948,6 +1959,28 @@ fn a_conflict_names_its_files_and_leaves_the_way_back() -> Result<(), String> {
     let screen = t.app.screen();
     assert!(!screen.matches("id:task-rebase")?);
     assert!(screen.enabled("id:task-send-back")?);
+    Ok(())
+}
+
+#[test]
+fn rules_of_another_version_of_boki_are_set_again() -> Result<(), String> {
+    let mut t = open(vec![], |_| {
+        *BOARD.lock().unwrap() = Some(|board| {
+            board.put_up();
+            board.older_rules.set(true);
+        });
+    });
+    t.enter_code()?;
+    t.app.press("id:code-board")?;
+    t.app.press("id:task-open")?;
+    t.app
+        .wait_for("Another version of Boki saved the rules of this project. Set them again.")?;
+    t.app.press("id:task-rules")?;
+    t.app.wait_for("id:rules-older")?;
+    // Nothing of them is made up.
+    assert!(!t.app.screen().matches("id:rules-name")?);
+    t.app.press("id:rules-save")?;
+    t.app.wait_for("The project has no checks.")?;
     Ok(())
 }
 

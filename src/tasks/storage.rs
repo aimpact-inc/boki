@@ -17,6 +17,7 @@ use crate::rows::{MAX_CAS_RETRIES, json_change, keys};
 
 const REGISTRY: &str = "boki.project_registry";
 const PROJECT_FORMAT: u32 = 2;
+const RULES_FORMAT: u32 = 2;
 const TASKS: &str = "boki.task";
 const SOURCES: &str = "boki.task_source";
 const REQUESTS: &str = "boki.task_request";
@@ -298,7 +299,10 @@ impl TaskStore {
         rules: Rules,
     ) -> Result<Decision, TaskError> {
         let rules = rules.checked()?;
-        let known = self.rules(project).await?.map_or(0, |known| known.revision);
+        let known = match self.rules(project).await? {
+            StoredRules::Newer => return Err(TaskError::NeedsNewerBoki),
+            known => known.revision(),
+        };
         if known != revision {
             return Err(TaskError::Stale);
         }
@@ -314,12 +318,20 @@ impl TaskStore {
         })
     }
 
-    /// None: the user hasn't set any.
-    pub async fn rules(&self, project: &str) -> Result<Option<Rules>, TaskError> {
-        let row = self.load::<Rules>(RULES, project).await?;
-        Ok(row.map(|row| Rules {
-            revision: row.revision,
-            ..row.value
+    /// Those of another format are no error, because everything else about the project goes on.
+    pub async fn rules(&self, project: &str) -> Result<StoredRules, TaskError> {
+        let Some(row) = self.store.load_row(&self.tenant, RULES, project).await? else {
+            return Ok(StoredRules::None);
+        };
+        let (revision, format) = (row.revision, serde_json::from_str(&row.value));
+        let format = format.map_or(0, |it: Format| it.format);
+        if format > RULES_FORMAT {
+            return Ok(StoredRules::Newer);
+        }
+        let rules = serde_json::from_str(&row.value).ok();
+        let rules = rules.filter(|_| format == RULES_FORMAT);
+        Ok(rules.map_or(StoredRules::Older { revision }, |rules| {
+            StoredRules::Rules(Rules { revision, ..rules })
         }))
     }
 
@@ -766,10 +778,10 @@ fn repository(folder: &str) -> Result<(String, String), TaskError> {
 struct Registry {}
 
 fn format_for(area: &str) -> u32 {
-    if area == PROJECTS {
-        PROJECT_FORMAT
-    } else {
-        FORMAT
+    match area {
+        PROJECTS => PROJECT_FORMAT,
+        RULES => RULES_FORMAT,
+        _ => FORMAT,
     }
 }
 

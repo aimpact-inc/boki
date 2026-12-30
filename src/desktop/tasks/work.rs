@@ -6,7 +6,8 @@ use nsh_core::prelude::*;
 use super::{Desk, controls, delivery, rebase, review};
 use crate::managed::{Work, WorkAction};
 use crate::tasks::{
-    By, CheckGap, Evidence, Fact, Missing, Outcome, Stage, Step, Task, TaskState, Worth,
+    By, CheckGap, Evidence, Fact, Missing, Outcome, Stage, Step, StoredRules, Task, TaskState,
+    Worth,
 };
 use crate::trf;
 use crate::ui::{
@@ -64,7 +65,7 @@ pub(super) fn worth_words(worth: Worth) -> &'static str {
 fn missing(missing: &Missing) -> Option<SharedString> {
     Some(match missing {
         Missing::Check { .. } | Missing::NoCandidate => return None,
-        Missing::NewerBoki => tr("work.missingNewerBoki"),
+        Missing::OtherBoki => tr("work.missingOtherBoki"),
         Missing::RecordFull => tr("work.missingRecordFull"),
         Missing::NoPolicy => tr("work.missingNoPolicy"),
         Missing::NoChecks => tr("work.missingNoChecks"),
@@ -114,7 +115,11 @@ fn judged(d: Desk, work: &Work) -> impl IntoElement {
         if on_new_base.is_some() && matches!(it, Missing::TargetMoved { .. }) {
             return None;
         }
-        let words = missing(it)?;
+        let words = match (it, &work.basis.rules) {
+            (Missing::NoPolicy, StoredRules::Older { .. }) => tr("work.missingOlderRules"),
+            (Missing::NoPolicy, StoredRules::Newer) => tr("work.missingNewerRules"),
+            _ => missing(it)?,
+        };
         let line = row().child(row_state(
             words,
             || StatusLook::QUIET,
@@ -123,7 +128,7 @@ fn judged(d: Desk, work: &Work) -> impl IntoElement {
         let rules = matches!(
             it,
             Missing::NoPolicy | Missing::NoChecks | Missing::NoReviewRule
-        );
+        ) && work.basis.rules != StoredRules::Newer;
         let project = project.clone();
         Some(if rules {
             line.child(quiet_btn(
@@ -317,7 +322,8 @@ fn checks(d: Desk, work: &Work) -> Option<impl IntoElement> {
     let rules = work
         .basis
         .rules
-        .clone()
+        .get()
+        .cloned()
         .filter(|it| !it.checks.is_empty())?;
     let project = work.basis.project.clone();
     let lines = rules.checks.iter().map(|check| {
@@ -393,7 +399,12 @@ pub(super) fn printed(d: Desk, nothing: &'static str) -> impl IntoElement {
 /// What there was and doesn't count now, with the reason.
 fn old(d: Desk, work: &Work) -> Option<impl IntoElement> {
     let all: std::collections::BTreeMap<_, _> = work.basis.record.evidence().collect();
-    let rules = work.basis.rules.iter().flat_map(|rules| &rules.checks);
+    let rules = work
+        .basis
+        .rules
+        .get()
+        .into_iter()
+        .flat_map(|rules| &rules.checks);
     // The lists of checks and reviewers have these.
     let shown: Vec<_> = rules
         .filter_map(|it| Some(last(work, &it.name)?.0))

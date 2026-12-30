@@ -84,12 +84,13 @@ impl Controller {
         tip.await.ok().flatten()
     }
 
+    /// And the tasks whose record only another version of Boki can read.
     pub(super) async fn stages(
         &self,
         tasks: impl Iterator<Item = &String>,
-    ) -> Result<BTreeMap<String, Stage>, TaskError> {
+    ) -> Result<(BTreeMap<String, Stage>, Vec<String>), TaskError> {
         let mut tips = BTreeMap::new();
-        let mut stages = BTreeMap::new();
+        let (mut stages, mut unread) = (BTreeMap::new(), vec![]);
         for id in tasks {
             let basis = match self.tasks.basis(id).await {
                 Ok(basis) => basis,
@@ -97,6 +98,10 @@ impl Controller {
                 Err(TaskError::NeedsNewerBoki) => continue,
                 Err(error) => return Err(error),
             };
+            if !basis.record.unread.is_empty() {
+                unread.push(id.clone());
+                continue;
+            }
             if basis.record.candidates().next().is_none() || basis.project.binding.is_none() {
                 continue;
             }
@@ -114,7 +119,7 @@ impl Controller {
             let facts = self.facts_at(&basis, tip).await?;
             stages.insert(id.clone(), decide(&basis.record, &facts).stage);
         }
-        Ok(stages)
+        Ok((stages, unread))
     }
 
     pub(super) async fn look(&self, task: &str) -> Result<Work, TaskError> {

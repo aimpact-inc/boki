@@ -10,7 +10,7 @@ use boki_app::store::StoreBackend;
 use boki_app::tasks::{
     Agent, Answer, Basis, Brief, By, Candidate, Carried, Check, Entry, Evidence, Fact, Finding,
     GitHubBinding, Opinion, Origin, Outcome, Project, Record, Repository, Reviews, Round, Rules,
-    Seat, Sender, Stage, Task, TaskQuery, TaskState, TaskTotals, TaskView, decide,
+    Seat, Sender, Stage, StoredRules, Task, TaskQuery, TaskState, TaskTotals, TaskView, decide,
 };
 use serde_json::{from_value, json};
 
@@ -509,11 +509,11 @@ fn task_of(id: &str) -> Task {
     task(TASKS.iter().position(|it| it.0 == id).expect("a task"))
 }
 
-fn rules_of(id: &str) -> Option<Rules> {
+fn rules_of(id: &str) -> StoredRules {
     match id {
-        "rules" => None,
-        id if delivery::HANDED.contains(&id) => Some(delivery::rules(id, rules(id))),
-        _ => Some(rules(id)),
+        "rules" => StoredRules::None,
+        id if delivery::HANDED.contains(&id) => StoredRules::Rules(delivery::rules(id, rules(id))),
+        _ => StoredRules::Rules(rules(id)),
     }
 }
 
@@ -685,7 +685,7 @@ impl StoreBackend for Tasks {
         let _ = answer.send(Ok(lines.into()));
     }
 
-    fn project_rules(&self, _: String, answer: Answer<Option<Rules>>) {
-        let _ = answer.send(Ok(Some(rules(""))));
+    fn project_rules(&self, _: String, answer: Answer<StoredRules>) {
+        let _ = answer.send(Ok(StoredRules::Rules(rules(""))));
     }
 }

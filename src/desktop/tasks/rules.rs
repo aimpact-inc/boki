@@ -3,11 +3,11 @@
 use nsh_core::prelude::*;
 
 use super::{Desk, Screen, ask, controls, field};
-use crate::tasks::{Check, Project, Reviews, Rules, Task, TaskAction};
+use crate::tasks::{Check, Project, Reviews, Rules, StoredRules, Task, TaskAction, TaskError};
 use crate::trf;
 use crate::ui::{
-    caption, choice_input, form_field, icon_btn, notice, panel, primary_btn, quiet_btn, section,
-    section_with, text_area, text_input, toggle, tr,
+    caption, choice_input, form_field, icon_btn, notice, panel, primary_btn, quiet_btn, say,
+    section, section_with, text_area, text_input, toggle, tr,
 };
 
 const MINUTE_S: u64 = 60;
@@ -18,6 +18,8 @@ const NONE: &str = "none";
 pub(super) struct Form {
     /// None: they are still being read.
     revision: Signal<Option<u64>>,
+    /// There are some that this Boki can't read, and what is saved here replaces them.
+    replaces: Signal<bool>,
     checks: Signal<Vec<Line>>,
     /// How many, [`NONE`], or nothing chosen yet.
     reviews: Signal<SharedString>,
@@ -64,6 +66,7 @@ impl Form {
     pub fn new() -> Self {
         Self {
             revision: signal(None),
+            replaces: signal(false),
             checks: signal(vec![]),
             reviews: field(),
             other_model: signal(false),
@@ -74,7 +77,11 @@ impl Form {
         }
     }
 
-    fn show(self, rules: &Rules) {
+    fn show(self, stored: StoredRules) {
+        let revision = stored.revision();
+        self.replaces
+            .set(matches!(stored, StoredRules::Older { .. }));
+        let rules = stored.get().cloned().unwrap_or_default();
         self.checks
             .set(rules.checks.iter().map(Line::new).collect());
         let (reviews, other_model, ground) = match &rules.reviews {
@@ -88,7 +95,7 @@ impl Form {
         self.ground.set(ground.to_owned().into());
         let days = rules.valid_ms.map(|ms| ms.div_ceil(DAY_MS).to_string());
         self.valid.set(days.unwrap_or_else(|| NONE.into()).into());
-        self.revision.set(Some(rules.revision));
+        self.revision.set(Some(revision));
     }
 
     /// None: something in it is missing.
@@ -142,9 +149,11 @@ impl Desk {
                     return;
                 }
                 match rules {
-                    Ok(rules) => self
-                        .owner
-                        .run(|| self.rules.show(&rules.unwrap_or_default())),
+                    Ok(StoredRules::Newer) => {
+                        let newer = TaskError::NeedsNewerBoki.to_string();
+                        self.failure.set(Some(say(&newer)));
+                    }
+                    Ok(rules) => self.owner.run(|| self.rules.show(rules)),
                     Err(error) => self.failure.set(Some(error)),
                 }
             })
@@ -172,6 +181,18 @@ pub(super) fn page(d: Desk, project: Project) -> impl IntoElement {
             view()
                 .test_id("project-rules")
                 .app_class("gap-5")
+                .child(when(
+                    move || form.replaces.get(),
+                    || {
+                        notice(
+                            "rules-older",
+                            "circle-alert",
+                            true,
+                            move || tr("rules.older"),
+                            view(),
+                        )
+                    },
+                ))
                 .child(section_with(
                     "code.checks",
                     quiet_btn("rules-add", move || tr("rules.add"), d.pending, add),

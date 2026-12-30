@@ -45,7 +45,7 @@ pub(super) fn facts(work: &Work) -> Option<AnyElement> {
     let (title, words) = match work.on_new_base.as_ref()? {
         OnNewBase::Fits { reviews, .. } => {
             let mut words = vec![tr("rebase.fits"), tr("rebase.checks")];
-            let rules = work.basis.rules.as_ref();
+            let rules = work.basis.rules.get();
             if let Some(Reviews::Needed { count, .. }) = rules.and_then(|it| it.reviews.as_ref()) {
                 if *reviews > 0 {
                     words.push(trf!("rebase.keepsReviews", count = reviews));

@@ -16,7 +16,8 @@ use boki_app::delivery::{Blocked, BranchNow, FolderNow, Keep, Outcome, Place, Ve
 use boki_app::managed::{Action, Leftover, Merge, Phase, Work, WorkAction};
 use boki_app::tasks::{
     Agent, Brief, By, Column, Entry, HostStep, Lapse, Missing, Outcome as CheckOutcome, Reviews,
-    Rules, Stage, Step, Submission, TaskAction, TaskChange, TaskDone, TaskError, TaskQuery, Worth,
+    Rules, Stage, Step, StoredRules, Submission, TaskAction, TaskChange, TaskDone, TaskError,
+    TaskQuery, Worth,
 };
 use byok_store::SqliteStore;
 use common::shop::{
@@ -176,7 +177,7 @@ async fn project(host: &PersonalHostBridge, shop: &Shop) -> String {
         target: None,
     };
     let project = command(host, "register", register).await.unwrap().id;
-    if host.project_rules(&project).await.unwrap().is_none() {
+    if host.project_rules(&project).await.unwrap() == StoredRules::None {
         set(host, &project, 0, rules()).await;
     }
     project

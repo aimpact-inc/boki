@@ -167,8 +167,8 @@ pub enum Stage {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Missing {
-    /// Part of the record needs a newer Boki. It may hold a failure.
-    NewerBoki,
+    /// Another version of Boki wrote part of the record. It may hold a failure.
+    OtherBoki,
     /// Boki keeps no more about this task. Start another one.
     RecordFull,
     NoCandidate,
@@ -956,8 +956,8 @@ pub fn decide(record: &Record, facts: &Facts) -> Verdict {
 
     let mut missing = vec![];
     let mut steps = vec![];
-    if !record.newer.is_empty() {
-        missing.push(Missing::NewerBoki);
+    if !record.unread.is_empty() {
+        missing.push(Missing::OtherBoki);
     }
     let findings = Found::all(&rounds.blocking())
         .map(Missing::Blocking)
@@ -1048,7 +1048,7 @@ pub fn decide(record: &Record, facts: &Facts) -> Verdict {
     if record.room() == Room::ForFailures {
         steps.retain(|step| *step == Step::Deliver);
     }
-    if !record.newer.is_empty()
+    if !record.unread.is_empty()
         || record.room() == Room::None
         || facts.delivered == Delivered::Unsettled
         || matches!(facts.task.state, TaskState::Paused | TaskState::Cancelled)
