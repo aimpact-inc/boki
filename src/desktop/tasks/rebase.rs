@@ -72,6 +72,10 @@ pub(super) fn facts(work: &Work) -> Option<AnyElement> {
             words.extend([tr("rebase.nothing"), back]);
             (trf!("rebase.conflict", branch = name, commit = to), words)
         }
+        OnNewBase::There => {
+            let title = trf!("rebase.there", branch = name);
+            (title, vec![trf!("rebase.thereHint", commit = to)])
+        }
         OnNewBase::Cant(why) => {
             let title = trf!("rebase.cant", branch = name, commit = to);
             (title, vec![say(why), back])

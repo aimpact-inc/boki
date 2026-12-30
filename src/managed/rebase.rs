@@ -21,7 +21,8 @@ use crate::tasks::{
 const FILES_MAX: usize = 20;
 
 const NOT_NOW: &str = "This can’t be done with this task now.";
-const TOO_OLD: &str = "Boki needs Git 2.40 or newer to put this change on the new base.";
+const TOO_OLD: &str = "Boki needs Git 2.41 or newer to put this change on the new base.";
+const JOINS: &str = "The .git/info/attributes of this repository joins both sides of a conflict without asking, so Boki can’t tell whether the change is right on the new base.";
 const THERE: &str = "The delivery branch already has everything that this version changes.";
 const SAME_NAME: &str = "On the new base two files would have names that differ only by case, and this disk can’t keep both.";
 const CONFLICT: &str = "This change doesn’t go together with the new base. Nothing was changed.";
@@ -39,6 +40,8 @@ enum Plan {
         /// For one of them the project has a program that merges it, and Boki runs none.
         program: bool,
     },
+    /// It would change nothing.
+    There,
 }
 
 /// The last plan of each task, with its version and the new base. The page looks every other second
@@ -72,10 +75,11 @@ fn plan(git: &Git, root: &Path, of: &Candidate, onto: &str) -> Result<Plan, Task
                 program,
             });
         }
+        Merged::Joins => return Err(TaskError::Refused(JOINS)),
         Merged::TooOld => return Err(TaskError::Refused(TOO_OLD)),
     };
     if tree == tree_of(git, root, onto)? {
-        return Err(TaskError::Refused(THERE));
+        return Ok(Plan::There);
     }
     if !sharing_a_name(git, root, onto, &tree)?.is_empty() {
         return Err(TaskError::Refused(SAME_NAME));
@@ -215,6 +219,7 @@ impl Controller {
             }
         };
         Some(match plan {
+            Plan::There => OnNewBase::There,
             Plan::Fits { same_patch, .. } => OnNewBase::Fits {
                 reviews: match same_patch {
                     Some(_) => carries(&basis.record, facts, version).len(),
@@ -261,14 +266,16 @@ impl Controller {
             let plan = plan(&git, root, &of, &to)?;
             let made = match &plan {
                 Plan::Fits { tree, .. } => Some(commit(&git, root, &id, &of, (&to, tree), &known)?),
-                Plan::Conflict { .. } => None,
+                Plan::Conflict { .. } | Plan::There => None,
             };
             Ok((plan, made))
         })
         .await?;
         self.plans.set(task, &version.id, &onto, &plan);
-        let (Plan::Fits { same_patch, .. }, Some(commit)) = (plan, commit) else {
-            return Err(TaskError::Refused(CONFLICT));
+        let (same_patch, commit) = match (plan, commit) {
+            (Plan::Fits { same_patch, .. }, Some(commit)) => (same_patch, commit),
+            (Plan::There, _) => return Err(TaskError::Refused(THERE)),
+            _ => return Err(TaskError::Refused(CONFLICT)),
         };
 
         let _guard = self.gate.lock().await;

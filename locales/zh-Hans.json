@@ -1012,7 +1012,6 @@
   "said.reviewTooLarge": "这次改动太大，无法一次复核。请把任务拆小。",
   "said.reviewCovers": "读过目标、条件、项目规则、检查结果，以及这个版本的全部改动文字。",
   "said.reviewCoversSince": "复查了版本 %{value} 之后的改动、受影响的部分和之前的意见。全部改动也在其中，可供查阅。",
-  "said.reviewOtherBase": "上一个版本从另一个提交开始，所以之后的改动里也有别人的改动。",
   "said.reviewNoTools": "复核者没有工具，也没有拿到未改动的文件和检查的输出。",
   "said.reviewHidden": "不是文字，只给了名称：%{value}",
   "said.reviewRenamed": "改名：%{value}",
@@ -1072,9 +1071,12 @@
   "work.worthNotCarried": "来自换基线之前",
   "rules.carry": "换基线后沿用复核",
   "rules.carryHint": "Boki 把完全一样的改动接到新基线时，已有的复核继续有效，虽然复核者没有看过新基线。检查总是重新运行。",
-  "said.rebaseOldGit": "把改动接到新基线需要 Git 2.40 或更新的版本。",
+  "said.rebaseOldGit": "把改动接到新基线需要 Git 2.41 或更新的版本。",
   "said.rebaseThere": "这个版本的改动，交付分支里已经都有了。",
   "said.rebaseSameName": "接到新基线后，会有两个文件名只差大小写，这个磁盘无法同时保存它们。",
   "said.rebaseConflict": "这次改动和新基线有冲突。什么都没有改动。",
-  "said.rebaseMoved": "交付分支又移动了。请重试。"
+  "said.rebaseMoved": "交付分支又移动了。请重试。",
+  "rebase.there": "%{branch} 已经有这次改动",
+  "rebase.thereHint": "这个版本的改动，%{commit} 里全都有了。没有要合入的内容，可以取消这个任务。",
+  "said.rebaseJoins": "这个仓库的 .git/info/attributes 会不经询问就把冲突的两边拼在一起，Boki 无法判断改动接到新基线后是否正确。"
 }

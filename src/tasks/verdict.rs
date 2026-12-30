@@ -394,6 +394,7 @@ pub(super) struct Rounds<'a> {
 
 struct Version<'a> {
     id: &'a str,
+    base: &'a str,
     number: u8,
     /// So many of the makers worked on it.
     makers: usize,
@@ -533,6 +534,7 @@ impl<'a> Rounds<'a> {
             .map_or_else(Default::default, |known| (known.rounds, known.answers));
         self.versions.push(Version {
             id: &candidate.id,
+            base: &candidate.base,
             number: self.next,
             makers: self.makers.len(),
             rounds,
@@ -603,14 +605,17 @@ impl<'a> Rounds<'a> {
 
     /// The version that a review of `candidate` can start from: only what changed since then, and
     /// what that touches, has to be read. None: all of it. A version that was itself read from
-    /// another one on was so because that one had been read in the same way.
+    /// another one on was so because that one had been read in the same way. Between two bases is
+    /// also what others changed, which is neither this work nor small.
     pub fn since(&self, candidate: &str, asks: Asks) -> Option<String> {
-        if self.version(candidate)?.number_for(asks, &self.makers) == 1 {
+        let now = self.version(candidate)?;
+        if now.number_for(asks, &self.makers) == 1 {
             return None;
         }
         let mut before = self.versions.iter().rev();
         before
             .find(|version| version.id != candidate && version.is_read(asks, &self.makers))
+            .filter(|version| version.base == now.base)
             .map(|version| version.id.to_owned())
     }
 }

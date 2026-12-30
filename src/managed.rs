@@ -151,6 +151,9 @@ pub enum OnNewBase {
         /// The project merges one of them with a program, and Boki runs none.
         program: bool,
     },
+    /// The target has everything that the version changes.
+    There,
+    /// Why not. Another run could still do it.
     Cant(String),
 }
 

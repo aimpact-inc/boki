@@ -1012,7 +1012,6 @@
   "said.reviewTooLarge": "This change is too large to be reviewed at once. Split the task into smaller ones.",
   "said.reviewCovers": "The goal, the conditions, the project rules, the check results and all changes of this version, as text.",
   "said.reviewCoversSince": "What changed since version %{value}, what that touches, and the earlier findings. All changes were there to read.",
-  "said.reviewOtherBase": "The version before began at another commit, so what changed since then has changes of others in it.",
   "said.reviewNoTools": "The reviewer had no tools. Files that didn’t change and the output of the checks were not given.",
   "said.reviewHidden": "Only named, because it isn’t text: %{value}",
   "said.reviewRenamed": "Renamed: %{value}",
@@ -1072,9 +1071,12 @@
   "work.worthNotCarried": "From before the new base",
   "rules.carry": "Keep reviews on a new base",
   "rules.carryHint": "When Boki puts exactly the same change on a new base, its reviews go on counting, although the reviewers haven’t seen that base. Checks always run again.",
-  "said.rebaseOldGit": "Boki needs Git 2.40 or newer to put this change on the new base.",
+  "said.rebaseOldGit": "Boki needs Git 2.41 or newer to put this change on the new base.",
   "said.rebaseThere": "The delivery branch already has everything that this version changes.",
   "said.rebaseSameName": "On the new base two files would have names that differ only by case, and this disk can’t keep both.",
   "said.rebaseConflict": "This change doesn’t go together with the new base. Nothing was changed.",
-  "said.rebaseMoved": "The delivery branch has moved again. Try again."
+  "said.rebaseMoved": "The delivery branch has moved again. Try again.",
+  "rebase.there": "%{branch} already has this change",
+  "rebase.thereHint": "Everything that this version changes is there, at %{commit}. Nothing is left to merge, and you can cancel this task.",
+  "said.rebaseJoins": "The .git/info/attributes of this repository joins both sides of a conflict without asking, so Boki can’t tell whether the change is right on the new base."
 }

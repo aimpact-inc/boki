@@ -111,9 +111,6 @@ impl Input {
                 "What changed since version {}, what that touches, and the earlier findings. All changes were there to read.",
                 short(&before.commit)
             );
-            if before.base != candidate.base {
-                limits.push("The version before began at another commit, so what changed since then has changes of others in it.".to_owned());
-            }
         }
         parts.add(
             "The whole change, as a diff of Git from the commit where the work began.",

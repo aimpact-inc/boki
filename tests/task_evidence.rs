@@ -1199,6 +1199,30 @@ async fn a_version_that_passed_can_be_put_on_a_new_base_again_and_again() {
 }
 
 #[tokio::test]
+async fn whoever_made_it_is_no_reviewer_on_a_new_base_either() {
+    let mut desk = Desk::new(Some("main")).await;
+    let one = desk.verified(FIRST).await;
+    let two = desk.rebase(&one, MOVED, SECOND, true).await.unwrap().id;
+    desk.report(check(&two, 100, Outcome::Passed)).await;
+    let renamed = Agent {
+        run: dev().run,
+        ..reader()
+    };
+    let own = vec![seat("r1", renamed.clone())];
+    desk.ask(&two, own).await.unwrap();
+    let own = desk.report(answer(&two, renamed, "r1", passes())).await;
+    let verdict = desk.verdict().await;
+    assert_eq!(worth(&verdict, &own), Worth::NotIndependent);
+    // One whose model nobody knows stays unknown.
+    let mut desk = Desk::new(Some("main")).await;
+    desk.facts.policy.as_mut().unwrap().reviews = Some(other_models(1));
+    let one = desk.submit(FIRST, agent("dev", None)).await.unwrap().id;
+    desk.rebase(&one, MOVED, SECOND, true).await.unwrap();
+    let missing = desk.verdict().await.missing;
+    assert!(missing.contains(&Missing::ImplementerModelUnknown));
+}
+
+#[tokio::test]
 async fn a_new_base_puts_no_finding_right() {
     let mut desk = Desk::new(Some("main")).await;
     desk.carry(true);

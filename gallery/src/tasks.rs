@@ -76,7 +76,7 @@ fn rules(id: &str) -> Rules {
     }
 }
 
-const TASKS: [(&str, &str, Option<Phase>); 30] = [
+const TASKS: [(&str, &str, Option<Phase>); 31] = [
     ("new", "Show prices with tax", None),
     (
         "running",
@@ -110,6 +110,7 @@ const TASKS: [(&str, &str, Option<Phase>); 30] = [
         Some(Phase::Ended),
     ),
     ("cant", "Split the long address line", Some(Phase::Ended)),
+    ("there", "Spell the names of the towns", Some(Phase::Ended)),
     ("rebased", "Warn before a price is zero", Some(Phase::Ended)),
     ("back", "Remember the last address", Some(Phase::Ended)),
     ("reviews", "Name the shop in every mail", Some(Phase::Ended)),
@@ -403,7 +404,7 @@ fn entries(id: &str) -> Vec<Entry> {
             }
             all
         }
-        "moved" | "conflict" | "cant" | "reviews" | "other" => {
+        "moved" | "conflict" | "cant" | "there" | "reviews" | "other" => {
             vec![made(1), passed(1, 0), passed(1, 1), passed(1, 2)]
         }
         "reading" => {
@@ -537,7 +538,7 @@ fn work(id: &str) -> Work {
         record,
     };
     let tip = match id {
-        "moved" | "moved-read" | "conflict" | "cant" | "rebased" => MOVED.repeat(20),
+        "moved" | "moved-read" | "conflict" | "cant" | "there" | "rebased" => MOVED.repeat(20),
         _ => BASE.into(),
     };
     let on_new_base = match id {
@@ -561,8 +562,9 @@ fn work(id: &str) -> Work {
             file_count: 7,
             program: true,
         }),
+        "there" => Some(OnNewBase::There),
         "cant" => Some(OnNewBase::Cant(
-            "Boki needs Git 2.40 or newer to put this change on the new base.".into(),
+            "Boki needs Git 2.41 or newer to put this change on the new base.".into(),
         )),
         _ => None,
     };

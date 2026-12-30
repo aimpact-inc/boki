@@ -343,6 +343,37 @@ async fn an_allowed_review_goes_on_counting_only_for_exactly_the_same_patch() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_second_round_on_a_new_base_reads_nothing_of_others() {
+    let stage = Bench::new(1, false).await;
+    let task = stage
+        .ready("Task", &format!("{EDIT}; echo a >>a.txt"))
+        .await;
+    let one = now(&stage.look(&task).await);
+    stage
+        .shop
+        .model
+        .say(says("block", &[finding(true, "Too short")]));
+    ask(&stage.host, &task, &one).await.unwrap();
+    over(&stage.host, &task).await;
+    send_back(&stage.host, &task, "back", "").await;
+    let again = Action::Retry(inspect(&stage.host, &task).await.generation);
+    let two = version(&stage.host, &task, again).await;
+    stage.move_on(|repo| write(&repo.join("other.txt"), "work of others\n"));
+    stage.rebase(&task, &two).await.unwrap();
+    stage.check(&task).await;
+    let work = stage.passes(&task).await;
+    // It is still the round after the finding, and the reviewer looks at that.
+    assert_eq!(
+        (work.verdict.stage, work.verdict.round),
+        (Stage::ToAccept, Some(2))
+    );
+    let asked = stage.shop.model.questions().pop().unwrap().to_string();
+    assert!(asked.contains("Too short") && asked.contains("+twenty-nine"));
+    assert!(!asked.contains("work of others"), "{asked}");
+    stage.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn whoever_read_it_on_the_old_base_is_not_the_second_reviewer() {
     let stage = Bench::new(2, true).await;
     let task = stage.ready("Task", EDIT).await;
@@ -380,6 +411,11 @@ async fn a_conflict_changes_nothing_and_the_next_run_goes_on_from_there() {
         program: false,
     };
     assert_eq!(work.on_new_base, Some(conflict));
+    // The attributes of the user would keep both sides.
+    let attributes = shop.root.join("attributes");
+    write(&attributes, "*.txt merge=union\n");
+    let attributes = attributes.to_str().unwrap();
+    git(&shop.repo, &["config", "core.attributesFile", attributes]);
     let why = refused(stage.rebase(&task, &old).await);
     // What is said elsewhere has no name of a file.
     assert!(!why.contains("list"), "{why}");
@@ -461,7 +497,7 @@ async fn what_boki_cannot_do_right_is_refused_with_its_reason() {
 
     stage.move_on(|repo| write(&repo.join("other.txt"), "1\n"));
     shop.around("before", r#"case "$*" in *merge-tree*) exit 129;; esac"#);
-    let why = "Boki needs Git 2.40 or newer to put this change on the new base.";
+    let why = "Boki needs Git 2.41 or newer to put this change on the new base.";
     assert_eq!(cant(&stage.look(&task).await), why);
     assert_eq!(refused(stage.rebase(&task, &old).await), why);
     shop.calm();
@@ -487,8 +523,20 @@ async fn what_boki_cannot_do_right_is_refused_with_its_reason() {
     git(repo, &["commit", "-q", "--allow-empty", "-m", "other"]);
     git(repo, &["cherry-pick", &old.commit]);
     let why = "The delivery branch already has everything that this version changes.";
-    assert_eq!(cant(&stage.look(&task).await), why);
+    let there = stage.look(&task).await.on_new_base;
+    assert_eq!(there, Some(OnNewBase::There));
     assert_eq!(refused(stage.rebase(&task, &old).await), why);
+    back();
+
+    // Git always follows this file, which no version has.
+    stage.move_on(|repo| write(&repo.join("other.txt"), "1\n"));
+    let own = repo.join(".git/info/attributes");
+    fs::create_dir_all(own.parent().unwrap()).unwrap();
+    write(&own, "*.txt merge=union\n");
+    let why = refused(stage.rebase(&task, &old).await);
+    assert_eq!(cant(&stage.look(&task).await), why);
+    assert!(why.contains(".git/info/attributes"), "{why}");
+    fs::remove_file(own).unwrap();
     back();
 
     // As for a start, the branch has to have what GitHub has.

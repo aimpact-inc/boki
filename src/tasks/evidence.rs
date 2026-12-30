@@ -403,7 +403,7 @@ impl Candidate {
         base: &str,
         commit: &str,
     ) -> Result<Self, TaskError> {
-        if ![base, commit].into_iter().all(|id| is_commit(id)) {
+        if ![base, commit].into_iter().all(is_commit) {
             return Err(TaskError::Refused("Boki can’t tell which version this is."));
         }
         let repository = repository.normal();

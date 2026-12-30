@@ -6,7 +6,7 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{Read as _, Write as _};
-use std::os::unix::ffi::OsStringExt as _;
+use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
@@ -52,7 +52,9 @@ pub(crate) enum Merged {
     Tree(String),
     /// The files that don't go together. Git can leave them out.
     Conflict(Vec<Vec<u8>>),
-    /// Git is older than 2.40 and can't do it without a folder.
+    /// The settings of this repository alone join both sides of a conflict without a word.
+    Joins,
+    /// Git is older than 2.41, and what is in a folder would have a say.
     TooOld,
 }
 
@@ -273,8 +275,7 @@ impl Git {
 
     /// Puts what changed from `base` to `theirs` on `ours`. It only writes objects. The settings that
     /// would lead to another result are as Git has them by itself, and the attributes are those of
-    /// `ours`, as far as Git (2.41) can take them from there. It has to be
-    /// [`Self::without_filters`].
+    /// `ours`. It has to be [`Self::without_filters`].
     pub fn merge(
         &self,
         folder: &Path,
@@ -282,14 +283,25 @@ impl Git {
         ours: &str,
         theirs: &str,
     ) -> Result<Merged, Fault> {
-        const SETTINGS: [&str; 6] = [
+        const SETTINGS: [&str; 7] = [
             "merge.default=text",
             "merge.renormalize=false",
             "merge.renames=true",
             "merge.renameLimit=7000",
             "merge.directoryRenames=conflict",
             "diff.algorithm=histogram",
+            "core.attributesFile=/dev/null",
         ];
+        // Git reads this one always. Whatever else is in it leads to a conflict at most.
+        let own = ["rev-parse", "--path-format=absolute", "--git-path"];
+        let own = self.read(folder, &[&own[..], &["info/attributes"]].concat())?;
+        let own = PathBuf::from(OsStr::from_bytes(own.strip_suffix(b"\n").unwrap_or(&own)));
+        match fs::read(own) {
+            Ok(own) if own.windows(11).any(|it| it == b"merge=union") => return Ok(Merged::Joins),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(Fault),
+        }
         let mut command = self.command(folder);
         for setting in SETTINGS {
             command.args(["-c", setting]);
@@ -297,9 +309,9 @@ impl Git {
         // Without it Git would take another base when the change was merged and taken back.
         let base = format!("--merge-base={base}");
         command
+            .arg(format!("--attr-source={ours}"))
             .args(["merge-tree", "--write-tree", "-z", "--name-only"])
-            .args(["--no-messages", &base, ours, theirs])
-            .env("GIT_ATTR_SOURCE", ours);
+            .args(["--no-messages", &base, ours, theirs]);
         let answer = run(command, &[], READ_WITHIN, "TERM")?;
         let mut parts = answer.out.split(|b| *b == 0).filter(|it| !it.is_empty());
         match answer.code {
