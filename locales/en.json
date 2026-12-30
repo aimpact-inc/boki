@@ -731,6 +731,7 @@
   "said.codeAttemptFailed": "The attempt did not succeed. Inspect the working copy.",
   "said.codeStoppingWorker": "Stopping the Worker",
   "said.codeStoppedBefore": "Stopped before execution.",
+  "said.codeCopyUnread": "Cannot read the working copy. %{value}",
   "said.codeNoPackagedWorker": "No packaged Worker.",
   "said.codeNoCheckout": "This attempt does not hold the checkout.",
   "said.codeLostCheckout": "The original attempt no longer holds this checkout.",

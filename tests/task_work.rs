@@ -320,6 +320,43 @@ async fn a_name_that_changes_only_its_case_is_a_change() {
     host.shutdown().await;
 }
 
+/// What a run hands to a service of the system isn't ended with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_process_that_is_left_in_the_copy_holds_up_only_the_version() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let project = shop.project(&host).await;
+    let task = create(&host, &project, "Server", None, &[makes("a.txt", "a")]).await;
+    let begun = host.manage(&task.id, task.revision, Action::Start).await;
+    let copy = begun.unwrap().unwrap().checkout;
+    until("it asks", async || {
+        let asks = host.snapshot().await.unwrap().pending_approvals;
+        (!asks.is_empty()).then_some(())
+    })
+    .await;
+    let mut server = Command::new("/bin/sleep");
+    let mut server = server.arg("600").current_dir(copy).spawn().unwrap();
+    let held = end(&host, &task).await;
+    assert_eq!(held.phase, Phase::Held, "{held:?}");
+    let process = format!("process {}.", server.id());
+    assert!(held.summary.ends_with(&process), "{held:?}");
+    assert_eq!(host.active_code_task().await.unwrap(), None);
+    let other = create(&host, &project, "Other", None, &[makes("b.txt", "b")]).await;
+    version(&host, &other, Action::Start).await;
+
+    server.kill().unwrap();
+    server.wait().unwrap();
+    let collect = Action::Collect(held.generation);
+    host.manage(&task.id, task.revision, collect).await.unwrap();
+    assert_eq!(end(&host, &task).await.phase, Phase::Ended);
+    let made = look(&host, &task).await.verdict.candidate.unwrap();
+    assert_eq!(
+        git(&shop.repo, &["show", &format!("{}:a.txt", made.commit)]),
+        "a"
+    );
+    host.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_was_made_for_another_goal_is_no_answer_to_the_new_one() {
     let shop = Shop::new().await;
@@ -554,12 +591,17 @@ async fn a_check_that_does_not_end_by_itself_never_passes() {
             shop.root.display()
         )
     };
+    let builds =
+        "mkdir target; echo '*' >target/.gitignore; echo built >target/out; echo new >new.txt";
     let slow = Check {
         limit_s: 1,
         ..check("slow", &format!("{}; wait", stays("slow")))
     };
     let rules = vec![
-        check("changes", &format!("echo 9 >price.txt; {}", stays("left"))),
+        check(
+            "changes",
+            &format!("{builds}; echo 9 >price.txt; {}", stays("left")),
+        ),
         slow,
         check("killed", "kill -9 $$"),
     ];
@@ -571,9 +613,7 @@ async fn a_check_that_does_not_end_by_itself_never_passes() {
     let (outcome, limits) = result("changes");
     assert_eq!(outcome, Outcome::Passed);
     assert!(
-        limits.contains("changed files")
-            && limits.contains("left processes")
-            && limits.contains("could not be removed"),
+        limits.contains("changed files") && limits.contains("left processes"),
         "{limits}"
     );
     let (outcome, limits) = result("slow");
@@ -583,11 +623,7 @@ async fn a_check_that_does_not_end_by_itself_never_passes() {
     );
     assert_eq!(result("killed").0, Outcome::Unfinished);
     assert!(!alive(&pids("left")) && !alive(&pids("slow")));
-    assert_eq!(
-        shop.worktrees(),
-        before + 1,
-        "preserve the copy with uncommitted changes"
-    );
+    assert_eq!(shop.worktrees(), before);
     assert_eq!(
         git(&shop.repo, &["show", &format!("{}:price.txt", a.commit)]),
         "1"
@@ -625,11 +661,7 @@ async fn a_check_that_does_not_end_by_itself_never_passes() {
         .filter(|(_, it)| it.covers.contains("/long"));
     assert_eq!(long.count(), 2);
     assert_eq!(results(&work)["long"].0, Outcome::Unfinished);
-    assert_eq!(
-        shop.worktrees(),
-        before + 1,
-        "preserve the copy with uncommitted changes"
-    );
+    assert_eq!(shop.worktrees(), before);
     host.shutdown().await;
 }
 

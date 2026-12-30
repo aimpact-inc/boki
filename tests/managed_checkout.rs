@@ -1507,7 +1507,12 @@ async fn a_worker_that_the_core_does_not_know_any_more_frees_the_device() {
         let ended =
             |r: &boki_app::managed::Report| matches!(r.phase, Phase::Failed | Phase::Stopped);
         let end = settle(&host, &ended).await;
-        eprintln!("{name}: {:?} {}", end.phase, end.summary);
+        if name == "forgotten-stop" {
+            let told = |r: &boki_app::managed::Report| {
+                r.phase == end.phase && r.summary.starts_with("Cannot read the working copy.")
+            };
+            settle(&host, &told).await;
+        }
         assert_eq!(host.active_code_task().await.unwrap(), None, "{name}");
     }
     host.shutdown().await;
