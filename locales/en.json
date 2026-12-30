@@ -1123,5 +1123,8 @@
   "said.workerRefused": "The core refused to start the managed terminal.",
   "said.workerNoGate": "The worker lost its approval gate or checkout.",
   "said.workerNoTerminal": "The worker did not request a managed terminal.",
-  "said.workerCancelled": "The start was cancelled."
+  "said.workerCancelled": "The start was cancelled.",
+  "said.mergeUnknown": "This delivery isn’t in Boki.",
+  "said.mergeNoId": "This delivery has no usable id.",
+  "said.mergeNoCommit": "This isn’t the full id of a commit."
 }

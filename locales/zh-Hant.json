@@ -1123,5 +1123,8 @@
   "said.workerRefused": "終端服務拒絕啟動託管終端。",
   "said.workerNoGate": "執行器失去了工具核准或工作副本。",
   "said.workerNoTerminal": "執行器沒有請求託管終端。",
-  "said.workerCancelled": "啟動已取消。"
+  "said.workerCancelled": "啟動已取消。",
+  "said.mergeUnknown": "Boki 裡沒有這次合入。",
+  "said.mergeNoId": "這次合入缺少有效識別碼。",
+  "said.mergeNoCommit": "這不是完整的提交編號。"
 }

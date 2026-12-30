@@ -1123,5 +1123,8 @@
   "said.workerRefused": "终端服务拒绝启动托管终端。",
   "said.workerNoGate": "执行器失去了工具审批或工作副本。",
   "said.workerNoTerminal": "执行器没有请求托管终端。",
-  "said.workerCancelled": "启动已取消。"
+  "said.workerCancelled": "启动已取消。",
+  "said.mergeUnknown": "Boki 里没有这次合入。",
+  "said.mergeNoId": "这次合入缺少有效标识。",
+  "said.mergeNoCommit": "这不是完整的提交编号。"
 }
