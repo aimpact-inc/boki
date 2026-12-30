@@ -21,7 +21,7 @@ use nsh_core::geometry::{Points, Size};
 use nsh_core::platform::Os;
 use nsh_core::prelude::*;
 use nsh_engine::{EngineConfig, Environment, Root};
-use nsh_testing::Headless;
+use nsh_testing::{DialogAnswer, Headless};
 use serde_json::{Value, json};
 
 const DATA: u8 = 0;
@@ -943,7 +943,7 @@ fn github_loss_hides_the_inbox_board_and_search_results() -> Result<(), String> 
 }
 
 use boki_app::delivery::{
-    Aim, Blocked, Change, Delivery, FolderNow, Kind, Outcome as CameOfIt, Place, Preview,
+    Aim, Blocked, Change, Delivery, FolderNow, Kind, Outcome as CameOfIt, Place, Preview, Unclear,
     Verdict as Merges,
 };
 use boki_app::managed::{Handover, Leftover, Merge};
@@ -979,7 +979,7 @@ fn place() -> Place {
     }
 }
 
-fn delivery(folder: FolderNow) -> Delivery {
+fn delivery(outcome: CameOfIt) -> Delivery {
     Delivery {
         request: "merge-1".into(),
         kind: Kind::LocalFastForward,
@@ -998,10 +998,7 @@ fn delivery(folder: FolderNow) -> Delivery {
         },
         place: Some(place()),
         checkout: None,
-        outcome: CameOfIt::Delivered {
-            folder,
-            found: false,
-        },
+        outcome,
         created_at: 5,
         settled_at: Some(5),
         running: false,
@@ -1343,8 +1340,22 @@ impl boki_app::store::StoreBackend for BoardFixture {
                 let ids: std::collections::BTreeSet<_> = pressed.iter().collect();
                 assert_eq!(ids.len(), 3, "every press has an id of its own");
                 self.handover.replace(Some(Handover {
-                    last: Some(delivery(FolderNow::Candidate)),
+                    last: Some(delivery(CameOfIt::Delivered {
+                        folder: FolderNow::Candidate,
+                        found: false,
+                    })),
                     leftover: Some(Leftover::Removed),
+                    ..Handover::default()
+                }));
+            }
+            WorkAction::Settle { request } => self.pressed.borrow_mut().push(request),
+            WorkAction::GiveUp { request } => {
+                assert_eq!(*self.pressed.borrow(), ["merge-1"], "only looked at so far");
+                assert_eq!(request, "merge-1");
+                self.handover.replace(Some(Handover {
+                    last: Some(delivery(CameOfIt::Closed {
+                        why: Unclear::Locked,
+                    })),
                     ..Handover::default()
                 }));
             }
@@ -1576,5 +1587,41 @@ fn a_version_that_cant_be_merged_can_still_be_accepted() -> Result<(), String> {
     let screen = t.app.screen();
     assert!(screen.enabled("id:task-accept")?);
     assert!(!screen.matches("id:task-accept-merge")?);
+    Ok(())
+}
+
+#[test]
+fn an_unknown_merge_is_looked_at_again_or_given_up_only_after_a_yes() -> Result<(), String> {
+    let mut t = open(vec![], |_| {
+        *BOARD.lock().unwrap() = Some(|board| {
+            to_accept(board, Merges::Ready);
+            board.handover.replace(Some(Handover {
+                last: Some(delivery(CameOfIt::Unknown {
+                    why: Unclear::Locked,
+                })),
+                ..Handover::default()
+            }));
+        });
+    });
+    t.app.answer_dialogs_myself();
+    t.app.press("id:mode-code")?;
+    t.app.press("id:code-board")?;
+    t.app.press("id:task-open")?;
+    t.app.wait_for("Not known whether main has this version")?;
+    t.app.press("id:task-merge-settle")?;
+    t.app.press("id:task-merge-give-up")?;
+    assert_eq!(
+        t.app.pending_dialog().unwrap().title.as_deref(),
+        Some("Stop looking?")
+    );
+    t.app.answer_dialog(DialogAnswer::Press("Cancel".into()))?;
+    assert!(t.app.pending_dialog().is_none());
+    t.app.wait_for("Not known whether main has this version")?;
+    t.app.press("id:task-merge-give-up")?;
+    t.app
+        .answer_dialog(DialogAnswer::Press("Stop looking".into()))?;
+    t.app
+        .wait_for("You stopped looking at an earlier merge into main")?;
+    assert!(!t.app.screen().matches("id:task-merge-give-up")?);
     Ok(())
 }

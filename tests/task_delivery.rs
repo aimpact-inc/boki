@@ -599,6 +599,29 @@ async fn an_accepted_version_waits_and_only_what_still_holds_is_merged() {
     assert_eq!(look(&host, &task).await.verdict.stage, Stage::ToDeliver);
     shop.code.state("ok");
 
+    // Nor for a task that rests.
+    let paused = TaskChange::Pause {
+        reason: String::new(),
+    };
+    let task = change(&host, &task, paused).await;
+    let resting = look(&host, &task).await;
+    assert_eq!(resting.verdict.accepted.as_ref().unwrap().lapsed, None);
+    let resting = WorkAction::Merge {
+        candidate: resting.verdict.candidate.clone().unwrap().id,
+        shown: resting.shown(),
+        merge: Merge {
+            request: "merge-0".into(),
+            expected: base.clone(),
+            place: handover(&work).preview.as_ref().unwrap().place.clone(),
+        },
+    };
+    let resting = press(&host, &task, resting).await;
+    assert!(matches!(resting, Err(TaskError::Refused(_))), "{resting:?}");
+    let task = change(&host, &task, TaskChange::Resume).await;
+    let press_it =
+        async |work: &Work, request: &str| press(&host, &task, only_merge(work, request)).await;
+    let work = look(&host, &task).await;
+
     // The rules change behind the page. It says so, and once that is seen the acceptance has lapsed.
     let project = work.basis.project.id.clone();
     let mut other = rules();
@@ -1194,6 +1217,12 @@ async fn the_copy_of_a_run_goes_only_when_nothing_in_it_is_lost() {
         ),
         // Commits of the agent are nowhere else.
         (3, its_own, Some(Keep::NotInCandidate)),
+        // Nor is what it staged before it went on.
+        (
+            4,
+            "echo a >d.txt; git add d.txt; echo b >d.txt",
+            Some(Keep::NotInCandidate),
+        ),
     ] {
         let task = create(
             &host,

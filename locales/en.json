@@ -775,7 +775,7 @@
   "deliver.found": "Local %{branch} has this version",
   "deliver.notPushed": "Nothing was pushed to GitHub",
   "deliver.checkFolder": "Merged, check your folder",
-  "deliver.folderExpected": "The files in %{folder} are still the old ones, and Git shows the change as taken back. If you changed nothing there since, git reset --hard brings them up to date.",
+  "deliver.folderExpected": "The files in %{folder} are still the old ones, and Git shows the change as taken back. git stash there brings the new ones and keeps what you had.",
   "deliver.folderChanged": "The files in %{folder} are neither the old nor the new ones. Look at git status there before you commit.",
   "deliver.folderMissing": "Git still lists %{folder} for this branch, but it can’t be read.",
   "deliver.folderStaged": "The new files are already staged in %{folder}. Merge there in a terminal to finish.",

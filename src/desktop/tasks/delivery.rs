@@ -94,7 +94,6 @@ pub(super) fn actions(d: Desk, work: &Work) -> Option<impl IntoElement> {
     let steps = &work.verdict.steps;
     let all = controls();
     let preview = open(work).cloned();
-    let name = branch(work);
     if steps.contains(&Step::Accept) {
         let Some(preview) = preview.filter(|_| work.handover.is_some()) else {
             let word = move || tr("deliver.accept");
@@ -107,6 +106,7 @@ pub(super) fn actions(d: Desk, work: &Work) -> Option<impl IntoElement> {
             let accept = accept(d, work, Some(preview));
             return Some(all.child(primary_btn("task-accept", word, d.pending, accept)));
         }
+        let name = preview.branch.clone();
         let both = accept(d, work, Some(preview));
         return Some(
             all.child(primary_btn(
@@ -129,6 +129,7 @@ pub(super) fn actions(d: Desk, work: &Work) -> Option<impl IntoElement> {
         return None;
     }
     let preview = preview?;
+    let name = preview.branch.clone();
     let is_there = preview.verdict == Merges::UpToDate;
     if !is_there && !steps.contains(&Step::Deliver) {
         return None;
@@ -249,7 +250,7 @@ fn handed(d: Desk, work: &Work, handover: &Handover) -> Vec<AnyElement> {
 
 /// What a press would do now, or what is in its way.
 fn would(work: &Work, preview: &Preview) -> Vec<AnyElement> {
-    let name = branch(work);
+    let name = &preview.branch;
     let mut lines = vec![];
     match preview.verdict {
         Merges::UpToDate => {

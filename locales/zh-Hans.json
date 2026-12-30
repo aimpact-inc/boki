@@ -775,7 +775,7 @@
   "deliver.found": "本地 %{branch} 有这个版本",
   "deliver.notPushed": "没有推送到 GitHub",
   "deliver.checkFolder": "已合入，请检查你的文件夹",
-  "deliver.folderExpected": "%{folder} 里还是旧文件，Git 会显示这次改动被撤销。如果之后你没有在那里改过东西，用 git reset --hard 更新它们。",
+  "deliver.folderExpected": "%{folder} 里还是旧文件，Git 会显示这次改动被撤销。在那里运行 git stash 就会换成新文件，原来的内容也会留着。",
   "deliver.folderChanged": "%{folder} 里的文件既不是旧的，也不是新的。提交之前先在那里看一下 git status。",
   "deliver.folderMissing": "Git 仍然把 %{folder} 记在这个分支下，但它读不到。",
   "deliver.folderStaged": "新文件已经暂存在 %{folder} 里。在那里用终端合并就能完成。",

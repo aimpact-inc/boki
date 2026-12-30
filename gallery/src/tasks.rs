@@ -330,7 +330,8 @@ impl StoreBackend for Tasks {
             next: None,
             totals: TaskTotals {
                 todo: 3,
-                working: 16,
+                working: 6,
+                review: 10,
                 done: 2,
                 ..TaskTotals::default()
             },

@@ -630,7 +630,18 @@ fn align(git: &crate::command::Git, copy: &Path, commit: &str) -> Result<(), Tas
         Ok(answer.trim_end().to_owned())
     };
     let head = line(&["rev-parse", "--verify", "HEAD"])?;
-    if delivery::inspect::contains(git, copy, commit, &head)? {
+    let staged = |than: &str| -> Result<HashSet<Vec<u8>>, TaskError> {
+        let names = ["diff-index", "--cached", "--name-only", "-z", than, "--"];
+        let names = git.read(copy, &names)?;
+        Ok(names
+            .split(|b| *b == 0)
+            .filter(|it| !it.is_empty())
+            .map(Vec::from)
+            .collect())
+    };
+    // What was staged and then changed again is only in that index.
+    let all_elsewhere = staged(&head)?.is_disjoint(&staged(commit)?);
+    if all_elsewhere && delivery::inspect::contains(git, copy, commit, &head)? {
         let reset = ["reset", "--quiet", "--mixed", commit, "--"];
         checkout::work(git, copy, &reset, &[], &[])?.success()?;
     }
