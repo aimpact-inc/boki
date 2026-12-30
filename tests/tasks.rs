@@ -231,6 +231,25 @@ async fn a_repository_is_one_project_and_a_clone_another() {
     let roots: Vec<_> = view.projects.iter().map(|p| Path::new(&p.root)).collect();
     assert_eq!(roots, [&shop, &clone]);
 
+    let occupied = host
+        .preview_project(clone.to_str().unwrap(), Some("origin"), None)
+        .await
+        .unwrap();
+    let moved = run(
+        &host,
+        TaskAction::Rebind {
+            project: first.id.clone(),
+            revision: first.revision,
+            confirmed: occupied,
+        },
+    )
+    .await;
+    assert!(
+        matches!(moved, Err(TaskError::BindingChanged)),
+        "must not return the other project's receipt: {moved:?}"
+    );
+    assert_eq!(all(&host).await.projects, view.projects);
+
     // The same message for both. Within a project it makes one task.
     let here = run(&host, from_message(&first, "Here", "m7")).await;
     let there = run(&host, from_message(&second, "There", "m7")).await;
@@ -983,4 +1002,38 @@ async fn real_hc_and_github_verify_a_project_before_the_host_registers_it() {
     assert_eq!(view.tasks[0].project, saved.id);
     assert_eq!(view.tasks[0].id, task.id);
     reopened.shutdown().await;
+}
+
+#[tokio::test]
+async fn changing_cores_needs_confirmation_even_when_the_repository_and_account_match() {
+    let mut home = Home::new();
+    let folder = home.repository("shop");
+    let host = home.open();
+    let project = run(&host, register(&folder)).await.unwrap();
+    host.shutdown().await;
+    drop(host);
+    home.code = CodeFixture::on_core("other");
+    let host = home.open();
+    assert!(matches!(
+        run(&host, create(&project.id, "unconfirmed")).await,
+        Err(TaskError::BindingChanged)
+    ));
+    let confirmed = host
+        .preview_project(folder.to_str().unwrap(), Some("origin"), None)
+        .await
+        .unwrap();
+    assert_eq!(confirmed.core_id.as_deref(), Some("other"));
+    let bound = run(
+        &host,
+        TaskAction::Rebind {
+            project: project.id.clone(),
+            revision: project.revision,
+            confirmed,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(project.id, bound.id);
+    run(&host, create(&project.id, "confirmed")).await.unwrap();
+    assert_eq!(titles(&all(&host).await), ["confirmed"]);
 }

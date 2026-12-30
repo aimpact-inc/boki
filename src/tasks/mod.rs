@@ -52,6 +52,9 @@ pub struct Project {
     pub root: String,
     /// The Git directory that all worktrees share. It identifies the local copy, not its owner.
     pub common_dir: String,
+    /// Older projects require a local confirmation before a core can operate on them.
+    #[serde(default)]
+    pub core_id: Option<String>,
     /// Version 1 projects require explicit confirmation before use.
     #[serde(default)]
     pub binding: Option<GitHubBinding>,
@@ -124,8 +127,8 @@ pub struct TaskCommand {
 
 #[derive(Clone, Debug, Serialize)]
 pub enum TaskAction {
-    /// Any folder of the repository. One that is registered already stays as it is, and another
-    /// target for it is refused.
+    /// Uses GitHub's default branch when no target is supplied. Reusing a registration requires
+    /// the same checkout, binding and resolved target.
     Register {
         folder: String,
         target: Option<String>,
@@ -281,10 +284,12 @@ pub enum TaskError {
     Dependency(#[from] DependencyError),
     #[error("{0}")]
     Execution(String),
-    #[error("Check the project folder, GitHub account and repository before continuing.")]
+    #[error(
+        "Check the computer, GitHub account and repository. Choose a folder not bound to another project."
+    )]
     BindingChanged,
     #[error(
-        "GitHub could not verify the repository and target branch. Check access and the branch name."
+        "GitHub could not verify the repository and target branch. Check access, the remote URL and the branch name."
     )]
     RepositoryUnavailable,
     #[error("Boki is updating. Try again in a moment.")]

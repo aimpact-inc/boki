@@ -80,9 +80,7 @@ use byok_remote::{
     RelayConfig, RelayConnectionState, RemoteEventSender, RevocationRecord, RevocationStore,
     now_unix_ms,
 };
-use byok_runtime::{
-    AccountStatus, AccountUsage, Descriptor, Launch, Runtime as _, probe as probe_runtime,
-};
+use byok_runtime::{AccountStatus, Descriptor, Launch, Runtime as _, probe as probe_runtime};
 use byok_store::blobs::Limits as BlobLimits;
 use byok_store::runs::RunStore;
 use byok_store::{
@@ -109,6 +107,7 @@ use zeroize::Zeroizing;
 
 use crate::agents::LocalAgents;
 use crate::board::{self, Agent, Board, BoardAction, ChannelsStore, Coordinator};
+use crate::quota::{CheckFailure, Heard, Quota, QuotaState, Readings, SignIn};
 use crate::store::{
     AgentChoice, AgentState, LocalAgent, McpOwner, McpProblem, McpTool, ProviderAccess,
     ProviderDraft, ProviderKeyState, ProviderModel, ProviderPreset, ProviderRoute,
@@ -190,6 +189,8 @@ const PUMP_MIN_WAIT: Duration = Duration::from_millis(10);
 const TURN_WAIT_MS: u64 = 60 * 60_000;
 const TURN_CONTEXT_BYTES: usize = 32_768;
 const ACCOUNT_LOGIN_DEADLINE: Duration = Duration::from_secs(300);
+/// The worker has to start, and a CLI gets 25 seconds for each of the two questions.
+const QUOTA_WITHIN: Duration = Duration::from_secs(75);
 
 /// System-clock `Environment` implementation backed by OS CSPRNG (`getrandom::fill`).
 #[derive(Debug, Default)]
@@ -891,6 +892,8 @@ pub enum BridgeError {
     RemoteMcp(#[from] RemoteError),
     #[error("invalid input: {0}")]
     InvalidInput(String),
+    #[error("the sign-in changed during the check")]
+    SignInChanged,
     #[error("collaboration error: {0}")]
     Collaboration(#[from] BotStoreError),
     #[error("store error: {0}")]
@@ -1019,14 +1022,13 @@ pub enum HostAccountLoginSnapshot {
     },
 }
 
-/// Non-secret quota and status probe result cached per `(runtime, account_id)`.
+/// Non-secret quota and status probe result of one account.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostAccountQuotaSnapshot {
     pub runtime: String,
     pub account_id: String,
-    pub status_summary: String,
-    pub quota_summary: String,
     pub verification_required: bool,
+    pub quota: Quota,
 }
 
 /// Plain account snapshot projected from `byok_device::accounts::Accounts`.
@@ -1038,11 +1040,14 @@ pub struct HostAccountSnapshot {
     pub active: bool,
     pub paused: bool,
     pub verification_required: bool,
+    /// The last check saw a sign-in that the look for agents before it did not. Turns wait for the
+    /// next look.
+    pub look_again: bool,
     pub is_default: bool,
     pub host_state: String,
     pub supports_login: bool,
     pub supports_quota_probe: bool,
-    pub quota_summary: Option<String>,
+    pub quota: QuotaState,
 }
 
 /// Plain model provider snapshot projected from `byok_device::providers::Providers` (no raw keys).
@@ -2945,7 +2950,7 @@ pub struct PersonalHostBridge {
     accounts: Arc<Accounts>,
     supported_account_runtimes: Vec<String>,
     account_candidates: Mutex<Vec<Candidate>>,
-    account_quotas: Arc<Mutex<BTreeMap<(String, String), HostAccountQuotaSnapshot>>>,
+    account_quotas: Arc<Readings>,
     active_login: Arc<Mutex<ActiveAccountLoginState>>,
     desktop_changes_tx: watch::Sender<u64>,
     providers: Arc<Providers>,
@@ -3261,7 +3266,7 @@ impl PersonalHostBridge {
             accounts,
             supported_account_runtimes,
             account_candidates: Mutex::new(initial_candidates),
-            account_quotas: Arc::new(Mutex::new(BTreeMap::new())),
+            account_quotas: Arc::default(),
             active_login: Arc::new(Mutex::new(ActiveAccountLoginState::default())),
             desktop_changes_tx,
             providers,
@@ -3334,6 +3339,7 @@ impl PersonalHostBridge {
         };
         let launch = place.launch(device_env::of_agents(std::env::vars_os()));
         let (agents, accounts) = (Arc::clone(&self.agents), Arc::clone(&self.accounts));
+        let quotas = Arc::clone(&self.account_quotas);
         let workers = self.workers.lock().ok().and_then(|guard| guard.clone());
         let retry = self.blocked_turns();
         let changes = self.desktop_changes_tx.clone();
@@ -3352,7 +3358,10 @@ impl PersonalHostBridge {
                 None => Vec::new(),
             };
             let asked = candidates.clone();
-            agents.look(candidates, &accounts, &launch, detected).await;
+            let said = |id: &str, status: &AccountStatus| quotas.saw(id, "default", status);
+            agents
+                .look(candidates, &accounts, &launch, detected, said)
+                .await;
             found.store(true, Ordering::Release);
             retry();
             let changed = || Self::bump_desktop_changes(&changes);
@@ -4098,9 +4107,7 @@ impl PersonalHostBridge {
     /// Deletes a device-managed account and its isolated directory.
     pub fn delete_account(&self, runtime: &str, id: &str) -> Result<(), BridgeError> {
         self.accounts.delete(runtime, id)?;
-        if let Ok(mut quotas) = self.account_quotas.lock() {
-            quotas.remove(&(runtime.to_owned(), id.to_owned()));
-        }
+        self.account_quotas.forget(runtime, id);
         Self::bump_desktop_changes(&self.desktop_changes_tx);
         Ok(())
     }
@@ -4302,9 +4309,13 @@ impl PersonalHostBridge {
         let (code_tx, code_rx) = oneshot::channel();
         let (cancel_tx, cancel_rx) = oneshot::channel();
 
+        // From here on the CLI can replace the sign-in, also when this one fails later.
+        if let Some(id) = &target_account_id {
+            self.account_quotas.forget(runtime, id);
+        }
         guard.snapshot = HostAccountLoginSnapshot::Running {
             runtime: runtime_owned.clone(),
-            account_id: target_account_id,
+            account_id: target_account_id.clone(),
             url: None,
             user_code: None,
             needs_code: false,
@@ -4369,6 +4380,9 @@ impl PersonalHostBridge {
                 }
             };
 
+            if let Some(id) = &target_account_id {
+                account_quotas.forget(&runtime_owned, id);
+            }
             let next_snapshot = match outcome {
                 Ok(LoginOutcome::Registered(mut acct)) => {
                     if let Some(lbl) = desired_label.as_deref()
@@ -4387,12 +4401,6 @@ impl PersonalHostBridge {
                     }
                 }
                 Ok(LoginOutcome::Updated(acct)) => {
-                    if let Ok(mut quotas) = account_quotas.lock()
-                        && let Some(entry) =
-                            quotas.get_mut(&(runtime_owned.clone(), acct.id.clone()))
-                    {
-                        entry.verification_required = false;
-                    }
                     needs_retry.store(true, Ordering::Release);
                     retry_notify.notify_one();
                     wake_tx.notify_one();
@@ -4405,12 +4413,6 @@ impl PersonalHostBridge {
                 }
                 Ok(LoginOutcome::DefaultSignedIn(status)) => {
                     agents.says(&runtime_owned, &status);
-                    if let Ok(mut quotas) = account_quotas.lock()
-                        && let Some(entry) =
-                            quotas.get_mut(&(runtime_owned.clone(), "default".to_owned()))
-                    {
-                        entry.verification_required = false;
-                    }
                     needs_retry.store(true, Ordering::Release);
                     retry_notify.notify_one();
                     wake_tx.notify_one();
@@ -4533,46 +4535,77 @@ impl PersonalHostBridge {
         false
     }
 
-    /// Probes non-secret account status and quota usage through `byok_device::accounts::Accounts`.
+    /// Asks for the usage of one account, and shows it. Waiting turns stay as they are, whatever the
+    /// answer: [`Self::look_for_agents`] and a sign-in try them again.
     pub async fn probe_account_quota(
         &self,
         runtime: &str,
         account_id: Option<&str>,
     ) -> Result<HostAccountQuotaSnapshot, BridgeError> {
+        self.probe_account_quota_within(runtime, account_id, QUOTA_WITHIN)
+            .await
+    }
+
+    /// [`Self::probe_account_quota`] with a time limit for all of its questions together.
+    pub async fn probe_account_quota_within(
+        &self,
+        runtime: &str,
+        account_id: Option<&str>,
+        within: Duration,
+    ) -> Result<HostAccountQuotaSnapshot, BridgeError> {
         let runtime = runtime.trim();
-        let account_opt = account_id
+        let account = account_id
             .map(str::trim)
             .filter(|id| !id.is_empty() && *id != "default");
-        let key_id = account_opt.unwrap_or("default").to_owned();
-        let (candidate, launch, _guards) = self.resolve_account_runtime(runtime).await?;
-        let status = self
-            .accounts
-            .probe_status(&*candidate.runtime, account_opt, launch.clone())
-            .await?;
-        let usage = self
-            .accounts
-            .probe_usage(&*candidate.runtime, account_opt, launch)
-            .await?;
-        let status_summary = format_account_status_summary(&status);
-        let usage_summary = format_account_usage_summary(&usage);
-        let verification_required = matches!(usage, AccountUsage::ReauthRequired { .. })
-            || matches!(status, AccountStatus::SignedOut { .. });
-        let quota = HostAccountQuotaSnapshot {
-            runtime: runtime.to_owned(),
-            account_id: key_id.clone(),
-            quota_summary: format!("{status_summary} · {usage_summary}"),
-            status_summary,
-            verification_required,
+        if !self.accounts.supports(runtime) {
+            return Err(AccountError::Unsupported(runtime.to_owned()).into());
+        }
+        let owner = match account {
+            None => None,
+            Some(id) => {
+                let known = self.accounts.get(runtime, id);
+                let not_found = || AccountError::NotFound(runtime.to_owned(), id.to_owned());
+                Some(known.ok_or_else(not_found)?.identity)
+            }
         };
-        if let Ok(mut map) = self.account_quotas.lock() {
-            map.insert((runtime.to_owned(), key_id), quota.clone());
-        }
-        if account_opt.is_none() {
-            self.agents.says(runtime, &status);
-            self.retry_blocked();
-        }
-        Self::bump_desktop_changes(&self.desktop_changes_tx);
-        Ok(quota)
+        let ask = async {
+            let mut status = None;
+            let asked = async {
+                let (candidate, launch, _guards) = self.resolve_account_runtime(runtime).await?;
+                let runtime = &*candidate.runtime;
+                let said = self.accounts.probe_status(runtime, account, launch.clone());
+                status = Some(said.await?);
+                Ok::<_, BridgeError>(self.accounts.probe_usage(runtime, account, launch).await?)
+            };
+            let usage = match timeout(within, asked).await {
+                Ok(Ok(usage)) => Ok(usage),
+                Ok(Err(_)) => Err(CheckFailure::NoAnswer),
+                Err(_) => Err(CheckFailure::TimedOut),
+            };
+            if let Err(why) = usage {
+                log::warn!("usage of {runtime}: {why:?}");
+            }
+            Heard { status, usage }
+        };
+        let account_id = account.unwrap_or("default");
+        let quota = self
+            .account_quotas
+            .check(
+                runtime,
+                account_id,
+                owner.as_ref(),
+                ask,
+                || self.app.environment.now(),
+                || Self::bump_desktop_changes(&self.desktop_changes_tx),
+            )
+            .await
+            .ok_or(BridgeError::SignInChanged)?;
+        Ok(HostAccountQuotaSnapshot {
+            runtime: runtime.to_owned(),
+            account_id: account_id.to_owned(),
+            verification_required: quota.needs_sign_in(),
+            quota,
+        })
     }
 
     /// [`Self::save_provider_draft`] for a service that is not in the catalog.
@@ -5787,12 +5820,6 @@ impl PersonalHostBridge {
         host_port_count: u16,
         agents: &[LocalAgent],
     ) -> Vec<HostAccountSnapshot> {
-        let quotas = self
-            .account_quotas
-            .lock()
-            .ok()
-            .map(|g| g.clone())
-            .unwrap_or_default();
         let mut out = vec![HostAccountSnapshot {
             id: "default".to_owned(),
             runtime: "personal-host".to_owned(),
@@ -5800,17 +5827,24 @@ impl PersonalHostBridge {
             active: true,
             paused: false,
             verification_required: false,
+            look_again: false,
             is_default: true,
             host_state: format!("In-process · {host_port_count} remote listeners"),
             supports_login: false,
             supports_quota_probe: false,
-            quota_summary: None,
+            quota: QuotaState::default(),
         }];
         for rt in &self.supported_account_runtimes {
-            let cached = quotas.get(&(rt.clone(), "default".to_owned()));
+            let quota = self.account_quotas.state(rt, "default");
             let local = agents.iter().find(|agent| &agent.id == rt);
-            let verification_required = cached.is_some_and(|q| q.verification_required)
-                || local.is_some_and(|a| a.state == AgentState::SignedOut);
+            let signed_out = local.is_some_and(|a| a.state == AgentState::SignedOut);
+            // A look drops a check that contradicts it, also one that still runs. So where the two
+            // differ here, the check came later.
+            let (verification_required, look_again) = match &quota.last {
+                Some(last) if last.needs_sign_in() => (true, false),
+                Some(last) if matches!(last.sign_in, SignIn::In { .. }) => (false, signed_out),
+                _ => (signed_out, false),
+            };
             out.push(HostAccountSnapshot {
                 id: "default".to_owned(),
                 runtime: rt.clone(),
@@ -5819,17 +5853,18 @@ impl PersonalHostBridge {
                     && local.is_some_and(|a| a.state == AgentState::Ready),
                 paused: false,
                 verification_required,
+                look_again,
                 is_default: true,
                 host_state: format!("{rt} · system default profile"),
                 supports_login: true,
                 supports_quota_probe: true,
-                quota_summary: cached.map(|q| q.quota_summary.clone()),
+                quota,
             });
         }
         for acct in self.accounts.list_managed(None) {
-            let cached = quotas.get(&(acct.runtime.clone(), acct.id.clone()));
+            let quota = self.account_quotas.state(&acct.runtime, &acct.id);
             let verification_required =
-                acct.verification_required || cached.is_some_and(|q| q.verification_required);
+                acct.verification_required || quota.last.as_ref().is_some_and(Quota::needs_sign_in);
             let identity = acct.identity.email.as_deref().unwrap_or("managed account");
             out.push(HostAccountSnapshot {
                 id: acct.id,
@@ -5838,11 +5873,12 @@ impl PersonalHostBridge {
                 active: !acct.paused && !verification_required,
                 paused: acct.paused,
                 verification_required,
+                look_again: false,
                 is_default: false,
                 host_state: format!("{} · {identity}", acct.runtime),
                 supports_login: true,
                 supports_quota_probe: true,
-                quota_summary: cached.map(|q| q.quota_summary.clone()),
+                quota,
             });
         }
         out
@@ -6167,55 +6203,6 @@ fn format_account_status_summary(status: &AccountStatus) -> String {
             Some(reason) => format!("Status unknown ({reason})"),
             None => "Status unknown".to_owned(),
         },
-    }
-}
-
-fn format_account_usage_summary(usage: &AccountUsage) -> String {
-    match usage {
-        AccountUsage::Available {
-            plan,
-            rate_limited,
-            windows,
-            credits,
-            ..
-        } => {
-            let mut parts: Vec<String> = Vec::new();
-            if let Some(plan) = plan.as_deref().filter(|s| !s.is_empty()) {
-                parts.push(format!("Plan: {plan}"));
-            }
-            if *rate_limited {
-                parts.push("Rate limited".to_owned());
-            }
-            for w in windows {
-                let pct = (w.used_ratio.clamp(0.0, 1.0) * 100.0).round() as u32;
-                parts.push(format!("{}: {pct}% used", w.label));
-                if let Some(at) = w.resets_at.as_deref().filter(|s| !s.is_empty()) {
-                    parts.push(format!("resets {at}"));
-                }
-            }
-            if let Some(credits) = credits.as_ref()
-                && credits.available
-            {
-                if credits.unlimited == Some(true) {
-                    parts.push("Credits: unlimited".to_owned());
-                } else if let Some(bal) = credits.balance.as_deref().filter(|s| !s.is_empty()) {
-                    parts.push(format!("Credits: {bal}"));
-                }
-            }
-            if parts.is_empty() {
-                "Quota available".to_owned()
-            } else {
-                parts.join(" · ")
-            }
-        }
-        AccountUsage::ReauthRequired { reason } => {
-            match reason.as_deref().filter(|s| !s.is_empty()) {
-                Some(reason) => format!("Re-auth required ({reason})"),
-                None => "Re-auth required".to_owned(),
-            }
-        }
-        AccountUsage::Unavailable { reason } => format!("Quota unavailable ({reason})"),
-        AccountUsage::Unsupported { reason } => format!("Quota unsupported ({reason})"),
     }
 }
 

@@ -9,10 +9,12 @@ use std::collections::HashMap;
 mod board;
 #[cfg(target_os = "macos")]
 mod tasks;
+mod usage;
 
 #[cfg(target_os = "macos")]
 use boki_app::code::{CodeState, CodeStore, Link};
 use boki_app::connectors::{Problem, Provider, State};
+use boki_app::quota::{Quota, QuotaState};
 use boki_app::shell::shell;
 use boki_app::store::{
     AccountLoginUiState, AccountRecord, AgentModel, AgentState, ApprovalChoice, ApprovalTier,
@@ -40,7 +42,7 @@ fn native(registry: &mut Registry) {
 const LOCALES: [&str; 3] = ["en", "zh-Hans", "zh-Hant"];
 
 /// The scenes, in the order F2 shows them.
-const SCENES: [fn(&mut BokiState); 26] = [
+const SCENES: [fn(&mut BokiState); 27] = [
     |_| {},
     |s| s.side_thread_id = Some("trip".into()),
     |s| s.side_thread_id = Some("invoice".into()),
@@ -81,6 +83,10 @@ const SCENES: [fn(&mut BokiState); 26] = [
     },
     |s| s.desktop_tab = DesktopTab::General,
     |s| s.desktop_tab = DesktopTab::Accounts,
+    |s| {
+        s.desktop_tab = DesktopTab::Accounts;
+        s.accounts = usage::states();
+    },
     |s| {
         s.desktop_tab = DesktopTab::Accounts;
         s.account_login = AccountLoginUiState::Running {
@@ -235,7 +241,7 @@ fn messages(thread: &str, said: &[(MessageAuthor, &str)]) -> Vec<MessageItem> {
         .collect()
 }
 
-fn account(id: &str, name: &str, detail: &str, usage: Option<&str>) -> AccountRecord {
+fn account(id: &str, name: &str, detail: &str, quota: QuotaState) -> AccountRecord {
     let runtime = detail.split(" · ").next().unwrap_or_default().to_owned();
     AccountRecord {
         id: id.to_owned().into(),
@@ -243,12 +249,13 @@ fn account(id: &str, name: &str, detail: &str, usage: Option<&str>) -> AccountRe
         display_name: name.to_owned().into(),
         active: id != "side",
         paused: false,
-        verification_required: id == "side",
+        verification_required: quota.last.as_ref().is_some_and(Quota::needs_sign_in),
+        look_again: false,
         is_default: id == "default",
         host_state: detail.to_owned().into(),
         supports_login: true,
         supports_quota_probe: true,
-        quota_summary: usage.map(|u| u.to_owned().into()),
+        quota,
     }
 }
 
@@ -398,10 +405,20 @@ fn full() -> BokiState {
                 "default",
                 "",
                 "claude · system default profile",
-                Some("Subscription active · Plan: Pro · Current session: 42% used"),
+                usage::told(),
             ),
-            account("work", "Work", "claude · mira@example.com", None),
-            account("side", "Side project", "codex · hello@example.com", None),
+            account(
+                "work",
+                "Work",
+                "claude · mira@example.com",
+                QuotaState::default(),
+            ),
+            account(
+                "side",
+                "Side project",
+                "codex · hello@example.com",
+                usage::signed_out(),
+            ),
         ],
         providers: [
             ("work", "claude-sonnet-4-5", "https://api.anthropic.com", ProviderKeyState::Stored),
