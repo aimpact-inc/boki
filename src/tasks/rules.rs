@@ -34,6 +34,8 @@ pub struct Rules {
     pub high_risk_paths: Vec<String>,
     /// How long a pass is good for. None: for as long as nothing else changes.
     pub valid_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub incremental_review: bool,
     /// What a change of them has to name. 0: there are none yet.
     #[serde(skip)]
     pub revision: u64,
@@ -140,6 +142,7 @@ impl Rules {
             checks: self.checks.iter().map(rule).collect(),
             reviews: self.reviews.clone(),
             valid_ms: self.valid_ms,
+            incremental_review: self.incremental_review,
             unclear: vec![],
         }
     }
@@ -168,6 +171,8 @@ impl Basis {
             },
             tip,
             delivered: Delivered::No,
+            // The pinned BYOK runtime doesn't report the model that served each response.
+            attests_reviewer_model: false,
             now,
         })
     }

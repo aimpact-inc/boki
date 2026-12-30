@@ -25,6 +25,8 @@ pub struct Policy {
     pub reviews: Option<Reviews>,
     /// How long a pass is good for. None: for as long as nothing else changes.
     pub valid_ms: Option<u64>,
+    #[serde(default)]
+    pub incremental_review: bool,
     /// Rules of the project that nobody could decide for this change.
     pub unclear: Vec<String>,
 }
@@ -75,6 +77,12 @@ impl Policy {
         ))
     }
 
+    /// An incremental review can only reuse coverage given under the same rules and lifetime.
+    pub(crate) fn incremental_policy(&self) -> Option<String> {
+        (self.incremental_review && self.unclear.is_empty())
+            .then(|| digest(&("incremental-review-1", self.fingerprint(), self.valid_ms)))
+    }
+
     /// The number of reviews, and whether by other models. None: the project does not say.
     pub(super) fn reviews(&self) -> Option<(u8, bool)> {
         match self.reviews.as_ref()? {
@@ -99,6 +107,8 @@ pub struct Facts {
     pub tip: Option<String>,
     pub delivered: Delivered,
     pub now: u64,
+    /// Whether this Host's reviewer runtime supplies trusted served-model identities.
+    pub attests_reviewer_model: bool,
 }
 
 /// What the record of the deliveries says about the last acceptance, while its version is the one to
@@ -191,6 +201,7 @@ pub enum Missing {
     /// Another model has to review it, and it is not known which one an implementer used. No review
     /// can ever count.
     ImplementerModelUnknown,
+    ReviewerModelUnknown,
     /// It has to change, whatever other reviewers say. It can also be about a version before.
     Blocking(Fix),
     Reviews {
@@ -271,6 +282,8 @@ pub enum Worth {
     SameReviewer,
     /// The review ended without an answer.
     NoAnswer,
+    /// A review of only the changes can no longer rely on its earlier coverage.
+    CoverageUnknown,
 }
 
 /// How a reviewer stands to everyone who worked on the change, the closest one first.
@@ -319,6 +332,7 @@ impl Missing {
                 | Self::Blocking(_)
                 | Self::Reviews { .. }
                 | Self::ImplementerModelUnknown
+                | Self::ReviewerModelUnknown
         )
     }
 }
@@ -420,15 +434,34 @@ impl<'a> Version<'a> {
     /// As many independent reviewers as asked for have answered in a round that asked for the same,
     /// and no one is left.
     fn is_read(&self, asks: Asks, makers: &[&By]) -> bool {
+        self.is_read_for(asks, makers, |round, evidence| {
+            round.since.is_none()
+                || matches!(
+                    evidence.fact,
+                    Fact::Review {
+                        full_input: true,
+                        ..
+                    }
+                )
+        })
+    }
+
+    fn is_read_for(
+        &self,
+        asks: Asks,
+        makers: &[&By],
+        usable: impl Fn(&Round, &Evidence) -> bool,
+    ) -> bool {
         let same = self.rounds.iter();
         let same: Vec<_> = same.filter(|round| Asks::of(round) == asks).collect();
         let mut independent = vec![];
         for evidence in &self.answers {
             if let By::Agent(agent) = &evidence.by
                 && !evidence.ended()
-                && same
-                    .iter()
-                    .any(|round| round.seats.iter().any(|seat| evidence.answers(&seat.id)))
+                && same.iter().any(|round| {
+                    usable(round, evidence)
+                        && round.seats.iter().any(|seat| evidence.answers(&seat.id))
+                })
                 && Relation::of(agent, &makers[..self.makers]).counts(asks.other_model)
             {
                 add(&mut independent, agent, asks.other_model);
@@ -585,17 +618,44 @@ impl<'a> Rounds<'a> {
         self.last.iter().chain(&self.waiting).copied().collect()
     }
 
-    /// The version that a review of `candidate` can start from: only what changed since then, and
-    /// what that touches, has to be read. None: all of it. A version that was itself read from
-    /// another one on was so because that one had been read in the same way.
-    pub fn since(&self, candidate: &str, asks: Asks) -> Option<String> {
-        if self.version(candidate)?.number_for(asks, &self.makers) == 1 {
+    /// A full review of an earlier version can supply coverage. A round still needs new
+    /// answers about the current candidate even when its reviewers can focus on what changed.
+    pub fn since(&self, record: &Record, candidate: &Candidate, facts: &Facts) -> Option<String> {
+        let policy = facts.policy.as_ref()?;
+        let stamp = policy.incremental_policy()?;
+        let (count, other_model) = policy.reviews()?;
+        let asks = Asks {
+            count,
+            other_model,
+            brief: &facts.brief(),
+        };
+        let at = self
+            .versions
+            .iter()
+            .position(|version| version.id == candidate.id)?;
+        if self.versions[at].number_for(asks, &self.makers) == 1 {
             return None;
         }
-        let mut before = self.versions.iter().rev();
-        before
-            .find(|version| version.id != candidate && version.is_read(asks, &self.makers))
-            .map(|version| version.id.to_owned())
+        let full = |round: &Round, evidence: &Evidence| {
+            round.since.is_none()
+                && round.incremental_policy.as_deref() == Some(stamp.as_str())
+                && matches!(
+                    evidence.fact,
+                    Fact::Review {
+                        full_input: true,
+                        ..
+                    }
+                )
+                && !expired(policy.valid_ms, facts.now, evidence.at)
+        };
+        self.versions[..at].iter().rev().find_map(|before| {
+            let version = record.known(before.id)?;
+            (version.base == candidate.base
+                && version.repository == candidate.repository
+                && version.target == candidate.target
+                && before.is_read_for(asks, &self.makers, full))
+            .then(|| before.id.to_owned())
+        })
     }
 }
 
@@ -613,11 +673,16 @@ fn add<'a>(reviewers: &mut Vec<&'a Agent>, reviewer: &'a Agent, other_model: boo
     new
 }
 
+fn expired(valid_ms: Option<u64>, now: u64, at: u64) -> bool {
+    valid_ms.is_some_and(|valid| now.saturating_sub(at) > valid)
+}
+
 struct Case<'a> {
     record: &'a Record,
     facts: &'a Facts,
     current: Option<&'a Candidate>,
     rounds: &'a Rounds<'a>,
+    since: Option<&'a str>,
     /// What is wrong with the target of the current candidate.
     target: Option<Missing>,
 }
@@ -636,7 +701,7 @@ impl<'a> Case<'a> {
             .policy
             .as_ref()
             .and_then(|policy| policy.valid_ms);
-        valid.is_some_and(|valid| self.facts.now.saturating_sub(evidence.at) > valid)
+        expired(valid, self.facts.now, evidence.at)
     }
 
     /// `counted` are the reviewers whose pass counts already.
@@ -669,7 +734,9 @@ impl<'a> Case<'a> {
                 opinion: Opinion::Ended,
                 ..
             } => Worth::NoAnswer,
-            Fact::Review { review, .. } => {
+            Fact::Review {
+                review, full_input, ..
+            } => {
                 let Some(policy) = &self.facts.policy else {
                     return Worth::NotTrusted;
                 };
@@ -682,6 +749,14 @@ impl<'a> Case<'a> {
                 }
                 if self.expired(evidence) {
                     return Worth::Expired;
+                }
+                if let Some(round) = round
+                    && let Some(since) = &round.since
+                    && (!*full_input
+                        || round.incremental_policy != policy.incremental_policy()
+                        || self.since != Some(since.as_str()))
+                {
+                    return Worth::CoverageUnknown;
                 }
                 let By::Agent(reviewer) = &evidence.by else {
                     return Worth::NotIndependent;
@@ -856,11 +931,13 @@ fn accepted(record: &Record, case: &Case) -> Option<Accepted> {
 pub fn decide(record: &Record, facts: &Facts) -> Verdict {
     let current = record.candidate();
     let rounds = Rounds::of(record);
+    let since = current.and_then(|now| rounds.since(record, now, facts));
     let case = Case {
         record,
         facts,
         current,
         rounds: &rounds,
+        since: since.as_deref(),
         target: current.and_then(|candidate| target_gap(candidate, facts)),
     };
     let mut reviewers = vec![];
@@ -931,6 +1008,10 @@ pub fn decide(record: &Record, facts: &Facts) -> Verdict {
         if hopeless {
             missing.push(Missing::ImplementerModelUnknown);
         }
+        let unattested = other_model && !facts.attests_reviewer_model && have < needed;
+        if unattested {
+            missing.push(Missing::ReviewerModelUnknown);
+        }
         if have < needed {
             missing.push(Missing::Reviews {
                 needed,
@@ -946,7 +1027,7 @@ pub fn decide(record: &Record, facts: &Facts) -> Verdict {
             if checks && !case.moved() {
                 steps.push(Step::RunChecks);
             }
-            if verified && !hopeless && asked < usize::from(needed) {
+            if verified && !hopeless && !unattested && asked < usize::from(needed) {
                 steps.push(Step::AskReview);
             }
             if missing.is_empty() && !holds {
@@ -958,13 +1039,6 @@ pub fn decide(record: &Record, facts: &Facts) -> Verdict {
             }
         }
     }
-    let brief = facts.brief();
-    let asks = facts.policy.as_ref().and_then(Policy::reviews);
-    let asks = asks.map(|(count, other_model)| Asks {
-        count,
-        other_model,
-        brief: &brief,
-    });
     let complete = missing.is_empty();
     // A delivery adds nothing here, so what was accepted in time can still go out, as long as there
     // is room for a failure to stop it.
@@ -1004,9 +1078,7 @@ pub fn decide(record: &Record, facts: &Facts) -> Verdict {
         evidence,
         fixes: Found::all(&rounds.fixes).collect(),
         round: current.and_then(|now| rounds.number(&now.id)),
-        since: current
-            .zip(asks)
-            .and_then(|(now, asks)| rounds.since(&now.id, asks)),
+        since,
         candidate: current.cloned(),
         attempt: record.attempt(),
         accepted,

@@ -24,6 +24,7 @@ pub(super) struct Form {
     other_model: Signal<bool>,
     local_delivery: Signal<SharedString>,
     high_risk_paths: Signal<SharedString>,
+    incremental_review: Signal<bool>,
     ground: Signal<SharedString>,
     /// Days, or [`NONE`].
     valid: Signal<SharedString>,
@@ -70,6 +71,7 @@ impl Form {
             other_model: signal(false),
             local_delivery: field(),
             high_risk_paths: field(),
+            incremental_review: signal(false),
             ground: field(),
             valid: signal(NONE.into()),
             from: signal(None),
@@ -90,6 +92,7 @@ impl Form {
             .set(rules.local_delivery.join("\n").into());
         self.high_risk_paths
             .set(rules.high_risk_paths.join("\n").into());
+        self.incremental_review.set(rules.incremental_review);
         self.ground.set(ground.to_owned().into());
         let days = rules.valid_ms.map(|ms| ms.div_ceil(DAY_MS).to_string());
         self.valid.set(days.unwrap_or_else(|| NONE.into()).into());
@@ -134,6 +137,7 @@ impl Form {
                 .parse::<u64>()
                 .ok()
                 .map(|days| days * DAY_MS),
+            incremental_review: self.incremental_review.get(),
             revision: self.revision.get()?,
         })
     }
@@ -351,6 +355,19 @@ fn reviews(form: Form) -> impl IntoElement {
                             )),
                     )
                     .child(caption(move || tr("rules.otherModelHint")))
+                    .child(
+                        view()
+                            .app_class("flex-row items-center justify-between gap-3")
+                            .child(crate::ui::label(move || tr("rules.incrementalReview")))
+                            .child(toggle(
+                                "rules-incremental-review",
+                                "rules.incrementalReview",
+                                form.incremental_review,
+                                false,
+                                move |on| form.incremental_review.set(on),
+                            )),
+                    )
+                    .child(caption(move || tr("rules.incrementalReviewHint")))
             },
         ))
         .child(when(
