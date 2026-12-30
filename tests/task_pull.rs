@@ -139,6 +139,7 @@ fn commit_of(work: &Work) -> String {
 }
 
 fn open(work: &Work) -> WorkAction {
+    let target = work.basis.task.brief.delivery.as_deref();
     WorkAction::OpenPull {
         candidate: work.verdict.candidate.clone().unwrap().id,
         shown: work.shown(),
@@ -147,8 +148,9 @@ fn open(work: &Work) -> WorkAction {
             .as_ref()
             .and_then(|it| it.last.as_ref())
             .and_then(|it| {
-                let seen = it.seen.as_ref();
-                Some(seen.filter(|it| it.status == PullStatus::Open)?.number)
+                let seen = it.seen.as_ref()?;
+                (seen.status == PullStatus::Open && Some(seen.base.as_str()) == target)
+                    .then_some(seen.number)
             }),
         words: Words {
             title: " Fix the dates ".into(),
@@ -554,9 +556,33 @@ async fn an_update_never_opens_another_pull_request() {
     let shop = Shop::new().await;
     let host = shop.open().await;
     let (task, work) = shop.accepted(&host).await;
-    press(&host, &task, open(&work)).await.unwrap();
+    let first = press(&host, &task, open(&work)).await.unwrap();
+    let branch = pull(&first).last.clone().unwrap().branch;
     common::shop::send_back(&host, &task, "back", "Not yet").await;
     let work = shop.version(&host, &task, "b.txt").await;
+
+    // Someone changed the target of the open pull request on GitHub.
+    shop.code.pull("base", Some("next"));
+    let elsewhere =
+        "The pull request of this task goes into another branch. Close it on GitHub first.";
+    assert_eq!(refused(press(&host, &task, open(&work)).await), elsewhere);
+    let seen_elsewhere = look(&host, &task).await;
+    assert_eq!(
+        seen_elsewhere
+            .pull
+            .as_ref()
+            .and_then(|it| it.last.as_ref()?.seen.as_ref())
+            .map(|it| it.base.as_str()),
+        Some("next")
+    );
+    assert_eq!(
+        refused(press(&host, &task, open(&seen_elsewhere)).await),
+        elsewhere
+    );
+    assert_eq!(shop.at_hub(&branch), Some(commit_of(&first)));
+    assert_eq!(shop.code.got("written").lines().count(), 1);
+    shop.code.pull("base", None);
+
     shop.code.pull("state", Some("CLOSED"));
     let stale = press(&host, &task, open(&work)).await;
     assert!(matches!(stale, Err(TaskError::Stale)), "{stale:?}");
