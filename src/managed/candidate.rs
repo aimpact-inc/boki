@@ -203,7 +203,14 @@ pub(super) fn make<'a>(
     };
     // Without a ref Git would delete it one day.
     let name = format!("refs/boki/candidates/{}/{commit}", run.task);
-    work(git, dir, &["update-ref", &name, &commit], &[], &[])?.success()?;
+    work(
+        git,
+        dir,
+        &["update-ref", "--no-deref", &name, &commit],
+        &[],
+        &[],
+    )?
+    .success()?;
 
     let ignored = [
         "ls-files",
