@@ -29,6 +29,8 @@ const FORMAT: u32 = 4;
 /// The first one whose [`Run::owner`] counts.
 const WITH_OWNER: u32 = 3;
 
+const NO_ROOM: &str = "No other agent can work now. Wait until one has finished, or stop a task.";
+
 pub(super) fn error(e: impl ToString) -> TaskError {
     TaskError::Execution(e.to_string())
 }
@@ -297,21 +299,21 @@ impl Controller {
         Ok(runs)
     }
 
-    /// The run that has the place of the device. Only this computer is asked, so that it can be
+    /// The runs that have a place of the device. Only this computer is asked, so that they can be
     /// stopped while GitHub or `hc` is away.
-    pub(crate) async fn active(&self) -> Result<Option<super::Active>, TaskError> {
+    pub(crate) async fn active(&self) -> Result<Vec<super::Active>, TaskError> {
         let _guard = self.gate.lock().await;
         let mut active = self.pending().await?;
         active.retain(|run| run.report.phase.is_active());
-        match active.as_slice() {
-            [] => Ok(None),
-            [run] => Ok(Some((
-                run.task.clone(),
-                run.revision,
-                run.report.generation,
-            ))),
-            _ => Err(TaskError::Stale),
-        }
+        let of = |run: Run| (run.task, run.revision, run.report.generation);
+        Ok(active.into_iter().map(of).collect())
+    }
+
+    /// Whether one more agent can work.
+    pub(super) async fn has_room(&self) -> Result<bool, TaskError> {
+        let all = self.pending().await?;
+        let active = all.iter().filter(|run| run.report.phase.is_active());
+        Ok(active.count() < super::AGENTS_MAX)
     }
 
     pub(crate) async fn before_change(
@@ -464,11 +466,9 @@ impl Controller {
         }
         for mut prior in self.pending().await? {
             self.reconcile(&mut prior).await?;
-            if prior.report.phase.is_active() {
-                return Err(error(
-                    "Another managed task is running or needs reconciliation.",
-                ));
-            }
+        }
+        if !self.has_room().await? {
+            return Err(TaskError::Refused(NO_ROOM));
         }
         let service = grant.as_ref().map(|grant| grant.service.clone());
         host.require_code_worker(service.as_ref()).await?;
@@ -880,7 +880,7 @@ impl Controller {
         let ready = self.tasks.dependencies().readable().await?;
         let guard = self.gate.lock().await;
         self.tasks.dependencies().still_current(&ready)?;
-        let mut active = None;
+        let mut active = vec![];
         let mut approval_owners = BTreeMap::new();
         let mut approval_projects = BTreeMap::new();
         let (mut phases, mut others) = (BTreeMap::new(), vec![]);
@@ -900,7 +900,7 @@ impl Controller {
                 self.reconcile(&mut run).await?;
             }
             if run.report.phase.is_active() {
-                active = Some((run.task.clone(), run.revision, run.report.generation));
+                active.push((run.task.clone(), run.revision, run.report.generation));
             }
             if run.report.phase == Phase::Running
                 && let Some(launch) = &run.launch

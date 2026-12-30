@@ -1241,7 +1241,7 @@ async fn managed_task_runs_in_one_real_terminal_and_survives_restart() {
                 .await
                 .unwrap()
                 .active
-                .is_none()
+                .is_empty()
         );
         fixture.set_sha(&base);
         let last = reopened
@@ -1342,13 +1342,13 @@ async fn a_refused_launch_or_early_stop_frees_the_device_and_offline_restart_fin
             .unwrap();
         assert_eq!(started.phase, Phase::Preparing, "{started:?}");
         if name == "offline" {
-            let expected = Some((task.id.clone(), task.revision, started.generation));
+            let expected = [(task.id.clone(), task.revision, started.generation)];
             host.shutdown().await;
             drop(host);
             fixture.state("offline");
             let reopened = open();
             assert!(reopened.tasks(TaskQuery::default()).await.is_err());
-            assert_eq!(reopened.active_code_task().await.unwrap(), expected);
+            assert_eq!(reopened.active_code_tasks().await.unwrap(), expected);
             reopened
                 .manage(&task.id, task.revision, Action::Stop(started.generation))
                 .await
@@ -1392,7 +1392,7 @@ async fn a_refused_launch_or_early_stop_frees_the_device_and_offline_restart_fin
         } else {
             assert_eq!(end.phase, Phase::Stopped);
         }
-        assert_eq!(host.active_code_task().await.unwrap(), None);
+        assert_eq!(host.active_code_tasks().await.unwrap(), []);
         assert!(model.requests().is_empty());
     }
 }
@@ -1513,7 +1513,7 @@ async fn a_worker_that_the_core_does_not_know_any_more_frees_the_device() {
             };
             settle(&host, &told).await;
         }
-        assert_eq!(host.active_code_task().await.unwrap(), None, "{name}");
+        assert_eq!(host.active_code_tasks().await.unwrap(), [], "{name}");
     }
     host.shutdown().await;
 }
@@ -1595,7 +1595,7 @@ async fn a_result_that_git_could_not_read_at_first_is_checked_again() {
     });
     let ended = ended.await.expect("the run ends");
     assert_eq!(ended.phase, Phase::Held, "{}", ended.summary);
-    assert_eq!(host.active_code_task().await.unwrap(), None);
+    assert_eq!(host.active_code_tasks().await.unwrap(), []);
     std::fs::remove_dir_all(nested).unwrap();
     manage(Action::Collect(ended.generation)).await;
     let again = tokio::time::timeout(Duration::from_secs(60), async {

@@ -323,7 +323,7 @@ pub struct TaskView {
     pub phases: std::collections::BTreeMap<String, crate::managed::Phase>,
     /// Of the tasks that have had a version to judge.
     pub stages: std::collections::BTreeMap<String, Stage>,
-    pub active: Option<(String, u64, u64)>,
+    pub active: Vec<(String, u64, u64)>,
     /// Whether Boki runs the checks by itself, for each of `projects`.
     pub automatic: std::collections::BTreeMap<String, Switch>,
     /// On: it does so in none of them.

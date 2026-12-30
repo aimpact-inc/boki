@@ -8,6 +8,10 @@ use crate::tasks::{Basis, By, Evidence, Missing, Record, Seen, Verdict, Worth};
 /// Task id, task revision and execution generation. No project data is needed to stop.
 pub type Active = (String, u64, u64);
 
+/// How many agents work on tasks at the same time, whoever has started them. The Device keeps one
+/// more place, for the main threads.
+pub const AGENTS_MAX: usize = 2;
+
 /// The user has allowed one service, and this is not it.
 #[cfg(target_os = "macos")]
 pub(crate) const OTHER_SERVICE: &str =

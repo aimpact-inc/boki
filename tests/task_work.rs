@@ -359,7 +359,7 @@ async fn a_process_that_is_left_in_the_copy_holds_up_only_the_version() {
     assert_eq!(held.phase, Phase::Held, "{held:?}");
     let process = format!("process {}.", server.id());
     assert!(held.summary.ends_with(&process), "{held:?}");
-    assert_eq!(host.active_code_task().await.unwrap(), None);
+    assert_eq!(host.active_code_tasks().await.unwrap(), []);
     let other = create(&host, &project, "Other", None, &[makes("b.txt", "b")]).await;
     version(&host, &other, Action::Start).await;
 
@@ -1007,7 +1007,7 @@ async fn a_version_that_waits_is_made_of_the_files_as_they_are_then() {
     .await;
     // It has given the place of the device back, also in the eyes of a window without GitHub.
     assert_eq!(inspect(&host, &task).await.phase, Phase::Collecting);
-    assert_eq!(host.active_code_task().await.unwrap(), None);
+    assert_eq!(host.active_code_tasks().await.unwrap(), []);
     shop.code.state("offline");
     write(&go, "");
     let held = until("it waits", async || {
@@ -1074,7 +1074,7 @@ async fn a_run_of_another_version_of_boki_holds_up_only_its_own_task() {
         let board = host.tasks(query).await.unwrap();
         assert_eq!(board.tasks.len(), 2);
         assert_eq!(board.other_runs, [task.id.as_str()]);
-        assert_eq!(host.active_code_task().await.unwrap(), None);
+        assert_eq!(host.active_code_tasks().await.unwrap(), []);
         let report = attempt(&host, &other, action).await;
         assert_eq!(report.phase, Phase::Ended, "{report:?}");
         action = Action::Retry(report.generation);
@@ -1116,9 +1116,9 @@ async fn a_launch_without_an_answer_is_found_again_and_never_repeated() {
     let task = create(&host, &project, "Lost", None, &calls).await;
     let begun = host.manage(&task.id, task.revision, Action::Start).await;
     let generation = begun.unwrap().unwrap().generation;
-    let place = Some((task.id.clone(), task.revision, generation));
+    let place = vec![(task.id.clone(), task.revision, generation)];
     let report = until("the run is over", async || {
-        let held = host.active_code_task().await.unwrap();
+        let held = host.active_code_tasks().await.unwrap();
         let report = inspect(&host, &task).await;
         assert!(held == place || !report.phase.is_active(), "{report:?}");
         approve(&host).await;
@@ -1129,7 +1129,7 @@ async fn a_launch_without_an_answer_is_found_again_and_never_repeated() {
     assert_eq!(report.phase, Phase::Failed, "{report:?}");
     assert!(report.terminal.is_some(), "{report:?}");
     assert_eq!(shop.code.launches(), 1);
-    assert_eq!(host.active_code_task().await.unwrap(), None);
+    assert_eq!(host.active_code_tasks().await.unwrap(), []);
     host.shutdown().await;
 }
 
@@ -1405,5 +1405,58 @@ async fn replaced_check_copy(dirty: bool) {
             "edited"
         );
     }
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_tasks_work_at_the_same_time_and_a_third_has_to_wait() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let project = shop.project(&host).await;
+    let mut tasks = vec![];
+    for name in ["a", "b", "c"] {
+        let calls = [makes(&format!("{name}.txt"), name)];
+        tasks.push(create(&host, &project, name, None, &calls).await);
+    }
+    let [a, b, c] = &tasks[..] else {
+        unreachable!()
+    };
+    let start = async |task: &TaskDone| host.manage(&task.id, task.revision, Action::Start).await;
+    let mut places = vec![];
+    for task in [a, b] {
+        assert!(look(&host, task).await.automatic.has_room);
+        let run = start(task).await.unwrap().unwrap();
+        places.push((task.id.clone(), task.revision, run.generation));
+    }
+    until("both ask", async || {
+        let asks = host.snapshot().await.unwrap().pending_approvals;
+        (asks.len() == 2).then_some(())
+    })
+    .await;
+    let mut active = host.active_code_tasks().await.unwrap();
+    active.sort();
+    places.sort();
+    assert_eq!(active, places);
+    assert!(refused(start(c).await).contains("No other agent"));
+    assert!(!look(&host, c).await.automatic.has_room);
+
+    // The end of one is not the end of the other, and makes room.
+    let stop = Action::Stop(inspect(&host, a).await.generation);
+    host.manage(&a.id, a.revision, stop).await.unwrap();
+    until("it has stopped", async || {
+        (inspect(&host, a).await.phase == Phase::Stopped).then_some(())
+    })
+    .await;
+    assert_eq!(inspect(&host, b).await.phase, Phase::Running);
+    start(c).await.unwrap();
+    for (task, own, other) in [(b, "b.txt", "c.txt"), (c, "c.txt", "b.txt")] {
+        let run = end(&host, task).await;
+        assert_eq!(run.phase, Phase::Ended, "{run:?}");
+        let made = look(&host, task).await.verdict.candidate.unwrap();
+        let files = git(&shop.repo, &["ls-tree", "--name-only", &made.commit]);
+        let files: Vec<_> = files.lines().collect();
+        assert!(files.contains(&own) && !files.contains(&other), "{files:?}");
+    }
+    assert_eq!(host.active_code_tasks().await.unwrap(), []);
     host.shutdown().await;
 }

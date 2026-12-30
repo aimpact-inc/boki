@@ -1804,6 +1804,21 @@ fn an_offline_restart_can_stop_the_attempt_without_opening_the_board() -> Result
     Ok(())
 }
 
+#[test]
+fn an_offline_page_stops_all_tasks_that_it_counted() -> Result<(), String> {
+    let two = |_: &mut Core| {
+        *BOARD.lock().unwrap() = Some(|board| board.second.set(true));
+    };
+    let mut t = open_with_task(vec![], two, true);
+    t.app.press("id:mode-code")?;
+    t.app.wait_for("id:code-board")?;
+    t.app.press("id:code-board")?;
+    t.app.wait_for("Stop 2 active tasks")?;
+    t.app.press("id:task-stop")?;
+    t.app.wait_for_gone("id:task-stop", SOON)?;
+    Ok(())
+}
+
 /// ADR-0007: the terminals of this computer need `hc` alone, tasks need GitHub as well.
 #[test]
 fn without_github_the_sessions_work_and_the_board_tells_why() -> Result<(), String> {
@@ -1883,6 +1898,8 @@ struct BoardFixture {
     tasks: std::cell::RefCell<Vec<Task>>,
     cold: bool,
     active: std::cell::Cell<bool>,
+    /// Another task is at work, beside the one of this board.
+    second: std::cell::Cell<bool>,
     stopping: std::cell::Cell<bool>,
     record: std::cell::RefCell<Vec<Entry>>,
     checking: std::cell::Cell<bool>,
@@ -2133,6 +2150,7 @@ impl BoardFixture {
         });
         let nothing = Automation {
             on: false,
+            has_room: true,
             queued: self.queued.get(),
             starts: self.starts.borrow().clone(),
             before: self.before.borrow().clone(),
@@ -2320,8 +2338,10 @@ impl boki_app::store::StoreBackend for BoardFixture {
         let _ = answer.send(Ok(is_on.then_some(pause)));
     }
 
-    fn active_code_task(&self, answer: Answer<Option<(String, u64, u64)>>) {
-        let _ = answer.send(Ok(self.active.get().then(|| ("task1".into(), 1, 7))));
+    fn active_code_tasks(&self, answer: Answer<Vec<(String, u64, u64)>>) {
+        let first = self.active.get().then(|| ("task1".into(), 1, 7));
+        let second = self.second.get().then(|| ("task2".into(), 3, 9));
+        let _ = answer.send(Ok(first.into_iter().chain(second).collect()));
     }
 
     fn tasks(&self, query: TaskQuery, answer: Answer<TaskView>) {
@@ -2383,7 +2403,9 @@ impl boki_app::store::StoreBackend for BoardFixture {
             } else {
                 Default::default()
             },
-            active: self.active.get().then(|| ("task1".into(), 1, 7)),
+            active: (self.active.get().then(|| ("task1".into(), 1, 7)))
+                .into_iter()
+                .collect(),
             approval_owners: self
                 .active
                 .get()
@@ -2426,6 +2448,13 @@ impl boki_app::store::StoreBackend for BoardFixture {
     }
 
     fn manage(&self, id: String, revision: u64, action: Action, answer: Answer<Option<Report>>) {
+        if id == "task2" {
+            assert_eq!(revision, 3);
+            assert!(matches!(action, Action::Stop(9) | Action::Inspect));
+            self.second.set(false);
+            let _ = answer.send(Ok(None));
+            return;
+        }
         assert_eq!((id.as_str(), revision), ("task1", 1));
         let phase = match action {
             Action::Inspect if self.stopping.get() => {
@@ -3638,6 +3667,7 @@ fn a_task_says_what_boki_does_by_itself_and_why_it_stopped() -> Result<(), Strin
             };
             board.does.replace(Some(Automation {
                 on: true,
+                has_room: true,
                 queued: Switch::default(),
                 starts: Allowance::default(),
                 before: vec![],

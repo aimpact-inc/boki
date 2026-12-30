@@ -116,7 +116,7 @@ pub trait StoreBackend: 'static {
     ) {
     }
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
-    fn active_code_task(&self, _answer: Answer<Option<crate::managed::Active>>) {}
+    fn active_code_tasks(&self, _answer: Answer<Vec<crate::managed::Active>>) {}
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     fn may_begin(&self, _answer: Answer<Option<crate::tasks::Switch>>) {}
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -840,9 +840,9 @@ impl BokiStore {
         }
     }
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
-    pub fn active_code_task(&self, answer: Answer<Option<crate::managed::Active>>) {
+    pub fn active_code_tasks(&self, answer: Answer<Vec<crate::managed::Active>>) {
         if let Some(backend) = self.backend.with(|b| b.clone()) {
-            backend.active_code_task(answer);
+            backend.active_code_tasks(answer);
         }
     }
     #[cfg(not(any(target_os = "ios", target_os = "android")))]

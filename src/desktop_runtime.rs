@@ -51,7 +51,7 @@ enum DesktopCmd {
     Board(crate::board::BoardAction),
     TaskCommand(TaskCommand, Answer<TaskDone>),
     Tasks(TaskQuery, Answer<TaskView>),
-    CodeRecovery(Answer<Option<crate::managed::Active>>),
+    CodeRecovery(Answer<Vec<crate::managed::Active>>),
     MayBegin(Answer<Option<crate::tasks::Switch>>),
     ReviewRecovery(
         crate::managed::ReviewRecovery,
@@ -643,7 +643,7 @@ impl StoreBackend for DesktopHostBackend {
             .tx
             .send(DesktopCmd::PreviewProject(folder, remote, target, answer));
     }
-    fn active_code_task(&self, answer: Answer<Option<crate::managed::Active>>) {
+    fn active_code_tasks(&self, answer: Answer<Vec<crate::managed::Active>>) {
         let _ = self.tx.send(DesktopCmd::CodeRecovery(answer));
     }
     fn may_begin(&self, answer: Answer<Option<crate::tasks::Switch>>) {
@@ -1859,7 +1859,7 @@ fn attach_backend(store: BokiStore, ask: bool) {
                             DesktopCmd::CodeRecovery(answer) => {
                                 let bridge=Arc::clone(&bridge);
                                 tokio::spawn(async move{
-                                    let _=answer.send(bridge.active_code_task().await);
+                                    let _=answer.send(bridge.active_code_tasks().await);
                                 });
                                 continue;
                             }

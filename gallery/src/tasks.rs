@@ -768,7 +768,7 @@ fn work(id: &str) -> Work {
         queue: queued.on.then_some(Queue {
             left: starts.left,
             before: &before,
-            is_free: true,
+            has_room: true,
         }),
         paused: PAUSED.with(|it| it.get().on),
         stop: (id == "auto-stopped").then_some(&stop),
@@ -798,6 +798,7 @@ fn work(id: &str) -> Work {
         failed: (id == "queue-failed").then(|| {
             "The local delivery branch is behind GitHub. Update it first.".to_owned()
         }),
+        has_room: true,
         queued,
         starts,
         before,
@@ -897,7 +898,7 @@ impl StoreBackend for Tasks {
             tasks: (0..TASKS.len()).map(task).collect(),
             phases: phases.collect(),
             stages,
-            active: None,
+            active: vec![],
             approval_owners: Default::default(),
             projects_needing_verification: Default::default(),
             next: None,

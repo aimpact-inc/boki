@@ -149,8 +149,8 @@ struct Known {
     queued: Switch,
     starts: Allowance,
     before: Vec<Before>,
-    /// No agent works on any task. Only looked at for one that is queued.
-    is_free: bool,
+    /// One more agent can work.
+    has_room: bool,
     /// None: something of this task is of another version of Boki.
     intents: Option<Vec<Intent>>,
 }
@@ -194,7 +194,7 @@ impl Controller {
 
         Ok(Known {
             starts: self.tasks.allowance(&basis.project).await?,
-            is_free: queued.on && self.is_free().await?,
+            has_room: self.has_room().await?,
             queued,
             before,
             run,
@@ -226,11 +226,6 @@ impl Controller {
         Ok(before)
     }
 
-    async fn is_free(&self) -> Result<bool, TaskError> {
-        let all = self.pending().await?;
-        Ok(!all.iter().any(|run| run.report.phase.is_active()))
-    }
-
     fn decided(&self, basis: &Basis, verdict: &Verdict, known: &Known, place: Place) -> Next {
         next(&Snapshot {
             basis,
@@ -241,7 +236,7 @@ impl Controller {
             queue: known.queued.on.then_some(Queue {
                 left: known.starts.left,
                 before: &known.before,
-                is_free: known.is_free,
+                has_room: known.has_room,
             }),
             paused: known.pause.on,
             stop: known.stopped.as_ref().map(|(_, stop)| stop),
@@ -265,6 +260,7 @@ impl Controller {
             on: known.automatic.on,
             next: self.decided(basis, verdict, &known, place),
             failed: self.driver.why(&basis.task.id),
+            has_room: known.has_room,
             queued: known.queued,
             starts: known.starts,
             before: known.before,
@@ -386,7 +382,7 @@ impl Controller {
         Ok(())
     }
 
-    /// The first queued task whose turn it is, if no agent works.
+    /// The first queued task whose turn it is, if one more agent can work.
     async fn look_for_runs(
         self: &Arc<Self>,
         projects: &BTreeSet<String>,
