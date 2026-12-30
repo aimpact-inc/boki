@@ -1327,7 +1327,7 @@
   "fix.because": "Sent back because its checks had failed",
   "fix.needStarts": "Boki could repair this, but may not start any more tasks in this project. You can allow more in the project rules, or send it back yourself.",
   "fix.needFixes": "Boki has had this repaired %{max} times, and its checks still fail. How to go on is for you to decide.",
-  "fix.needNoBetter": "None of the checks that failed before the last repair passes now with the same command, or more checks fail than before. Boki stops here, so that it doesn’t use up more of your quota.",
+  "fix.needNoBetter": "None of the checks that failed before the last repair passes now with the same name, command and time limit, or more checks fail than before. Boki stops here, so that it doesn’t use up more of your quota.",
   "rules.pulls": "Pull requests on GitHub",
   "rules.pullBranches": "Allowed target branches",
   "rules.pullsHint": "Use exact branch names. Boki pushes to a branch of its own and opens a pull request into one of these. Opening it and merging it each need your press. A branch can’t be in both lists.",

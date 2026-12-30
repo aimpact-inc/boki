@@ -779,9 +779,9 @@ fn a_repair_needs_a_clear_failure_and_the_second_one_that_it_gets_better() {
             needs(Need::Stopped),
         ),
         (
-            "a reviewer still reads",
+            "a review has no answer, and nobody is there any more to bring one",
             failed().asked(None),
-            Nothing(Idle::Reviewing),
+            Now(due(1)),
         ),
         (
             "a reviewer still reads another version",

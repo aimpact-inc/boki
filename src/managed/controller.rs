@@ -1,4 +1,4 @@
-use super::advance::AutoStep;
+use super::advance::{self, AutoStep};
 use super::candidate::Made;
 use super::{Action, Phase, Report, candidate, checkout};
 use crate::bridge::CodeHost;
@@ -494,17 +494,17 @@ impl Controller {
         let thread = format!("code-{:032x}", u128::from_le_bytes(token));
         let facts = basis.facts(None, super::judge::now())?;
         let mut repaired = None;
-        if let Some(grant) = &mut grant
+        if let Some(grant) = &grant
             && grant.intent.step == AutoStep::SendBack
         {
-            repaired = basis.record.candidate().cloned();
             if basis.record.revision() != grant.intent.record {
                 return Err(TaskError::Stale);
             }
             let request = format!("back-{thread}");
-            let (check, rows) = basis.record.send_back(&request, &facts)?;
-            grant.checks.push(check);
-            grant.rows.extend(rows);
+            let before = basis.record.clone();
+            basis.record.send_back(&request, &facts)?;
+            let version = before.candidate().cloned().ok_or(TaskError::Stale)?;
+            repaired = Some((before, request, version));
         }
         let verdict = decide(&basis.record, &facts);
         if verdict.candidate.is_some() {
@@ -523,17 +523,17 @@ impl Controller {
             _ => base.clone(),
         };
         // Nobody has decided about another base, or to begin without the work so far.
-        if let Some(version) = repaired {
+        if let Some((_, _, version)) = &repaired {
             if version.base != base {
                 return Err(TaskError::Refused(
                     "The branch has moved since this version was made. Send it back yourself to go on from there.",
                 ));
             }
-            let (tools, project) = (self.tools(), project.clone());
+            let (tools, project, version) = (self.tools(), project.clone(), version.clone());
             let is_there = blocking(move || {
                 let git = checkout::git(&tools, &project, None)?;
                 let root = project.root.as_ref();
-                is_commit(&git, root, &version.commit).map_err(|_| TaskError::NoRepository)
+                Ok(is_commit(&git, root, &version.commit)?)
             });
             if given.is_none() || !is_there.await? {
                 return Err(TaskError::Refused(
@@ -587,12 +587,19 @@ impl Controller {
         let Some(_live) = self.enter(&run.report.thread) else {
             return Err(TaskError::Stale);
         };
-        // They can have asked for the checks again, or for a review, while this looked around.
-        if let Some(it) = &grant
-            && it.intent.step == AutoStep::SendBack
-            && (self.checks.waits(&task.id).is_some() || self.reviews.is_on(&task.id))
-        {
-            return Err(TaskError::Stale);
+        // While this looked around, they can have asked for the checks again or for a review, and a
+        // pass can have become too old.
+        if let (Some(grant), Some((mut before, request, _))) = (&mut grant, repaired) {
+            if self.checks.waits(&task.id).is_some()
+                || self.checks.place(&task.id) == advance::Place::User
+                || self.reviews.is_on(&task.id)
+            {
+                return Err(TaskError::Stale);
+            }
+            let facts = basis.facts(None, super::judge::now())?;
+            let (check, rows) = before.send_back(&request, &facts)?;
+            grant.checks.push(check);
+            grant.rows.extend(rows);
         }
         // Commit the intent before creating a directory. Recovery never repeats a launch.
         let beside = match grant {

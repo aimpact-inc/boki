@@ -319,8 +319,7 @@ fn fix(it: &Snapshot, failed: &[&str], expired: bool) -> Next {
     }
     let record = &it.basis.record;
     // What they find is for the same repair.
-    let is_open = |it: &Missing| matches!(it, Missing::OpenReview(_));
-    if it.reading || it.verdict.missing.iter().any(is_open) {
+    if it.reading {
         return Next::Nothing(Idle::Reviewing);
     }
     if expired {

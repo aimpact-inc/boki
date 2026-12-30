@@ -1327,7 +1327,7 @@
   "fix.because": "因為檢查沒通過而退回",
   "fix.needStarts": "Boki 可以讓代理修正，但在這個專案能開始的次數用完了。你可以到專案規則允許更多，或自己退回。",
   "fix.needFixes": "Boki 已經讓代理修正了 %{max} 次，檢查還是沒通過。接下來怎麼做，由你決定。",
-  "fix.needNoBetter": "上次修正前沒通過的檢查，現在沒有一項以同樣的指令通過，或沒通過的更多了。Boki 先停在這裡，不再用掉你的額度。",
+  "fix.needNoBetter": "上次修正前沒通過的檢查，現在沒有一項以同樣的名稱、指令和時限通過，或沒通過的更多了。Boki 先停在這裡，不再用掉你的額度。",
   "rules.pulls": "GitHub Pull Request",
   "rules.pullBranches": "允許的目標分支",
   "rules.pullsHint": "請填寫完整的分支名稱。Boki 推送到自己的分支，再向這裡的分支開 Pull Request。開啟和合併都要你按下。同一分支不能同時填在兩處。",
