@@ -1417,9 +1417,12 @@ impl boki_app::store::StoreBackend for BoardFixture {
             summary: format!("Fixture {phase:?}"),
             checkout: "/work/fixture".into(),
             base: "ace123".into(),
-            diff: (self.moved.get().then_some("+as the run left it"))
-                .unwrap_or_default()
-                .into(),
+            diff: if self.moved.get() {
+                "+as the run left it"
+            } else {
+                ""
+            }
+            .into(),
             terminal: Some("t23".into()),
             thread: "code-123".into(),
         })));
