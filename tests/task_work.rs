@@ -6,6 +6,7 @@ mod common;
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Duration;
 
 use boki_app::managed::{Action, Phase, WorkAction};
@@ -1178,7 +1179,8 @@ async fn replaced_check_copy(dirty: bool) {
     set(&host, &project, 0, vec![check("long", &command)]).await;
     host.shutdown().await;
     drop(host);
-    shop.crash(&task, Some(&candidate), &marker).await;
+    shop.crash(&task, Some(&candidate), || marker.exists())
+        .await;
     let recorded = std::fs::read_to_string(marker).unwrap();
     let copy = Path::new(recorded.trim());
     git(
