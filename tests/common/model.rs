@@ -49,8 +49,13 @@ impl Model {
 
     /// It says too that it read so many tokens, all of them from its cache.
     pub fn say_after(&self, tokens: usize, words: impl Into<String>) {
+        self.say_with(tokens, tokens, words);
+    }
+
+    /// Some services leave the cached tokens out of the others.
+    pub fn say_with(&self, tokens: usize, cached: usize, words: impl Into<String>) {
         let usage = json!({"prompt_tokens": tokens, "completion_tokens": 9,
-            "total_tokens": tokens + 9, "prompt_tokens_details": {"cached_tokens": tokens}});
+            "total_tokens": tokens + 9, "prompt_tokens_details": {"cached_tokens": cached}});
         let said = Said::Words(words.into(), Some(usage));
         self.1.lock().unwrap().push_back(said);
     }

@@ -199,12 +199,26 @@ impl Model {
                 Some(Event::ToolStarted { .. } | Event::ToolEnded { .. }) => {
                     return Reply::none("The model used a tool, which it must not have.");
                 }
-                // What came from the cache of the service is in `input_tokens` already.
                 Some(Event::Usage {
                     input_tokens,
                     output_tokens,
+                    cache_read_tokens,
                     ..
-                }) => used = input_tokens.map(|input| (input, output_tokens.unwrap_or(0))),
+                }) => {
+                    // What came from the cache is in `input_tokens`, but some services count it apart.
+                    // Zero is no count.
+                    let cached = cache_read_tokens.unwrap_or(0);
+                    used = input_tokens
+                        .map(|input| {
+                            if cached > input {
+                                input + cached
+                            } else {
+                                input
+                            }
+                        })
+                        .filter(|input| *input > 0)
+                        .map(|input| (input, output_tokens.unwrap_or(0)));
+                }
                 Some(Event::RateLimits(_)) => {}
                 Some(Event::TurnEnded(TurnEnd::Completed)) => break,
                 Some(Event::TurnEnded(TurnEnd::Failed { class, .. })) => {

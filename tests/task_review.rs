@@ -484,6 +484,26 @@ async fn an_answer_to_a_part_of_the_text_is_none() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_service_that_counts_in_its_own_way_can_review() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    // A row of these is few tokens, and many bytes.
+    let row = format!("// {}", "─".repeat(60));
+    let calls = [runs(&format!("yes '{row}' | head -n 200 >a.txt"))];
+    let Ready { task, made, .. } = ready(&host, &shop, 2, &calls).await;
+    shop.model.say_after(0, PASS);
+    shop.model.say_with(12, 1500, PASS);
+    ask(&host, &task, &made).await.unwrap();
+    let work = over(&host, &task).await;
+    assert_eq!(work.verdict.stage, Stage::ToAccept, "{work:#?}");
+    let unsaid = reviews(&work)
+        .into_iter()
+        .filter(|(_, evidence, _)| evidence.limits.contains("didn’t say how much"));
+    assert_eq!(unsaid.count(), 1);
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_answer_that_the_record_does_not_take_is_shown_and_not_lost() {
     for full in [false, true] {
         let shop = Shop::new().await;

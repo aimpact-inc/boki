@@ -146,7 +146,11 @@ impl Input {
 
     /// No model reads it as fewer. A row of the same letter counts once, because it can be one token.
     pub fn tokens_min(&self) -> u64 {
-        let letters = |text: &str| text.as_bytes().chunk_by(|a, b| a == b).count();
+        let letters = |text: &str| {
+            let mut last = None;
+            let new = text.chars().filter(|it| last.replace(*it) != Some(*it));
+            new.map(char::len_utf8).sum::<usize>()
+        };
         ((letters(&self.instructions) + letters(&self.prompt)) / TOKEN_MAX) as u64
     }
 }
