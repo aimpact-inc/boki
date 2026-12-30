@@ -513,7 +513,9 @@ impl Desk {
                         self.store.set_desktop_tab(DesktopTab::Code);
                         self.look_at(work.basis.task);
                     }
-                    Err(error) => toast_error(error),
+                    Err(error) => {
+                        toast_error(error);
+                    }
                 }
             })
         });
@@ -700,9 +702,10 @@ impl Desk {
 
     pub(super) fn track_approvals(self, code: CodeStore) {
         let pending = computed(move || self.pending_approval_threads());
+        let ready = computed(move || super::code::tasks_ready(code));
         effect(move || {
             let expected = pending.get();
-            if expected.is_empty() || !super::code::tasks_ready(code) {
+            if expected.is_empty() || !ready.get() {
                 return;
             }
             self.owner.run(|| {
@@ -717,9 +720,7 @@ impl Desk {
                         )
                     })
                     .await;
-                    if pending.get_untracked() != expected
-                        || !untracked(|| super::code::tasks_ready(code))
-                    {
+                    if pending.get_untracked() != expected || !ready.get_untracked() {
                         return;
                     }
                     if let Ok(view) = answer {
