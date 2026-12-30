@@ -1560,6 +1560,13 @@ async fn holds_at_every_moment(what: &str) {
         std::fs::remove_file(shop.root.join("at")).unwrap();
         if what == "stop" {
             checked(&host, &task, &version).await;
+            // After its last check the press still asks GitHub, and has the place that long.
+            until("the place is free", async || {
+                let again = check_it(&host, &task, &version).await;
+                let busy = "Another check is still running.";
+                (!matches!(again, Err(TaskError::Refused(why)) if why == busy)).then_some(())
+            })
+            .await;
         }
         moments += 1;
     }
@@ -1723,6 +1730,40 @@ async fn a_task_that_cannot_begin_holds_up_no_other() {
     host.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_project_without_access_is_not_checked_and_holds_up_no_other() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    pause(&host, 0, true).await;
+    let folder = shop.root.join("project-1");
+    let from = shop.repo.to_str().unwrap();
+    git(&shop.root, &["clone", "-q", from, folder.to_str().unwrap()]);
+    shop.code.connect(&folder, "sample/first");
+    let mut tasks = vec![];
+    for n in 1..=2 {
+        let (project, task, _) = another(&shop, &host, n).await;
+        let rules = rules_of(vec![check("ok", "true")], &project);
+        command(&host, &format!("rules-{n}"), rules).await.unwrap();
+        switch_on(&host, &project).await;
+        tasks.push((project, task));
+    }
+    let [(first, lost), (_, task)] = &tasks[..] else {
+        panic!("{tasks:?}")
+    };
+    shop.code.state("revoked-first");
+    pause(&host, 1, false).await;
+    let passed = [("ok".to_owned(), Outcome::Passed)];
+    assert_eq!(ends(&shop, task, 1).await, passed);
+    let marked = board(&host).await.projects_needing_verification;
+    assert_eq!(marked.iter().collect::<Vec<_>>(), [first]);
+    assert_eq!(ended(&record(&shop, lost).await), []);
+
+    shop.code.state("ok");
+    look_anew(&host).await;
+    assert_eq!(ends(&shop, lost, 1).await, passed);
+    host.shutdown().await;
+}
+
 /// GitHub loses the branch of a task while the press of the user for it waits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_press_that_cannot_begin_holds_up_no_other() {
@@ -1818,11 +1859,12 @@ async fn a_press_waits_through_a_failure_and_says_why_it_is_refused() {
     assert_eq!(work.checks_wait, None);
     assert_eq!(ended(&record(&shop, &task).await), []);
 
+    // It is true no more once they run, whoever begins them.
     shop.code.set_sha(&tip);
-    let work = check_it(&host, &task, &version).await.unwrap();
-    assert_eq!(work.checks_refused, None);
+    switch_on(&host, &project).await;
     let passed = ("mine".to_owned(), Outcome::Passed);
     assert_eq!(ends(&shop, &task, 1).await, [passed]);
+    assert_eq!(look(&host, &task).await.checks_refused, None);
     host.shutdown().await;
 }
 
