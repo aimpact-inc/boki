@@ -146,6 +146,15 @@ impl Controller {
                 self.ask_reviews(host, task, &candidate).await?;
             }
             WorkAction::RunChecks { candidate } => self.run_checks(task, &candidate).await?,
+            WorkAction::AttachScreenshot {
+                request,
+                candidate,
+                seen,
+                picture,
+            } => {
+                self.attach_screenshot(task, &request, candidate, seen, picture)
+                    .await?;
+            }
             WorkAction::SendBack {
                 request,
                 candidate,

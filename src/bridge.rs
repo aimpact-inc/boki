@@ -5548,6 +5548,17 @@ impl PersonalHostBridge {
         }
     }
 
+    /// Screenshot evidence for the desktop only. No filesystem path is accepted.
+    #[cfg(target_os = "macos")]
+    pub async fn screenshot(
+        &self,
+        task: &str,
+        evidence: Option<&str>,
+        original: bool,
+    ) -> Result<Option<crate::managed::Picture>, TaskError> {
+        self.managed.screenshot(task, evidence, original).await
+    }
+
     /// The end of what a check of the task printed, or what a reviewer said. For the window of this
     /// computer alone.
     pub async fn check_output(&self, task: &str, evidence: &str) -> Result<String, TaskError> {

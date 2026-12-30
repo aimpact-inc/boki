@@ -1646,3 +1646,72 @@ async fn the_copy_of_a_second_attempt_goes_too() {
     assert!(!copy.exists());
     host.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn screenshots_belong_to_the_selected_candidate_and_never_replace_acceptance() {
+    use boki_app::managed::Screenshot;
+    use image::{DynamicImage, ImageFormat};
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let task = shop.ready(&host, "UI", "before.txt").await;
+    let before = look(&host, &task).await;
+    let attach = |bytes: Vec<u8>| WorkAction::AttachScreenshot {
+        request: "picture".into(),
+        candidate: before.verdict.candidate.as_ref().unwrap().id.clone(),
+        seen: before.seen(),
+        picture: Screenshot::from_bytes(bytes).unwrap(),
+    };
+    assert!(
+        press(&host, &task, attach(b"not an image".to_vec()))
+            .await
+            .is_err()
+    );
+    let mut data = std::io::Cursor::new(Vec::new());
+    DynamicImage::new_rgba8(480, 300)
+        .write_to(&mut data, ImageFormat::Png)
+        .unwrap();
+    let attached = press(&host, &task, attach(data.into_inner()))
+        .await
+        .unwrap();
+    assert_eq!(attached.verdict.stage, Stage::ToAccept);
+    assert_eq!(
+        attached.verdict.evidence.last().unwrap().worth,
+        Worth::ToLookAt
+    );
+    assert_eq!(acceptances(&attached), 0);
+    is_stale(press(&host, &task, accept(&before, "old", None)).await);
+    let preview = host
+        .screenshot(&task.id, None, false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((preview.width, preview.height), (240, 150));
+    assert_eq!(preview.commit, commit_of(&before));
+    let full = host
+        .screenshot(&task.id, Some(&preview.evidence), true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((full.width, full.height), (480, 300));
+    assert!(
+        host.screenshot(&task.id, Some("../path"), true)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    send_back(&host, &task, "back", "Update the layout").await;
+    shop.put_up(&host, &task, "after.txt").await;
+    assert!(
+        host.screenshot(&task.id, None, false)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let old = host
+        .screenshot(&task.id, Some(&preview.evidence), true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(old.commit, commit_of(&before));
+    host.shutdown().await;
+}

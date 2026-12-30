@@ -83,6 +83,14 @@ pub enum WorkAction {
         reason: String,
         seen: Seen,
     },
+    /// Only bytes selected in the desktop picker, never a path.
+    #[cfg(target_os = "macos")]
+    AttachScreenshot {
+        request: String,
+        candidate: String,
+        seen: Seen,
+        picture: Screenshot,
+    },
     /// Takes this version. With `merge` it also goes into its branch, and stays accepted when that
     /// fails.
     #[cfg(target_os = "macos")]
@@ -180,6 +188,10 @@ pub const REVIEWER: &str = "boki/reviewer-";
 #[cfg(target_os = "macos")]
 pub use deliver::{Handover, Leftover, Merge, Shown};
 
+#[cfg(target_os = "macos")]
+mod screenshot;
+#[cfg(target_os = "macos")]
+pub use screenshot::{Picture, Screenshot};
 #[cfg(target_os = "macos")]
 mod candidate;
 #[cfg(target_os = "macos")]

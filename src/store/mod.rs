@@ -130,6 +130,15 @@ pub trait StoreBackend: 'static {
         _answer: Answer<crate::managed::Work>,
     ) {
     }
+    #[cfg(target_os = "macos")]
+    fn screenshot(
+        &self,
+        _task: String,
+        _evidence: Option<String>,
+        _original: bool,
+        _answer: Answer<Option<crate::managed::Picture>>,
+    ) {
+    }
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     fn check_output(&self, _task: String, _evidence: String, _answer: Answer<String>) {}
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -830,6 +839,18 @@ impl BokiStore {
     ) {
         if let Some(backend) = self.backend.with(|b| b.clone()) {
             backend.work(task, action, answer);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    pub fn screenshot(
+        &self,
+        task: String,
+        evidence: Option<String>,
+        original: bool,
+        answer: Answer<Option<crate::managed::Picture>>,
+    ) {
+        if let Some(backend) = self.backend.with(|b| b.clone()) {
+            backend.screenshot(task, evidence, original, answer);
         }
     }
     #[cfg(not(any(target_os = "ios", target_os = "android")))]

@@ -141,6 +141,7 @@ fn judged(d: Desk, work: &Work) -> impl IntoElement {
             body = body.child(caption(say(limit)));
         }
     }
+    body = body.child(super::pictures::attachments(d, work));
     if let Some(why) = &work.unkept {
         body = body.child(caption(trf!("work.unkept", why = say(why))));
     }
@@ -396,6 +397,7 @@ fn old(d: Desk, work: &Work) -> Option<impl IntoElement> {
                 let line = review::line(d, work, &judged.evidence, evidence);
                 return Some(line.into_element());
             }
+            Fact::Screenshot if judged.worth == Worth::ToLookAt => return None,
             Fact::Screenshot => (tr("work.screenshot"), SharedString::default()),
         };
         let facts = [result, when_at(evidence.at), tr(worth_words(judged.worth))];

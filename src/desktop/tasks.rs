@@ -8,6 +8,7 @@ use nsh_design::{ButtonVariant, spinner, toast_error, toast_info};
 use tokio::sync::oneshot;
 
 mod delivery;
+mod pictures;
 mod review;
 mod rules;
 mod work;
@@ -1115,8 +1116,11 @@ fn list(d: Desk) -> impl IntoElement {
                         } else {
                             format!("{} · {}", project, t.pause_reason).into()
                         };
-                        row()
-                            .child(row_text(t.brief.title.clone(), detail))
+                        let mut line = row();
+                        if matches!(board.stages.get(&t.id), Some(crate::tasks::Stage::ToAccept)) {
+                            line = line.child(pictures::preview(d, t.id.clone(), None));
+                        }
+                        line.child(row_text(t.brief.title.clone(), detail))
                             .child(quiet_btn(
                                 "task-open",
                                 move || tr("action.open"),

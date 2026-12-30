@@ -1342,7 +1342,19 @@ impl boki_app::store::StoreBackend for BoardFixture {
             .into_iter()
             .collect();
         let _ = answer.send(Ok(TaskView {
-            stages: Default::default(),
+            stages: if self
+                .record
+                .borrow()
+                .iter()
+                .any(|e| matches!(e,Entry::Evidence(shot) if shot.fact==Fact::Screenshot))
+            {
+                std::collections::BTreeMap::from([(
+                    "task1".into(),
+                    boki_app::tasks::Stage::ToAccept,
+                )])
+            } else {
+                Default::default()
+            },
             active: self.active.get().then(|| ("task1".into(), 1, 7)),
             phases,
             projects,
@@ -1555,6 +1567,26 @@ impl boki_app::store::StoreBackend for BoardFixture {
             _ => panic!("the owner did not press this"),
         }
         let _ = answer.send(Ok(self.look()));
+    }
+
+    fn screenshot(
+        &self,
+        task: String,
+        evidence: Option<String>,
+        original: bool,
+        answer: Answer<Option<boki_app::managed::Picture>>,
+    ) {
+        assert_eq!(task, "task1");
+        if original {
+            assert_eq!(evidence.as_deref(), Some("picture"));
+        }
+        let _ = answer.send(Ok(Some(boki_app::managed::Picture {
+            evidence: "picture".into(),
+            commit: "c".repeat(40),
+            width: 2,
+            height: 1,
+            rgba: vec![255; 8].into(),
+        })));
     }
 
     fn check_output(&self, task: String, evidence: String, answer: Answer<String>) {
@@ -1963,5 +1995,26 @@ fn a_managed_task_approval_waits_in_code_inbox_and_stays_out_of_boki_chats() -> 
     t.app.wait_for("id:task-detail")?;
     t.app.wait_for("id:side-approval-bar")?;
     assert!(t.app.screen().enabled("id:side-approve-once")?);
+    Ok(())
+}
+
+#[test]
+fn the_board_opens_the_original_screenshot_with_its_commit() -> Result<(), String> {
+    let mut t = open(vec![], |_| {
+        *BOARD.lock().unwrap() = Some(|board| {
+            to_accept(board, Merges::Ready);
+            board
+                .record
+                .borrow_mut()
+                .push(evidence(Fact::Screenshot, By::User, ""));
+        });
+    });
+    t.enter_code()?;
+    t.app.press("id:code-board")?;
+    t.app.press("id:task-screenshot")?;
+    t.app.wait_for(&format!("2 × 1 · {}", "c".repeat(40)))?;
+    t.app.press("id:task-screenshot-close")?;
+    t.app.press("id:task-open")?;
+    t.app.wait_for("id:task-add-screenshot")?;
     Ok(())
 }
