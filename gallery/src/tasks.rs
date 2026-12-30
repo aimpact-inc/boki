@@ -1,8 +1,10 @@
 //! Made-up tasks in every state that their page can show. The verdicts are the real ones.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use boki_app::managed::advance::{AutoStep, Automation, Ground, Intent, Place, Snapshot};
 use boki_app::managed::{
     Action, Checking, Phase, REVIEWER, Report, Reviewing, UnkeptReview, Work, WorkAction,
 };
@@ -10,7 +12,8 @@ use boki_app::store::StoreBackend;
 use boki_app::tasks::{
     Agent, Answer, Basis, Brief, By, Candidate, Check, Entry, Evidence, Fact, Finding,
     GitHubBinding, Opinion, Outcome, Project, Record, Repository, Reviews, Round, Rules, Seat,
-    Stage, Task, TaskQuery, TaskState, TaskTotals, TaskView, decide,
+    Stage, Switch, Task, TaskAction, TaskCommand, TaskDone, TaskQuery, TaskState, TaskTotals,
+    TaskView, decide,
 };
 use serde_json::{from_value, json};
 
@@ -26,6 +29,19 @@ fn now() -> u64 {
         let since = SystemTime::now().duration_since(UNIX_EPOCH);
         since.expect("after 1970").as_millis() as u64
     })
+}
+
+/// In this one Boki runs the checks by itself.
+const ON: &str = "till";
+
+fn project_of(id: &str) -> Project {
+    let mut project = project();
+    if id.starts_with("auto-") {
+        project.id = ON.into();
+        project.root = "/work/till".into();
+        project.binding.as_mut().expect("a repository").full_name = "sample/till".into();
+    }
+    project
 }
 
 fn project() -> Project {
@@ -73,7 +89,7 @@ fn rules(id: &str) -> Rules {
     }
 }
 
-const TASKS: [(&str, &str, Option<Phase>); 26] = [
+const TASKS: [(&str, &str, Option<Phase>); 34] = [
     ("new", "Show prices with tax", None),
     (
         "running",
@@ -152,13 +168,29 @@ const TASKS: [(&str, &str, Option<Phase>); 26] = [
         "Replace the picture of the shop",
         Some(Phase::Ended),
     ),
+    (
+        "auto-runs",
+        "Count the coins at the end of a day",
+        Some(Phase::Ended),
+    ),
+    ("auto-turn", "Print the receipt twice", Some(Phase::Ended)),
+    (
+        "auto-access",
+        "收银台断网时先记账，恢复后再同步到总账",
+        Some(Phase::Ended),
+    ),
+    ("auto-later", "Open the drawer by key", Some(Phase::Ended)),
+    ("auto-tries", "Read the scale", Some(Phase::Ended)),
+    ("auto-stopped", "Round to five cents", Some(Phase::Ended)),
+    ("auto-reviews", "Show the change due", Some(Phase::Ended)),
+    ("auto-press", "Lock the till at night", Some(Phase::Ended)),
 ];
 
 fn task(at: usize) -> Task {
     let (id, title, _) = TASKS[at];
     Task {
         id: id.into(),
-        project: "shop".into(),
+        project: project_of(id).id,
         brief: Brief {
             title: title.into(),
             goal: "The cart, the invoice and the export show the same total to the cent.".into(),
@@ -253,9 +285,51 @@ fn said(opinion: &Opinion) -> String {
     )
 }
 
+/// What Boki began by itself, by check of the rules. The result of one is filed under its id.
+fn intents(id: &str) -> Vec<Intent> {
+    let begun: &[(usize, Ground)] = match id {
+        "auto-runs" => &[
+            (0, Ground::NotRun),
+            (1, Ground::NotRun),
+            (1, Ground::Unfinished),
+        ],
+        "auto-tries" => &[
+            (2, Ground::NotRun),
+            (2, Ground::Unfinished),
+            (2, Ground::Unfinished),
+        ],
+        "auto-stopped" => &[(0, Ground::NotRun)],
+        "auto-reviews" => &[
+            (0, Ground::NotRun),
+            (1, Ground::NotRun),
+            (2, Ground::NotRun),
+        ],
+        _ => &[],
+    };
+    // What stands in the record before them.
+    let before = if id == "auto-tries" { 3 } else { 1 };
+    let begun = begun.iter().enumerate().map(|(n, (check, ground))| {
+        let check = &rules("").checks[*check];
+        Intent {
+            task: id.into(),
+            project: ON.into(),
+            candidate: Some("version-1".into()),
+            record: n as u64 + 100,
+            step: AutoStep::Check {
+                check: check.name.clone(),
+                definition: check.definition(),
+            },
+            ground: *ground,
+            at: now() - (9 - 2 * n as u64) * MINUTE,
+            request: format!("{id}-{}", before + n),
+        }
+    });
+    begun.collect()
+}
+
 /// Reviewers who are asked about a version together, and what those have said who are done.
 fn round(id: &str, n: usize, since: Option<usize>, answers: Vec<Option<Opinion>>) -> Vec<Entry> {
-    let project = project();
+    let project = project_of(id);
     let task = task(TASKS.iter().position(|it| it.0 == id).expect("a task"));
     let basis = Basis {
         task,
@@ -363,7 +437,9 @@ fn entries(id: &str) -> Vec<Entry> {
             ),
         ],
         "back" => vec![made(1), passed(1, 0), back("Ask before it is stored.")],
-        "moved" | "reviews" | "other" => vec![made(1), passed(1, 0), passed(1, 1), passed(1, 2)],
+        "moved" | "reviews" | "other" | "auto-reviews" => {
+            vec![made(1), passed(1, 0), passed(1, 1), passed(1, 2)]
+        }
         "reading" => {
             let remark = finding(
                 "The subject repeats the name of the shop.",
@@ -429,7 +505,28 @@ fn entries(id: &str) -> Vec<Entry> {
             all.extend(round(id, 2, Some(1), second));
             all
         }
-        "rules" => vec![made(1)],
+        "rules" | "auto-turn" | "auto-access" | "auto-later" | "auto-press" => vec![made(1)],
+        "auto-runs" => {
+            let long = "It took longer than its time limit.";
+            let unfinished = result(1, 1, Outcome::Unfinished, long);
+            vec![made(1), passed(1, 0), unfinished]
+        }
+        "auto-tries" => {
+            let killed = "Something ended it before it was done.";
+            let ended = || result(1, 2, Outcome::Unfinished, killed);
+            vec![
+                made(1),
+                passed(1, 0),
+                passed(1, 1),
+                ended(),
+                ended(),
+                ended(),
+            ]
+        }
+        "auto-stopped" => {
+            let stopped = "It was stopped before it was done.";
+            vec![made(1), result(1, 0, Outcome::Unfinished, stopped)]
+        }
         id if delivery::HANDED.contains(&id) => {
             let mut all = vec![made(1), passed(1, 0), passed(1, 1), passed(1, 2)];
             let passes = Opinion::Passes { remarks: vec![] };
@@ -448,7 +545,7 @@ fn entries(id: &str) -> Vec<Entry> {
             }
             let basis = Basis {
                 task: task_of(id),
-                project: project(),
+                project: project_of(id),
                 rules: rules_of(id),
                 record: Record::default(),
             };
@@ -490,7 +587,7 @@ fn work(id: &str) -> Work {
         .collect();
     let basis = Basis {
         task: task_of(id),
-        project: project(),
+        project: project_of(id),
         rules: rules_of(id),
         record,
     };
@@ -503,11 +600,46 @@ fn work(id: &str) -> Work {
     facts.delivered = delivery::delivered(id);
     let verdict = decide(&basis.record, &facts);
     let handover = handed.then(|| delivery::handover(id, &task_of("unknown"), now()));
-    let checking = (id == "checking").then(|| Checking {
-        candidate: "version-2".into(),
+    let checking = ["checking", "auto-runs"].contains(&id).then(|| Checking {
+        candidate: if id == "checking" {
+            "version-2"
+        } else {
+            "version-1"
+        }
+        .into(),
         check: "Style".into(),
         since: now() - 2 * MINUTE,
     });
+    let intents = intents(id);
+    let on = basis.project.id == ON && ON_NOW.with(|on| on.get().on);
+    let snapshot = Snapshot {
+        basis: &basis,
+        verdict: &verdict,
+        phase: Some(Phase::Ended),
+        on,
+        paused: PAUSED.with(|it| it.get().on),
+        stopped: id == "auto-stopped",
+        place: match id {
+            "auto-runs" => Place::Boki {
+                request: "auto-runs-3".into(),
+            },
+            "auto-turn" | "auto-press" => Place::Other,
+            _ => Place::Free,
+        },
+        intents: Some(&intents),
+        ready: id != "auto-access",
+        not_before: if id == "auto-later" {
+            now() + 24 * 60 * MINUTE
+        } else {
+            0
+        },
+        now: now(),
+    };
+    let automatic = Automation {
+        on,
+        next: boki_app::managed::advance::next(&snapshot),
+        begun: intents.clone(),
+    };
     let unkept_reviews = match id {
         "unkept" => vec![UnkeptReview {
             seat: "review-1-0".into(),
@@ -521,6 +653,8 @@ fn work(id: &str) -> Work {
         since: now() - MINUTE,
     });
     Work {
+        automatic,
+        checks_wait: id == "auto-press",
         basis,
         verdict,
         checking,
@@ -559,6 +693,12 @@ fn report(at: usize) -> Option<Report> {
     })
 }
 
+thread_local! {
+    static SHOP_ON: Cell<Switch> = const { Cell::new(Switch { on: false, revision: 0 }) };
+    static ON_NOW: Cell<Switch> = const { Cell::new(Switch { on: true, revision: 1 }) };
+    static PAUSED: Cell<Switch> = const { Cell::new(Switch { on: false, revision: 0 }) };
+}
+
 pub struct Tasks;
 
 impl StoreBackend for Tasks {
@@ -569,16 +709,21 @@ impl StoreBackend for Tasks {
             .map(|it| (it.0.into(), work(it.0).verdict.stage))
             .collect();
         let _ = answer.send(Ok(TaskView {
-            projects: vec![project()],
+            projects: vec![project(), project_of("auto-runs")],
+            automatic: BTreeMap::from([
+                ("shop".into(), SHOP_ON.with(Cell::get)),
+                (ON.into(), ON_NOW.with(Cell::get)),
+            ]),
+            pause: PAUSED.with(Cell::get),
             tasks: (0..TASKS.len()).map(task).collect(),
             phases: phases.collect(),
             stages,
             active: None,
             next: None,
             totals: TaskTotals {
-                todo: 3,
+                todo: 10,
                 working: 10,
-                review: 11,
+                review: 12,
                 done: 2,
                 ..TaskTotals::default()
             },
@@ -595,6 +740,25 @@ impl StoreBackend for Tasks {
 
     fn work(&self, id: String, _: WorkAction, answer: Answer<Work>) {
         let _ = answer.send(Ok(work(&id)));
+    }
+
+    fn task_command(&self, command: TaskCommand, answer: Answer<TaskDone>) {
+        let (switch, now) = match command.action {
+            TaskAction::Automatic { project, on, .. } if project == ON => (&ON_NOW, on),
+            TaskAction::Automatic { on, .. } => (&SHOP_ON, on),
+            TaskAction::PauseAll { on, .. } => (&PAUSED, on),
+            _ => return,
+        };
+        let revision = switch.with(|it| {
+            let revision = it.get().revision + 1;
+            it.set(Switch { on: now, revision });
+            revision
+        });
+        let _ = answer.send(Ok(TaskDone {
+            id: String::new(),
+            revision,
+            created: false,
+        }));
     }
 
     fn check_output(&self, task: String, evidence: String, answer: Answer<String>) {
