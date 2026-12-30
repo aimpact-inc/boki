@@ -714,6 +714,42 @@ async fn what_changed_since_the_page_was_drawn_stops_the_press() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rules_that_change_after_the_press_still_stop_the_write() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let task = shop.ready(&host, "Task", "a.txt").await;
+    let project = project(&host, &shop).await;
+    let work = look(&host, &task).await;
+    // As another Boki that works on this repository. The press waits for it.
+    let turn = fs::File::open(shop.repo.join(".git")).unwrap();
+    turn.lock().unwrap();
+    shop.calm();
+    let pressed = {
+        let (host, task, action) = (host.clone(), task.clone(), accept_and_merge(&work, 1));
+        tokio::spawn(async move { press(&host, &task, action).await })
+    };
+    until("it is about to write", async || {
+        handover(&look(&host, &task).await).merging.then_some(())
+    })
+    .await;
+    let mut other = rules();
+    other.checks[0].command = "true # again".into();
+    set(&host, &project, 1, other).await;
+    drop(turn);
+    let refused = pressed.await.unwrap();
+    let Err(TaskError::Execution(why)) = refused else {
+        panic!("{refused:?}");
+    };
+    assert!(
+        why.starts_with("Accepted, but not merged. Something changed"),
+        "{why}"
+    );
+    let work = look(&host, &task).await;
+    assert_eq!((acceptances(&work), shop.writes()), (1, 0));
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn uncommitted_changes_of_the_user_stay_and_stop_the_merge() {
     let shop = Shop::new().await;
     let host = shop.open().await;
@@ -919,6 +955,34 @@ async fn what_the_user_merged_by_hand_is_noted_and_not_written_again() {
         (Stage::Finished, found)
     );
     assert_eq!((shop.tip(), shop.writes()), (on_top, 0));
+
+    // An acceptance of another goal isn't enough for that, either.
+    let task = shop.ready(&host, "Other", "b.txt").await;
+    let work = look(&host, &task).await;
+    press(&host, &task, accept(&work, "accept-3", None))
+        .await
+        .unwrap();
+    git(&shop.repo, &["merge", "-q", "--ff-only", &commit_of(&work)]);
+    let brief = Brief {
+        goal: "Something else".into(),
+        ..work.basis.task.brief.clone()
+    };
+    let task = change(&host, &task, TaskChange::Edit(brief)).await;
+    let work = look(&host, &task).await;
+    let why = work.verdict.accepted.as_ref().unwrap().lapsed;
+    assert_eq!(why, Some(Lapse::OtherBrief));
+    let lapsed = WorkAction::Merge {
+        candidate: work.verdict.candidate.clone().unwrap().id,
+        shown: work.shown(),
+        merge: Merge {
+            request: "merge-3".into(),
+            // Not the base, as for every version that is there already.
+            expected: shop.tip(),
+            place: None,
+        },
+    };
+    let lapsed = press(&host, &task, lapsed).await;
+    assert!(matches!(lapsed, Err(TaskError::Refused(_))), "{lapsed:?}");
     host.shutdown().await;
 }
 
