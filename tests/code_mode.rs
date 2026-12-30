@@ -1010,6 +1010,7 @@ impl BoardFixture {
             checking,
             reviewing,
             unkept: None,
+            unkept_reviews: vec![],
         }
     }
 

@@ -3,7 +3,9 @@
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use boki_app::managed::{Action, Checking, Phase, REVIEWER, Report, Reviewing, Work, WorkAction};
+use boki_app::managed::{
+    Action, Checking, Phase, REVIEWER, Report, Reviewing, UnkeptReview, Work, WorkAction,
+};
 use boki_app::store::StoreBackend;
 use boki_app::tasks::{
     Agent, Answer, Basis, Brief, By, Candidate, Check, Entry, Evidence, Fact, Finding,
@@ -69,7 +71,7 @@ fn rules(id: &str) -> Rules {
     }
 }
 
-const TASKS: [(&str, &str, Option<Phase>); 13] = [
+const TASKS: [(&str, &str, Option<Phase>); 14] = [
     ("new", "Show prices with tax", None),
     (
         "running",
@@ -106,6 +108,11 @@ const TASKS: [(&str, &str, Option<Phase>); 13] = [
     ),
     ("last", "Keep the cart for a week", Some(Phase::Ended)),
     ("other", "Send the invoice as a PDF", Some(Phase::Ended)),
+    (
+        "unkept",
+        "Print the address in capitals",
+        Some(Phase::Ended),
+    ),
     ("rules", "Write the change log", Some(Phase::Ended)),
 ];
 
@@ -317,6 +324,11 @@ fn entries(id: &str) -> Vec<Entry> {
             all.extend(round(id, 1, None, vec![Some(first), None, None]));
             all
         }
+        "unkept" => {
+            let mut all = vec![made(1), passed(1, 0), passed(1, 1), passed(1, 2)];
+            all.extend(round(id, 1, None, vec![None]));
+            all
+        }
         "blocks" => {
             let findings = vec![
                 finding(
@@ -403,6 +415,13 @@ fn work(id: &str) -> Work {
         check: "Style".into(),
         since: now() - 2 * MINUTE,
     });
+    let unkept_reviews = match id {
+        "unkept" => vec![UnkeptReview {
+            seat: "review-1-0".into(),
+            why: "This was saved by a newer Boki. Update Boki to change it.".into(),
+        }],
+        _ => vec![],
+    };
     let reviewing = (id == "reading").then(|| Reviewing {
         candidate: "version-1".into(),
         seat: "review-1-1".into(),
@@ -414,6 +433,7 @@ fn work(id: &str) -> Work {
         checking,
         reviewing,
         unkept: None,
+        unkept_reviews,
     }
 }
 
@@ -459,7 +479,7 @@ impl StoreBackend for Tasks {
             next: None,
             totals: TaskTotals {
                 todo: 3,
-                working: 10,
+                working: 11,
                 ..TaskTotals::default()
             },
             newer_projects: vec![],
@@ -482,6 +502,10 @@ impl StoreBackend for Tasks {
         let found = record.evidence().find(|(id, _)| *id == evidence);
         if let Some(Fact::Review { opinion, .. }) = found.map(|(_, it)| &it.fact) {
             let _ = answer.send(Ok(said(opinion)));
+            return;
+        }
+        if evidence.starts_with("review-") {
+            let _ = answer.send(Ok(said(&Opinion::Passes { remarks: vec![] })));
             return;
         }
         let lines = "[…]\nerror: this expression creates a reference which is immediately dereferenced\n  --> src/total.rs:14:22\nerror: could not compile `shop` (lib) due to 1 previous error";

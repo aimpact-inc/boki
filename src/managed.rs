@@ -91,6 +91,7 @@ pub struct Work {
     pub reviewing: Option<Reviewing>,
     /// Why the result of its last check could not be kept, until another check begins.
     pub unkept: Option<String>,
+    pub unkept_reviews: Vec<UnkeptReview>,
 }
 
 impl Work {
@@ -119,6 +120,15 @@ pub struct Reviewing {
     /// See [`Seat::id`](crate::tasks::Seat).
     pub seat: String,
     pub since: u64,
+}
+
+/// A reviewer who came to an end, and Boki could not put that on record. What there is of an answer
+/// can be read like that of any other. Boki tries again at its next start, and when the user stops
+/// the reviews.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnkeptReview {
+    pub seat: String,
+    pub why: String,
 }
 
 /// What the ids of Boki's own reviewers begin with, before their number. No id of a bot has such a

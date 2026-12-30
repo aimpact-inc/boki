@@ -158,6 +158,9 @@ pub(super) fn panel(d: Desk, work: &Work) -> Option<impl IntoElement> {
     if !seats.is_empty() {
         let lines = seats.iter().map(|seat| match answer(work, &seat.id) {
             Some((id, evidence, _)) => line(d, work, id, evidence).into_element(),
+            None if let Some(unkept) = work.unkept_reviews.iter().find(|it| it.seat == seat.id) => {
+                unkept_line(d, work, seat, &unkept.why).into_element()
+            }
             None => {
                 let (look, words) = waits(work, seat);
                 let line = row().child(row_state(name(&seat.reviewer), move || look, words));
@@ -210,6 +213,28 @@ pub(super) fn line(d: Desk, work: &Work, id: &str, evidence: &Evidence) -> impl 
         words.push(tr(worth_words(worth)));
     }
     let words: Vec<_> = words.iter().map(SharedString::as_str).collect();
+    let said = (look, words.join(" · ").into());
+    let inside = whole(d, evidence.clone(), opinion, relation);
+    opens(d, work, id, reviewer, said, inside)
+}
+
+/// Its answer is there and counts for nothing, because the record didn't take it.
+fn unkept_line(d: Desk, work: &Work, seat: &Seat, why: &str) -> impl IntoElement {
+    let words = trf!("work.unkeptReview", why = say(why));
+    let said = (StatusLook::ATTENTION, words);
+    let inside = view().app_class("py-2").child(everything(d));
+    opens(d, work, &seat.id, name(&seat.reviewer), said, inside)
+}
+
+/// The row of a reviewer that opens on what is `inside`.
+fn opens(
+    d: Desk,
+    work: &Work,
+    id: &str,
+    reviewer: SharedString,
+    (look, words): (StatusLook, SharedString),
+    inside: impl IntoElement,
+) -> impl IntoElement {
     let of = id.to_owned();
     let open = computed(move || {
         let opened = d.opened;
@@ -218,11 +243,7 @@ pub(super) fn line(d: Desk, work: &Work, id: &str, evidence: &Evidence) -> impl 
     let (task, id) = (work.basis.task.id.clone(), id.to_owned());
     let who = reviewer.clone();
     let line = row()
-        .child(row_state(
-            reviewer,
-            move || look,
-            SharedString::from(words.join(" · ")),
-        ))
+        .child(row_state(reviewer, move || look, words))
         .child(open_btn(
             "review-open",
             move || tr("work.answer"),
@@ -230,12 +251,14 @@ pub(super) fn line(d: Desk, work: &Work, id: &str, evidence: &Evidence) -> impl 
             open,
             move |open| d.open_output(&task, open.then(|| id.clone())),
         ));
-    row_open(
-        "review",
-        open,
-        line,
-        whole(d, evidence.clone(), opinion, relation),
-    )
+    row_open("review", open, line, inside)
+}
+
+fn everything(d: Desk) -> impl IntoElement {
+    view()
+        .app_class("gap-1")
+        .child(label_strong(move || tr("work.answerWhole")))
+        .child(printed(d, "work.answerNone"))
 }
 
 fn finding(kind: &'static str, finding: Finding) -> impl IntoElement {
@@ -275,12 +298,7 @@ fn whole(
         .app_class("gap-4 py-2")
         .children(findings.collect::<Vec<_>>())
         .child(about)
-        .child(
-            view()
-                .app_class("gap-1")
-                .child(label_strong(move || tr("work.answerWhole")))
-                .child(printed(d, "work.answerNone")),
-        )
+        .child(everything(d))
         .child(
             inner_row().child(copy_btn("review-copy-path", "work.copyPath", move || {
                 Some(path.clone().into())

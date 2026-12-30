@@ -353,6 +353,13 @@ async fn only_an_answer_in_the_form_is_an_answer() {
             "{words}"
         );
         assert_eq!(evidence.by, By::Boki);
+        if words.contains("many") {
+            assert!(
+                evidence
+                    .limits
+                    .contains("could not keep this answer.\nThis review has too many")
+            );
+        }
         assert_eq!(work.verdict.stage, Stage::InReview);
         // It can be asked again, and that is no new round.
         assert!(work.verdict.allows(Step::AskReview), "{words}");
@@ -379,6 +386,71 @@ async fn only_an_answer_in_the_form_is_an_answer() {
     assert_eq!(findings[0].problem, "it loses data");
     assert!(!work.verdict.allows(Step::Accept));
     host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_that_the_record_does_not_take_is_shown_and_not_lost() {
+    for full in [false, true] {
+        let shop = Shop::new().await;
+        let host = shop.open().await;
+        let Ready { task, made, .. } = ready(&host, &shop, 1, &[makes("a.txt", "a")]).await;
+        ask(&host, &task, &made).await.unwrap();
+        asked(&shop, 1).await;
+        let store = SqliteStore::open(&shop.root.join("state/host/byok.sqlite")).unwrap();
+        let area = "boki.task_evidence";
+        // Another Boki writes meanwhile: so much that the record is full, or what this one can't read.
+        let rows: Vec<_> = if full {
+            let key = format!("{}/2", task.id);
+            let check = store.load_row(&tenant(), area, &key).await.unwrap();
+            let check: Value = serde_json::from_str(&check.unwrap().value).unwrap();
+            let one = |at: usize| {
+                let mut check = check.clone();
+                check["request"] = json!(format!("more-{at}"));
+                check
+            };
+            (0..900).map(one).collect()
+        } else {
+            vec![json!({"format": 2})]
+        };
+        let write = async |places: &[(&str, &str)]| {
+            for (at, row) in rows.iter().enumerate() {
+                let key = format!("{}/more-{at}", task.id);
+                put(&store, area, &key, row, places).await;
+            }
+        };
+        write(&[("task", &task.id)]).await;
+        shop.model.say(PASS);
+        let work = until("the answer is refused", async || {
+            let work = look(&host, &task).await;
+            (!work.unkept_reviews.is_empty()).then_some(work)
+        })
+        .await;
+        let because = if full { "keeps no more" } else { "newer Boki" };
+        let [unkept] = &work.unkept_reviews[..] else {
+            panic!("{work:?}")
+        };
+        assert!(unkept.why.contains(because), "{unkept:?}");
+        assert_eq!(open_seats(&work)[0].id, unkept.seat);
+        assert!(!work.verdict.allows(Step::Accept));
+        let said = host.check_output(&task.id, &unkept.seat).await;
+        assert_eq!(said.unwrap(), PASS);
+        let stop = WorkAction::StopReviews;
+        let why = host.work(&task.id, stop).await.unwrap_err();
+        assert_eq!(why.to_string(), unkept.why);
+
+        // It is still known at the next start, and goes on record as soon as that is possible.
+        host.shutdown().await;
+        drop(host);
+        let host = shop.open().await;
+        assert_eq!(look(&host, &task).await.unkept_reviews, work.unkept_reviews);
+        write(&[]).await;
+        let stop = WorkAction::StopReviews;
+        let work = host.work(&task.id, stop).await.unwrap();
+        assert_eq!(work.verdict.stage, Stage::ToAccept, "{work:?}");
+        assert_eq!(work.unkept_reviews, vec![]);
+        assert_eq!(shop.model.questions().len(), 1);
+        host.shutdown().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -671,6 +743,14 @@ async fn a_crash_asks_nobody_twice_and_loses_no_answer() {
         // A newer Boki has one open, too. It is not touched and holds up nobody.
         let store = SqliteStore::open(&shop.root.join("state/host/byok.sqlite")).unwrap();
         let row = newer(&store, "review-0").await;
+        // Boki died another time just before it asked, so no record leads to this input.
+        let area = "boki.review_run";
+        let unasked = store.load_row(&tenant(), area, &seats[1].id).await;
+        let mut unasked: Value = serde_json::from_str(&unasked.unwrap().unwrap().value).unwrap();
+        (unasked["seat"], unasked["input"]) = (json!("review-1"), json!("unasked"));
+        put(&store, area, "review-1", &unasked, &[("open", "")]).await;
+        let inputs = shop.root.join("state/review-input");
+        write(&inputs.join("unasked.json"), "{}");
 
         let host = shop.open().await;
         let work = over(&host, &task).await;
@@ -697,6 +777,8 @@ async fn a_crash_asks_nobody_twice_and_loses_no_answer() {
         assert_eq!(*opinion, Opinion::Ended);
         assert!(evidence.limits.contains("before this reviewer was asked"));
         assert_eq!(shop.model.questions().len(), 1);
+        let input = inputs.join(format!("{}.json", seats[0].input));
+        assert_eq!(files(&inputs), [input]);
         assert_eq!(
             files(&shop.root.join("state/review-work")),
             Vec::<PathBuf>::new()

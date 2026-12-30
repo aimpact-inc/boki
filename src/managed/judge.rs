@@ -110,12 +110,14 @@ impl Controller {
         // First, so that what ends meanwhile is never gone from both this and the record.
         let checking = self.checks.checking(task);
         let reviewing = self.reviews.reviewing(task);
+        let unkept_reviews = self.unkept_reviews(task).await?;
         let basis = self.tasks.basis(task).await?;
         let verdict = decide(&basis.record, &self.facts(&basis).await?);
         Ok(Work {
             checking,
             reviewing,
             unkept: self.checks.unkept(task),
+            unkept_reviews,
             basis,
             verdict,
         })

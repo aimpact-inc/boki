@@ -22,13 +22,13 @@ use self::call::Reply;
 use self::input::Input;
 use super::controller::{Controller, blocking, error};
 use super::judge::now;
-use super::{REVIEWER, Reviewing, checkout};
+use super::{REVIEWER, Reviewing, UnkeptReview, checkout};
 use crate::board::sha256_hex;
 use crate::bridge::{PersonalHostBridge, write_private_atomic};
 use crate::rows::{json_change, keys};
 use crate::tasks::{
-    Agent, By, Evidence, Fact, HostStep, Missing, Opinion, Record, Seat, Step, TaskError, Verdict,
-    Worth, decide,
+    Agent, By, Evidence, Fact, HostStep, Missing, Opinion, RECORD_FULL, Record, Seat, Step,
+    TaskError, Verdict, Worth, decide,
 };
 
 pub(crate) use self::call::Model;
@@ -39,6 +39,7 @@ const FORMAT: u32 = 1;
 const INPUTS: &str = "review-input";
 const ANSWERS: &str = "review-answer";
 const WORK: &str = "review-work";
+const NOT_KEPT: &str = "Boki could not keep this answer.";
 const END_WITHIN: Duration = Duration::from_secs(40);
 
 /// Stored before anybody is asked, so that a crash can't lose it or ask twice.
@@ -53,10 +54,20 @@ struct Asked {
     covers: String,
     limits: Vec<String>,
     at: u64,
+    /// The name of the file with what it reads.
+    input: String,
     /// From here on the model may have got it.
     begun: bool,
+    unkept: Option<Unkept>,
     #[serde(skip)]
     version: Option<u64>,
+}
+
+/// It came to an end, and the record did not take that.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Unkept {
+    why: String,
+    limits: Vec<String>,
 }
 
 pub(super) struct Reviews {
@@ -205,8 +216,6 @@ impl Controller {
         }
         let kept = serde_json::to_vec(&input).map_err(error)?;
         let fingerprint = sha256_hex(&kept);
-        self.keep(INPUTS, &format!("{fingerprint}.json"), kept)
-            .await?;
         let mut all = vec![];
         for reviewer in reviewers(&basis.record, &verdict) {
             let mut token = [0u8; 16];
@@ -220,7 +229,9 @@ impl Controller {
                 covers: input.covers.clone(),
                 limits: input.limits.clone(),
                 at: now(),
+                input: fingerprint.clone(),
                 begun: false,
+                unkept: None,
                 version: None,
             });
         }
@@ -229,6 +240,7 @@ impl Controller {
                 now.seats = all.iter().map(|asked| asked.seat.clone()).collect();
             }
         });
+        // Before the file, so that one that nobody was asked with is found again.
         self.save_reviews(&mut all, true).await?;
         let seats = all.iter().map(|asked| Seat {
             id: asked.seat.clone(),
@@ -241,9 +253,14 @@ impl Controller {
             candidate: candidate.to_owned(),
             seats: seats.collect(),
         };
-        let facts = self.facts(&basis).await?;
         let request = format!("ask-{}", all.first().ok_or(not_now)?.seat);
-        let asked = self.tasks.evidence().host(&request, ask, &facts).await;
+        let asked = async {
+            let name = format!("{fingerprint}.json");
+            self.keep(INPUTS, &name, kept).await?;
+            let facts = self.facts(&basis).await?;
+            self.tasks.evidence().host(&request, ask, &facts).await
+        };
+        let asked = asked.await;
         drop(guard);
         if let Err(why) = asked {
             for asked in &mut all {
@@ -340,71 +357,106 @@ impl Controller {
     }
 
     /// The answer first, then the record, and the row last, because only it leads back to them.
-    async fn file(&self, asked: &mut Asked, reply: Reply) -> Result<(), TaskError> {
+    async fn file(&self, asked: &mut Asked, mut reply: Reply) -> Result<(), TaskError> {
         if let Some(answer) = &reply.answer {
-            self.keep(
-                ANSWERS,
-                &format!("{}.txt", asked.seat),
-                answer.clone().into_bytes(),
-            )
-            .await?;
+            let (name, answer) = (format!("{}.txt", asked.seat), answer.clone());
+            if self
+                .keep(ANSWERS, &name, answer.into_bytes())
+                .await
+                .is_err()
+            {
+                reply.answer = None;
+                reply.limits.push(NOT_KEPT.to_owned());
+            }
         }
         self.report(asked, reply).await
     }
 
+    /// The row stays open with the reason when this fails. The next start and the button that stops
+    /// try again.
     async fn report(&self, asked: &mut Asked, reply: Reply) -> Result<(), TaskError> {
+        let limits = reply.limits.clone();
+        let done = self.record(asked, reply).await;
+        asked.unkept = done.as_ref().err().map(|why| Unkept {
+            why: why.to_string(),
+            limits,
+        });
+        let open = done.is_err();
+        self.save_reviews(std::slice::from_mut(asked), open).await?;
+        done
+    }
+
+    async fn record(&self, asked: &Asked, reply: Reply) -> Result<(), TaskError> {
         let basis = self.tasks.basis(&asked.task).await?;
-        let is_there = |id: &str| basis.record.entries.iter().any(|it| it.request == id);
         let mut rounds = basis.record.rounds();
-        let has_seat = rounds.any(|round| round.seats.iter().any(|seat| seat.id == asked.seat));
-        if has_seat && !is_there(&asked.seat) {
-            let mut limits = asked.limits.clone();
-            limits.extend(reply.limits);
-            let opinion = reply.answer.as_deref().and_then(answer::read);
-            if reply.answer.is_some() && opinion.is_none() {
-                limits.push(
-                    "The answer was not in the form that Boki asked for, so it counts for nothing."
-                        .to_owned(),
-                );
-            }
-            let store = self.tasks.evidence();
-            let at = now();
-            let evidence = |opinion: Opinion, limits: Vec<String>| Evidence {
-                candidate: asked.candidate.clone(),
-                by: match opinion {
-                    Opinion::Ended => By::Boki,
-                    _ => By::Agent(Agent {
-                        id: asked.reviewer.clone(),
-                        run: asked.seat.clone(),
-                        model: None,
-                    }),
-                },
-                fact: Fact::Review {
-                    review: asked.seat.clone(),
-                    opinion,
-                },
-                covers: asked.covers.clone(),
-                limits: limits.join("\n"),
-                at,
-                artifact: self.answer_of(&asked.seat).to_string_lossy().into_owned(),
+        if !rounds.any(|round| round.seats.iter().any(|seat| seat.id == asked.seat)) {
+            // Nobody was asked, and nothing else leads to what they would have read.
+            return self.forget(&asked.input).await;
+        }
+        let mut entries = basis.record.entries.iter();
+        if entries.any(|it| it.request == asked.seat) {
+            return Ok(());
+        }
+        let mut limits = asked.limits.clone();
+        limits.extend(reply.limits);
+        let opinion = reply.answer.as_deref().and_then(answer::read);
+        if reply.answer.is_some() && opinion.is_none() {
+            limits.push(
+                "The answer was not in the form that Boki asked for, so it counts for nothing."
+                    .to_owned(),
+            );
+        }
+        let at = now();
+        let evidence = |opinion: Opinion, limits: &[String]| Evidence {
+            candidate: asked.candidate.clone(),
+            by: match opinion {
+                Opinion::Ended => By::Boki,
+                _ => By::Agent(Agent {
+                    id: asked.reviewer.clone(),
+                    run: asked.seat.clone(),
+                    model: None,
+                }),
+            },
+            fact: Fact::Review {
+                review: asked.seat.clone(),
+                opinion,
+            },
+            covers: asked.covers.clone(),
+            limits: limits.join("\n"),
+            at,
+            artifact: self.answer_of(&asked.seat).to_string_lossy().into_owned(),
+        };
+        let (store, facts) = (self.tasks.evidence(), basis.facts(None, at)?);
+        let first = HostStep::Report(evidence(opinion.unwrap_or(Opinion::Ended), &limits));
+        let kept = store.host(&asked.seat, first, &facts).await;
+        if let Err(TaskError::Refused(why)) = kept
+            && why != RECORD_FULL
+        {
+            limits.extend([NOT_KEPT, why].map(str::to_owned));
+            let ended = HostStep::Report(evidence(Opinion::Ended, &limits));
+            return store.host(&asked.seat, ended, &facts).await.map(drop);
+        }
+        kept.map(drop)
+    }
+
+    /// Those of the task whose answer is not on record, and why.
+    pub(super) async fn unkept_reviews(&self, task: &str) -> Result<Vec<UnkeptReview>, TaskError> {
+        let mut all = vec![];
+        for key in keys(&*self.db, &self.tenant, AREA, OPEN, "").await? {
+            // One that is gone by now is on record.
+            let asked = match self.asked(&key).await {
+                Err(TaskError::Stale) => continue,
+                asked => asked?,
             };
-            let facts = basis.facts(None, at)?;
-            let first = evidence(opinion.unwrap_or(Opinion::Ended), limits.clone());
-            let mut kept = store
-                .host(&asked.seat, HostStep::Report(first), &facts)
-                .await;
-            if let Err(TaskError::Refused(_)) = kept {
-                limits.push("Boki could not keep this answer.".to_owned());
-                let ended = HostStep::Report(evidence(Opinion::Ended, limits));
-                kept = store.host(&asked.seat, ended, &facts).await;
-            }
-            match kept {
-                // The record is full. Then the review stays missing.
-                Ok(_) | Err(TaskError::Refused(_)) => {}
-                Err(error) => return Err(error),
+            let asked = asked.filter(|it| it.task == task);
+            if let Some((seat, unkept)) = asked.and_then(|it| Some((it.seat, it.unkept?))) {
+                all.push(UnkeptReview {
+                    seat,
+                    why: unkept.why,
+                });
             }
         }
-        self.save_reviews(std::slice::from_mut(asked), false).await
+        Ok(all)
     }
 
     /// One that nobody works on any more. What is not known is said, and nobody is asked again.
@@ -417,7 +469,12 @@ impl Controller {
             call::remove(&folder).map_err(error)?;
             Ok(std::fs::read_to_string(path).ok())
         };
-        let reply = match blocking(read).await? {
+        let answer = blocking(read).await?;
+        let reply = match answer {
+            answer if asked.unkept.is_some() => Reply {
+                answer,
+                limits: asked.unkept.take().map_or(vec![], |it| it.limits),
+            },
             Some(answer) => Reply {
                 answer: Some(answer),
                 limits: vec!["Boki ended while this answer was put on record.".to_owned()],
@@ -491,14 +548,10 @@ impl Controller {
     }
 
     /// All that this reviewer said, also when it was not in the form. For the window alone.
-    pub(super) async fn answer(
-        &self,
-        evidence: &str,
-        opinion: &Opinion,
-    ) -> Result<String, TaskError> {
-        let (path, ended) = (self.answer_of(evidence), *opinion == Opinion::Ended);
+    pub(super) async fn answer(&self, seat: &str, may_lack: bool) -> Result<String, TaskError> {
+        let path = self.answer_of(seat);
         blocking(move || match std::fs::read_to_string(path) {
-            Err(error) if ended && error.kind() == std::io::ErrorKind::NotFound => {
+            Err(error) if may_lack && error.kind() == std::io::ErrorKind::NotFound => {
                 Ok(String::new())
             }
             read => read.map_err(|_| TaskError::Refused("The output is no longer here.")),
@@ -508,6 +561,15 @@ impl Controller {
 
     fn answer_of(&self, seat: &str) -> PathBuf {
         self.root.join(ANSWERS).join(format!("{seat}.txt"))
+    }
+
+    async fn forget(&self, input: &str) -> Result<(), TaskError> {
+        let path = self.root.join(INPUTS).join(format!("{input}.json"));
+        blocking(move || match std::fs::remove_file(path) {
+            Err(why) if why.kind() != std::io::ErrorKind::NotFound => Err(error(why)),
+            _ => Ok(()),
+        })
+        .await
     }
 
     /// A file for this user alone, whole or not at all.

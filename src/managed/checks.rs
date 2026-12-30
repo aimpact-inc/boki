@@ -26,8 +26,8 @@ use super::{candidate, checkout};
 use crate::command::{Git, Tools, is_ours, working_in};
 use crate::rows::{json_change, keys};
 use crate::tasks::{
-    Basis, By, Check, Evidence, Fact, HostStep, Missing, Outcome, Project, RECORD_FULL, Step,
-    TaskError, decide,
+    Basis, By, Check, Evidence, Fact, HostStep, Missing, Opinion, Outcome, Project, RECORD_FULL,
+    Step, TaskError, decide,
 };
 
 const AREA: &str = "boki.check_run";
@@ -397,8 +397,13 @@ impl Controller {
         let record = self.tasks.evidence().record(task).await?;
         let mut all = record.evidence();
         let found = all.find(|(id, _)| *id == evidence);
-        if let Some((_, Fact::Review { opinion, .. })) = found.map(|(id, it)| (id, &it.fact)) {
-            return self.answer(evidence, opinion).await;
+        // The answer of a review has the name of its seat, whether it is on record or not.
+        let mut seats = record.rounds().flat_map(|round| &round.seats);
+        if seats.any(|seat| seat.id == evidence) {
+            let may_lack = found.is_none_or(|(_, it)| {
+                matches!(&it.fact, Fact::Review { opinion, .. } if *opinion == Opinion::Ended)
+            });
+            return self.answer(evidence, may_lack).await;
         }
         // Only a file that Boki wrote for this result.
         let name = Path::new(&format!("{evidence}.log")).to_owned();
