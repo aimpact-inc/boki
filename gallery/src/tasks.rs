@@ -15,9 +15,13 @@ use serde_json::{from_value, json};
 const MINUTE: u64 = 60_000;
 const BASE: &str = "3f1c9a7e52d04b8896aa1c5f0e7d2b4c6a8f9013";
 
+/// The time at the start. The page looks again every other second and draws only what is new.
 fn now() -> u64 {
-    let since = SystemTime::now().duration_since(UNIX_EPOCH);
-    since.expect("after 1970").as_millis() as u64
+    static START: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *START.get_or_init(|| {
+        let since = SystemTime::now().duration_since(UNIX_EPOCH);
+        since.expect("after 1970").as_millis() as u64
+    })
 }
 
 fn project() -> Project {
