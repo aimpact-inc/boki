@@ -12,7 +12,7 @@ use byok_store::StoreError;
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
-pub use deps::{CodeAccess, Dependencies, DependencyError, Ready};
+pub use deps::{CodeAccess, CoreSocket, Dependencies, DependencyError, Ready, Settle};
 pub use evidence::{
     Acceptance, Agent, By, Candidate, Entry, Evidence, EvidenceStore, Fact, Filed, Finding,
     HostStep, Kept, Opinion, Outcome, Record, Repository, Round, Seat, Seen, Submission, UserStep,

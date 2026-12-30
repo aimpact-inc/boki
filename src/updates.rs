@@ -138,7 +138,7 @@ pub async fn check(data: PathBuf, downloading: impl Fn(&str)) -> io::Result<Opti
 }
 
 /// The directory of the application that is running.
-fn installed() -> io::Result<PathBuf> {
+pub(crate) fn installed() -> io::Result<PathBuf> {
     let program = nsh_core::restart::program_path()?.canonicalize()?;
     let root = if cfg!(target_os = "macos") {
         program.ancestors().nth(3)

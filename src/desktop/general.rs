@@ -171,38 +171,51 @@ pub fn general_page(store: BokiStore) -> impl IntoElement {
         "settings-page-general",
         "nav.general",
         view(),
-        rows()
-            .child(setting(
-                "general.language",
-                dynamic(move || {
-                    let now = prefs.get().language;
-                    pick_btn(
-                        "language-pick",
-                        false,
-                        now.name(),
-                        Language::ALL
-                            .map(|language| {
-                                Pick::choice(language.name(), language == now, move || {
-                                    change(prefs, |p| p.language = language);
-                                })
-                            })
-                            .into(),
-                    )
-                }),
-            ))
-            .child(setting("general.look", look_tabs(look)))
-            .child(setting(
-                "general.suggest",
-                toggle(
-                    "next-prompt-switch",
-                    "general.suggest",
-                    move || prefs.get().suggest,
-                    move || store.read(|s| s.maintenance_lock.blocks_mutations()),
-                    move |on| change(prefs, |p| p.suggest = on),
-                ),
-            ))
-            .child(setting("general.startup", startup_toggle())),
+        view()
+            .app_class("gap-8")
+            .child(
+                rows()
+                    .child(setting(
+                        "general.language",
+                        dynamic(move || {
+                            let now = prefs.get().language;
+                            pick_btn(
+                                "language-pick",
+                                false,
+                                now.name(),
+                                Language::ALL
+                                    .map(|language| {
+                                        Pick::choice(language.name(), language == now, move || {
+                                            change(prefs, |p| p.language = language);
+                                        })
+                                    })
+                                    .into(),
+                            )
+                        }),
+                    ))
+                    .child(setting("general.look", look_tabs(look)))
+                    .child(setting(
+                        "general.suggest",
+                        toggle(
+                            "next-prompt-switch",
+                            "general.suggest",
+                            move || prefs.get().suggest,
+                            move || store.read(|s| s.maintenance_lock.blocks_mutations()),
+                            move |on| change(prefs, |p| p.suggest = on),
+                        ),
+                    ))
+                    .child(setting("general.startup", startup_toggle())),
+            )
+            .child(terminals()),
     )
+}
+
+/// What Code mode needs, where there is one.
+fn terminals() -> impl IntoElement {
+    #[cfg(target_os = "macos")]
+    return super::terminals::terminals_section();
+    #[cfg(not(target_os = "macos"))]
+    view()
 }
 
 fn setting(title: &'static str, control: impl IntoElement) -> impl IntoElement {

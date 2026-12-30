@@ -13,9 +13,12 @@ use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 
 use super::nav::{Nav, sidebar_btn};
+use super::terminals;
 use crate::code::hc::{self, Input, Viewer};
+use crate::code::install::{HcState, HcStore};
 use crate::code::{Class, CodeState, CodeStore, Id, Link, Row, Session, last};
 use crate::store::{DesktopTab, ThreadStatus};
+use crate::tasks::DependencyError;
 use crate::trf;
 use crate::ui::{
     Line, StatusLook, bar, bar_title, caption, column, empty, heading, icon_btn, icon_tile,
@@ -34,8 +37,14 @@ const CHIP_CLASS: &str = "justify-start px-2";
 /// How many lines of them there are.
 const CHIP_LINES: usize = 3;
 
-pub fn ready(code: CodeStore) -> bool {
-    code.access_error().is_none() && code.read(|s| s.link == Link::Ready)
+/// Whether the sessions of this computer can be shown: that takes `hc` alone.
+pub fn sessions_ready(code: CodeStore) -> bool {
+    code.read(|s| s.link == Link::Ready)
+}
+
+/// Whether tasks can be used: that takes GitHub too, as the Host found it.
+pub fn tasks_ready(code: CodeStore) -> bool {
+    sessions_ready(code) && code.lacks().is_none()
 }
 
 /// Boki or Code, over either sidebar.
@@ -47,13 +56,7 @@ pub fn mode_switch(nav: Nav, code: CodeStore) -> impl IntoElement {
             "boki"
         }
     });
-    let waiting = computed(move || {
-        if ready(code) {
-            code.waiting().map(|n| n + nav.tasks.waiting())
-        } else {
-            None
-        }
-    });
+    let waiting = waiting(nav, code);
     view().app_class("px-2 pb-1").child(
         tabs()
             .value(move || TabsValue::Controlled(Some(shown.get().into())))
@@ -81,13 +84,31 @@ pub fn mode_switch(nav: Nav, code: CodeStore) -> impl IntoElement {
     )
 }
 
+/// How many sessions and tasks wait for the user, see [`CodeStore::waiting`]. Where none can run,
+/// none waits. While tasks are unknown the sessions count alone, but without one nobody can tell.
+fn waiting(nav: Nav, code: CodeStore) -> Memo<Option<usize>> {
+    let hc = use_context::<HcStore>();
+    computed(move || {
+        if tasks_ready(code) {
+            return code.waiting().map(|n| n + nav.tasks.waiting());
+        }
+        if hc.is_some_and(|hc| hc.read(HcState::missing)) && !sessions_ready(code) {
+            return Some(0);
+        }
+        code.waiting().filter(|sessions| *sessions > 0)
+    })
+}
+
 fn status_word(status: Option<ThreadStatus>) -> SharedString {
     status.map_or_else(|| tr("code.unknown"), |status| thread_look(status).word())
 }
 
 /// The way to the Inbox, the projects to choose from, and the sessions.
 pub fn sidebar(nav: Nav, code: CodeStore) -> impl IntoElement {
-    when(move || ready(code), move || available_sidebar(nav, code))
+    when(
+        move || sessions_ready(code),
+        move || available_sidebar(nav, code),
+    )
 }
 
 fn available_sidebar(nav: Nav, code: CodeStore) -> impl IntoElement {
@@ -103,7 +124,7 @@ fn available_sidebar(nav: Nav, code: CodeStore) -> impl IntoElement {
                             "inbox",
                             move || tr("code.inbox"),
                             computed(move || code.selected().is_none() && !nav.tasks.open.get()),
-                            computed(move || code.waiting().map(|n| n + nav.tasks.waiting())),
+                            waiting(nav, code),
                             move || {
                                 nav.tasks.open.set(false);
                                 code.to_inbox()
@@ -114,7 +135,7 @@ fn available_sidebar(nav: Nav, code: CodeStore) -> impl IntoElement {
                             "square-kanban",
                             move || tr("code.board"),
                             computed(move || nav.tasks.open.get()),
-                            computed(move || Some(nav.tasks.waiting())),
+                            computed(move || tasks_ready(code).then(|| nav.tasks.waiting())),
                             move || nav.tasks.show(code),
                         )),
                 )
@@ -434,11 +455,18 @@ fn inbox(nav: Nav, code: CodeStore) -> impl IntoElement {
         Class::Working,
     ]
     .map(|class| computed(move || code.of_class(class)));
-    let elsewhere =
-        computed(move || code.waiting_elsewhere() + nav.tasks.waiting_elsewhere(code.project()));
-    let task_waits = computed(move || nav.tasks.waiting_in_filter(code.project()));
+    let tasks = computed(move || tasks_ready(code));
+    let elsewhere = computed(move || {
+        let tasks = if tasks.get() {
+            nav.tasks.waiting_elsewhere(code.project())
+        } else {
+            0
+        };
+        code.waiting_elsewhere() + tasks
+    });
+    let task_waits = computed(move || tasks.get() && nav.tasks.waiting_in_filter(code.project()));
     effect(move || {
-        if nav.tasks.waiting() > 0 {
+        if tasks.get() && nav.tasks.waiting() > 0 {
             nav.tasks.sync_waiting(code);
         }
     });
@@ -484,9 +512,17 @@ fn inbox(nav: Nav, code: CodeStore) -> impl IntoElement {
                         view()
                             .test_id("code-clear")
                             .app_class("gap-1")
-                            .child(heading(move || match project_at_hand(code) {
-                                Some(project) => trf!("code.clearIn", project = project),
-                                None => tr("code.clear"),
+                            .child(heading(move || {
+                                match (project_at_hand(code), tasks.get()) {
+                                    (Some(project), true) => {
+                                        trf!("code.clearIn", project = project)
+                                    }
+                                    (Some(project), false) => {
+                                        trf!("code.clearSessionsIn", project = project)
+                                    }
+                                    (None, true) => tr("code.clear"),
+                                    (None, false) => tr("code.clearSessions"),
+                                }
                             }))
                             .child(caption(going_on))
                     },
@@ -619,7 +655,7 @@ fn inbox_rows(code: CodeStore, sessions: Memo<Vec<Session>>, from: CameFrom) -> 
 
 /// The Inbox, the projects and the sessions as search lists them.
 pub fn search_items(code: CodeStore) -> Vec<CommandItem> {
-    if !ready(code) {
+    if !sessions_ready(code) {
         return vec![];
     }
     code.read(|s| {
@@ -644,7 +680,7 @@ pub fn search_items(code: CodeStore) -> Vec<CommandItem> {
 
 /// Opens what search found under `kind`, when it is one of [`search_items`].
 pub fn open_found(nav: Nav, code: CodeStore, kind: &str, id: &str) -> bool {
-    if !ready(code) {
+    if !sessions_ready(code) {
         return false;
     }
     match kind {
@@ -678,62 +714,76 @@ enum Shown {
     Terminal(Id),
 }
 
+/// What stands between the user and the page.
+#[derive(Clone, Copy, PartialEq)]
+enum Gate {
+    Checking,
+    /// No core can be used, as [`Link`] says.
+    Core(Link),
+    /// GitHub is not ready.
+    Lacks(DependencyError),
+    Open,
+}
+
 pub fn code_page(nav: Nav, code: CodeStore) -> impl IntoElement {
+    use DependencyError::{Checking, CoreMissing, CoreOutdated, CoreUnavailable};
     let gate = computed(move || {
-        let link = code.read(|s| s.link);
-        let reason = match link {
-            Link::Ready => code.access_error(),
-            Link::Connecting => Some(tr("code.checking").to_string()),
-            Link::Down => Some(tr("code.down").to_string()),
-            Link::Outdated => Some(tr("code.outdated").to_string()),
+        let board = nav.tasks.open.get();
+        let gate = match code.read(|s| s.link) {
+            Link::Connecting => Gate::Checking,
+            Link::Ready if !board => Gate::Open,
+            Link::Ready => match code.lacks() {
+                None => Gate::Open,
+                // The list has hc already, and the Host looks again.
+                Some(Checking | CoreMissing | CoreUnavailable | CoreOutdated) => Gate::Checking,
+                Some(error) => Gate::Lacks(error),
+            },
+            link => Gate::Core(link),
         };
-        (reason, nav.tasks.open.get())
+        (gate, board)
     });
+    let back = move || {
+        nav.tasks.open.set(false);
+        code.to_inbox();
+    };
     dynamic(move || {
-        let (reason, board) = gate.get();
+        let (gate, board) = gate.get();
         untracked(move || {
-            if let Some(why) = reason {
-                nav.tasks.recover_active(code);
-                view()
-                    .test_id("code-unavailable")
-                    .flex_1()
-                    .child(
-                        bar()
-                            .child(sidebar_btn(nav))
-                            .child(when(
-                                move || code.selected().is_some(),
-                                move || {
-                                    icon_btn(
-                                        "code-back",
-                                        "arrow-left",
-                                        "code.back",
-                                        false,
-                                        move || code.to_inbox(),
-                                    )
-                                },
-                            ))
-                            .child(bar_title(move || tr("code.code"))),
-                    )
-                    .child(
-                        view()
-                            .app_class("flex-1 items-center justify-center px-8 gap-4")
-                            .child(heading(SharedString::from(why)))
-                            .child(caption(move || tr("code.unsure")))
-                            .child(quiet_btn(
-                                "code-retry",
-                                move || tr("action.retry"),
-                                false,
-                                move || code.try_again(),
-                            ))
-                            .child(nav.tasks.safe_stop())
-                            .child(nav.tasks.safe_review_stop()),
-                    )
-                    .into_element()
-            } else if board {
-                super::tasks::page(nav).into_element()
-            } else {
-                sessions_page(nav, code).into_element()
-            }
+            let content = match gate {
+                Gate::Open if board => {
+                    nav.tasks.arrive();
+                    return super::tasks::page(nav).into_element();
+                }
+                Gate::Open => return sessions_page(nav, code).into_element(),
+                Gate::Checking => terminals::working().into_element(),
+                Gate::Core(link) => terminals::unusable(code, link).into_element(),
+                Gate::Lacks(error) => {
+                    terminals::blocked(tr(error.key()), None, terminals::retry(code)).into_element()
+                }
+            };
+            nav.tasks.recover_active(code);
+            view()
+                .test_id("code-unavailable")
+                .flex_1()
+                .child(
+                    bar()
+                        .child(sidebar_btn(nav))
+                        .child(when(
+                            move || board || code.selected().is_some(),
+                            move || icon_btn("code-back", "arrow-left", "code.back", false, back),
+                        ))
+                        .child(bar_title(move || {
+                            tr(if board { "code.board" } else { "code.code" })
+                        })),
+                )
+                .child(
+                    view()
+                        .app_class("flex-1 items-center justify-center px-8 gap-4")
+                        .child(content)
+                        .child(nav.tasks.safe_stop())
+                        .child(nav.tasks.safe_review_stop()),
+                )
+                .into_element()
         })
     })
 }
@@ -746,7 +796,11 @@ fn sessions_page(nav: Nav, code: CodeStore) -> impl IntoElement {
     let shown = computed(move || match code.selected() {
         Some(id) if session.with(Option::is_some) => Shown::Terminal(id),
         Some(_) => Shown::Ended,
-        None if code.read(|s| !s.sessions.is_empty()) || nav.tasks.waiting() > 0 => Shown::Inbox,
+        None if code.read(|s| !s.sessions.is_empty())
+            || (tasks_ready(code) && nav.tasks.waiting() > 0) =>
+        {
+            Shown::Inbox
+        }
         None => Shown::Nothing,
     });
     let middle = |content: AnyElement| {
@@ -778,7 +832,7 @@ fn sessions_page(nav: Nav, code: CodeStore) -> impl IntoElement {
                     })
                 }))
                 .child(when(
-                    move || session.with(Option::is_some),
+                    move || session.with(Option::is_some) && tasks_ready(code),
                     move || {
                         icon_btn(
                             "task-from-session",
@@ -863,7 +917,7 @@ fn session_terminal(code: CodeStore, session: Memo<Option<Session>>, id: Id) -> 
                 return;
             };
             let (cols, rows) = cells.expect("waited for");
-            let Some(socket) = code.running(&id).await else {
+            let Some((socket, core)) = code.running(&id).await else {
                 return;
             };
             let [foreground, background] = untracked(terminal_colors);
@@ -874,8 +928,7 @@ fn session_terminal(code: CodeStore, session: Memo<Option<Session>>, id: Id) -> 
                 background,
                 again,
             };
-            let at = id.address.clone();
-            let opened = background_attach(socket, at, viewer).await;
+            let opened = background_attach(socket, core, id.clone(), viewer).await;
             if let (Some(mut stream), Some(api)) = (opened, screen.api::<TerminalApi>()) {
                 if again {
                     api.reset();
@@ -943,10 +996,11 @@ fn session_terminal(code: CodeStore, session: Memo<Option<Session>>, id: Id) -> 
 
 async fn background_attach(
     socket: std::path::PathBuf,
-    address: String,
+    core: String,
+    id: Id,
     viewer: Viewer,
 ) -> Option<hc::Stream> {
-    background(async move { hc::attach(&socket, &address, &viewer).await.ok() })
+    background(async move { hc::attach(&socket, &core, &id, &viewer).await.ok() })
         .await
         .ok()
         .flatten()

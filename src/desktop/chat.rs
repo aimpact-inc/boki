@@ -232,7 +232,7 @@ fn message_foot(
                     #[cfg(target_os = "macos")]
                     if let Some(code) = _nav.code {
                         when(
-                            move || super::code::ready(code),
+                            move || super::code::tasks_ready(code),
                             move || {
                                 icon_btn(
                                     "task-from-message",

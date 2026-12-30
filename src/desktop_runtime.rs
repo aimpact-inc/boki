@@ -1051,7 +1051,11 @@ fn keys_refused(asked: bool) -> HostStopped {
     )
 }
 
-async fn start_host(place: &Place, ask: bool) -> Result<Running, HostStopped> {
+async fn start_host(
+    place: &Place,
+    ask: bool,
+    code: Option<crate::tasks::CoreSocket>,
+) -> Result<Running, HostStopped> {
     let root = place.root.clone();
     let couldnt = |err: &dyn std::fmt::Display| {
         log::error!("The Host did not start: {err}");
@@ -1095,8 +1099,8 @@ async fn start_host(place: &Place, ask: bool) -> Result<Running, HostStopped> {
         let _ = std::fs::create_dir_all(&root);
         let mut config = PersonalHostConfig::new(root.clone(), "boki-desktop", tenant)
             .with_runtime_source(place.runtimes.clone());
-        #[cfg(target_os = "macos")]
-        if let Some(socket) = crate::code::socket(place.installed) {
+        // Not settled yet, perhaps: chats do not wait for it.
+        if let Some(socket) = code {
             config = config.with_code_socket(socket);
         }
         match crate::bridge::discover_worker_descriptors(&config.runtime_source, &root).await {
@@ -1168,6 +1172,10 @@ fn attach_backend(store: BokiStore, ask: bool) {
     let place = Place::choose();
     #[cfg(target_os = "macos")]
     let code_feed = use_context::<crate::code::AccessFeed>();
+    #[cfg(target_os = "macos")]
+    let code_socket = code_feed.as_ref().map(crate::code::AccessFeed::socket);
+    #[cfg(not(target_os = "macos"))]
+    let code_socket = None;
     let browsers = Browsers::new(place.browser_dir());
     provide_context(browsers.clone());
 
@@ -1179,7 +1187,7 @@ fn attach_backend(store: BokiStore, ask: bool) {
                 bridge,
                 secrets: shared_secrets,
                 kept_version,
-            } = match start_host(&place, ask).await {
+            } = match start_host(&place, ask, code_socket).await {
                 Ok(running) => running,
                 Err(why) => {
                     browsers.close().await;
@@ -2270,14 +2278,21 @@ mod tests {
         Ok(())
     }
 
-    static TASKS: Mutex<Option<(Fixture, String)>> = Mutex::new(None);
+    static TASKS: Mutex<Option<(Fixture, String, Option<crate::tasks::CoreSocket>)>> =
+        Mutex::new(None);
     static HEARD: Mutex<Option<(Result<TaskView, TaskError>, TaskError)>> = Mutex::new(None);
 
     #[component]
     fn TasksWindow() -> impl IntoElement {
-        let (fixture, folder) = TASKS.lock().unwrap().take().expect("a fixture");
+        let (fixture, folder, socket) = TASKS.lock().unwrap().take().expect("a fixture");
         provide_context(fixture);
         let store = BokiStore::new_with_state(BokiState::new_desktop_initializing());
+        let missing = socket.is_none();
+        #[cfg(target_os = "macos")]
+        if let Some(socket) = socket {
+            provide_context(store);
+            provide_context(crate::code::AccessFeed::open(socket).0);
+        }
         attach_desktop_backend(store);
         spawn(async move {
             let register = TaskCommand {
@@ -2290,12 +2305,7 @@ mod tests {
             let (answer, done) = tokio::sync::oneshot::channel();
             store.task_command(register.clone(), answer);
             let rejected = done.await.unwrap();
-            assert!(matches!(
-                rejected,
-                Err(TaskError::Dependency(
-                    crate::tasks::DependencyError::CoreMissing
-                ))
-            ));
+            assert!(lacks_a_core(rejected, missing));
             let (answer, view) = tokio::sync::oneshot::channel();
             store.tasks(TaskQuery::default(), answer);
             let view = view.await.unwrap();
@@ -2310,8 +2320,26 @@ mod tests {
         nsh_core::element::desktop::window().id("main")
     }
 
+    fn lacks_a_core<T>(answer: Result<T, TaskError>, missing: bool) -> bool {
+        use crate::tasks::DependencyError::{Checking, CoreMissing};
+        let why = if missing { CoreMissing } else { Checking };
+        matches!(answer, Err(TaskError::Dependency(said)) if said == why)
+    }
+
     #[test]
     fn the_window_does_not_write_or_list_tasks_without_a_core() -> Result<(), String> {
+        tasks_wait_for_a_core(None)?;
+        // The Host is there before Boki has settled on one.
+        #[cfg(target_os = "macos")]
+        {
+            let (_settle, socket) = crate::tasks::CoreSocket::settling();
+            tasks_wait_for_a_core(Some(socket))?;
+        }
+        Ok(())
+    }
+
+    fn tasks_wait_for_a_core(socket: Option<crate::tasks::CoreSocket>) -> Result<(), String> {
+        let missing = socket.is_none();
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let shop = root.join("shop");
@@ -2326,7 +2354,7 @@ mod tests {
             vault: Arc::default(),
         };
         let folder = shop.to_str().unwrap().to_owned();
-        *TASKS.lock().unwrap() = Some((fixture, folder.clone()));
+        *TASKS.lock().unwrap() = Some((fixture, folder, socket));
         let mut app = open(Root::of::<TasksWindow>())?;
         let started = std::time::Instant::now();
         let (view, refused) = loop {
@@ -2336,12 +2364,7 @@ mod tests {
             assert!(started.elapsed() < Duration::from_secs(30), "no answer");
             app.wait(Duration::from_millis(20))?;
         };
-        assert!(matches!(
-            view,
-            Err(TaskError::Dependency(
-                crate::tasks::DependencyError::CoreMissing
-            ))
-        ));
+        assert!(lacks_a_core(view, missing));
         assert!(matches!(refused, TaskError::Updating), "{refused:?}");
         Ok(())
     }
@@ -2358,7 +2381,7 @@ mod tests {
             vault: Arc::default(),
         }
         .place();
-        let Ok(running) = start_host(&place, false).await else {
+        let Ok(running) = start_host(&place, false, None).await else {
             panic!("the Host did not start");
         };
         let connectors = crate::connectors::Service::start(

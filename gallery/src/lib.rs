@@ -1,8 +1,9 @@
 //! Boki's screens with made-up data and no computer behind them.
 //!
 //! `nsh run gallery` from the repository root. F2 shows the next scene (Shift+F2 the one before),
-//! F3 turns light to dark and back, F4 goes through the languages. Drag the window narrow for the
-//! phone. The board of the Code scene has a task in every state.
+//! F3 turns light to dark and back, F4 goes through the languages, F6 through what can be the matter
+//! with `hc` (Settings → General, and the last scene) and with GitHub (the Code scene). Drag the window
+//! narrow for the phone. The board of the Code scene has a task in every state.
 
 use std::collections::HashMap;
 
@@ -13,6 +14,8 @@ mod delivery;
 mod tasks;
 mod usage;
 
+#[cfg(target_os = "macos")]
+use boki_app::code::install::{HcState, HcStore, Step, Trouble};
 #[cfg(target_os = "macos")]
 use boki_app::code::{CodeState, CodeStore, Link};
 use boki_app::connectors::{Problem, Provider, State};
@@ -28,6 +31,7 @@ use boki_app::store::{
     RelayUiState, SkillRecord, StartHelp, ThreadKind, ThreadStatus, ThreadSummary, TodoItem,
     TurnId,
 };
+use boki_app::tasks::DependencyError;
 use boki_app::ui::{ensure_boki_theme, window_title_bar};
 use nsh_core::desktop::WindowAttributes;
 use nsh_core::element::desktop::window as app_window;
@@ -151,6 +155,12 @@ pub fn Gallery() -> impl IntoElement {
     let scene = signal(0usize);
     let dark = signal(false);
     let locale = signal(0usize);
+    #[cfg(target_os = "macos")]
+    let hc = signal(0usize);
+    #[cfg(target_os = "macos")]
+    on_key("f6", move |_| {
+        hc.set((hc.get_untracked() + 1) % hc_states().len())
+    });
     let step = move |by: usize| scene.set((scene.get_untracked() + by) % SCENES.len());
     on_key("f2", move |_| step(1));
     on_key("shift+f2", move |_| step(SCENES.len() - 1));
@@ -176,6 +186,8 @@ pub fn Gallery() -> impl IntoElement {
         .content(move || {
             view().flex_1().child(dynamic(move || {
                 let at = scene.get();
+                #[cfg(target_os = "macos")]
+                let (state_of_hc, link, lacks) = hc_states().swap_remove(hc.get());
                 untracked(move || {
                     let mut state = full();
                     SCENES[at](&mut state);
@@ -185,7 +197,16 @@ pub fn Gallery() -> impl IntoElement {
                     #[cfg(target_os = "macos")]
                     {
                         store.attach_backend(std::rc::Rc::new(tasks::Tasks));
-                        provide_context(coding(at + 1 < SCENES.len()));
+                        let last = at + 1 == SCENES.len();
+                        provide_context(
+                            coding(if last && link == Link::Ready {
+                                Link::Down
+                            } else {
+                                link
+                            })
+                            .lacking(lacks),
+                        );
+                        provide_context(HcStore::new(state_of_hc));
                     }
                     shell().into_element()
                 })
@@ -585,18 +606,85 @@ fn full() -> BokiState {
     state
 }
 
+/// `hc` as it can be, in the order F6 shows it.
+#[cfg(target_os = "macos")]
+fn hc_states() -> Vec<(HcState, Link, Option<DependencyError>)> {
+    let none = |step| HcState {
+        step,
+        copy: true,
+        ..HcState::default()
+    };
+    let some = |step, version: &str| HcState {
+        version: Some(version.into()),
+        ..none(step)
+    };
+    let mut states: Vec<_> = [
+        (some(Step::Installed, "0.1.23"), Link::Down),
+        (none(Step::Missing), Link::Down),
+        (
+            HcState {
+                step: Step::Missing,
+                ..HcState::default()
+            },
+            Link::Down,
+        ),
+        (none(Step::Unknown), Link::Down),
+        (
+            HcState {
+                step: Step::Unknown,
+                ..HcState::default()
+            },
+            Link::Down,
+        ),
+        (
+            HcState {
+                broken: Some("/Users/may/.local/bin/herdr-core".into()),
+                ..none(Step::Broken)
+            },
+            Link::Down,
+        ),
+        (none(Step::Elsewhere), Link::Down),
+        (none(Step::Looking), Link::Connecting),
+        (none(Step::Installing), Link::Down),
+        (some(Step::Starting, "0.1.23"), Link::Down),
+        (some(Step::Installed, "0.1.23"), Link::Connecting),
+        (some(Step::Installed, "0.0.9"), Link::Outdated),
+        (
+            HcState {
+                managed: true,
+                ..some(Step::Installed, "0.0.9")
+            },
+            Link::Outdated,
+        ),
+        (none(Step::Failed(Trouble::Damaged)), Link::Down),
+        (none(Step::Failed(Trouble::NotInstalled)), Link::Down),
+        (
+            some(Step::Failed(Trouble::NotStarted), "0.1.23"),
+            Link::Down,
+        ),
+    ]
+    .into_iter()
+    .map(|(state, link)| (state, link, None))
+    .collect();
+    // What works, and then the same without GitHub.
+    let works = |lacks| (some(Step::Installed, "0.1.23"), Link::Ready, lacks);
+    states.insert(0, works(None));
+    states.insert(1, works(Some(DependencyError::GhOffline)));
+    states
+}
+
 /// Coding agents in every state, in more projects than the filter has room for, two of them of one
 /// name, and in a worktree; or, with `BOKI_HC_SOCKET`, the ones that run there, to try a terminal
-/// without a Host. Not `connected`: nobody answers.
+/// without a Host. With another `link` than a ready one there is none of them.
 #[cfg(target_os = "macos")]
-fn coding(connected: bool) -> CodeStore {
-    if !connected {
+fn coding(link: Link) -> CodeStore {
+    if link != Link::Ready {
         return CodeStore::new(CodeState {
-            link: Link::Down,
-            sessions: Vec::new(),
+            link,
+            ..CodeState::default()
         });
     }
-    if let Some(socket) = boki_app::code::socket(false) {
+    if let Some(socket) = boki_app::code::socket() {
         return CodeStore::follow(socket);
     }
     let now = std::time::SystemTime::now()

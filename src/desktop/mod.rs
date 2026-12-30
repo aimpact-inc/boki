@@ -24,6 +24,8 @@ mod reports;
 mod settings;
 #[cfg(target_os = "macos")]
 mod tasks;
+#[cfg(target_os = "macos")]
+mod terminals;
 mod tools;
 pub(crate) mod voice;
 
@@ -479,7 +481,7 @@ const PAGES: [&[Place]; 5] = [
         "nav-tab-general",
         "nav.general",
         "settings",
-        "language theme dark light startup login 语言 外观 主题 启动 語言 外觀 主題 啟動",
+        "language theme dark light startup login code terminal hc herdr 语言 外观 主题 启动 终端 語言 外觀 主題 啟動 終端機",
     )],
     &[
         place(
