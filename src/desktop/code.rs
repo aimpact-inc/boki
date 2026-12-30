@@ -58,6 +58,7 @@ pub fn mode_switch(nav: Nav, code: CodeStore) -> impl IntoElement {
     });
     let waiting = waiting(nav, code);
     nav.tasks.track_approvals(code);
+    nav.tasks.track_waits(code);
     view().app_class("px-2 pb-1").child(
         tabs()
             .value(move || TabsValue::Controlled(Some(shown.get().into())))
@@ -466,6 +467,7 @@ fn inbox(nav: Nav, code: CodeStore) -> impl IntoElement {
         code.waiting_elsewhere() + tasks
     });
     let task_waits = computed(move || tasks.get() && nav.tasks.waiting_in_filter(code.project()));
+    let task_problems = computed(move || tasks.get() && nav.tasks.has_problems(code.project()));
     let going_on = move || trf!("code.progress", count = working.with(Vec::len));
     let from = CameFrom {
         id: code.back_from(),
@@ -503,6 +505,7 @@ fn inbox(nav: Nav, code: CodeStore) -> impl IntoElement {
                             .iter()
                             .all(|s| s.with(Vec::is_empty))
                             && !task_waits.get()
+                            && !task_problems.get()
                     },
                     move || {
                         view()
@@ -547,6 +550,10 @@ fn inbox(nav: Nav, code: CodeStore) -> impl IntoElement {
                             )
                         }
                     },
+                ))
+                .child(when(
+                    move || task_problems.get(),
+                    move || nav.tasks.problem_rows(code),
                 ))
                 .child(inbox_section(code, "status.failed", failed, &from))
                 .child(when(move || unknown.with(|all| !all.is_empty()), {

@@ -5,9 +5,10 @@ use crate::tasks::{
     Basis, CheckGap, CodeAccess, Missing, Stage, Task, TaskError, TaskState, decide,
 };
 
-use super::Phase;
 use super::advance::{Idle, Next};
-use super::controller::{Controller, error};
+use super::controller::{AREA, Controller, error};
+use super::{Phase, Waiting};
+use crate::rows::keys;
 use byok_bot_collaboration::ThreadId;
 use byok_host::runs::Runs;
 
@@ -36,6 +37,42 @@ impl Controller {
             waits: waits.ok().flatten(),
             consents,
         }))
+    }
+
+    /// For the Inbox of Code, of the projects that `hc` and GitHub are there for. Approvals have a row
+    /// of their own there, and what only needs a decision is on the board.
+    pub(crate) async fn waiting(&self, runs: &Runs) -> Result<Vec<Waiting>, TaskError> {
+        let ready = self.tasks.dependencies().readable().await?;
+        let mut all = vec![];
+        for id in keys(&*self.db, &self.tenant, AREA, "runs", "").await? {
+            let task = match self.tasks.task(&id).await {
+                Err(TaskError::NoTask | TaskError::NeedsNewerBoki) => continue,
+                task => task?,
+            };
+            let project = match self.tasks.project(&task.project).await {
+                Err(TaskError::NoProject | TaskError::NeedsNewerBoki) => continue,
+                project => project?,
+            };
+            let is_here = project.core_id.as_deref() == Some(ready.core_id.as_str())
+                && project
+                    .binding
+                    .as_ref()
+                    .is_some_and(|it| it.account_id == ready.account_id);
+            if !is_here {
+                continue;
+            }
+            let why = match self.wait_of(&task, runs).await? {
+                Some((_, why @ (CodeWait::StateUnknown | CodeWait::Failed))) => why,
+                _ => continue,
+            };
+            all.push(Waiting {
+                task,
+                root: project.root,
+                why,
+            });
+        }
+        self.tasks.dependencies().still_current(&ready)?;
+        Ok(all)
     }
 
     async fn waits_of(

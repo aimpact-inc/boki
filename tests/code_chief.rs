@@ -4,7 +4,7 @@
 
 mod common;
 
-use boki_app::board::BoardAction;
+use boki_app::board::{BoardAction, CodeWait};
 use boki_app::bridge::PersonalHostBridge;
 use boki_app::managed::{Action, Phase};
 use boki_app::tasks::{Stage, TaskAction, TaskDone, TaskQuery};
@@ -160,6 +160,11 @@ async fn the_chief_hears_numbers_alone_and_each_change_once() {
     let made = look(&host, &task).await.verdict.candidate.unwrap();
     checked(&host, &task, &made).await;
     assert_eq!(counts(&asks(&shop, &host, "eight").await), ["failed 1/1"]);
+    let inbox = host.waiting_code_tasks().await.unwrap();
+    let [it] = inbox.as_slice() else {
+        panic!("{inbox:?}")
+    };
+    assert_eq!((&it.task.id, it.why), (&task.id, CodeWait::Failed));
     host.shutdown().await;
 }
 
@@ -198,6 +203,21 @@ async fn what_did_not_reach_the_chief_is_said_again() {
         .unwrap();
     let told = asks(&shop, &host, "again").await;
     assert_eq!(counts(&told), ["state_unknown 1/1"]);
+    // The Inbox of Code has the same, with the task itself, and nothing for another account.
+    let inbox = async || {
+        let all = host.waiting_code_tasks().await.unwrap().into_iter();
+        all.map(|it| (it.task.id, it.why)).collect::<Vec<_>>()
+    };
+    assert_eq!(inbox().await, [(one.id.clone(), CodeWait::StateUnknown)]);
+    shop.code.state("account-b");
+    host.preview_project(shop.repo.to_str().unwrap(), Some("origin"), None)
+        .await
+        .unwrap();
+    assert_eq!(inbox().await, []);
+    shop.code.state("ok");
+    host.preview_project(shop.repo.to_str().unwrap(), Some("origin"), None)
+        .await
+        .unwrap();
 
     let two = create(&host, &project, "Two", None, &[]).await;
     put(

@@ -839,6 +839,8 @@
   "code.back": "Back to Inbox",
   "code.unsure": "Boki can’t tell what needs you until it reaches them.",
   "code.agents": "%{count} agents",
+  "code.taskProblems": "Tasks to look at",
+  "code.taskFailed": "The task didn’t finish, or a check failed",
   "code.unknown": "Status unknown",
   "code.unknownCount": "%{count} may need you",
   "code.nothing": "No coding agent is running",

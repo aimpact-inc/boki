@@ -5582,6 +5582,14 @@ impl PersonalHostBridge {
         Ok(vec![])
     }
 
+    /// What in Code is unknown or has failed and waits for the user, for the Inbox there.
+    pub async fn waiting_code_tasks(&self) -> Result<Vec<crate::managed::Waiting>, TaskError> {
+        #[cfg(target_os = "macos")]
+        return self.managed.waiting(&self.app.runs).await;
+        #[cfg(not(target_os = "macos"))]
+        Ok(vec![])
+    }
+
     /// The pause, when Boki may begin something by itself in any project and is not held back. Also
     /// available when GitHub cannot be reached.
     pub async fn may_begin(&self) -> Result<Option<crate::tasks::Switch>, TaskError> {

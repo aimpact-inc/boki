@@ -839,6 +839,8 @@
   "code.back": "回到收件匣",
   "code.unsure": "連上之前，Boki 不知道有什麼需要你處理。",
   "code.agents": "%{count} 個 Agent",
+  "code.taskProblems": "需要看看的任務",
+  "code.taskFailed": "任務沒完成，或檢查沒通過",
   "code.unknown": "狀態未知",
   "code.unknownCount": "%{count} 個可能需要你處理",
   "code.nothing": "沒有正在執行的編碼 Agent",

@@ -15,12 +15,13 @@ mod pull;
 mod rebase;
 mod review;
 mod rules;
+mod waiting;
 mod work;
 
 use super::nav::{Nav, new_id, sidebar_btn};
 use crate::code::CodeStore;
 use crate::managed::advance::{Next, Waits};
-use crate::managed::{AGENTS_MAX, Action, Active, Phase, Report, Work, WorkAction};
+use crate::managed::{AGENTS_MAX, Action, Active, Phase, Report, Waiting, Work, WorkAction};
 use crate::store::{BokiStore, DesktopTab};
 use crate::tasks::{
     Answer, ApprovalOwner, Brief, Column, GitHubNumber, GitHubType, Project, Source, Step, Task,
@@ -112,6 +113,8 @@ pub struct Desk {
     active: Signal<Vec<Active>>,
     approval_owners: Signal<BTreeMap<String, ApprovalOwner>>,
     approval_projects: Signal<BTreeMap<String, String>>,
+    /// The tasks that are unknown or have failed, as this window last heard.
+    waits: Signal<Vec<Waiting>>,
     inspected: Signal<bool>,
     generation: Stored<u64>,
     opening: Stored<u64>,
@@ -192,6 +195,7 @@ impl Desk {
             rules: rules::Form::new(),
             active: signal(vec![]),
             approval_owners: signal(BTreeMap::new()),
+            waits: signal(vec![]),
             approval_projects: signal(BTreeMap::new()),
             inspected: signal(false),
             generation: stored(0),
@@ -875,7 +879,7 @@ impl Desk {
     }
 
     pub fn waiting(self) -> usize {
-        self.waiting_tasks().len()
+        self.waiting_tasks().len() + self.problem_count(None)
     }
 
     fn waiting_project(self, task: &Task, project: Option<&str>) -> bool {
@@ -891,11 +895,16 @@ impl Desk {
             .any(|(task, _, _)| self.waiting_project(&task, project.as_deref()))
     }
 
+    pub(super) fn has_problems(self, project: Option<String>) -> bool {
+        self.problem_count(project.as_deref()) > 0
+    }
+
     pub(super) fn waiting_elsewhere(self, project: Option<String>) -> usize {
         self.waiting_tasks()
             .into_values()
             .filter(|(task, _, _)| !self.waiting_project(task, project.as_deref()))
             .count()
+            + (self.problem_count(None)).saturating_sub(self.problem_count(project.as_deref()))
     }
 
     pub(super) fn inbox_rows(self, code: CodeStore) -> impl IntoElement {
