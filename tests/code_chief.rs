@@ -1,0 +1,261 @@
+//! What the bot that reports to the owner hears about Code: at the boundary of the Host, with real
+//! repositories and stand-ins for `hc`, GitHub and the model.
+#![cfg(target_os = "macos")]
+
+mod common;
+
+use boki_app::board::BoardAction;
+use boki_app::bridge::PersonalHostBridge;
+use boki_app::managed::{Action, Phase};
+use boki_app::tasks::{Stage, TaskAction, TaskDone, TaskQuery};
+use byok_remote::{PhoneClient, RemoteEndpoint, pair_with_host};
+use byok_store::SqliteStore;
+use byok_wire::direct_channel::QrPayload;
+use common::host::generate_phone_keys;
+use common::model::text;
+use common::shop::*;
+use serde_json::{Value, json};
+
+async fn tell_chief(host: &PersonalHostBridge, project: &str, revision: u64, on: bool) {
+    let query = TaskQuery {
+        limit: 1,
+        ..TaskQuery::default()
+    };
+    let mut all = host.tasks(query).await.unwrap().projects.into_iter();
+    let shown = all.find(|it| it.id == project).unwrap().revision;
+    let action = TaskAction::TellChief {
+        project: project.into(),
+        revision,
+        on: on.then_some(shown),
+    };
+    command(host, &format!("chief-{project}-{revision}-{on}"), action)
+        .await
+        .unwrap();
+}
+
+async fn chief(host: &PersonalHostBridge, channel: Option<&str>, bot: Option<&str>) {
+    let action = BoardAction::Chief {
+        channel: channel.map(Into::into),
+        bot: bot.map(Into::into),
+    };
+    host.board_action(action).await.unwrap();
+}
+
+async fn answered(host: &PersonalHostBridge, words: &str) {
+    until("the bot has answered", async || {
+        let all = host.snapshot().await.unwrap().messages;
+        let turn = all.iter().find(|it| it.text == words)?.turn_id.clone();
+        let is_answer = |it: &&_| {
+            let it: &&boki_app::bridge::HostMessageSnapshot = it;
+            it.turn_id == turn && it.text != words
+        };
+        all.iter().find(is_answer).map(|_| ())
+    })
+    .await;
+}
+
+/// What the model gets with this message of the owner.
+async fn asks(shop: &Shop, host: &PersonalHostBridge, words: &str) -> String {
+    let at = byok_remote::now_unix_ms();
+    host.submit_owner_message("thread-main", words, None, words, at)
+        .await
+        .unwrap();
+    answered(host, words).await;
+    heard(shop, words)
+}
+
+fn heard(shop: &Shop, words: &str) -> String {
+    let requests = shop.model.requests();
+    let of_user = requests.iter().rev().find_map(|request| {
+        let messages = request["messages"].as_array()?;
+        let last = messages.iter().rev().find(|it| it["role"] == "user")?;
+        Some(text(&last["content"])).filter(|it| it.contains(words))
+    });
+    of_user.unwrap()
+}
+
+/// The counts of the kinds that have any, as `open/new`.
+fn counts(heard: &str) -> Vec<String> {
+    let Some((_, rest)) = heard.split_once("<code_status>") else {
+        return vec![];
+    };
+    // It is one JSON string within the message.
+    let rest = rest.split("</code_status>").next().unwrap();
+    let line = rest.trim_end_matches("\\n").rsplit("\\n").next().unwrap();
+    let counts: Value = serde_json::from_str(&line.replace("\\\"", "\"")).unwrap();
+    let Some(counts) = counts.as_object() else {
+        return vec![counts.to_string()];
+    };
+    let any = counts
+        .iter()
+        .filter(|(_, it)| **it != json!({"open": 0, "new": 0}));
+    let mut all: Vec<_> = any
+        .map(|(kind, it)| format!("{kind} {}/{}", it["open"], it["new"]))
+        .collect();
+    all.sort();
+    all
+}
+
+async fn waits_for_approval(host: &PersonalHostBridge, project: &str, title: &str) -> TaskDone {
+    let before = host.snapshot().await.unwrap().pending_approvals.len();
+    let task = create(host, project, title, None, &[makes("secret-file.txt", "x")]).await;
+    host.manage(&task.id, task.revision, Action::Start)
+        .await
+        .unwrap();
+    until("it asks", async || {
+        let asks = host.snapshot().await.unwrap().pending_approvals;
+        (asks.len() > before).then_some(())
+    })
+    .await;
+    task
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_chief_hears_numbers_alone_and_each_change_once() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let project = shop.project(&host).await;
+    let task = waits_for_approval(&host, &project, "Zanzibar").await;
+
+    // Nobody reports to the owner, and then nobody has allowed it for this project.
+    tell_chief(&host, &project, 0, true).await;
+    assert_eq!(counts(&asks(&shop, &host, "one").await), [""; 0]);
+    tell_chief(&host, &project, 1, false).await;
+    chief(&host, None, Some("boki")).await;
+    assert_eq!(counts(&asks(&shop, &host, "two").await), [""; 0]);
+
+    tell_chief(&host, &project, 2, true).await;
+    let told = asks(&shop, &host, "three").await;
+    assert_eq!(counts(&told), ["needs_approval 1/1"]);
+    let (_, told) = told.split_once("<code_status>").unwrap();
+    let repository = shop.repo.file_name().unwrap().to_str().unwrap();
+    for secret in ["Zanzibar", "secret-file", repository, &project, &task.id] {
+        assert!(!told.contains(secret), "{secret} in {told}");
+    }
+    assert_eq!(counts(&asks(&shop, &host, "four").await), [""; 0]);
+
+    // Another Chief has heard nothing yet. One of a channel has no claim on the projects.
+    chief(&host, None, None).await;
+    let channel = BoardAction::Channel {
+        id: "team".into(),
+        name: "Team".into(),
+        announcement: String::new(),
+    };
+    host.board_action(channel).await.unwrap();
+    chief(&host, Some("team"), Some("boki")).await;
+    assert_eq!(counts(&asks(&shop, &host, "five").await), [""; 0]);
+    chief(&host, None, Some("boki")).await;
+    assert_eq!(
+        counts(&asks(&shop, &host, "six").await),
+        ["needs_approval 1/1"]
+    );
+
+    // It makes a version, and the project asks for nothing else.
+    approve(&host).await;
+    assert_eq!(end(&host, &task).await.phase, Phase::Ended);
+    let made = look(&host, &task).await.verdict.stage;
+    assert_eq!(made, Stage::Verifying);
+    assert_eq!(counts(&asks(&shop, &host, "seven").await), [""; 0]);
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_did_not_reach_the_chief_is_said_again() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let project = shop.project(&host).await;
+    tell_chief(&host, &project, 0, true).await;
+    chief(&host, None, Some("boki")).await;
+    let one = create(&host, &project, "One", None, &[]).await;
+    let store = SqliteStore::open(&shop.root.join("state/host/byok.sqlite")).unwrap();
+    // Only another version of Boki can read this run.
+    put(
+        &store,
+        "boki.code_run",
+        &one.id,
+        &json!({"format": 99}),
+        &[],
+    )
+    .await;
+
+    // The service does not answer, and the owner gives up.
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", silent.local_addr().unwrap());
+    host.save_provider("local", "openai-chat", &url, "test", KEY)
+        .unwrap();
+    let at = byok_remote::now_unix_ms();
+    let turn = host
+        .submit_owner_message("thread-main", "lost", None, "lost", at)
+        .await
+        .unwrap();
+    let ended = host.cancel_turn("thread-main", &turn).await.unwrap();
+    assert_eq!(ended, "cancelled");
+    host.save_provider("local", "openai-chat", &shop.url, "test", KEY)
+        .unwrap();
+    let told = asks(&shop, &host, "again").await;
+    assert_eq!(counts(&told), ["state_unknown 1/1"]);
+
+    let two = create(&host, &project, "Two", None, &[]).await;
+    put(
+        &store,
+        "boki.code_run",
+        &two.id,
+        &json!({"format": 99}),
+        &[],
+    )
+    .await;
+    let told = asks(&shop, &host, "more").await;
+    assert_eq!(counts(&told), ["state_unknown 2/1"]);
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_goes_without_waiting_for_a_repository_that_does_not_answer() {
+    let shop = Shop::new().await;
+    shop.stand_before_git();
+    let host = shop.open().await;
+    let project = shop.project(&host).await;
+    tell_chief(&host, &project, 0, true).await;
+    chief(&host, None, Some("boki")).await;
+    let calls = [makes("a.txt", "a")];
+    let task = create(&host, &project, "One", Some("main"), &calls).await;
+    version(&host, &task, Action::Start).await;
+    shop.around("before", "sleep 20");
+    // Not that there is nothing.
+    let told = asks(&shop, &host, "one").await;
+    assert_eq!(counts(&told), [r#""unknown""#]);
+    shop.calm();
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_from_the_phone_brings_no_numbers() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let project = shop.project(&host).await;
+    tell_chief(&host, &project, 0, true).await;
+    chief(&host, None, Some("boki")).await;
+    waits_for_approval(&host, &project, "Zanzibar").await;
+
+    let port = host.enable_remote().await.unwrap().port();
+    let endpoint = RemoteEndpoint::LoopbackWs { port };
+    let pairing = host.start_pairing("https://boki-tunnel.example").unwrap();
+    let qr = QrPayload::decode(&pairing.qr_uri).unwrap();
+    let (keys, at) = (generate_phone_keys(), byok_remote::now_unix_ms());
+    let paired = pair_with_host(&endpoint, &qr, &keys, "iPhone", at)
+        .await
+        .unwrap();
+    let mut phone = PhoneClient::connect(&endpoint, &paired, keys, false)
+        .await
+        .unwrap();
+    let words = json!({"threadId": "thread-main", "text": "from the phone"});
+    let sent = phone.call("thread.send", words).await.unwrap();
+    assert_eq!(sent["ok"], true, "{sent}");
+    answered(&host, "from the phone").await;
+    assert_eq!(counts(&heard(&shop, "from the phone")), [""; 0]);
+    assert_eq!(
+        counts(&asks(&shop, &host, "here").await),
+        ["needs_approval 1/1"]
+    );
+    host.shutdown().await;
+}

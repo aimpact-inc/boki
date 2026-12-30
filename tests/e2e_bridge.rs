@@ -9,7 +9,6 @@
 //!    non-Ask `thread.act`, and getting blocked mid-flight by Desktop `PhoneCommitCoordinator`
 //!    revocation (`0600` snapshot-external `revocations.json`).
 
-use std::convert::Infallible;
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,8 +16,8 @@ use std::time::Duration;
 mod common;
 
 use common::host::{
-    find_boki_worker_binary, find_pi_runtime_binary, open_real_host, pi_runtime_manifest_entry,
-    sha256_file_hex, until,
+    TestOsRng, find_boki_worker_binary, find_pi_runtime_binary, generate_phone_keys,
+    open_real_host, pi_runtime_manifest_entry, sha256_file_hex, until,
 };
 
 use boki_app::bridge::{
@@ -40,42 +39,15 @@ use byok_kernel::run::{Home, Retry};
 use byok_kernel::{AttemptId, InstallationId, RunId, TenantId};
 use byok_remote::{PhoneClient, RemoteEndpoint, pair_with_host, revocations_path};
 use byok_store::Applied;
-use byok_wire::direct_channel::{HostKeys, PhoneKeys, QrPayload};
+use byok_wire::direct_channel::{HostKeys, QrPayload};
 use byok_wire::hpke::P256PrivateKey;
 use byok_wire::v9::{MessageType, Payload};
 use bytes::Bytes;
 use http::{Method, Request, StatusCode, header};
 use http_body_util::{BodyExt as _, Full};
-use p256::elliptic_curve::rand_core::{TryCryptoRng, TryRng};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::sync::Notify;
-
-#[derive(Clone, Copy, Debug, Default)]
-struct TestOsRng;
-
-impl TryRng for TestOsRng {
-    type Error = Infallible;
-
-    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
-        let mut bytes = [0u8; 4];
-        self.try_fill_bytes(&mut bytes)?;
-        Ok(u32::from_le_bytes(bytes))
-    }
-
-    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
-        let mut bytes = [0u8; 8];
-        self.try_fill_bytes(&mut bytes)?;
-        Ok(u64::from_le_bytes(bytes))
-    }
-
-    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
-        getrandom::fill(dest).expect("OS CSPRNG");
-        Ok(())
-    }
-}
-
-impl TryCryptoRng for TestOsRng {}
 
 fn generate_host_keys() -> (P256PrivateKey, Arc<HostKeys>) {
     let mut rng = TestOsRng;
@@ -83,11 +55,6 @@ fn generate_host_keys() -> (P256PrivateKey, Arc<HostKeys>) {
     let kem = P256PrivateKey::generate(&mut rng);
     let keys = Arc::new(HostKeys::new(sign.clone(), kem).expect("host keys"));
     (sign, keys)
-}
-
-fn generate_phone_keys() -> Arc<PhoneKeys> {
-    let mut rng = TestOsRng;
-    Arc::new(PhoneKeys::new(P256PrivateKey::generate(&mut rng)))
 }
 
 async fn post_inproc(

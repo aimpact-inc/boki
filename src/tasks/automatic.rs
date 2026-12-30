@@ -13,6 +13,7 @@ use super::{Project, StoredRules, TaskAction, TaskDone, TaskError, TaskStore};
 
 const AUTOMATIC: &str = "boki.project_advance";
 const PAUSE: &str = "boki.advance_pause";
+const CHIEF: &str = "boki.project_chief";
 
 const OTHER_RULES: &str = "The rules or the folder of this project have changed since you opened them. Open them again first.";
 
@@ -41,6 +42,14 @@ struct Automatic {
     project: u64,
 }
 
+/// Whether the Chief may hear how much waits in this project.
+#[derive(Serialize, Deserialize)]
+struct ForChief {
+    on: bool,
+    /// As in [`Automatic`].
+    project: u64,
+}
+
 #[derive(Clone, Copy, Serialize, Deserialize)]
 struct Pause {
     on: bool,
@@ -56,13 +65,16 @@ impl TaskAction {
                 | Self::PauseAll { .. }
                 | Self::AllowStarts { allow: None, .. }
                 | Self::Queue { on: None, .. }
+                | Self::TellChief { on: None, .. }
         )
     }
 
     fn needs_consent(&self) -> bool {
         matches!(
             self,
-            Self::Automatic { on: Some(_), .. } | Self::PauseAll { on: false, .. }
+            Self::Automatic { on: Some(_), .. }
+                | Self::PauseAll { on: false, .. }
+                | Self::TellChief { on: Some(_), .. }
         )
     }
 }
@@ -94,6 +106,41 @@ impl TaskStore {
             on: row.as_ref().is_some_and(on),
             revision: known(row.as_ref()),
         })
+    }
+
+    /// Whether the Chief may hear how much waits in this project. One that only a newer Boki can read
+    /// is off.
+    pub async fn tells_chief(&self, project: &Project) -> Result<Switch, TaskError> {
+        let row = match self.load::<ForChief>(CHIEF, &project.id).await {
+            Err(TaskError::NeedsNewerBoki) => return Ok(Switch::default()),
+            row => row?,
+        };
+        Ok(Switch {
+            on: row
+                .as_ref()
+                .is_some_and(|it| it.value.on && it.value.project == project.revision),
+            revision: known(row.as_ref()),
+        })
+    }
+
+    /// The tasks that the Chief may hear about, the ids of those that only a newer Boki can read, and
+    /// what makes a commit fail when the user has taken that back since.
+    #[cfg(target_os = "macos")]
+    pub(crate) async fn for_chief(
+        &self,
+    ) -> Result<(Vec<super::Task>, Vec<String>, Vec<RowCheck>), TaskError> {
+        let (mut tasks, mut newer, mut checks) = (vec![], vec![], vec![]);
+        for project in self.projects().await?.0 {
+            let switch = self.tells_chief(&project).await?;
+            if !switch.on {
+                continue;
+            }
+            let (readable, others) = self.tasks(PROJECT, &project.id).await?;
+            tasks.extend(readable);
+            newer.extend(others);
+            checks.push(check(CHIEF, &project.id, switch));
+        }
+        Ok((tasks, newer, checks))
     }
 
     #[cfg(target_os = "macos")]
@@ -208,6 +255,24 @@ impl TaskStore {
                 };
                 let before = (now > 0).then_some(now);
                 let change = row(AUTOMATIC, project, before, &after, vec![])?;
+                (project.as_str(), *revision, now, change)
+            }
+            TaskAction::TellChief {
+                project,
+                revision,
+                on,
+            } => {
+                let owner = self.project(project).await?;
+                if on.is_some_and(|shown| shown != owner.revision) {
+                    return Err(TaskError::Refused(OTHER_RULES));
+                }
+                let now = known(self.load::<ForChief>(CHIEF, project).await?.as_ref());
+                let after = ForChief {
+                    on: on.is_some(),
+                    project: owner.revision,
+                };
+                let before = (now > 0).then_some(now);
+                let change = row(CHIEF, project, before, &after, vec![])?;
                 (project.as_str(), *revision, now, change)
             }
             TaskAction::PauseAll { revision, on } => {

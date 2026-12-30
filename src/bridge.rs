@@ -2265,6 +2265,7 @@ impl HostRemoteHandler {
         message_key: Option<&str>,
         text: &str,
         now_ms: u64,
+        code: Option<Result<board::CodeWaits, ()>>,
     ) -> Result<String, BridgeError> {
         let trimmed = text.trim();
         if trimmed.is_empty() {
@@ -2297,11 +2298,28 @@ impl HostRemoteHandler {
             .prepare_profile(&self.turns, &self.owner_id, tv.thread.bot(), false)
             .await
             .map_err(|e| BridgeError::Bootstrap(e.to_string()))?;
-        let delta = self
+        let mut delta = self
             .board
             .prepare_chief_delta(tv.thread.bot(), tv.thread.is_main(), &new, now_ms)
             .await
             .map_err(|e| BridgeError::Bootstrap(e.to_string()))?;
+        if let Some(code) = code
+            && tv.thread.is_main()
+        {
+            let code = self
+                .board
+                .code_for_chief(self.turns.bots(), tv.thread.bot(), &new, code);
+            let code = code
+                .await
+                .map_err(|e| BridgeError::Bootstrap(e.to_string()))?;
+            delta.quoted.extend(code.quoted);
+            for check in code.basis {
+                if !delta.basis.contains(&check) {
+                    delta.basis.push(check);
+                }
+            }
+            delta.changes.extend(code.changes);
+        }
         let message = BotMessage {
             id: msg_id,
             text: text.to_owned(),
@@ -2736,7 +2754,9 @@ impl RemoteBridgeHandler for HostRemoteHandler {
                         .unwrap_or_else(|| self.alloc_id("phone", now_ms));
                     let msg_key = params.get("messageKey").and_then(Value::as_str);
                     let turn_id = self
-                        .submit_owner_message_inner(thread_id, &req_key, msg_key, text, now_ms)
+                        .submit_owner_message_inner(
+                            thread_id, &req_key, msg_key, text, now_ms, None,
+                        )
                         .await
                         .map_err(|err| match err {
                             BridgeError::InvalidInput(_) => RemoteRpcError::new("invalid_params"),
@@ -5155,9 +5175,32 @@ impl PersonalHostBridge {
             ));
         }
         self.look_when_nothing_answers(thread_id).await?;
+        let code = self.code_for_chief(thread_id).await;
         self.remote_handler
-            .submit_owner_message_inner(thread_id, request_key, message_key, text, now_ms)
+            .submit_owner_message_inner(thread_id, request_key, message_key, text, now_ms, code)
             .await
+    }
+
+    /// None: nobody in this conversation is to hear about Code. What can't be found out in time is
+    /// an error, and must not hold up the message.
+    #[cfg(target_os = "macos")]
+    async fn code_for_chief(&self, thread_id: &str) -> Option<Result<board::CodeWaits, ()>> {
+        const WITHIN: std::time::Duration = std::time::Duration::from_secs(3);
+        let host = &self.remote_handler;
+        let thread = ThreadId::new(thread_id).ok()?;
+        let seen = host.views.thread(&host.tenant, &host.owner_id, &thread);
+        let thread = seen.await.ok()?.thread;
+        if !thread.is_main() || !host.board.is_chief_of_all(thread.bot()).await.ok()? {
+            return None;
+        }
+        let waits = self.managed.waits_for_chief(&self.app.runs);
+        let waits = tokio::time::timeout(WITHIN, waits).await;
+        Some(waits.map_err(|_| ()).and_then(|it| it.map_err(|_| ())))
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    async fn code_for_chief(&self, _: &str) -> Option<Result<board::CodeWaits, ()>> {
+        None
     }
 
     /// Cancels an active or queued turn through `Intent::CancelTurn` and `Turns::advance`.
@@ -6803,7 +6846,7 @@ impl CodeHost {
             b.criteria.join("\n")
         );
         self.remote
-            .submit_owner_message_inner(id, id, None, &prompt, now)
+            .submit_owner_message_inner(id, id, None, &prompt, now, None)
             .await
             .map_err(|e| TaskError::Execution(e.to_string()))?;
         Ok(())

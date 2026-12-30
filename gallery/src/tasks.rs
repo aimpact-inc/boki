@@ -870,6 +870,7 @@ thread_local! {
     static SHOP_ON: Cell<Switch> = const { Cell::new(Switch { on: false, revision: 0 }) };
     static ON_NOW: Cell<Switch> = const { Cell::new(Switch { on: true, revision: 1 }) };
     static PAUSED: Cell<Switch> = const { Cell::new(Switch { on: false, revision: 0 }) };
+    static CHIEF_ON: Cell<Switch> = const { Cell::new(Switch { on: false, revision: 0 }) };
     static STARTS: RefCell<BTreeMap<String, Allowance>> = RefCell::new(BTreeMap::from([
         ("shop".into(), Allowance::default()),
         (ON.into(), Allowance {
@@ -898,6 +899,7 @@ impl StoreBackend for Tasks {
                 (ON.into(), ON_NOW.with(Cell::get)),
             ]),
             pause: PAUSED.with(Cell::get),
+            chief: BTreeMap::from([("shop".into(), CHIEF_ON.with(Cell::get))]),
             starts: STARTS.with_borrow(Clone::clone),
             queued: QUEUED_NOW.with_borrow(|all| all.iter().cloned().collect()),
             tasks: (0..TASKS.len()).map(task).collect(),
@@ -966,6 +968,7 @@ impl StoreBackend for Tasks {
             }
             TaskAction::Automatic { project, on, .. } if project == ON => (&ON_NOW, on.is_some()),
             TaskAction::Automatic { on, .. } => (&SHOP_ON, on.is_some()),
+            TaskAction::TellChief { on, .. } => (&CHIEF_ON, on.is_some()),
             TaskAction::PauseAll { on, .. } => (&PAUSED, on),
             _ => return,
         };

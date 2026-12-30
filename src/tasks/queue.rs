@@ -247,6 +247,7 @@ impl TaskAction {
                 | Self::PauseAll { .. }
                 | Self::AllowStarts { .. }
                 | Self::Queue { .. }
+                | Self::TellChief { .. }
         )
     }
 }

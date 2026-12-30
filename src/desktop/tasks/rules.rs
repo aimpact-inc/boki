@@ -241,6 +241,7 @@ pub(super) fn page(d: Desk, project: Project) -> impl IntoElement {
     let name = super::project_name(&project);
     let automatic = automatic::switch(d, project.clone());
     let starts = automatic::starts(d, project.clone());
+    let chief = automatic::chief(d, project.clone());
     let id = project.id;
     let add = move || {
         let check = Check {
@@ -361,6 +362,7 @@ pub(super) fn page(d: Desk, project: Project) -> impl IntoElement {
         ))
         .child(automatic)
         .child(starts)
+        .child(chief)
 }
 
 fn check(d: Desk, at: usize, line: Line) -> impl IntoElement {
