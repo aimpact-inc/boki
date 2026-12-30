@@ -18,7 +18,7 @@ if [ "$5" = --method ]; then
   status=201
   case "$mode $6" in
   refused*) status=422 ;;
-  silent*) exit 1 ;;
+  broken*) status=502 ;;
   *POST)
     head=$(printf %s "$body" | /usr/bin/sed -n 's/.*"head":"\([^"]*\)".*/\1/p')
     if [ -z "$(hub_tip "$head")" ] || [ -e pull ] && [ "$(pull_is state OPEN)" = OPEN ]; then

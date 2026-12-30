@@ -366,8 +366,8 @@ async fn an_answer_that_never_came_is_looked_up_and_nothing_is_done_twice() {
     let pushes = std::fs::read_to_string(shop.root.join("pushed")).unwrap();
     assert_eq!(pushes.lines().count(), 2);
 
-    // Nobody knows what came of the merge. Until then nothing else is done with the task.
-    shop.code.pull("PUT", Some("silent"));
+    // GitHub fails while it merges, so nobody knows what came of it. Until then nothing else is done with the task.
+    shop.code.pull("PUT", Some("broken"));
     let work = press(&host, &task, merge(&work)).await.unwrap();
     let last = pull(&work).last.clone().unwrap();
     assert!(matches!(last.pending, Some(Pending::Merge { .. })));

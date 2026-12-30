@@ -2962,7 +2962,7 @@ fn a_pull_request_takes_one_press_to_open_and_another_to_merge() -> Result<(), S
     t.app.press("id:task-open")?;
     t.app.press("id:task-pull-open")?;
     // Who will see it is said before anything is sent.
-    t.app.wait_for("Everyone who can read the repository")?;
+    t.app.wait_for("Boki pushes this version to a branch of its own in smith/widgets and opens a pull request into main. Everyone who can read the repository sees the change and these words.")?;
     t.app.press("id:pull-request-confirm")?;
     t.app.wait_for("Pull request #7 into main")?;
     t.app

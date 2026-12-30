@@ -523,9 +523,10 @@ impl Controller {
             let took = answer.as_ref().is_ok_and(|it| (200..300).contains(it));
             let mut kept = kept;
             for look in 1..=LOOKS {
-                // It said yes and doesn't show it: that is no answer yet.
-                let answered = answer.is_ok() && !took;
-                kept = this.learn(&ready, &basis, kept, answered).await?;
+                // Only a refusal is an answer. A yes that doesn't show yet is none, and neither is an
+                // error of GitHub's own: the merge can go on behind it.
+                let refused = answer.as_ref().is_ok_and(|it| (400..500).contains(it));
+                kept = this.learn(&ready, &basis, kept, refused).await?;
                 if !took || kept.value.pending.is_none() || look == LOOKS {
                     break;
                 }
