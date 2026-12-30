@@ -359,12 +359,15 @@ fn main_sidebar(nav: Nav) -> impl IntoElement {
                     untracked(|| bot_sidebar(nav).into_element())
                 }
             }))
-            .child(sidebar_foot(nav.store));
+            .child(sidebar_foot(
+                nav.store,
+                when(move || in_code.get(), move || quota::usage_foot(nav.store)),
+            ));
     }
     view()
         .flex_1()
         .child(bot_sidebar(nav))
-        .child(sidebar_foot(nav.store))
+        .child(sidebar_foot(nav.store, view()))
 }
 
 fn bot_sidebar(nav: Nav) -> impl IntoElement {
@@ -420,9 +423,10 @@ fn bot_sidebar(nav: Nav) -> impl IntoElement {
         )
 }
 
-fn sidebar_foot(store: BokiStore) -> impl IntoElement {
+/// `above` is what only one of the sidebars has there.
+fn sidebar_foot(store: BokiStore, above: impl IntoElement) -> impl IntoElement {
     let ready = computed(move || store.read(|s| s.tray_ready));
-    sidebar_footer().child(
+    sidebar_footer().child(above).child(
         view()
             .app_class("flex-row items-center gap-1 pl-2")
             .child(host_status("desktop-tray-badge", ready, move || {
