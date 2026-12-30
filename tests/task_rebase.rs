@@ -979,7 +979,7 @@ async fn what_an_earlier_boki_has_stored_goes_on() {
             rows.push(RowChange {
                 area: area.into(),
                 key,
-                expected: Some(revision),
+                expected: revision,
                 body: body.to_string(),
                 places,
                 ..RowChange::default()
@@ -994,17 +994,33 @@ async fn what_an_earlier_boki_has_stored_goes_on() {
                 group: task.id.clone(),
                 at: n,
             };
-            add(ENTRIES, key, 1, body, vec![place]);
+            add(ENTRIES, key, Some(1), body, vec![place]);
         }
+        // The head counts the entries, so what changes it brings one more.
+        let picture = json!({
+            "format": format, "request": "picture", "input": "", "at": 1,
+            "entry": {
+                "kind": "evidence", "candidate": made.id,
+                "fact": { "kind": "screenshot" }, "by": { "kind": "boki" },
+                "covers": "One page", "limits": "", "at": 1, "artifact": "run/1",
+            },
+        });
+        let place = Place {
+            index: "task".into(),
+            group: task.id.clone(),
+            at: last + 1,
+        };
+        let key = format!("{}/{}", task.id, last + 1);
+        add(ENTRIES, key, None, picture, vec![place]);
         let head = json!({ "format": format });
-        add(HEADS, task.id.clone(), last, head, vec![]);
+        add(HEADS, task.id.clone(), Some(last), head, vec![]);
         let known = stage.row(RULES, &stage.project).await;
         let mut rules = only(&known, &["checks", "reviews", "valid_ms"]);
         rules["format"] = json!(format);
         if format == 3 {
             rules["local_delivery"] = json!(["main"]);
         }
-        add(RULES, stage.project.clone(), 1, rules, vec![]);
+        add(RULES, stage.project.clone(), Some(1), rules, vec![]);
         write_rows(&stage.store(), &tenant(), vec![], rows)
             .await
             .unwrap();

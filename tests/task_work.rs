@@ -1173,7 +1173,7 @@ async fn a_result_that_is_not_kept_is_named_and_holds_nobody_up() {
         &store,
         area,
         &key,
-        &json!({"format": 5}),
+        &json!({"format": 2}),
         &[("task", &task.id)],
     )
     .await;

@@ -20,6 +20,7 @@ graphql)
     exit 0
   fi
   number=
+  branch=
   for arg in "$@"; do
     case "$arg" in
     owner=*) owner=${arg#owner=} ;;

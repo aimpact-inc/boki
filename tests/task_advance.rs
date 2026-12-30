@@ -1761,10 +1761,11 @@ async fn a_press_that_cannot_begin_holds_up_no_other() {
 async fn a_version_that_the_user_merged_is_checked_when_the_branch_went_on() {
     let shop = Shop::new().await;
     let host = shop.open().await;
-    let (project, task, version) = another(&shop, &host, 1).await;
+    let (project, task, version) = another_to(&shop, &host, 1, Some("old")).await;
     let rules = rules_of(vec![check("ok", "true")], &project);
     command(&host, "rules", rules).await.unwrap();
     let folder = shop.root.join("project-1");
+    git(&folder, &["switch", "-q", "old"]);
     git(&folder, &["merge", "-q", "--ff-only", &version.commit]);
     write(&folder.join("more.txt"), "more");
     commit(&folder, "more");
@@ -1781,7 +1782,7 @@ async fn a_press_waits_through_a_failure_and_says_why_it_is_refused() {
     let (busy, ..) = another(&shop, &host, 1).await;
     let rules = rules_of(vec![waits(&shop, "long")], &busy);
     command(&host, "rules-1", rules).await.unwrap();
-    let (project, task, version) = another(&shop, &host, 2).await;
+    let (project, task, version) = another_to(&shop, &host, 2, Some("old")).await;
     let rules = rules_of(vec![check("mine", "true")], &project);
     command(&host, "rules-2", rules).await.unwrap();
     switch_on(&host, &busy).await;

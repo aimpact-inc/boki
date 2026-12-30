@@ -237,14 +237,14 @@ impl Desk {
                     "boki.task_evidence_head",
                     task.clone(),
                     Some(n - 1),
-                    json!({ "format": 4 }),
+                    json!({ "format": 1 }),
                 ),
                 (
                     "boki.task_evidence",
                     format!("{task}/{n}"),
                     None,
                     json!({
-                        "format": 4, "request": format!("fill-{n}"), "input": "", "at": 1,
+                        "format": 1, "request": format!("fill-{n}"), "input": "", "at": 1,
                         "entry": {
                             "kind": "evidence", "candidate": candidate,
                             "fact": { "kind": "screenshot" }, "by": { "kind": "boki" },
@@ -1818,7 +1818,13 @@ async fn a_target_that_is_changed_and_changed_back_keeps_what_is_known() {
     assert!(refused(desk.submit(FIRST, dev()).await));
     let record = desk.kept.record(&desk.facts.task.id).await.unwrap();
     let mut entries = record.entries.iter();
-    assert!(entries.any(|filed| matches!(filed.entry, Entry::SentBack { .. })));
+    assert!(entries.any(|filed| matches!(
+        filed.entry,
+        Entry::SentBack {
+            by: Sender::User,
+            ..
+        }
+    )));
 }
 
 #[tokio::test]
@@ -2080,7 +2086,7 @@ async fn what_a_newer_boki_added_is_kept_shown_and_never_passed_over() {
     let area = "boki.task_evidence";
     let at = desk.seen().await.record + 1;
     let key = format!("{task}/{at}");
-    let body = json!({ "format": 5, "entry": { "kind": "objection" } }).to_string();
+    let body = json!({ "format": 2, "entry": { "kind": "objection" } }).to_string();
     let row = RowChange {
         area: area.into(),
         key: key.clone(),
@@ -2110,7 +2116,7 @@ async fn what_a_newer_boki_added_is_kept_shown_and_never_passed_over() {
         area: "boki.task_evidence_head".into(),
         key: desk.facts.task.id.clone(),
         expected: Some(2),
-        body: json!({ "format": 5 }).to_string(),
+        body: json!({ "format": 2 }).to_string(),
         ..RowChange::default()
     };
     write_rows(&*desk.store, &tenant(), vec![], vec![head])
