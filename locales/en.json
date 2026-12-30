@@ -790,6 +790,7 @@
   "deliver.lapsedBrief": "The task has changed since.",
   "deliver.lapsedBase": "The target has changed since.",
   "deliver.lapsedPolicy": "The project rules have changed since.",
+  "deliver.keepTakenBack": "It was at commits that no branch has. git log -g in there shows them.",
   "deliver.copyChecking": "Checking whether the working copy can go",
   "deliver.copyRemoved": "The working copy was removed",
   "deliver.copyKept": "The working copy is still there",

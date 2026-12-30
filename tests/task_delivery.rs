@@ -1183,7 +1183,11 @@ fn goal(line: &str) -> String {
 }
 
 async fn run(host: &PersonalHostBridge, task: &TaskDone) -> PathBuf {
-    let begun = host.manage(&task.id, task.revision, Action::Start).await;
+    attempt(host, task, Action::Start).await
+}
+
+async fn attempt(host: &PersonalHostBridge, task: &TaskDone, action: Action) -> PathBuf {
+    let begun = host.manage(&task.id, task.revision, action).await;
     begun.unwrap();
     let report = until("the run is over", async || {
         for ask in host.snapshot().await.unwrap().pending_approvals {
@@ -1264,5 +1268,115 @@ async fn the_copy_of_a_run_goes_only_when_nothing_in_it_is_lost() {
         }
     }
     assert_eq!(shop.status(), "");
+    host.shutdown().await;
+}
+
+async fn left_of(host: &PersonalHostBridge, task: &TaskDone) -> Leftover {
+    until("the copy was looked at", async || {
+        let left = handover(&look(host, task).await).leftover.clone().unwrap();
+        (left != Leftover::Checking).then_some(left)
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_moves_no_other_branch_that_the_copy_is_on() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let project = project(&host, &shop).await;
+    let base = shop.tip();
+    git(&shop.repo, &["branch", "staging"]);
+    for (n, line, branch, kept) in [
+        (1, "git switch -q staging; echo a >a.txt", "staging", None),
+        (
+            2,
+            "git switch -qc fix/price; echo b >b.txt",
+            "fix/price",
+            None,
+        ),
+        (
+            3,
+            "git switch -qc fix/keep; echo c >c.txt; mkdir ignored; echo k >ignored/k",
+            "fix/keep",
+            Some(Keep::Ignored),
+        ),
+    ] {
+        let begun = shop.tip();
+        let task = format!("Task-{n}");
+        let task = create(&host, &project, &task, Some("main"), &goal(line)).await;
+        let copy = run(&host, &task).await;
+        let work = checked(&host, &task).await;
+        press(&host, &task, accept_and_merge(&work, n))
+            .await
+            .unwrap();
+        match (left_of(&host, &task).await, kept) {
+            (Leftover::Removed, None) => assert!(!copy.exists()),
+            (Leftover::Kept { reasons, .. }, Some(kept)) => {
+                assert_eq!(reasons, [kept]);
+                assert_eq!(git(&copy, &["rev-parse", "HEAD"]), begun);
+            }
+            other => panic!("{n}: {other:?}"),
+        }
+        assert_eq!(shop.tip(), commit_of(&work));
+        assert_eq!(git(&shop.repo, &["rev-parse", branch]), begun, "{branch}");
+    }
+    assert_eq!(git(&shop.repo, &["rev-parse", "staging"]), base);
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_commit_that_was_taken_back_keeps_the_copy() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let project = project(&host, &shop).await;
+    let own = "git -c user.name=a -c user.email=a@a";
+    let line = format!(
+        "echo a >c.txt; git add c.txt; {own} commit -q -m mine; git reset -q --hard HEAD~1; echo b >d.txt"
+    );
+    let task = create(&host, &project, "Task", Some("main"), &goal(&line)).await;
+    let copy = run(&host, &task).await;
+    let work = checked(&host, &task).await;
+    press(&host, &task, accept_and_merge(&work, 1))
+        .await
+        .unwrap();
+    let Leftover::Kept { reasons, .. } = left_of(&host, &task).await else {
+        panic!("it is lost");
+    };
+    assert_eq!(reasons, [Keep::TakenBack]);
+    // Now a branch has it.
+    git(&copy, &["branch", "rescued", "HEAD@{1}"]);
+    press(&host, &task, WorkAction::ClearCopy).await.unwrap();
+    assert_eq!(left_of(&host, &task).await, Leftover::Removed);
+    assert_eq!(git(&shop.repo, &["show", "rescued:c.txt"]), "a");
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_copy_of_a_second_attempt_goes_too() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let project = project(&host, &shop).await;
+    // It goes on from the first version.
+    let line = goal("echo more >>a.txt");
+    let task = create(&host, &project, "Task", Some("main"), &line).await;
+    run(&host, &task).await;
+    let work = checked(&host, &task).await;
+    let back = WorkAction::SendBack {
+        request: "back".into(),
+        candidate: work.verdict.candidate.clone().unwrap().id,
+        reason: "More".into(),
+        seen: work.seen(),
+    };
+    press(&host, &task, back).await.unwrap();
+    let report = host.manage(&task.id, task.revision, Action::Inspect).await;
+    let again = Action::Retry(report.unwrap().unwrap().generation);
+    let copy = attempt(&host, &task, again).await;
+    let work = checked(&host, &task).await;
+    press(&host, &task, accept_and_merge(&work, 1))
+        .await
+        .unwrap();
+    assert_eq!(read(&shop.repo.join("a.txt")), "more\nmore\n");
+    assert_eq!(left_of(&host, &task).await, Leftover::Removed);
+    assert!(!copy.exists());
     host.shutdown().await;
 }

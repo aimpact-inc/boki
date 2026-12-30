@@ -566,32 +566,37 @@ impl Controller {
         Ok(())
     }
 
-    /// Removes the copy only when nothing in it would be lost. Git is asked without force, so that it
-    /// refuses what came in after the look.
+    /// Removes the copy only when the look right before it found nothing that would be lost. Then its
+    /// own `HEAD` and index are put on the version, without the branch that it may be on, so that Git
+    /// removes it without force. Git refuses what came in since, but not a file that it ignores.
     async fn clear(&self, task: &str, checkout: &Checkout) -> Result<(), TaskError> {
         let deliveries = self.handing.ready().await?;
         let project = self.tasks.basis(task).await?.project;
-        let run = self.load(task).await?;
-        if let Some(run) = run.filter(|run| run.report.thread == checkout.id)
-            && let Some(commit) = run.made.as_ref().map(|made| made.commit.clone())
-        {
-            let (tools, project) = (self.tools(), project.clone());
-            let aligned = blocking(move || {
-                let copy = Path::new(&run.report.checkout);
-                let git = checkout::git(&tools, &project, Some(copy))?;
-                checkout::verify(&git, &run)?;
-                align(&git, copy, &commit)
-            });
-            // Then the look says what is special about it.
-            let _ = aligned.await;
-        }
+        // A commit that somebody makes after the look then stops the clean-up.
+        let (tools, folder, of) = (self.tools(), checkout.folder.clone(), project.clone());
+        let head = blocking(move || {
+            let copy = Path::new(&folder);
+            let git = checkout::git(&tools, &of, Some(copy))?;
+            let head = git.read(copy, &["rev-parse", "--verify", "HEAD"])?;
+            Ok(String::from_utf8_lossy(&head).trim_end().to_owned())
+        });
+        let head = head.await;
         let left = deliveries.cleanup(&checkout.id, now()).await?;
-        if left.is_none_or(|left| !left.reasons.is_empty()) {
+        let Some(candidate) = left
+            .filter(|it| it.reasons.is_empty())
+            .map(|it| it.candidate)
+        else {
             return Ok(());
-        }
+        };
+        let head = head?;
         let (tools, folder) = (self.tools(), checkout.folder.clone());
         blocking(move || {
-            let git = checkout::git(&tools, &project, None)?;
+            let copy = Path::new(&folder);
+            let git = checkout::git(&tools, &project, Some(copy))?;
+            let detach = ["update-ref", "--no-deref", "HEAD", &candidate, &head];
+            checkout::work(&git, copy, &detach, &[], &[])?.success()?;
+            let files = ["read-tree", &candidate];
+            checkout::work(&git, copy, &files, &[], &[])?.success()?;
             let remove = ["worktree", "remove", &folder];
             checkout::work(&git, Path::new(&project.root), &remove, &[], &[])?;
             Ok(())
@@ -618,32 +623,4 @@ impl Shown {
             && self.project == basis.project.revision
             && self.rules == basis.rules.as_ref().map_or(0, |it| it.revision)
     }
-}
-
-/// Boki commits the files of a copy with an index of its own, so to Git they are still changes there.
-/// When the version has all commits of the copy, the copy is put on it. No file changes, and what
-/// differs from the version is still a change afterwards.
-fn align(git: &crate::command::Git, copy: &Path, commit: &str) -> Result<(), TaskError> {
-    checkout::idle(git, copy)?;
-    let line = |arguments: &[&str]| -> Result<String, TaskError> {
-        let answer = String::from_utf8(git.read(copy, arguments)?).map_err(error)?;
-        Ok(answer.trim_end().to_owned())
-    };
-    let head = line(&["rev-parse", "--verify", "HEAD"])?;
-    let staged = |than: &str| -> Result<HashSet<Vec<u8>>, TaskError> {
-        let names = ["diff-index", "--cached", "--name-only", "-z", than, "--"];
-        let names = git.read(copy, &names)?;
-        Ok(names
-            .split(|b| *b == 0)
-            .filter(|it| !it.is_empty())
-            .map(Vec::from)
-            .collect())
-    };
-    // What was staged and then changed again is only in that index.
-    let all_elsewhere = staged(&head)?.is_disjoint(&staged(commit)?);
-    if all_elsewhere && delivery::inspect::contains(git, copy, commit, &head)? {
-        let reset = ["reset", "--quiet", "--mixed", commit, "--"];
-        checkout::work(git, copy, &reset, &[], &[])?.success()?;
-    }
-    Ok(())
 }

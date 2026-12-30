@@ -1447,6 +1447,9 @@ async fn the_checkout_of_the_task_stays_and_says_why() {
     stage.commit(&stage.task, "later");
     assert_eq!(look().await.reasons, [Keep::NotInCandidate]);
     stage.git(&stage.task, &["reset", "-q", "--hard", "main"]);
+    // Only the log of its `HEAD` still names that commit, until a branch does.
+    assert_eq!(look().await.reasons, [Keep::TakenBack]);
+    stage.git(&stage.task, &["branch", "rescued", "HEAD@{1}"]);
     assert_eq!(look().await.reasons, []);
 
     write(stage.project.join(".git/info/exclude"), ".env\n");

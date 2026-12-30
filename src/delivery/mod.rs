@@ -296,6 +296,8 @@ pub enum Keep {
     Ignored,
     /// Git was told to overlook changes in some of its files.
     Overlooked,
+    /// Its `HEAD` was at commits that no branch has. Only the log in there still names them.
+    TakenBack,
 }
 
 /// Deliveries in the order they were made.
@@ -703,7 +705,7 @@ impl Aim {
         Ok(self)
     }
 
-    fn branch(&self) -> &str {
+    pub fn branch(&self) -> &str {
         self.target
             .strip_prefix("refs/heads/")
             .unwrap_or(&self.target)

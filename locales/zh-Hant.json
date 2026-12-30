@@ -790,6 +790,7 @@
   "deliver.lapsedBrief": "之後任務有修改。",
   "deliver.lapsedBase": "之後目標有變化。",
   "deliver.lapsedPolicy": "之後專案規則有修改。",
+  "deliver.keepTakenBack": "它曾經位於沒有分支指向的提交。在裡面執行 git log -g 可以看到。",
   "deliver.copyChecking": "正在檢查工作副本能否移除",
   "deliver.copyRemoved": "工作副本已移除",
   "deliver.copyKept": "工作副本仍然保留",

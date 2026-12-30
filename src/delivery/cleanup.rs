@@ -3,11 +3,14 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 
-use crate::command::{Fault, Git, Tools, working_in};
+use crate::command::{Fault, Git, Tools, run, working_in};
 
 use super::inspect::{entries, exists, marked, path, unsure};
 use super::*;
+
+const LOOK_WITHIN: Duration = Duration::from_secs(60);
 
 pub(super) fn reasons(tools: &Tools, left: &Cleanup) -> Vec<Keep> {
     let folder = Path::new(&left.checkout.folder);
@@ -60,7 +63,38 @@ fn contents(git: &Git, folder: &Path, candidate: &str) -> Result<Vec<Keep>, Faul
     if !marked(git, folder)?.is_empty() {
         found.push(Keep::Overlooked);
     }
-    let status = [
+    let (ignored, changed) = files(git, folder, candidate)?;
+    if ignored {
+        found.push(Keep::Ignored);
+    }
+    if changed || is_only_staged(git, folder, candidate)? || !has_head(git, folder, candidate)? {
+        found.push(Keep::NotInCandidate);
+    }
+    if has_taken_back(git, folder, candidate)? {
+        found.push(Keep::TakenBack);
+    }
+    Ok(found)
+}
+
+/// Whether there are ignored files, and others that the candidate doesn't have like that. It is asked
+/// with an index of its own: the one there, and the branch that is checked out there, stay as they are.
+fn files(git: &Git, folder: &Path, candidate: &str) -> Result<(bool, bool), Fault> {
+    let question = ["rev-parse", "--path-format=absolute", "--git-path", "index"];
+    let real = git.read(folder, &question)?;
+    let own = tempfile::tempdir().map_err(|_| Fault)?;
+    let index = own.path().join("index");
+    // What Git has measured there saves reading every file again.
+    fs::copy(path(real.strip_suffix(b"\n").unwrap_or(&real)), &index).map_err(|_| Fault)?;
+    let ask = |arguments: &[&str]| {
+        let mut command = git.command(folder);
+        command
+            .args(["--no-optional-locks", "-c", "core.sparseCheckout=false"])
+            .args(arguments)
+            .env("GIT_INDEX_FILE", &index);
+        run(command, &[], LOOK_WITHIN, "KILL")?.success()
+    };
+    ask(&["read-tree", "-i", "-m", candidate])?;
+    let status = ask(&[
         "status",
         "--porcelain=v1",
         "-z",
@@ -68,17 +102,55 @@ fn contents(git: &Git, folder: &Path, candidate: &str) -> Result<Vec<Keep>, Faul
         "--ignored=traditional",
         "--no-renames",
         "--ignore-submodules=dirty",
+    ])?;
+    let (mut ignored, mut changed) = (false, false);
+    for entry in entries(&status) {
+        match entry {
+            [b'!', b'!', ..] => ignored = true,
+            // The first letter only compares the candidate with `HEAD`.
+            [_, b' ', ..] => {}
+            _ => changed = true,
+        }
+    }
+    Ok((ignored, changed))
+}
+
+/// Something that was staged there and then changed again is in no file.
+fn is_only_staged(git: &Git, folder: &Path, candidate: &str) -> Result<bool, Fault> {
+    let staged = |than| -> Result<BTreeSet<Vec<u8>>, Fault> {
+        let names = ["diff-index", "--cached", "--name-only", "-z", than, "--"];
+        let names = git.read(folder, &names)?;
+        Ok(entries(&names).map(Vec::from).collect())
+    };
+    Ok(!staged("HEAD")?.is_disjoint(&staged(candidate)?))
+}
+
+/// Whether its commits are in the candidate, or in an earlier one that Boki keeps.
+fn has_head(git: &Git, folder: &Path, candidate: &str) -> Result<bool, Fault> {
+    let elsewhere = ["HEAD", "--not", candidate, "--glob=refs/boki/candidates/*"];
+    let question = [&["rev-list", "--max-count=1"], &elsewhere[..]].concat();
+    Ok(git.read(folder, &question)?.is_empty())
+}
+
+/// Whether `HEAD` was at a commit that nothing outside of the folder reaches. The log that names it
+/// goes with the folder.
+fn has_taken_back(git: &Git, folder: &Path, candidate: &str) -> Result<bool, Fault> {
+    let was_at = git.read(folder, &["rev-list", "--walk-reflogs", "HEAD", "--"])?;
+    let question = [
+        "rev-list",
+        "--max-count=1",
+        // One that Git has deleted is not lost with the folder.
+        "--ignore-missing",
+        "--stdin",
+        "--not",
+        // Its own commits are for `has_head`.
+        "HEAD",
+        candidate,
+        // These are only of this folder.
+        "--exclude=refs/bisect/*",
+        "--exclude=refs/worktree/*",
+        "--exclude=refs/rewritten/*",
+        "--glob=refs/*",
     ];
-    let status = git.read(folder, &status)?;
-    let (ignored, changed): (Vec<_>, Vec<_>) =
-        entries(&status).partition(|entry| entry.starts_with(b"!! "));
-    if !ignored.is_empty() {
-        found.push(Keep::Ignored);
-    }
-    if !changed.is_empty()
-        || !git.yes(folder, &["merge-base", "--is-ancestor", "HEAD", candidate])?
-    {
-        found.push(Keep::NotInCandidate);
-    }
-    Ok(found)
+    Ok(!git.ask(folder, &question, &was_at)?.success()?.is_empty())
 }

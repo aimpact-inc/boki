@@ -444,6 +444,7 @@ fn copy(d: Desk, work: &Work, leftover: &Leftover) -> AnyElement {
             Keep::NotInCandidate => "deliver.keepNotInCandidate",
             Keep::Ignored => "deliver.keepIgnored",
             Keep::Overlooked => "deliver.keepOverlooked",
+            Keep::TakenBack => "deliver.keepTakenBack",
         })
     });
     let words: Vec<_> = words.map(|it| it.to_string()).collect();
