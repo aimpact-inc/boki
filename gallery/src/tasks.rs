@@ -448,9 +448,8 @@ fn entries(id: &str) -> Vec<Entry> {
     let passed = |n, check| result(n, check, Outcome::Passed, "");
     let back = |reason: &str| Entry::SentBack {
         candidate: "version-1".into(),
-        by: Sender::User {
-            reason: reason.into(),
-        },
+        reason: reason.into(),
+        by: Sender::User,
     };
     match id {
         "checking" => vec![

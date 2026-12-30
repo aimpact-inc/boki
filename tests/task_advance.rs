@@ -1710,6 +1710,16 @@ async fn a_task_that_cannot_begin_holds_up_no_other() {
     assert_eq!(ends(&shop, &task, 1).await, passed);
     let next = look(&host, &lost).await.automatic.next;
     assert!(matches!(next, Next::Waits(_, Waits::Until(_))), "{next:?}");
+
+    // GitHub has the branch, with something that the local one lacks.
+    shop.code.has_branch("old", true);
+    shop.code.set_sha(&"9".repeat(40));
+    look_anew(&host).await;
+    rests().await;
+    assert_eq!(ended(&record(&shop, &lost).await), []);
+    shop.code.set_sha(&shop.tip());
+    look_anew(&host).await;
+    assert_eq!(ends(&shop, &lost, 1).await, passed);
     host.shutdown().await;
 }
 

@@ -79,10 +79,7 @@ impl Desk {
 pub(super) fn switch(d: Desk, project: Project) -> impl IntoElement {
     let (project, revision) = (project.id, project.revision);
     let of = project.clone();
-    let shown = computed(move || {
-        let rules = d.rules;
-        rules.revision.get().filter(|_| !rules.replaces.get())
-    });
+    let shown = d.rules.revision;
     let now = computed(move || {
         d.board.with(|board| {
             let automatic = board.as_ref().map(|board| &board.automatic);

@@ -18,8 +18,6 @@ const NONE: &str = "none";
 pub(super) struct Form {
     /// None: they are still being read.
     pub revision: Signal<Option<u64>>,
-    /// There are some that this Boki can't read, and what is saved here replaces them.
-    pub replaces: Signal<bool>,
     checks: Signal<Vec<Line>>,
     /// How many, [`NONE`], or nothing chosen yet.
     reviews: Signal<SharedString>,
@@ -69,7 +67,6 @@ impl Form {
     pub fn new() -> Self {
         Self {
             revision: signal(None),
-            replaces: signal(false),
             checks: signal(vec![]),
             reviews: field(),
             other_model: signal(false),
@@ -85,8 +82,6 @@ impl Form {
 
     fn show(self, stored: StoredRules) {
         let revision = stored.revision();
-        self.replaces
-            .set(matches!(stored, StoredRules::Older { .. }));
         let rules = stored.get().cloned().unwrap_or_default();
         self.checks
             .set(rules.checks.iter().map(Line::new).collect());
@@ -208,18 +203,6 @@ pub(super) fn page(d: Desk, project: Project) -> impl IntoElement {
                 view()
                     .test_id("project-rules")
                     .app_class("gap-5")
-                    .child(when(
-                        move || form.replaces.get(),
-                        || {
-                            notice(
-                                "rules-older",
-                                "circle-alert",
-                                true,
-                                move || tr("rules.older"),
-                                view(),
-                            )
-                        },
-                    ))
                     .child(section_with(
                         "code.checks",
                         quiet_btn("rules-add", move || tr("rules.add"), d.pending, add),

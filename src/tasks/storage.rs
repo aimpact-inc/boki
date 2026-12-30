@@ -336,15 +336,15 @@ impl TaskStore {
         let Some(row) = self.store.load_row(&self.tenant, RULES, project).await? else {
             return Ok(StoredRules::None);
         };
-        let (revision, format) = (row.revision, serde_json::from_str(&row.value));
-        let format = format.map_or(0, |it: Format| it.format);
-        if format > RULES_FORMAT {
+        let Format { format } = serde_json::from_str(&row.value).map_err(broken)?;
+        // What the older ones lack has a true default at its type. No released build wrote format 2.
+        if !matches!(format, 1 | 3 | RULES_FORMAT) {
             return Ok(StoredRules::Newer);
         }
-        let rules = serde_json::from_str(&row.value).ok();
-        let rules = rules.filter(|_| format == RULES_FORMAT);
-        Ok(rules.map_or(StoredRules::Older { revision }, |rules| {
-            StoredRules::Rules(Rules { revision, ..rules })
+        let rules = serde_json::from_str(&row.value).map_err(broken)?;
+        Ok(StoredRules::Rules(Rules {
+            revision: row.revision,
+            ..rules
         }))
     }
 

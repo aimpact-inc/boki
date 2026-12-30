@@ -13,8 +13,6 @@ use super::{Project, Task, TaskError, git_ref, names_a_check, text};
 pub(super) const RULES: &str = "boki.project_policy";
 pub(super) const PROJECTS: &str = "boki.project";
 
-pub(super) const NO_RULES: &str = "Set the rules of this project first.";
-
 const CHECKS_MAX: usize = 20;
 const COMMAND_MAX: usize = 4_000;
 const REVIEWS_MAX: u8 = 5;
@@ -29,6 +27,7 @@ pub struct Rules {
     /// None: the user hasn't said, so nothing can be accepted.
     pub reviews: Option<Reviews>,
     /// See [`Policy::carry_reviews`].
+    #[serde(default)]
     pub carry_reviews: bool,
     /// Exact local branches this project permits Boki to fast-forward.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -51,12 +50,7 @@ pub enum StoredRules {
     /// The user hasn't set any.
     None,
     Rules(Rules),
-    /// This Boki can't read them. The user can set new ones in their place, and has to name the
-    /// revision.
-    Older {
-        revision: u64,
-    },
-    /// They stay as they are.
+    /// Only another version of Boki can read them. They stay as they are.
     Newer,
 }
 
@@ -72,7 +66,6 @@ impl StoredRules {
     pub fn revision(&self) -> u64 {
         match self {
             Self::Rules(rules) => rules.revision,
-            Self::Older { revision } => *revision,
             Self::None | Self::Newer => 0,
         }
     }
@@ -225,8 +218,8 @@ impl Basis {
         let rules = match &self.rules {
             StoredRules::Rules(rules) => rules,
             StoredRules::Newer => return Err(TaskError::NeedsNewerBoki),
-            StoredRules::None | StoredRules::Older { .. } => {
-                return Err(TaskError::Refused(NO_RULES));
+            StoredRules::None => {
+                return Err(TaskError::Refused("Set the rules of this project first."));
             }
         };
         let mut checks = Vec::from(self.record.checks(&self.task));

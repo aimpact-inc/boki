@@ -22,10 +22,15 @@ const HEADS: &str = "boki.task_evidence_head";
 const TASKS: &str = "boki.task";
 const TASK: &str = "task";
 
-/// The format of the entries that this build writes, and the only one that it reads. Any new field
-/// or kind needs the next number. A task with an entry of another one is shown, and nothing is added
-/// to it.
+/// The format of the entries that this build writes. Any new field or kind needs the next number. A
+/// task with an entry that this build can't read is shown, and nothing is added to it.
 const FORMAT: u32 = 4;
+
+/// What the older ones lack has a true default at its type. No released build wrote format 2.
+fn is_readable(format: u32) -> bool {
+    matches!(format, 1 | 3 | FORMAT)
+}
+
 const REQUEST_MAX: usize = 128;
 const REFERENCE_MAX: usize = 1_024;
 const ENTRIES_MAX: usize = 1_000;
@@ -62,14 +67,16 @@ pub struct Candidate {
     pub implementers: Vec<By>,
     /// What the makers had in their folder and is not in it. Empty: nothing that is known.
     pub limits: String,
+    #[serde(default)]
     pub origin: Origin,
 }
 
 /// Where a version comes from.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Origin {
     /// Its implementers worked on it.
+    #[default]
     Run,
     /// Boki put the change of the version right before it, `of`, on a new base. Nobody worked on it.
     Rebase {
@@ -216,19 +223,23 @@ pub enum Entry {
     /// The next version belongs to a new attempt.
     SentBack {
         candidate: String,
+        /// In the words of the user. Empty when Boki sent it back.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        reason: String,
         by: Sender,
     },
     Accepted(Acceptance),
 }
 
-/// Who sent a version back, and why.
+/// Who sent a version back.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Sender {
-    /// In their own words.
-    User { reason: String },
+    User,
     /// Nobody pressed anything: these checks failed. At least one.
-    Boki { failed: Vec<FailedCheck> },
+    Boki {
+        failed: Vec<FailedCheck>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -829,9 +840,8 @@ fn next(record: &Record, asked: &Asked, facts: &Facts) -> Result<Next, TaskError
                     allowed(Step::SendBack)?;
                     Entry::SentBack {
                         candidate: candidate.clone(),
-                        by: Sender::User {
-                            reason: text(reason)?,
-                        },
+                        reason: text(reason)?,
+                        by: Sender::User,
                     }
                 }
             }
@@ -1149,7 +1159,7 @@ pub(super) fn digest<T: Serialize>(value: &T) -> String {
 /// None: another version of Boki wrote it.
 fn read<T: DeserializeOwned>(row: &str) -> Option<T> {
     let Head { format } = serde_json::from_str(row).ok()?;
-    if format != FORMAT {
+    if !is_readable(format) {
         return None;
     }
     serde_json::from_str(row).ok()

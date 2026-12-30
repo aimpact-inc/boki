@@ -1678,7 +1678,6 @@ struct BoardFixture {
     seat: std::cell::RefCell<Option<String>>,
     rules: std::cell::RefCell<Option<Rules>>,
     /// Another version of Boki saved them.
-    older_rules: std::cell::Cell<bool>,
     handover: std::cell::RefCell<Option<Handover>>,
     /// The branch has moved, and this is what became of the version there.
     on_new_base: std::cell::RefCell<Option<OnNewBase>>,
@@ -1839,9 +1838,6 @@ impl BoardFixture {
     }
 
     fn stored(&self) -> StoredRules {
-        if self.older_rules.get() {
-            return StoredRules::Older { revision: 3 };
-        }
         let rules = self.rules.borrow().clone();
         rules.map_or(StoredRules::None, StoredRules::Rules)
     }
@@ -2306,7 +2302,8 @@ impl boki_app::store::StoreBackend for BoardFixture {
                 assert_eq!(seen, self.look().seen());
                 self.record.borrow_mut().push(Entry::SentBack {
                     candidate,
-                    by: Sender::User { reason },
+                    reason,
+                    by: Sender::User,
                 });
             }
             WorkAction::Accept {
@@ -2430,7 +2427,6 @@ impl boki_app::store::StoreBackend for BoardFixture {
                 rules,
             } => {
                 assert_eq!(revision, self.stored().revision());
-                self.older_rules.set(false);
                 self.rules.replace(Some(Rules {
                     revision: 1,
                     ..rules
@@ -2822,33 +2818,6 @@ fn a_conflict_names_its_files_and_leaves_the_way_back() -> Result<(), String> {
     let screen = t.app.screen();
     assert!(!screen.matches("id:task-rebase")?);
     assert!(screen.enabled("id:task-send-back")?);
-    Ok(())
-}
-
-#[test]
-fn rules_of_another_version_of_boki_are_set_again() -> Result<(), String> {
-    let mut t = open(vec![], |_| {
-        *BOARD.lock().unwrap() = Some(|board| {
-            board.put_up();
-            board.older_rules.set(true);
-        });
-    });
-    t.enter_code()?;
-    t.app.press("id:code-board")?;
-    t.app.press("id:task-open")?;
-    t.app
-        .wait_for("Another version of Boki saved the rules of this project. Set them again.")?;
-    t.app.press("id:task-rules")?;
-    t.app.wait_for("id:rules-older")?;
-    // Nothing of them is made up, and nobody agrees to what is not shown.
-    assert!(!t.app.screen().matches("id:rules-name")?);
-    let state = t
-        .app
-        .screen()
-        .accessibility_state("id:project-automatic-switch")?;
-    assert!(state.disabled);
-    t.app.press("id:rules-save")?;
-    t.app.wait_for("The project has no checks.")?;
     Ok(())
 }
 

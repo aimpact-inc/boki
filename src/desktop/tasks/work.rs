@@ -121,7 +121,6 @@ fn judged(d: Desk, work: &Work) -> impl IntoElement {
             return None;
         }
         let words = match (it, &work.basis.rules) {
-            (Missing::NoPolicy, StoredRules::Older { .. }) => tr("work.missingOlderRules"),
             (Missing::NoPolicy, StoredRules::Newer) => tr("work.missingNewerRules"),
             _ => missing(it)?,
         };

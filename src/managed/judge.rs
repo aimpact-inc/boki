@@ -302,13 +302,13 @@ impl Controller {
             .iter()
             .rev()
             .find_map(|filed| match &filed.entry {
-                Entry::SentBack { by, .. } => Some(by),
+                Entry::SentBack { reason, by, .. } => Some((reason, by)),
                 _ => None,
             });
         let reason = match sender {
-            Some(Sender::User { reason }) => Some(reason.trim()),
+            Some((reason, Sender::User)) => Some(reason.trim()),
             // The checks that didn't pass are named below.
-            Some(Sender::Boki { .. }) | None => None,
+            Some((_, Sender::Boki { .. })) | None => None,
         };
         if let Some(reason) = reason.filter(|reason| !reason.is_empty()) {
             words.push(format!("The user sent it back: {}", reason));

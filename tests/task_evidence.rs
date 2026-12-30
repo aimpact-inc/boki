@@ -1317,6 +1317,49 @@ async fn a_review_of_what_changed_goes_on_counting_for_the_same_patch() {
     assert_eq!(verdict.stage, Stage::ToAccept);
 }
 
+/// It doesn't say under which rules the version before had been read.
+#[tokio::test]
+async fn a_round_of_an_earlier_boki_that_read_only_a_part_does_not_count() {
+    let mut desk = Desk::new(Some("main")).await;
+    desk.facts.policy.as_mut().unwrap().incremental_review = true;
+    let one = desk.verified(FIRST).await;
+    desk.review(&one, "r1", blocks("Wrong currency")).await;
+    desk.send_back(&one).await.unwrap();
+    let two = desk.verified(SECOND).await;
+    let said = desk.review(&two, "r2", passes()).await;
+    assert_eq!(desk.scopes().await.last(), Some(&Some(one)));
+    assert_eq!(desk.stage().await, Stage::ToAccept);
+
+    let task = desk.facts.task.id.clone();
+    let mut rows = vec![];
+    for n in 1..=desk.seen().await.record {
+        let (area, key) = ("boki.task_evidence", format!("{task}/{n}"));
+        let row = desk.store.load_row(&tenant(), area, &key).await.unwrap();
+        let mut body: serde_json::Value = serde_json::from_str(&row.unwrap().value).unwrap();
+        if body["entry"]["kind"] != "asked" {
+            continue;
+        }
+        body["format"] = json!(1);
+        let entry = body["entry"].as_object_mut().unwrap();
+        entry.remove("incremental_policy").unwrap();
+        rows.push(RowChange {
+            area: area.into(),
+            key,
+            expected: Some(1),
+            body: body.to_string(),
+            places: vec![place(&task, n)],
+            ..RowChange::default()
+        });
+    }
+    assert_eq!(rows.len(), 2);
+    write_rows(&*desk.store, &tenant(), vec![], rows)
+        .await
+        .unwrap();
+    let verdict = desk.verdict().await;
+    assert_eq!(worth(&verdict, &said), Worth::CoverageUnknown);
+    assert!(!verdict.allows(Step::Accept) && verdict.allows(Step::AskReview));
+}
+
 #[tokio::test]
 async fn a_version_that_passed_with_a_review_from_before_uses_up_no_round() {
     let mut desk = Desk::new(Some("main")).await;

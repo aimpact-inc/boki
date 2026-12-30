@@ -7,7 +7,7 @@ use byok_store::runs::RowChange;
 use byok_store::runs::RowCheck;
 use serde::{Deserialize, Serialize};
 
-use super::rules::{NO_RULES, RULES};
+use super::rules::RULES;
 use super::storage::{ALL, Decision, PROJECT, row};
 use super::{Project, StoredRules, TaskAction, TaskDone, TaskError, TaskStore};
 
@@ -167,7 +167,6 @@ impl TaskStore {
                             StoredRules::None => 0,
                             StoredRules::Rules(rules) => rules.revision,
                             // The page can't show what the user would agree to.
-                            StoredRules::Older { .. } => return Err(TaskError::Refused(NO_RULES)),
                             StoredRules::Newer => return Err(TaskError::NeedsNewerBoki),
                         };
                         if (shown.project, shown.rules) != (owner.revision, rules) {
