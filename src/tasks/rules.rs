@@ -13,6 +13,8 @@ use super::{Project, Task, TaskError, names_a_check, text};
 pub(super) const RULES: &str = "boki.project_policy";
 pub(super) const PROJECTS: &str = "boki.project";
 
+pub(super) const NO_RULES: &str = "Set the rules of this project first.";
+
 const CHECKS_MAX: usize = 20;
 const COMMAND_MAX: usize = 4_000;
 const REVIEWS_MAX: u8 = 5;
@@ -175,7 +177,7 @@ impl Basis {
             StoredRules::Rules(rules) => rules,
             StoredRules::Newer => return Err(TaskError::NeedsNewerBoki),
             StoredRules::None | StoredRules::Older { .. } => {
-                return Err(TaskError::Refused("Set the rules of this project first."));
+                return Err(TaskError::Refused(NO_RULES));
             }
         };
         let mut checks = Vec::from(self.record.checks(&self.task));

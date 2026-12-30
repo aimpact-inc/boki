@@ -7,6 +7,7 @@ use nsh_core::prelude::*;
 use nsh_design::{ButtonVariant, spinner, toast_error, toast_info};
 use tokio::sync::oneshot;
 
+mod automatic;
 mod delivery;
 mod pictures;
 mod rebase;
@@ -16,6 +17,7 @@ mod work;
 
 use super::nav::{Nav, new_id, sidebar_btn};
 use crate::code::CodeStore;
+use crate::managed::advance::Next;
 use crate::managed::{Action, Phase, Report, Work, WorkAction};
 use crate::store::{BokiStore, DesktopTab};
 use crate::tasks::{
@@ -30,6 +32,10 @@ use crate::ui::{
 };
 
 const PAGE: usize = 30;
+/// While something runs.
+const LOOK_EVERY: Duration = Duration::from_secs(2);
+/// While something waits, maybe for hours. A look can ask GitHub, so no sooner than the window does.
+const LOOK_SELDOM: Duration = Duration::from_secs(45);
 
 #[derive(Clone, PartialEq, Eq)]
 enum Screen {
@@ -94,10 +100,22 @@ pub struct Desk {
     offered: Stored<SharedString>,
     /// The result that is open, and what its check printed once that is read.
     opened: Signal<Option<(String, Option<Printed>)>>,
+    /// Whether the list of what Boki did by itself is open.
+    steps: Signal<bool>,
     rules: rules::Form,
     active: Signal<Option<(String, u64, u64)>>,
     inspected: Signal<bool>,
     generation: Stored<u64>,
+}
+
+/// None: there is no id for it, and the user knows.
+fn command(action: TaskAction) -> Option<TaskCommand> {
+    let request = new_id("task");
+    if request.is_err() {
+        toast_error(tr("code.hostGone"));
+    }
+    let request = request.ok()?;
+    Some(TaskCommand { request, action })
 }
 
 fn field() -> Signal<SharedString> {
@@ -158,6 +176,7 @@ impl Desk {
             reason: field(),
             offered: stored(SharedString::default()),
             opened: signal(None),
+            steps: signal(false),
             rules: rules::Form::new(),
             active: signal(None),
             inspected: signal(false),
@@ -257,6 +276,7 @@ impl Desk {
         self.reason.set(SharedString::default());
         self.offered.replace(SharedString::default());
         self.opened.set(None);
+        self.steps.set(false);
         self.screen.set(screen);
     }
 
@@ -314,19 +334,17 @@ impl Desk {
         if self.pending.get_untracked() {
             return;
         }
-        let Ok(request) = new_id("task") else {
-            toast_error(tr("code.hostGone"));
-            return;
-        };
         let rules = matches!(action, TaskAction::Rules { .. });
         let registration = matches!(
             action,
             TaskAction::Confirm { .. } | TaskAction::Rebind { .. }
         );
+        let Some(command) = command(action) else {
+            return;
+        };
         self.pending.set(true);
         self.owner.run(|| {
             spawn(async move {
-                let command = TaskCommand { request, action };
                 let result = ask(|answer| self.store.task_command(command, answer)).await;
                 self.pending.set(false);
                 match result {
@@ -405,12 +423,23 @@ impl Desk {
             .with(|r| r.as_ref().is_some_and(|r| r.phase.is_open()))
     }
 
-    /// Something goes on beside the run: a check, a reviewer, a merge or the end of a working copy.
-    fn verifying(self) -> bool {
+    /// None: nothing goes on, neither the run nor a check, a reviewer, a merge, the end of a working
+    /// copy or what Boki does next by itself.
+    fn look_again(self) -> Option<Duration> {
         self.work.with(|work| {
-            work.as_ref().is_some_and(|work| {
-                work.checking.is_some() || review::is_open(work) || delivery::is_busy(work)
-            })
+            let work = work.as_ref();
+            let is_busy = work.is_some_and(|work| {
+                work.checking.is_some()
+                    || work.checks_wait.is_some()
+                    || review::is_open(work)
+                    || delivery::is_busy(work)
+            });
+            match work.map(|work| &work.automatic.next) {
+                _ if self.running() || is_busy => Some(LOOK_EVERY),
+                Some(Next::Runs { .. } | Next::Now(_)) => Some(LOOK_EVERY),
+                Some(Next::Waits(..)) => Some(LOOK_SELDOM),
+                _ => None,
+            }
         })
     }
 
@@ -579,20 +608,17 @@ impl Desk {
                     if self.failure.with_untracked(|old| *old != shown) {
                         self.failure.set(shown);
                     }
-                    let goes_on = if on_page() {
-                        untracked(|| self.running() || self.verifying())
+                    let wait = if on_page() {
+                        untracked(|| self.look_again())
                     } else {
-                        phase.is_some_and(|phase| phase.is_active())
+                        phase.filter(|phase| phase.is_active()).map(|_| LOOK_EVERY)
                     };
-                    if !goes_on {
-                        return;
-                    }
-                    let delay = if phase == Some(Phase::Stopping) {
-                        Duration::from_millis(250)
-                    } else {
-                        Duration::from_secs(2)
+                    let Some(wait) = wait else { return };
+                    let wait = match phase {
+                        Some(Phase::Stopping) => Duration::from_millis(250),
+                        _ => wait,
                     };
-                    tokio::time::sleep(delay).await;
+                    tokio::time::sleep(wait).await;
                     if self.generation.get() != generation {
                         return;
                     }
@@ -1061,6 +1087,7 @@ fn list(d: Desk) -> impl IntoElement {
                     move || d.write(None, String::new(), String::new(), None),
                 )),
         )
+        .child(automatic::pause(d))
         .child(dynamic(move || {
             let Some(board) = d.board.get() else {
                 return view().into_element();
@@ -1085,7 +1112,11 @@ fn list(d: Desk) -> impl IntoElement {
                             row()
                                 .child(row_text(
                                     project_name(p),
-                                    p.target.clone().unwrap_or_default(),
+                                    automatic::beside(
+                                        &board,
+                                        &p.id,
+                                        p.target.as_deref().unwrap_or_default(),
+                                    ),
                                 ))
                                 .child(quiet_btn(
                                     "project-rules",

@@ -2,7 +2,7 @@
 
 use nsh_core::prelude::*;
 
-use super::{Desk, Screen, ask, controls, field};
+use super::{Desk, Screen, ask, automatic, controls, field};
 use crate::tasks::{Check, Project, Reviews, Rules, StoredRules, Task, TaskAction, TaskError};
 use crate::trf;
 use crate::ui::{
@@ -17,9 +17,9 @@ const NONE: &str = "none";
 #[derive(Clone, Copy)]
 pub(super) struct Form {
     /// None: they are still being read.
-    revision: Signal<Option<u64>>,
+    pub revision: Signal<Option<u64>>,
     /// There are some that this Boki can't read, and what is saved here replaces them.
-    replaces: Signal<bool>,
+    pub replaces: Signal<bool>,
     checks: Signal<Vec<Line>>,
     /// How many, [`NONE`], or nothing chosen yet.
     reviews: Signal<SharedString>,
@@ -164,6 +164,7 @@ impl Desk {
 pub(super) fn page(d: Desk, project: Project) -> impl IntoElement {
     let form = d.rules;
     let name = super::project_name(&project);
+    let automatic = automatic::switch(d, project.clone());
     let id = project.id;
     let add = move || {
         let check = Check {
@@ -174,78 +175,83 @@ pub(super) fn page(d: Desk, project: Project) -> impl IntoElement {
         d.owner
             .run(|| form.checks.update(|all| all.push(Line::new(&check))));
     };
-    view().app_class("gap-5").child(caption(name)).child(when(
-        move || form.revision.with(Option::is_some),
-        move || {
-            let id = id.clone();
-            view()
-                .test_id("project-rules")
-                .app_class("gap-5")
-                .child(when(
-                    move || form.replaces.get(),
-                    || {
-                        notice(
-                            "rules-older",
-                            "circle-alert",
-                            true,
-                            move || tr("rules.older"),
-                            view(),
-                        )
-                    },
-                ))
-                .child(section_with(
-                    "code.checks",
-                    quiet_btn("rules-add", move || tr("rules.add"), d.pending, add),
-                    view()
-                        .app_class("gap-3")
-                        .child(notice(
-                            "rules-rights",
-                            "circle-alert",
-                            true,
-                            move || tr("rules.rights"),
-                            view(),
-                        ))
-                        .child(dynamic(move || {
-                            let lines = form.checks.get().into_iter().enumerate();
-                            let lines = lines.map(|(at, line)| check(d, at, line).into_element());
-                            view()
-                                .app_class("gap-3")
-                                .children(lines.collect::<Vec<_>>())
-                        })),
-                ))
-                .child(section("rules.reviews", reviews(form)))
-                .child(section(
-                    "rules.valid",
-                    panel("rules-valid-panel").child(choice_input(
-                        "rules-valid",
+    view()
+        .app_class("gap-5")
+        .child(caption(name))
+        .child(when(
+            move || form.revision.with(Option::is_some),
+            move || {
+                let id = id.clone();
+                view()
+                    .test_id("project-rules")
+                    .app_class("gap-5")
+                    .child(when(
+                        move || form.replaces.get(),
+                        || {
+                            notice(
+                                "rules-older",
+                                "circle-alert",
+                                true,
+                                move || tr("rules.older"),
+                                view(),
+                            )
+                        },
+                    ))
+                    .child(section_with(
+                        "code.checks",
+                        quiet_btn("rules-add", move || tr("rules.add"), d.pending, add),
+                        view()
+                            .app_class("gap-3")
+                            .child(notice(
+                                "rules-rights",
+                                "circle-alert",
+                                true,
+                                move || tr("rules.rights"),
+                                view(),
+                            ))
+                            .child(dynamic(move || {
+                                let lines = form.checks.get().into_iter().enumerate();
+                                let lines =
+                                    lines.map(|(at, line)| check(d, at, line).into_element());
+                                view()
+                                    .app_class("gap-3")
+                                    .children(lines.collect::<Vec<_>>())
+                            })),
+                    ))
+                    .child(section("rules.reviews", reviews(form)))
+                    .child(section(
                         "rules.valid",
-                        [
-                            (NONE, "rules.validAlways"),
-                            ("1", "rules.valid1"),
-                            ("7", "rules.valid7"),
-                            ("30", "rules.valid30"),
-                        ]
-                        .map(|(id, word)| (id.into(), tr(word)))
-                        .into(),
-                        form.valid,
-                    )),
-                ))
-                .child(controls().child(primary_btn(
-                    "rules-save",
-                    move || tr("action.save"),
-                    move || d.pending.get() || form.read().is_none(),
-                    move || {
-                        if let Some(rules) = untracked(|| form.read()) {
-                            d.submit(TaskAction::Rules {
-                                project: id.clone(),
-                                revision: rules.revision,
-                                rules,
-                            });
-                        }
-                    },
-                )))
-        },
-    ))
+                        panel("rules-valid-panel").child(choice_input(
+                            "rules-valid",
+                            "rules.valid",
+                            [
+                                (NONE, "rules.validAlways"),
+                                ("1", "rules.valid1"),
+                                ("7", "rules.valid7"),
+                                ("30", "rules.valid30"),
+                            ]
+                            .map(|(id, word)| (id.into(), tr(word)))
+                            .into(),
+                            form.valid,
+                        )),
+                    ))
+                    .child(controls().child(primary_btn(
+                        "rules-save",
+                        move || tr("action.save"),
+                        move || d.pending.get() || form.read().is_none(),
+                        move || {
+                            if let Some(rules) = untracked(|| form.read()) {
+                                d.submit(TaskAction::Rules {
+                                    project: id.clone(),
+                                    revision: rules.revision,
+                                    rules,
+                                });
+                            }
+                        },
+                    )))
+            },
+        ))
+        .child(automatic)
 }
 
 fn check(d: Desk, at: usize, line: Line) -> impl IntoElement {

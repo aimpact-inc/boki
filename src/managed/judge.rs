@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use byok_host::http::Environment as _;
 
+use super::advance::{Need, Next, Place};
 use super::candidate::{self, Made};
 use super::checkout;
 use super::controller::{Content, Controller, Run, blocking};
@@ -123,6 +124,22 @@ impl Controller {
     }
 
     pub(super) async fn look(&self, task: &str) -> Result<Work, TaskError> {
+        loop {
+            let work = self.look_once(task).await?;
+            if !matches!(work.automatic.next, Next::NeedsYou(_, Need::Unkept)) {
+                return Ok(work);
+            }
+            // The check can have begun or ended between two reads. The place first: a check that is
+            // over is on record before that is free.
+            let is_free = matches!(self.checks.place(task), Place::Free | Place::Other);
+            let record = self.tasks.evidence().record(task).await?;
+            if is_free && record.revision() == work.basis.record.revision() {
+                return Ok(work);
+            }
+        }
+    }
+
+    async fn look_once(&self, task: &str) -> Result<Work, TaskError> {
         // First, so that what ends meanwhile is never gone from both this and the record.
         let checking = self.checks.checking(task);
         let reviewing = self.reviews.reviewing(task);
@@ -133,15 +150,22 @@ impl Controller {
         seats_held.extend(self.reviews.held(task));
         let facts = self.facts(&basis).await?;
         let verdict = decide(&basis.record, &facts);
+        // Right after the facts: they are two looks at one delivery, which can settle meanwhile.
+        let handover = self.handover(&basis, &facts, &verdict).await?;
+        let on_new_base = self.on_new_base(&basis, &facts, &verdict).await;
+        let rebased = self.rebased(&basis).await;
+        let automatic = self.automation(&basis, &verdict).await?;
         Ok(Work {
+            automatic,
+            checks_wait: self.checks.waits(task),
             checking,
             reviewing,
             seats_held,
             unkept: self.checks.unkept(task),
             unkept_reviews,
-            handover: self.handover(&basis, &facts, &verdict).await?,
-            on_new_base: self.on_new_base(&basis, &facts, &verdict).await,
-            rebased: self.rebased(&basis).await,
+            handover,
+            on_new_base,
+            rebased,
             basis,
             verdict,
         })
@@ -155,9 +179,10 @@ impl Controller {
         task: &str,
         action: WorkAction,
     ) -> Result<Work, TaskError> {
+        let is_look = action == WorkAction::Look;
         match action {
             WorkAction::Look => {}
-            WorkAction::StopChecks => self.checks.stop(task),
+            WorkAction::StopChecks => self.stop_checks(task).await?,
             WorkAction::StopReviews => self.stop_reviews(task).await?,
             WorkAction::AskReviews { candidate } => {
                 self.ask_reviews(host, task, &candidate).await?;
@@ -207,6 +232,9 @@ impl Controller {
             WorkAction::Settle { request } => self.settle_merge(task, &request, false).await?,
             WorkAction::GiveUp { request } => self.settle_merge(task, &request, true).await?,
             WorkAction::ClearCopy => self.clear_copy(task).await?,
+        }
+        if !is_look {
+            self.driver.nudge();
         }
         self.look(task).await
     }

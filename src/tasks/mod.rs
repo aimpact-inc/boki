@@ -1,5 +1,6 @@
 //! Local Code tasks bound to a GitHub repository and a checkout. See ADR-0006 and ADR-0007.
 
+mod automatic;
 mod deps;
 mod evidence;
 mod rules;
@@ -12,6 +13,7 @@ use byok_store::StoreError;
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
+pub use automatic::Switch;
 pub use deps::{CodeAccess, Dependencies, DependencyError, Ready};
 pub use evidence::{
     Acceptance, Agent, By, Candidate, Carried, Entry, Evidence, EvidenceStore, Fact, FailedCheck,
@@ -163,6 +165,28 @@ pub enum TaskAction {
         revision: u64,
         rules: Rules,
     },
+    /// Whether Boki runs the checks of this project by itself, for tasks that the user has started.
+    /// It ends when the project gets another folder or repository.
+    Automatic {
+        project: String,
+        /// The [`Switch::revision`] that the user saw. Switching it off needs no certain one.
+        revision: u64,
+        /// None: switch it off.
+        on: Option<Consent>,
+    },
+    /// Boki begins nothing by itself, in no project. What runs goes on. The revision is as in
+    /// [`Self::Automatic`], and only going on again needs a certain one.
+    PauseAll { revision: u64, on: bool },
+}
+
+/// What the page showed when the user let Boki run the checks: they agree to these commands in this
+/// folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Consent {
+    /// The [`Project::revision`].
+    pub project: u64,
+    /// The [`Rules::revision`]. 0: there are no rules yet.
+    pub rules: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -185,7 +209,8 @@ pub enum TaskChange {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskDone {
-    /// The project of [`TaskAction::Register`] and [`TaskAction::Rules`], otherwise the task.
+    /// The project of [`TaskAction::Register`], [`TaskAction::Rules`] and [`TaskAction::Automatic`],
+    /// otherwise the task.
     pub id: String,
     pub revision: u64,
     /// False when the project, or a task of this source, was there before, and for a change.
@@ -216,6 +241,10 @@ pub struct TaskView {
     /// Of the tasks that have had a version to judge.
     pub stages: std::collections::BTreeMap<String, Stage>,
     pub active: Option<(String, u64, u64)>,
+    /// Whether Boki runs the checks by itself, for each of `projects`.
+    pub automatic: std::collections::BTreeMap<String, Switch>,
+    /// On: it does so in none of them.
+    pub pause: Switch,
     /// All of them, the oldest first.
     pub projects: Vec<Project>,
     /// One page, in order.

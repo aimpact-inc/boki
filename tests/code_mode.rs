@@ -982,12 +982,13 @@ use boki_app::delivery::{
     Aim, Blocked, Change, Delivery, FolderNow, Kind, Outcome as CameOfIt, Place, Preview, Unclear,
     Verdict as Merges,
 };
+use boki_app::managed::advance::{AutoStep, Automation, Ground, Idle, Intent, Need, Next, Waits};
 use boki_app::managed::{Handover, Leftover, Merge};
 use boki_app::tasks::{
-    Acceptance, Agent, Answer, Basis, Brief, By, Candidate, Carried, Check, Delivered, Entry,
-    Evidence, Fact, Finding, GitHubBinding, Opinion, Origin, Outcome, Project, Record, Repository,
-    Reviews, Round, Rules, Seat, Sender, StoredRules, Task, TaskAction, TaskCommand, TaskDone,
-    TaskError, TaskQuery, TaskState, TaskTotals, TaskView, decide,
+    Acceptance, Agent, Answer, Basis, Brief, By, Candidate, Carried, Check, Consent, Delivered,
+    Entry, Evidence, Fact, Finding, GitHubBinding, Opinion, Origin, Outcome, Project, Record,
+    Repository, Reviews, Round, Rules, Seat, Sender, StoredRules, Switch, Task, TaskAction,
+    TaskCommand, TaskDone, TaskError, TaskQuery, TaskState, TaskTotals, TaskView, decide,
 };
 
 #[derive(Default)]
@@ -1012,6 +1013,14 @@ struct BoardFixture {
     moved: std::cell::Cell<bool>,
     rebased: std::cell::RefCell<Option<String>>,
     looked: std::cell::Cell<bool>,
+    /// The switch of the project, the pause, and what Boki does by itself.
+    automatic: std::cell::Cell<Switch>,
+    paused: std::cell::Cell<Switch>,
+    /// Those who read the rules get no answer.
+    is_reading: std::cell::Cell<bool>,
+    readers: std::cell::RefCell<Vec<Answer<StoredRules>>>,
+    does: std::cell::RefCell<Option<Automation>>,
+    waits: std::cell::Cell<bool>,
     /// The ids of the presses that accept or merge.
     pressed: std::cell::RefCell<Vec<String>>,
 }
@@ -1196,9 +1205,16 @@ impl BoardFixture {
             check: "Tests".into(),
             since: 1,
         });
+        let nothing = Automation {
+            on: false,
+            next: Next::Nothing(Idle::Off),
+            begun: vec![],
+        };
         Work {
             basis,
             verdict,
+            automatic: self.does.borrow().clone().unwrap_or(nothing),
+            checks_wait: self.waits.get().then_some(Waits::Turn),
             checking,
             reviewing: None,
             seats_held: self.seat.borrow().iter().cloned().collect(),
@@ -1379,6 +1395,10 @@ impl boki_app::store::StoreBackend for BoardFixture {
             todo: tasks.len(),
             ..Default::default()
         };
+        let switches = projects
+            .iter()
+            .map(|it: &Project| (it.id.clone(), self.automatic.get()));
+        let automatic = switches.collect();
         let phases = self
             .active
             .get()
@@ -1395,6 +1415,8 @@ impl boki_app::store::StoreBackend for BoardFixture {
             .into_iter()
             .collect();
         let _ = answer.send(Ok(TaskView {
+            automatic,
+            pause: self.paused.get(),
             stages: if self
                 .record
                 .borrow()
@@ -1679,6 +1701,10 @@ impl boki_app::store::StoreBackend for BoardFixture {
 
     fn project_rules(&self, project: String, answer: Answer<StoredRules>) {
         assert_eq!(project, "test-project");
+        if self.is_reading.get() {
+            self.readers.borrow_mut().push(answer);
+            return;
+        }
         let _ = answer.send(Ok(self.stored()));
     }
 
@@ -1693,6 +1719,12 @@ impl boki_app::store::StoreBackend for BoardFixture {
     }
 
     fn task_command(&self, command: TaskCommand, answer: Answer<TaskDone>) {
+        let mut done = 1;
+        let mut switch = |cell: &std::cell::Cell<Switch>, seen: u64, on: bool| {
+            assert_eq!(cell.get().revision, seen);
+            done = seen + 1;
+            cell.set(Switch { on, revision: done });
+        };
         let id = match command.action {
             TaskAction::Confirm { project } => {
                 let id = project.id.clone();
@@ -1726,11 +1758,27 @@ impl boki_app::store::StoreBackend for BoardFixture {
                 }));
                 project
             }
+            TaskAction::Automatic {
+                project,
+                revision,
+                on,
+            } => {
+                // What the page showed: the project as it was confirmed, and the rules of it.
+                let rules = self.rules.borrow().as_ref().map_or(0, |it| it.revision);
+                let shown = Consent { project: 1, rules };
+                assert!(on.is_none_or(|on| on == shown), "{on:?}");
+                switch(&self.automatic, revision, on.is_some());
+                project
+            }
+            TaskAction::PauseAll { revision, on } => {
+                switch(&self.paused, revision, on);
+                "all".into()
+            }
             _ => panic!("the owner did not request this command"),
         };
         let _ = answer.send(Ok(TaskDone {
             id,
-            revision: 1,
+            revision: done,
             created: true,
         }));
     }
@@ -2203,6 +2251,53 @@ fn a_managed_task_approval_waits_in_code_inbox_and_stays_out_of_boki_chats() -> 
 }
 
 #[test]
+fn the_user_lets_a_project_go_on_by_itself_and_holds_it_back() -> Result<(), String> {
+    let mut t = open(vec![], |_| {
+        *BOARD.lock().unwrap() = Some(|board| board.put_up());
+    });
+    t.enter_code()?;
+    t.app.press("id:code-board")?;
+    t.app.wait_for("id:task-open")?;
+    assert!(!t.app.screen().matches("id:automatic-pause")?);
+    t.app.press("id:board-project")?;
+    t.app.press("text:/smith.widgets/")?;
+    t.app.press("id:project-rules")?;
+    t.app.wait_for("id:project-automatic-switch")?;
+    t.app
+        .wait_for("text:/Boki runs the commands above by itself/")?;
+
+    // It is not a part of what is saved, and leaves what the user typed alone.
+    t.app.type_text("id:rules-name", " on Linux")?;
+    let is_on = |t: &Test| {
+        let state = t
+            .app
+            .screen()
+            .accessibility_state("id:project-automatic-switch");
+        state.map(|state| state.checked)
+    };
+    assert_eq!(is_on(&t)?, Some(nsh_core::Checked::False));
+    t.app.press("id:project-automatic-switch")?;
+    t.app.settle();
+    assert_eq!(is_on(&t)?, Some(nsh_core::Checked::True));
+    let typed = t.app.screen().input_field_text("id:rules-name")?;
+    assert_eq!(typed, Some("Tests on Linux"));
+    t.app.press("id:board-back")?;
+    t.app.wait_for("main · Checks run automatically")?;
+    t.app
+        .wait_for("Checks run automatically in smith/widgets")?;
+
+    // One button for both, so that the keyboard stays on it.
+    let button = t.app.screen().id("automatic-pause")?;
+    t.app.press("id:automatic-pause")?;
+    t.app.wait_for("Automatic progress is paused")?;
+    t.app.wait_for("Resume all")?;
+    assert_eq!(t.app.screen().id("automatic-pause")?, button);
+    t.app.press("id:automatic-pause")?;
+    t.app.wait_for("Pause all")?;
+    Ok(())
+}
+
+#[test]
 fn the_board_opens_the_original_screenshot_with_its_commit() -> Result<(), String> {
     let mut t = open(vec![], |_| {
         *BOARD.lock().unwrap() = Some(|board| {
@@ -2220,5 +2315,89 @@ fn the_board_opens_the_original_screenshot_with_its_commit() -> Result<(), Strin
     t.app.press("id:task-screenshot-close")?;
     t.app.press("id:task-open")?;
     t.app.wait_for("id:task-add-screenshot")?;
+    Ok(())
+}
+
+#[test]
+fn nobody_agrees_to_rules_that_are_not_on_the_page_yet() -> Result<(), String> {
+    let mut t = open(vec![], |_| {
+        *BOARD.lock().unwrap() = Some(|board| {
+            board.put_up();
+            board.is_reading.set(true);
+        });
+    });
+    t.enter_code()?;
+    t.app.press("id:code-board")?;
+    t.app.wait_for("id:task-open")?;
+    t.app.press("id:board-project")?;
+    t.app.press("text:/smith.widgets/")?;
+    t.app.press("id:project-rules")?;
+    t.app.wait_for("id:project-automatic-switch")?;
+    assert!(!t.app.screen().matches("id:project-rules")?);
+    let state = t
+        .app
+        .screen()
+        .accessibility_state("id:project-automatic-switch")?;
+    assert!(state.disabled);
+    Ok(())
+}
+
+#[test]
+fn a_task_says_what_boki_does_by_itself_and_why_it_stopped() -> Result<(), String> {
+    let mut t = open(vec![], |_| {
+        *BOARD.lock().unwrap() = Some(|board| {
+            board.put_up();
+            let check = &board.rules.borrow().as_ref().unwrap().checks[0].clone();
+            let step = AutoStep::Check {
+                check: check.name.clone(),
+                definition: check.definition(),
+            };
+            let intent = |record: u64, ground| Intent {
+                task: "task1".into(),
+                project: "test-project".into(),
+                candidate: Some("v1".into()),
+                record,
+                step: step.clone(),
+                ground,
+                at: 5,
+                // The one entry of the record that is a result has this id.
+                request: format!("e{record}"),
+            };
+            board.does.replace(Some(Automation {
+                on: true,
+                next: Next::NeedsYou(Some(AutoStep::AskReviews), Need::CostsModel),
+                begun: vec![intent(0, Ground::NotRun), intent(1, Ground::Unfinished)],
+            }));
+        });
+    });
+    t.enter_code()?;
+    t.app.press("id:code-board")?;
+    t.app.press("id:task-open")?;
+    t.app.wait_for("Waiting for you")?;
+    let why =
+        "The checks have passed. Asking reviewers uses your model quota, so Boki leaves it to you.";
+    t.app.wait_for(why)?;
+    t.app.press("id:automatic-steps")?;
+    t.app
+        .wait_for("text:/Passed · Attempt 2 of 3 · Started because the run before didn’t finish .* Version beef42/")?;
+    t.app
+        .wait_for("text:/No result · Attempt 1 of 3 · Started because there was no result yet/")?;
+    Ok(())
+}
+
+#[test]
+fn checks_that_wait_for_their_turn_can_be_called_off() -> Result<(), String> {
+    let mut t = open(vec![], |_| {
+        *BOARD.lock().unwrap() = Some(|board| {
+            board.put_up();
+            board.waits.set(true);
+        });
+    });
+    t.enter_code()?;
+    t.app.press("id:code-board")?;
+    t.app.press("id:task-open")?;
+    t.app.wait_for("Your checks are next")?;
+    assert!(t.app.screen().enabled("id:task-checks-stop")?);
+    assert!(!t.app.screen().matches("id:task-checks-run")?);
     Ok(())
 }

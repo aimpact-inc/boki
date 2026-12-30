@@ -16,18 +16,21 @@ use std::time::{Duration, Instant};
 use byok_platform::login_shell;
 use byok_platform::process_tree::ProcessTrees;
 use byok_platform::shell::bash;
-use byok_store::runs::{Place, RunStore as _, write_rows};
+use byok_store::StoreError;
+use byok_store::runs::{Place, RowChange, RowCheck, RunStore as _, write_rows};
 use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
 
 use super::Checking;
+use super::advance::{Failed, Place as Taken, Stop, Stopped, Waits};
 use super::controller::{Controller, blocking, error};
 use super::judge::now;
 use super::{candidate, checkout};
 use crate::command::{Git, Tools, is_ours, working_in};
-use crate::rows::{json_change, keys};
+use crate::rows::{MAX_CAS_RETRIES, json_change, keys};
 use crate::tasks::{
-    Basis, By, Check, Evidence, Fact, HostStep, Missing, Opinion, Outcome, Project, RECORD_FULL,
-    Step, TaskError, decide,
+    Basis, By, Candidate, Check, Evidence, Fact, HostStep, Missing, Opinion, Outcome, Project,
+    RECORD_FULL, Step, TaskError, decide,
 };
 
 const AREA: &str = "boki.check_run";
@@ -45,6 +48,8 @@ const TAIL_MAX: usize = 1 << 20;
 /// Of its end, for a person.
 const SHOWN_MAX: u64 = 32 * 1024;
 const OUTPUT: &str = "check-output";
+
+const NOT_NOW: &str = "This can’t be done with this task now.";
 
 pub(crate) type Environment = BTreeMap<OsString, OsString>;
 
@@ -97,67 +102,219 @@ pub(super) struct Runner {
     /// In place of the one of the login shell.
     environment: Option<Environment>,
     root: PathBuf,
-    now: Arc<Mutex<Option<Now>>>,
+    places: Arc<Mutex<Places>>,
+    /// Told when the place is free again after a check.
+    freed: Arc<Notify>,
     /// The task whose last result could not be kept, and why.
     unkept: Mutex<Option<(String, String)>>,
     closed: AtomicBool,
 }
 
+#[derive(Default)]
+struct Places {
+    now: Option<Now>,
+    /// In order. Those that can begin come before whatever Boki would do next.
+    asked: Vec<Asked>,
+    /// How many there ever were.
+    presses: u64,
+}
+
+/// The checks of a version that the user has asked for while Boki ran one by itself.
+#[derive(Clone)]
+pub(super) struct Asked {
+    /// Of the press.
+    id: u64,
+    pub task: String,
+    candidate: String,
+    /// At the press, see [`Press`].
+    stopped: Stopped,
+    failed: Failed,
+}
+
+/// Checks that the user has asked for and that have the place.
+struct Press {
+    task: String,
+    candidate: String,
+    done: Vec<String>,
+    /// What the user had stopped before the press, which lifts only that.
+    stopped: Stopped,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Who {
+    User,
+    Boki,
+}
+
 struct Now {
     task: String,
+    by: Who,
     /// None: between two checks.
     checking: Option<(String, Checking)>,
     stop: Arc<AtomicBool>,
 }
 
 /// The one place for a check.
-struct Turn(Arc<Mutex<Option<Now>>>);
+pub(super) struct Turn(Arc<Mutex<Places>>, Arc<Notify>);
+
+pub(super) type Entered = (Turn, Arc<AtomicBool>);
 
 impl Drop for Turn {
     fn drop(&mut self) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        let mut places = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = places.now.take();
+        drop(places);
+        // Nothing is different after one of Boki that began no check, and it would look for ever.
+        if now.is_some_and(|now| now.by == Who::User || now.checking.is_some()) {
+            self.1.notify_one();
+        }
     }
 }
 
 impl Runner {
-    pub fn new(root: &Path, environment: Option<Environment>) -> Self {
+    pub fn new(root: &Path, environment: Option<Environment>, freed: Arc<Notify>) -> Self {
         Self {
             environment,
             root: root.to_owned(),
-            now: Arc::default(),
+            places: Arc::default(),
+            freed,
             unkept: Mutex::default(),
             closed: AtomicBool::new(false),
         }
     }
 
-    fn with<T>(&self, read: impl FnOnce(&mut Option<Now>) -> T) -> T {
-        read(&mut self.now.lock().unwrap_or_else(PoisonError::into_inner))
+    fn with<T>(&self, read: impl FnOnce(&mut Places) -> T) -> T {
+        read(&mut self.places.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
-    fn enter(&self, task: &str) -> Option<(Turn, Arc<AtomicBool>)> {
-        self.with(|now| {
-            if now.is_some() || self.closed.load(Ordering::SeqCst) {
-                return None;
-            }
-            self.lose(None);
-            let stop = Arc::new(AtomicBool::new(false));
-            *now = Some(Now {
-                task: task.to_owned(),
-                checking: None,
-                stop: stop.clone(),
-            });
-            Some((Turn(self.now.clone()), stop))
+    fn take(&self, places: &mut Places, task: &str, by: Who) -> Option<Entered> {
+        if places.now.is_some() || self.closed.load(Ordering::SeqCst) {
+            return None;
+        }
+        if by == Who::User {
+            places.asked.retain(|it| it.task != task);
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        places.now = Some(Now {
+            task: task.to_owned(),
+            by,
+            checking: None,
+            stop: stop.clone(),
+        });
+        Some((Turn(self.places.clone(), self.freed.clone()), stop))
+    }
+
+    /// None: somebody has it, or the user comes first.
+    pub fn enter(&self, task: &str, by: Who) -> Option<Entered> {
+        let is_due = |it: &Asked| it.failed.until <= now();
+        self.with(|places| match by {
+            Who::Boki if places.asked.iter().any(is_due) => None,
+            _ => self.take(places, task, by),
         })
     }
 
+    /// For a press that has waited. None: somebody has the place, or the user has stopped it since.
+    fn enter_asked(&self, asked: &Asked) -> Option<Entered> {
+        self.with(|places| {
+            let waits = places.asked.iter().any(|it| it.id == asked.id);
+            waits.then(|| self.take(places, &asked.task, Who::User))?
+        })
+    }
+
+    /// Whether Boki has the place by itself.
+    fn is_automatic(&self) -> bool {
+        self.with(|places| places.now.as_ref().is_some_and(|now| now.by == Who::Boki))
+    }
+
+    pub fn is_free(&self) -> bool {
+        self.with(|places| places.now.is_none())
+    }
+
+    pub fn place(&self, task: &str) -> Taken {
+        self.with(|places| match &places.now {
+            None => Taken::Free,
+            Some(now) if now.task != task => Taken::Other,
+            Some(now) => match (now.by, &now.checking) {
+                (Who::User, _) => Taken::User,
+                (Who::Boki, None) => Taken::Free,
+                (Who::Boki, Some((request, _))) => Taken::Boki {
+                    request: request.clone(),
+                },
+            },
+        })
+    }
+
+    /// The press that is next, and when to try the first of those again that could not begin.
+    pub fn asked(&self) -> (Option<Asked>, Option<u64>) {
+        let now = now();
+        self.with(|places| {
+            let all = places.asked.iter();
+            let next = all.clone().find(|it| it.failed.until <= now).cloned();
+            let later = all.map(|it| it.failed.until).filter(|at| *at > now);
+            (next, later.min())
+        })
+    }
+
+    /// What could not begin is due at once.
+    pub fn look_anew(&self) {
+        let all = |places: &mut Places| places.asked.iter_mut().for_each(|it| it.failed.until = 0);
+        self.with(all);
+    }
+
+    /// What the press of the user for this task waits for.
+    pub fn waits(&self, task: &str) -> Option<Waits> {
+        self.with(|places| {
+            let asked = places.asked.iter().find(|it| it.task == task)?;
+            Some(match asked.failed.until {
+                at if at > now() => Waits::Until(at),
+                _ => Waits::Turn,
+            })
+        })
+    }
+
+    fn ask(&self, task: &str, candidate: &str, stopped: Stopped) {
+        self.with(|places| {
+            places.asked.retain(|it| it.task != task);
+            places.presses += 1;
+            places.asked.push(Asked {
+                id: places.presses,
+                task: task.to_owned(),
+                candidate: candidate.to_owned(),
+                stopped,
+                failed: Failed::default(),
+            });
+        });
+    }
+
+    pub fn put_off(&self, asked: &Asked, why: &TaskError) {
+        self.with(|places| {
+            let same = places.asked.iter_mut().find(|it| it.id == asked.id);
+            if let Some(same) = same {
+                same.failed = same.failed.again(why, now());
+            }
+        });
+    }
+
+    pub fn forget(&self, asked: &Asked) {
+        self.with(|places| places.asked.retain(|it| it.id != asked.id));
+    }
+
     pub fn checking(&self, task: &str) -> Option<Checking> {
-        self.with(|now| {
-            let now = now.as_ref().filter(|now| now.task == task)?;
+        self.with(|places| {
+            let now = places.now.as_ref().filter(|now| now.task == task)?;
             now.checking.as_ref().map(|(_, checking)| checking.clone())
         })
     }
 
-    fn lose(&self, unkept: Option<(String, String)>) {
+    fn show(&self, checking: Option<(String, Checking)>) {
+        self.with(|places| {
+            if let Some(now) = &mut places.now {
+                now.checking = checking;
+            }
+        });
+    }
+
+    pub fn lose(&self, unkept: Option<(String, String)>) {
         *self.unkept.lock().unwrap_or_else(PoisonError::into_inner) = unkept;
     }
 
@@ -167,9 +324,10 @@ impl Runner {
         Some(why.clone())
     }
 
-    pub fn stop(&self, task: &str) {
-        self.with(|now| {
-            if let Some(now) = now.as_ref().filter(|now| now.task == task) {
+    fn stop(&self, task: &str) {
+        self.with(|places| {
+            places.asked.retain(|it| it.task != task);
+            if let Some(now) = places.now.as_ref().filter(|now| now.task == task) {
                 now.stop.store(true, Ordering::SeqCst);
             }
         });
@@ -208,73 +366,142 @@ impl Controller {
         })
     }
 
-    async fn save_check(&self, started: &mut Started, open: bool) -> Result<(), TaskError> {
+    /// The other checks and rows are for the same commit.
+    async fn save_check(
+        &self,
+        started: &mut Started,
+        open: bool,
+        (checks, mut rows): (Vec<RowCheck>, Vec<RowChange>),
+    ) -> Result<(), TaskError> {
         let place = Place {
             index: OPEN.into(),
             group: String::new(),
             at: started.at,
         };
         let places = open.then_some(place).into_iter().collect();
-        let change = json_change(
+        rows.push(json_change(
             AREA,
             started.request.clone(),
             started.version,
             started,
             places,
-        )?;
-        write_rows(&*self.db, &self.tenant, vec![], vec![change]).await?;
+        )?);
+        write_rows(&*self.db, &self.tenant, checks, rows).await?;
         started.version = Some(started.version.unwrap_or(0) + 1);
         Ok(())
     }
 
-    /// Returns once the first one is on record. The gate is free while they run.
+    /// For a press of the user. Returns once the first one is on record, or waits for the end of a
+    /// check that Boki runs by itself. The gate is free while they run.
     pub(super) async fn run_checks(
         self: &Arc<Self>,
         task: &str,
         candidate: &str,
     ) -> Result<(), TaskError> {
+        let stopped = self.stopped(task).await?;
         self.tasks.verified_task(task).await?;
-        let busy = TaskError::Refused("Another check is still running.");
-        let Some((turn, stop)) = self.checks.enter(task) else {
-            return Err(busy);
+        if let Some(entered) = self.checks.enter(task, Who::User) {
+            return self.press(entered, task, candidate, stopped).await;
+        }
+        if !self.checks.is_automatic() {
+            return Err(TaskError::Refused("Another check is still running."));
+        }
+        let basis = self.tasks.basis(task).await?;
+        let verdict = decide(&basis.record, &self.facts(&basis).await?);
+        let version = verdict.candidate.as_ref();
+        if version.is_none_or(|it| it.id != candidate) {
+            return Err(TaskError::Stale);
+        }
+        if !verdict.allows(Step::RunChecks) {
+            return Err(TaskError::Refused(NOT_NOW));
+        }
+        self.checks.ask(task, candidate, stopped);
+        self.driver.nudge();
+        Ok(())
+    }
+
+    /// For a press that has waited. It does nothing when that is not its turn.
+    pub(super) async fn run_asked(self: &Arc<Self>, asked: &Asked) -> Result<(), TaskError> {
+        self.tasks.verified_task(&asked.task).await?;
+        let Some(entered) = self.checks.enter_asked(asked) else {
+            return Ok(());
         };
+        let stopped = asked.stopped.clone();
+        self.press(entered, &asked.task, &asked.candidate, stopped)
+            .await
+    }
+
+    async fn press(
+        self: &Arc<Self>,
+        (turn, stop): Entered,
+        task: &str,
+        candidate: &str,
+        stopped: Stopped,
+    ) -> Result<(), TaskError> {
         // This process runs none, so what is open was never put on record.
         self.recover_checks().await?;
-        let mut done = vec![];
-        let Some((basis, started)) = self.begin(task, candidate, &mut done).await? else {
-            return Err(TaskError::Refused("This can’t be done with this task now."));
+        let mut press = Press {
+            task: task.to_owned(),
+            candidate: candidate.to_owned(),
+            done: vec![],
+            stopped,
         };
+        let begun = self.begin(&mut press).await?;
+        let begun = begun.ok_or(TaskError::Refused(NOT_NOW))?;
         let this = self.clone();
         tokio::spawn(async move {
             let _turn = turn;
-            let mut next = Some((basis, started));
-            while let Some((basis, mut started)) = next.take() {
-                let ended = this.run_one(&basis.project, &mut started, &stop).await;
-                if let Err(why) = this.end_check(&mut started, ended).await {
-                    let unkept = (started.task.clone(), why.to_string());
-                    this.checks.lose(Some(unkept));
-                    return;
-                }
-                if stop.load(Ordering::SeqCst)
-                    || this.tasks.verified_task(&started.task).await.is_err()
+            let mut next = Some(begun);
+            while let Some((basis, started)) = next.take() {
+                if !this.run_to_end(&basis, started, &stop).await
+                    || stop.load(Ordering::SeqCst)
+                    || this.tasks.verified_task(&press.task).await.is_err()
                 {
                     return;
                 }
-                let begun = this.begin(&started.task, &started.candidate, &mut done);
-                next = begun.await.ok().flatten();
+                next = this.begin(&mut press).await.ok().flatten();
             }
         });
         Ok(())
     }
 
-    /// The next check of this version that is missing and not in `done`. None: there is none, or the
-    /// version is not to be checked any more.
-    async fn begin(
+    /// Remembered first, so that Boki doesn't begin it again by itself.
+    pub(super) async fn stop_checks(&self, task: &str) -> Result<(), TaskError> {
+        let candidate = match self.checks.checking(task) {
+            Some(checking) => Some(checking.candidate),
+            None => {
+                let record = self.tasks.evidence().record(task).await?;
+                record.candidate().map(|it| it.id.clone())
+            }
+        };
+        let stop = Stop {
+            candidate,
+            run: None,
+        };
+        let remembered = self.remember_stop(task, stop).await;
+        self.checks.stop(task);
+        remembered
+    }
+
+    /// Whether its result is on record.
+    pub(super) async fn run_to_end(
         &self,
-        task: &str,
-        candidate: &str,
-        done: &mut Vec<String>,
-    ) -> Result<Option<(Basis, Started)>, TaskError> {
+        basis: &Basis,
+        mut started: Started,
+        stop: &Arc<AtomicBool>,
+    ) -> bool {
+        let ended = self.run_one(&basis.project, &mut started, stop).await;
+        let kept = self.end_check(&mut started, ended).await;
+        if let Err(why) = &kept {
+            self.checks.lose(Some((started.task, why.to_string())));
+        }
+        kept.is_ok()
+    }
+
+    /// The next check of this version that is missing and not done. None: there is none, or the
+    /// version is not to be checked any more.
+    async fn begin(&self, press: &mut Press) -> Result<Option<(Basis, Started)>, TaskError> {
+        let (task, candidate) = (press.task.as_str(), press.candidate.as_str());
         let _guard = self.gate.lock().await;
         let basis = self.tasks.basis(task).await?;
         let verdict = decide(&basis.record, &self.facts(&basis).await?);
@@ -285,7 +512,7 @@ impl Controller {
             return Ok(None);
         }
         let mut missing = verdict.missing.iter().filter_map(|missing| match missing {
-            Missing::Check { check, .. } if !done.contains(check) => Some(check),
+            Missing::Check { check, .. } if !press.done.contains(check) => Some(check),
             _ => None,
         });
         let rules = basis.rules.get();
@@ -296,15 +523,38 @@ impl Controller {
         let Some(check) = check.cloned() else {
             return Ok(None);
         };
-        done.push(check.name.clone());
+        press.done.push(check.name.clone());
         let mut token = [0u8; 16];
         getrandom::fill(&mut token).map_err(error)?;
         let request = format!("check-{:032x}", u128::from_le_bytes(token));
+        // The user says with the press that Boki may go on, so that is in the same commit.
+        let mut begun = Err(StoreError::Conflict.into());
+        for _ in 0..MAX_CAS_RETRIES {
+            let lifts = self.lift_stop(task, &press.stopped).await?;
+            begun = self
+                .open_check(task, version, check.clone(), request.clone(), lifts)
+                .await;
+            if !matches!(begun, Err(TaskError::Store(StoreError::Conflict))) {
+                break;
+            }
+        }
+        Ok(Some((basis, begun?)))
+    }
+
+    /// Puts a check on record that is about to run, and `with` it whatever belongs to it.
+    pub(super) async fn open_check(
+        &self,
+        task: &str,
+        version: &Candidate,
+        check: Check,
+        request: String,
+        with: (Vec<RowCheck>, Vec<RowChange>),
+    ) -> Result<Started, TaskError> {
         let root = self.root.canonicalize().map_err(error)?;
         let mut started = Started {
             format: FORMAT,
             task: task.to_owned(),
-            candidate: candidate.to_owned(),
+            candidate: version.id.clone(),
             commit: version.commit.clone(),
             copy: root.join("worktrees").join(&request),
             owner: None,
@@ -315,18 +565,18 @@ impl Controller {
             version: None,
         };
         // Before the row, which is taken for one of a crash unless it is known here.
-        self.checks.with(|now| {
-            if let Some(now) = now {
-                let checking = Checking {
-                    candidate: started.candidate.clone(),
-                    check: started.check.name.clone(),
-                    since: started.at,
-                };
-                now.checking = Some((started.request.clone(), checking));
-            }
-        });
-        self.save_check(&mut started, true).await?;
-        Ok(Some((basis, started)))
+        let checking = Checking {
+            candidate: started.candidate.clone(),
+            check: started.check.name.clone(),
+            since: started.at,
+        };
+        self.checks.lose(None);
+        self.checks.show(Some((started.request.clone(), checking)));
+        let saved = self.save_check(&mut started, true, with).await;
+        if saved.is_err() {
+            self.checks.show(None);
+        }
+        saved.map(|()| started)
     }
 
     async fn run_one(
@@ -355,7 +605,11 @@ impl Controller {
             return ended;
         };
         started.owner = Some(owner);
-        if self.save_check(started, true).await.is_err() {
+        if self
+            .save_check(started, true, Default::default())
+            .await
+            .is_err()
+        {
             return Ended::unfinished(&kept(&started.copy));
         }
         let (tools, project, started) = (self.tools(), project.clone(), started.clone());
@@ -393,13 +647,13 @@ impl Controller {
                 Ok(_) | Err(TaskError::Refused(RECORD_FULL)) => {}
                 Err(error @ (TaskError::Refused(_) | TaskError::OtherBoki)) => {
                     // It would be refused again each time, and an open one holds up all projects.
-                    self.save_check(started, false).await?;
+                    self.save_check(started, false, Default::default()).await?;
                     return Err(error);
                 }
                 Err(error) => return Err(error),
             }
         }
-        self.save_check(started, false).await
+        self.save_check(started, false, Default::default()).await
     }
 
     /// What was running when Boki broke off proves nothing. Its processes are ended first.
@@ -415,8 +669,8 @@ impl Controller {
         });
         let ended = ended.await.is_ok();
         for started in open {
-            let mine = self.checks.with(|now| {
-                let checking = now.as_ref().and_then(|now| now.checking.as_ref());
+            let mine = self.checks.with(|places| {
+                let checking = places.now.as_ref().and_then(|now| now.checking.as_ref());
                 checking.is_some_and(|(request, _)| *request == started.request)
             });
             // One that can't be put on record must not hold up the checks of all other tasks.
@@ -468,12 +722,13 @@ impl Controller {
 
     /// Ends the check and the review that run, and waits until that is on record.
     pub(crate) async fn close(&self) {
+        self.driver.close();
         self.close_reviews().await;
         self.checks.closed.store(true, Ordering::SeqCst);
         let until = Instant::now() + 3 * END_WITHIN;
-        while self.checks.with(|now| {
-            now.as_ref()
-                .map(|now| now.stop.store(true, Ordering::SeqCst))
+        while self.checks.with(|places| {
+            let now = places.now.as_ref();
+            now.map(|now| now.stop.store(true, Ordering::SeqCst))
                 .is_some()
         }) && Instant::now() < until
         {

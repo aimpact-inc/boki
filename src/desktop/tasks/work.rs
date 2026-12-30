@@ -3,7 +3,7 @@
 
 use nsh_core::prelude::*;
 
-use super::{Desk, controls, delivery, rebase, review};
+use super::{Desk, automatic, controls, delivery, rebase, review};
 use crate::managed::{Work, WorkAction};
 use crate::tasks::{
     By, CheckGap, Evidence, Fact, Missing, Outcome, Stage, Step, StoredRules, Task, TaskState,
@@ -31,7 +31,7 @@ pub(super) fn stage(stage: Stage) -> &'static str {
     }
 }
 
-fn outcome(outcome: Outcome) -> &'static str {
+pub(super) fn outcome(outcome: Outcome) -> &'static str {
     match outcome {
         Outcome::Passed => "work.passed",
         Outcome::Unfinished => "work.unfinished",
@@ -93,6 +93,9 @@ pub(super) fn panel(d: Desk, task: Task) -> impl IntoElement {
                 return view().into_element();
             };
             let mut all = view().app_class("gap-5").child(judged(d, &work));
+            if let Some(automatic) = automatic::section_of(d, &work) {
+                all = all.child(automatic);
+            }
             if let Some(checks) = checks(d, &work) {
                 all = all.child(checks);
             }
@@ -191,7 +194,7 @@ fn actions(d: Desk, work: &Work) -> impl IntoElement {
         return all;
     }
     let task = work.basis.task.clone();
-    if work.checking.is_some() {
+    if work.checking.is_some() || work.checks_wait.is_some() {
         all = all.child(quiet_btn(
             "task-checks-stop",
             move || tr("work.stopChecks"),
