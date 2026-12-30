@@ -486,6 +486,9 @@ async fn no_program_of_the_project_runs_and_no_setting_changes_the_result() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    // As when it is ended while a program merges.
+    let left = r#"case "$*" in *merge-tree*) : >.merge_file_left;; esac"#;
+    shop.around("after", left);
 async fn what_boki_cannot_do_right_is_refused_with_its_reason() {
     let stage = Bench::new(0, false).await;
     let (shop, repo) = (&stage.shop, &stage.shop.repo);
@@ -495,6 +498,9 @@ async fn what_boki_cannot_do_right_is_refused_with_its_reason() {
     let start = shop.tip();
     let back = || git(repo, &["reset", "-q", "--hard", &start]);
 
+    assert!(repo.join(".git/.merge_file_left").exists());
+    assert_eq!(git(repo, &["status", "--porcelain", "--ignored"]), "");
+    shop.calm();
     stage.move_on(|repo| write(&repo.join("other.txt"), "1\n"));
     shop.around("before", r#"case "$*" in *merge-tree*) exit 129;; esac"#);
     let why = "Boki needs Git 2.41 or newer to put this change on the new base.";

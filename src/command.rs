@@ -296,13 +296,25 @@ impl Git {
         let own = ["rev-parse", "--path-format=absolute", "--git-path"];
         let own = self.read(folder, &[&own[..], &["info/attributes"]].concat())?;
         let own = PathBuf::from(OsStr::from_bytes(own.strip_suffix(b"\n").unwrap_or(&own)));
-        match fs::read(own) {
+        let common = own.ancestors().nth(2).ok_or(Fault)?;
+        match fs::read(&own) {
             Ok(own) if own.windows(11).any(|it| it == b"merge=union") => return Ok(Merged::Joins),
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => return Err(Fault),
         }
-        let mut command = self.command(folder);
+        // Where Git calls a program that merges, which can be there although none may run, it leaves
+        // files beside it for a moment, or for good when it is ended. None of them is for the folder
+        // of the user. There is nothing in this one that the options don't say.
+        let given = |option: &str| {
+            let mut option = OsString::from(option);
+            option.push(common);
+            option
+        };
+        let mut command = self.command(common);
+        command.arg(given("--git-dir="));
+        command.arg(given("--work-tree="));
+        command.env("GIT_ATTR_NOSYSTEM", "1");
         for setting in SETTINGS {
             command.args(["-c", setting]);
         }
