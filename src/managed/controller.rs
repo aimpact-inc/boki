@@ -10,7 +10,9 @@ use crate::tasks::{
     Agent, By, Project, ReviewProfile, Step, Task, TaskAction, TaskChange, TaskError, TaskState,
     TaskStore, decide,
 };
-use byok_bot_collaboration::{PersonId, ThreadId, rules::Ending, views::Views};
+use byok_bot_collaboration::rules::{Ending, Source};
+use byok_bot_collaboration::views::{PAGE_MAX, TurnView, Views, Which};
+use byok_bot_collaboration::{PersonId, ThreadId, TurnId};
 use byok_kernel::TenantId;
 use byok_store::{
     SqliteStore,
@@ -221,6 +223,16 @@ impl Controller {
             .await?
             .filter(|r| r.report.thread == thread)
             .ok_or(TaskError::Stale)
+    }
+    /// The first one is the run, because Boki asks for it when it opens the thread. The main
+    /// conversation can add others, also in words from a phone: none of them may work here or tell
+    /// how the run has ended.
+    pub(super) async fn turns(&self, thread: &ThreadId) -> Result<Vec<TurnView>, TaskError> {
+        let from = Which::After(0);
+        let turns = self
+            .views
+            .turns(&self.tenant, &self.owner, thread, from, PAGE_MAX);
+        Ok(turns.await.map_err(error)?.items)
     }
     pub(super) async fn save(
         &self,
@@ -675,7 +687,12 @@ impl Controller {
             .thread(&self.tenant, &self.owner, &thread)
             .await
             .map_err(error)?;
-        let turn_open = tv.thread.running().is_some() || tv.thread.next().is_some();
+        let turns = self.turns(&thread).await?;
+        let own = turns.first();
+        let is_own = |turn: &TurnId| own.is_some_and(|own| own.turn.id == *turn);
+        let running = tv.thread.running().is_some_and(|it| is_own(&it.turn));
+        let queued = tv.thread.queue().iter().find(|it| is_own(&it.turn));
+        let turn_open = running || queued.is_some();
         if let Some(launch) = &run.launch {
             match execution::inspect(launch).await.map_err(error)? {
                 Some(mut receipt) => {
@@ -689,7 +706,7 @@ impl Controller {
                     run.report.terminal = Some(receipt.address.clone());
                     let finished = receipt.finished;
                     if !finished {
-                        if run.report.phase == Phase::Stopping && tv.thread.running().is_none() {
+                        if run.report.phase == Phase::Stopping && !running {
                             execution::stop(launch, &receipt).await.map_err(error)?;
                             receipt.finished = true;
                             run.receipt = Some(receipt);
@@ -704,7 +721,7 @@ impl Controller {
                         run.receipt = Some(receipt);
                     }
                 }
-                None if tv.thread.running().is_some() && run.receipt.is_none() => return Ok(()),
+                None if running && run.receipt.is_none() => return Ok(()),
                 None if turn_open => {
                     return Err(error(
                         "The Worker receipt is missing. Do not restart this task yet.",
@@ -721,14 +738,14 @@ impl Controller {
             }
         }
         if turn_open {
-            if tv.thread.next().is_some_and(|q| q.block.is_some()) {
+            if queued.is_some_and(|q| q.block.is_some()) {
                 return Err(error(
                     "Execution is blocked. Check your model or stop this task.",
                 ));
             }
             return Ok(());
         }
-        let Some(last) = tv.thread.last() else {
+        let Some(end) = own.and_then(|own| own.end.as_ref()) else {
             if run.launch.is_some() && run.report.phase == Phase::Stopping {
                 run.set(Phase::Stopped, "Stopped. The working copy is retained.");
                 return Ok(());
@@ -737,12 +754,17 @@ impl Controller {
                 "No confirmed execution. Stop to close this request without replaying it.",
             ));
         };
-        match &last.ending {
+        // The agent wanted another turn for the rest of its work, and gets none.
+        let is_unfinished = turns
+            .iter()
+            .any(|it| matches!(&it.turn.source, Source::Bot { thread: by, .. } if *by == thread));
+        match &end.ending {
             Ending::Succeeded { .. }
-                if run
-                    .receipt
-                    .as_ref()
-                    .is_some_and(|r| r.finished && r.exit_code == Some(0)) =>
+                if !is_unfinished
+                    && run
+                        .receipt
+                        .as_ref()
+                        .is_some_and(|r| r.finished && r.exit_code == Some(0)) =>
             {
                 run.set(Phase::Collecting, "Making a version of the changes");
             }

@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+use boki_app::bridge::PersonalHostBridge;
 use boki_app::managed::{Action, Phase, WorkAction};
 use boki_app::tasks::{
     Brief, By, Candidate, Check, CheckGap, Missing, Outcome, Rules, Stage, TaskAction, TaskChange,
@@ -17,6 +18,7 @@ use boki_app::tasks::{
 use byok_store::SqliteStore;
 use byok_store::runs::{RunStore as _, write_rows};
 use common::code::Launched;
+use common::model::SUBMIT;
 use common::shop::*;
 use serde_json::{Value, json};
 
@@ -578,6 +580,139 @@ async fn the_main_conversation_is_told_nothing_of_a_code_run() {
         words.map(|word| told.contains(word))
     });
     assert_eq!(known, [[false; 4]; 2]);
+    host.shutdown().await;
+}
+
+/// The model of the main conversation asks for one more turn in this thread. Phones can write to the
+/// main conversation, so that these can be words from there.
+async fn intrude(host: &PersonalHostBridge, thread: &str, words: &str) {
+    let more = json!({"message_thread": [{"threadId": thread, "text": words}]});
+    let now = byok_remote::now_unix_ms();
+    host.submit_owner_message(
+        "thread-main",
+        words,
+        None,
+        &doing(&[call(SUBMIT, more)]),
+        now,
+    )
+    .await
+    .unwrap();
+    until("the main conversation has answered", async || {
+        let now = host.snapshot().await.unwrap();
+        let asked = now.messages.iter().find(|it| it.text.contains(words))?;
+        let turn = asked.turn_id.clone();
+        let mut all = now.messages.iter();
+        all.any(|it| it.turn_id == turn && it.author_kind == "assistant")
+            .then_some(())
+    })
+    .await;
+}
+
+/// Turns of this thread that no device took on.
+async fn declined(host: &PersonalHostBridge, thread: &str, count: usize) {
+    until("the turn is refused", async || {
+        let all = host.snapshot().await.unwrap().messages.into_iter();
+        let failed = all.filter(|it| it.thread_id == thread && it.author_kind == "system");
+        (failed.count() == count).then_some(())
+    })
+    .await;
+}
+
+/// Whether the model of a Code run got these words.
+fn worked_on(shop: &Shop, words: &str) -> bool {
+    let sent = shop.model.requests().into_iter();
+    sent.map(|it| it["messages"].to_string())
+        .any(|it| it.contains("You are another thread.") && it.contains(words))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_of_the_main_conversation_changes_nothing_about_a_run() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let project = shop.project(&host).await;
+    let calls = [makes("a.txt", "a"), runs("echo swordfish")];
+    let task = create(&host, &project, "Alone", None, &calls).await;
+    let begun = host.manage(&task.id, task.revision, Action::Start).await;
+    let thread = begun.unwrap().unwrap().thread;
+    until("the run asks for its first tool", async || {
+        let asks = host.snapshot().await.unwrap().pending_approvals;
+        asks.iter().any(|ask| ask.thread_id == thread).then_some(())
+    })
+    .await;
+    intrude(&host, &thread, "words-during").await;
+
+    let report = end(&host, &task).await;
+    assert_eq!(report.phase, Phase::Ended, "{report:?}");
+    assert!(report.diff.contains("a.txt"), "{report:?}");
+    let version = look(&host, &task).await.verdict.candidate;
+    assert!(version.is_some());
+    declined(&host, &thread, 1).await;
+
+    intrude(&host, &thread, "words-after").await;
+    declined(&host, &thread, 2).await;
+    assert_eq!(inspect(&host, &task).await, report);
+    assert_eq!(look(&host, &task).await.verdict.candidate, version);
+    assert_eq!(shop.code.launches(), 1);
+    assert!(worked_on(&shop, "swordfish"));
+    assert!(!worked_on(&shop, "words-"));
+    // It hears that these turns came to nothing, and nothing of what the run did.
+    let news = until("the main conversation hears of both", async || {
+        let sent = shop.model.requests().into_iter();
+        sent.map(|it| it["messages"].to_string())
+            .find(|it| it.matches("# News of your threads").count() == 2)
+    })
+    .await;
+    assert!(
+        !news.contains("swordfish") && !news.contains("a.txt"),
+        "{news}"
+    );
+    host.shutdown().await;
+}
+
+/// The run fails before its launch, and its thread has another turn that waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_other_turn_takes_the_place_of_a_run_that_did_not_begin() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let project = shop.project(&host).await;
+    let task = create(&host, &project, "Alone", None, &[makes("a.txt", "a")]).await;
+    // Once there is a copy, the next one who asks GitHub is the Device, right before the launch.
+    let root = shop.root.display();
+    shop.code.hook(&format!(
+        "if [ ! -e '{root}/asked' ] && [ -n \"$(ls '{root}/state/worktrees' 2>/dev/null)\" ]; then
+            touch '{root}/asked'
+            while [ ! -e '{root}/go' ] && [ -d '{root}' ]; do sleep 0.05; done
+            exit 1
+        fi"
+    ));
+    let begun = host.manage(&task.id, task.revision, Action::Start).await;
+    let thread = begun.unwrap().unwrap().thread;
+    until("the Device asks GitHub", async || {
+        shop.root.join("asked").exists().then_some(())
+    })
+    .await;
+    intrude(&host, &thread, "words-instead").await;
+    write(&shop.root.join("go"), "");
+
+    declined(&host, &thread, 2).await;
+    let report = end(&host, &task).await;
+    assert_eq!(report.phase, Phase::Failed, "{report:?}");
+    assert_eq!(shop.code.launches(), 0);
+    assert!(!worked_on(&shop, "words-instead"));
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_that_wants_another_turn_makes_no_version() {
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let project = shop.project(&host).await;
+    let more = json!({"continue_thread": {"request": "The rest"}});
+    let calls = [makes("a.txt", "a"), call(SUBMIT, more)];
+    let task = create(&host, &project, "Halves", None, &calls).await;
+    let report = attempt(&host, &task, Action::Start).await;
+    assert_eq!(report.phase, Phase::Failed, "{report:?}");
+    assert_eq!(shop.code.launches(), 1);
     host.shutdown().await;
 }
 
