@@ -317,6 +317,11 @@ pub enum AgentState {
 pub struct AgentModel {
     pub id: String,
     pub name: SharedString,
+    /// How long it can think, in the order and the words of the agent. Empty when it has no choice.
+    pub efforts: Vec<String>,
+    pub default_effort: Option<String>,
+    /// The agent uses this one when nobody names a model.
+    pub is_default: bool,
 }
 
 /// What a Bot names when it uses an agent of this computer.
@@ -376,6 +381,22 @@ impl LocalAgent {
     /// Whether it can be asked for `model`. Before it has listed its models only it can tell.
     pub fn offers(&self, model: &str) -> bool {
         self.models.is_empty() || self.models.iter().any(|m| m.id == model)
+    }
+
+    /// The one that answers for `model`, or for no name at all, as far as the agent has said.
+    pub fn model(&self, model: Option<&str>) -> Option<&AgentModel> {
+        self.models
+            .iter()
+            .find(|m| model.map_or(m.is_default, |model| m.id == model))
+    }
+
+    /// Whether `model` can think for `effort`. Before it has listed its models only it can tell.
+    pub fn takes_effort(&self, model: Option<&str>, effort: &str) -> bool {
+        self.effort
+            && (self.models.is_empty()
+                || self
+                    .model(model)
+                    .is_some_and(|m| m.efforts.iter().any(|level| level == effort)))
     }
 
     /// Why it cannot take a turn. These are whole sentences that `said.*` has in every language.

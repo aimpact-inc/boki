@@ -7,7 +7,7 @@ use nsh_design::toast_error;
 
 use super::nav::{Editor, Nav, ProfileTab, new_id};
 use super::{chat, thread_row};
-use crate::board::{Agent, BoardAction, Control, LeadModel, ThreadInfo, ThreadOp};
+use crate::board::{Agent, BoardAction, Control, Effort, LeadModel, ThreadInfo, ThreadOp};
 use crate::conversation::thread_name;
 use crate::store::{
     BokiState, BokiStore, DesktopTab, LocalAgent, ProviderKeyState, ThreadKind, ThreadStatus,
@@ -155,38 +155,185 @@ fn model_picks(
     models.iter().flat_map(of_model).collect()
 }
 
-/// Which model answers for the bot of this chat, and which ones do its other work.
-pub fn model_pick(nav: Nav, test_id: &'static str, quiet: bool) -> impl IntoElement {
+fn models_of(s: &BokiState) -> Vec<Model> {
+    let keyed = s.providers.iter().map(|p| Model {
+        id: p.name.to_string(),
+        name: p.name.clone(),
+        label: format!("{} · {}", p.name, p.model).into(),
+        enabled: p.key_state != ProviderKeyState::Missing,
+        kinds: Vec::new(),
+    });
+    let local = s
+        .agents
+        .iter()
+        .filter(|a| a.state != crate::store::AgentState::DetectedOnly)
+        .map(|a| Model {
+            id: a.choice(),
+            name: service_name(&a.id),
+            label: service_name(&a.id),
+            enabled: a.refusal().is_none(),
+            kinds: a
+                .models
+                .iter()
+                .map(|m| (a.choice_of(&m.id), m.name.clone()))
+                .collect(),
+        });
+    keyed.chain(local).collect()
+}
+
+/// What the bot answers with, by name.
+fn model_title(s: &BokiState, models: &[Model], chosen: Option<&str>) -> SharedString {
+    let Some(chosen) = chosen else {
+        let auto = s.agents.iter().find(|a| a.works_unchosen());
+        return auto.filter(|_| s.providers.is_empty()).map_or_else(
+            || tr("bots.defaultModel"),
+            |a| crate::trf!("agents.auto", name = service_name(&a.id)),
+        );
+    };
+    models.iter().find(|p| p.holds(chosen)).map_or_else(
+        || service_name(LocalAgent::chosen(chosen).map_or(chosen, |choice| choice.agent)),
+        |p| p.name_of(chosen),
+    )
+}
+
+/// What answers for a bot, as the Host settles it when the owner has chosen nothing.
+fn seat_of(s: &BokiState, chosen: Option<String>) -> Option<String> {
+    chosen.or_else(|| {
+        if s.providers.is_empty() {
+            let mut agents = s.agents.iter();
+            return agents.find(|a| a.works_unchosen()).map(LocalAgent::choice);
+        }
+        let mut keyed = s.providers.iter();
+        let ready = keyed.find(|p| p.key_state != ProviderKeyState::Missing);
+        ready.map(|p| p.name.to_string())
+    })
+}
+
+/// How long a model thinks. The levels are the agent's own, so one without a name here keeps its word.
+fn effort_name(level: &str) -> SharedString {
+    match level {
+        "low" => tr("effort.low"),
+        "medium" => tr("effort.medium"),
+        "high" => tr("effort.high"),
+        "xhigh" => tr("effort.xhigh"),
+        "max" => tr("effort.max"),
+        other => other.to_owned().into(),
+    }
+}
+
+/// The model of this chat and how long it thinks. Another agent is chosen in the profile of the bot,
+/// so only the models of the one that answers are here.
+pub fn chat_model_pick(nav: Nav) -> impl IntoElement {
     let store = nav.store;
     dynamic(move || {
         let Some(bot) = nav.active() else {
             return view().into_element();
         };
-        let models = store.read(|s| {
-            let keyed = s.providers.iter().map(|p| Model {
-                id: p.name.to_string(),
-                name: p.name.clone(),
-                label: format!("{} · {}", p.name, p.model).into(),
-                enabled: p.key_state != ProviderKeyState::Missing,
-                kinds: Vec::new(),
-            });
-            let local = s
-                .agents
-                .iter()
-                .filter(|a| a.state != crate::store::AgentState::DetectedOnly)
-                .map(|a| Model {
-                    id: a.choice(),
-                    name: service_name(&a.id),
-                    label: service_name(&a.id),
-                    enabled: a.refusal().is_none(),
-                    kinds: a
-                        .models
-                        .iter()
-                        .map(|m| (a.choice_of(&m.id), m.name.clone()))
-                        .collect(),
-                });
-            keyed.chain(local).collect::<Vec<_>>()
+        let (chosen, effort) = nav.board.with(|b| {
+            (
+                b.automation.models.get(&bot.id).cloned(),
+                b.automation.efforts.get(&bot.id).cloned(),
+            )
         });
+        let (models, title, seat) = store.read(|s| {
+            let models = models_of(s);
+            let title = model_title(s, &models, chosen.as_deref());
+            (models, title, seat_of(s, chosen.clone()))
+        });
+        let agent = seat.as_deref().and_then(LocalAgent::chosen);
+        let effort = effort.filter(|it| Some(&it.provider) == seat.as_ref());
+
+        let pick = |choice: &str, name: SharedString, enabled: bool| {
+            let (id, provider) = (bot.id.clone(), choice.to_owned());
+            Pick::choice(name, seat.as_deref() == Some(choice), move || {
+                nav.manage(Control::Model {
+                    bot: id.clone(),
+                    provider: Some(provider.clone()),
+                });
+            })
+            .disabled(!enabled)
+        };
+        let mut picks = Vec::new();
+        if agent.is_some() {
+            let own = models
+                .iter()
+                .find(|m| seat.as_deref().is_some_and(|seat| m.holds(seat)));
+            if let Some(own) = own {
+                picks.push(Pick::Title(own.label.clone()));
+                picks.push(pick(&own.id, tr("bots.defaultModel"), own.enabled));
+                let kinds = own.kinds_with(seat.as_deref()).into_iter();
+                picks.extend(kinds.map(|(id, name)| pick(&id, name, own.enabled)));
+            }
+        } else {
+            let keyed = models
+                .iter()
+                .filter(|m| LocalAgent::chosen(&m.id).is_none());
+            picks.extend(keyed.map(|m| pick(&m.id, m.label.clone(), m.enabled)));
+        }
+
+        let offered = agent.and_then(|agent| {
+            store.read(|s| {
+                let local = s.agents.iter().find(|a| a.id == agent.agent && a.effort)?;
+                let model = local.model(agent.model)?;
+                Some((model.efforts.clone(), model.default_effort.clone()))
+            })
+        });
+        let (levels, usual) = offered.unwrap_or_default();
+        // One that the model has stopped offering stays here, so that the owner can take it back.
+        if let Some(provider) = seat
+            .clone()
+            .filter(|_| !levels.is_empty() || effort.is_some())
+        {
+            let now = effort.as_ref().map(|it| it.level.clone());
+            let line = |name: SharedString, level: Option<String>| {
+                let (id, provider) = (bot.id.clone(), provider.clone());
+                Pick::choice(name, now == level, move || {
+                    let choice = level.clone().map(|level| Effort {
+                        provider: provider.clone(),
+                        level,
+                    });
+                    nav.manage(Control::Effort {
+                        bot: id.clone(),
+                        choice,
+                    });
+                })
+            };
+            let usual = usual.map_or_else(
+                || tr("effort.default"),
+                |level| trf!("effort.defaultOf", level = effort_name(&level)),
+            );
+            let mut lines = vec![line(usual.clone(), None)];
+            lines.extend(
+                levels
+                    .iter()
+                    .map(|level| line(effort_name(level), Some(level.clone()))),
+            );
+            let current = now.as_deref().map_or(usual, effort_name);
+            picks.push(Pick::More {
+                id: "bot-effort",
+                label: trf!("effort.now", level = current),
+                picks: lines,
+            });
+        }
+        picks.push(Pick::link("bots.changeAgent", move || {
+            nav.open_profile(ProfileTab::Persona);
+        }));
+        let title = match &effort {
+            Some(it) => format!("{title} · {}", effort_name(&it.level)).into(),
+            None => title,
+        };
+        pick_btn_at(Align::End, "bot-model", true, title, picks).into_element()
+    })
+}
+
+/// Which model or agent answers for the bot, and which ones do its other work.
+pub fn model_pick(nav: Nav) -> impl IntoElement {
+    let store = nav.store;
+    dynamic(move || {
+        let Some(bot) = nav.active() else {
+            return view().into_element();
+        };
+        let models = store.read(models_of);
         let (model, worker, tasks, summaries, chief) = nav.board.with(|b| {
             let leads = b
                 .chiefs
@@ -200,26 +347,7 @@ pub fn model_pick(nav: Nav, test_id: &'static str, quiet: bool) -> impl IntoElem
                 leads.then(|| b.automation.chief_models.get(&bot.id).cloned()),
             )
         });
-        let title = model.clone().map_or_else(
-            || {
-                store.read(|s| {
-                    if !s.providers.is_empty() {
-                        return tr("bots.defaultModel");
-                    }
-                    s.agents.iter().find(|a| a.works_unchosen()).map_or_else(
-                        || tr("bots.defaultModel"),
-                        |a| crate::trf!("agents.auto", name = service_name(&a.id)),
-                    )
-                })
-            },
-            |m| {
-                let known = models.iter().find(|p| p.holds(&m));
-                known.map_or_else(
-                    || service_name(LocalAgent::chosen(&m).map_or(&*m, |choice| choice.agent)),
-                    |p| p.name_of(&m),
-                )
-            },
-        );
+        let title = store.read(|s| model_title(s, &models, model.as_deref()));
         let choices = |now: Option<String>,
                        first: SharedString,
                        set: fn(String, Option<String>) -> Control| {
@@ -309,7 +437,7 @@ pub fn model_pick(nav: Nav, test_id: &'static str, quiet: bool) -> impl IntoElem
         picks.push(Pick::link("bots.models", move || {
             store.set_desktop_tab(DesktopTab::Providers);
         }));
-        pick_btn_at(Align::End, test_id, quiet, title, picks).into_element()
+        pick_btn_at(Align::End, "profile-model", false, title, picks).into_element()
     })
 }
 

@@ -5478,7 +5478,7 @@ async fn installed_agents_answer_without_a_model_and_one_for_tasks_waits_for_its
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_agent_answers_and_takes_tasks_with_the_model_that_the_owner_chose() {
-    use boki_app::board::{BoardAction::Manage, Control};
+    use boki_app::board::{BoardAction::Manage, Control, Effort};
     let tmp = TempDir::new().expect("tempdir");
     let root = tmp.path().canonicalize().expect("canonical root");
     let tenant = TenantId::new("tenant-agent-models").expect("tenant");
@@ -5525,6 +5525,54 @@ async fn an_agent_answers_and_takes_tasks_with_the_model_that_the_owner_chose() 
     }
     let gone = host.board_action(model("agent:claude:gone")).await;
     assert!(gone.is_err());
+
+    let effort = |provider: &str, level: &str| {
+        Manage(Control::Effort {
+            bot: "boki".into(),
+            choice: Some(Effort {
+                provider: provider.into(),
+                level: level.into(),
+            }),
+        })
+    };
+    let large = "agent:claude:large";
+    host.board_action(model(large)).await.unwrap();
+    // The model has no such level, and the bot uses no such model.
+    for refused in [effort(large, "high"), effort("agent:claude", "ultra")] {
+        assert!(host.board_action(refused).await.is_err());
+    }
+    host.board_action(effort(large, "ultra")).await.unwrap();
+    for (turn, (choice, answer)) in [
+        (large, "claude thinks: ultra"),
+        // It was chosen for another model.
+        ("agent:claude:vendor/small:1", "claude thinks: its own"),
+        (large, "claude thinks: ultra"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        host.board_action(model(choice)).await.unwrap();
+        let key = format!("rk-effort-{turn}");
+        host.submit_owner_message("thread-main", &key, None, "[[effort]]", 1)
+            .await
+            .expect("submit");
+        let reply = until(&host, 20, |snap| replied(snap, turn + 3)).await;
+        assert_eq!(reply, answer);
+    }
+    // A bot whose owner has chosen no model thinks as chosen for the one that answers.
+    let own = Manage(Control::Model {
+        bot: "boki".into(),
+        provider: None,
+    });
+    host.board_action(own).await.unwrap();
+    host.board_action(effort("agent:claude", "low"))
+        .await
+        .unwrap();
+    host.submit_owner_message("thread-main", "rk-effort-own", None, "[[effort]]", 1)
+        .await
+        .expect("submit");
+    let reply = until(&host, 20, |snap| replied(snap, 6)).await;
+    assert_eq!(reply, "claude thinks: low");
 
     let chosen = "agent:claude:large";
     host.board_action(Manage(Control::TaskModel {

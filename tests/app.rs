@@ -3412,7 +3412,11 @@ fn bot_with_a_plugin() -> BokiState {
         models: vec![boki_app::store::AgentModel {
             id: "m-large".into(),
             name: "M Large".into(),
+            efforts: vec!["low".into(), "high".into(), "ultra".into()],
+            default_effort: Some("high".into()),
+            is_default: true,
         }],
+        effort: true,
         ..agent("codex", false)
     };
     state.agents = vec![agent("claude", false), agent("opencode", true), codex];
@@ -3498,6 +3502,9 @@ fn a_bot_has_models_for_its_other_work_and_reports_take_plugin_data() -> Result<
     app.press("id:profile-close")?;
     app.wait_for_gone("id:boki-scene-search", Duration::from_secs(1))?;
     app.press("id:bot-model")?;
+    app.press("text:Change agent…")?;
+    app.wait_for("id:profile-model")?;
+    app.press("id:profile-model")?;
     app.press("text:Claude")?;
     assert_eq!(
         ASKED.lock().unwrap().pop(),
@@ -3507,7 +3514,7 @@ fn a_bot_has_models_for_its_other_work_and_reports_take_plugin_data() -> Result<
         }))
     );
     app.press("id:answered")?;
-    app.press("id:bot-model")?;
+    app.press("id:profile-model")?;
     app.press("text:OpenCode")?;
     assert_eq!(
         ASKED.lock().unwrap().pop(),
@@ -3519,7 +3526,7 @@ fn a_bot_has_models_for_its_other_work_and_reports_take_plugin_data() -> Result<
     app.press("id:answered")?;
     app.press("id:unlisted")?;
     app.wait_for("text:m-unlisted")?;
-    app.press("id:bot-model")?;
+    app.press("id:profile-model")?;
     app.press("id:bot-agent-claude")?;
     app.wait_for("text:m-unlisted >> nth=1")?;
     app.press("id:bot-agent-codex")?;
@@ -3532,7 +3539,7 @@ fn a_bot_has_models_for_its_other_work_and_reports_take_plugin_data() -> Result<
         }))
     );
     app.press("id:answered")?;
-    app.press("id:bot-model")?;
+    app.press("id:profile-model")?;
     app.press("id:bot-task-executor")?;
     app.press("id:bot-agent-codex >> nth=1")?;
     app.press("text:M Large")?;
@@ -3544,7 +3551,7 @@ fn a_bot_has_models_for_its_other_work_and_reports_take_plugin_data() -> Result<
         }))
     );
     app.press("id:answered")?;
-    app.press("id:bot-model")?;
+    app.press("id:profile-model")?;
     app.press("id:bot-task-executor")?;
     app.press("text:OpenCode >> nth=1")?;
     assert_eq!(
@@ -3555,7 +3562,7 @@ fn a_bot_has_models_for_its_other_work_and_reports_take_plugin_data() -> Result<
         }))
     );
     app.press("id:answered")?;
-    app.press("id:bot-model")?;
+    app.press("id:profile-model")?;
     app.press("id:bot-model-tasks")?;
     app.wait_for("text:Same model")?;
     app.press("text:Fast · small >> nth=1")?;
@@ -3567,7 +3574,7 @@ fn a_bot_has_models_for_its_other_work_and_reports_take_plugin_data() -> Result<
         }))
     );
     app.press("id:answered")?;
-    app.press("id:bot-model")?;
+    app.press("id:profile-model")?;
     app.press("id:bot-model-summaries")?;
     app.press("text:Fast · small · brief")?;
     assert_eq!(
@@ -3602,6 +3609,84 @@ fn a_bot_has_models_for_its_other_work_and_reports_take_plugin_data() -> Result<
     assert_eq!((id.as_str(), base), ("plan", 1));
     assert_eq!(request.input["year"], 2026);
     assert_eq!(request.pointer.as_deref(), Some("/tables/0"));
+    Ok(())
+}
+
+#[test]
+fn a_chat_offers_the_models_of_its_agent_and_how_long_they_think() -> Result<(), String> {
+    use boki_app::board::{BoardAction, Control, Effort};
+    static CHOSEN: std::sync::Mutex<Vec<BoardAction>> = std::sync::Mutex::new(Vec::new());
+    struct Choices;
+    impl boki_app::store::StoreBackend for Choices {
+        fn board_action(&self, action: BoardAction) {
+            CHOSEN.lock().unwrap().push(action);
+        }
+    }
+    #[component]
+    fn ChoiceHarness() -> impl IntoElement {
+        ensure_boki_theme();
+        let mut state = bot_with_a_plugin();
+        let models = &mut state.board.automation.models;
+        models.insert("boki".into(), "agent:codex".into());
+        let store = BokiStore::new_with_state(state);
+        store.attach_backend(std::rc::Rc::new(Choices));
+        provide_context(store);
+        let answer = move |id: &'static str, provider: &'static str| {
+            nsh_base::button()
+                .test_id(id)
+                .child(text(id))
+                .on_press(move || {
+                    store.update(|s| {
+                        s.board_busy = false;
+                        let automation = &mut s.board.automation;
+                        automation.models.insert("boki".into(), provider.into());
+                        let effort = Effort {
+                            provider: "agent:codex".into(),
+                            level: "ultra".into(),
+                        };
+                        automation.efforts.insert("boki".into(), effort);
+                    });
+                })
+        };
+        harness_window(move || {
+            view()
+                .flex_1()
+                .child(boki_app::desktop::desktop_shell())
+                .child(answer("thinks", "agent:codex"))
+                .child(answer("moves", "Fast"))
+                .into_element()
+        })
+    }
+    let mut app = start_harness::<ChoiceHarness>(desktop_os(), 1280.0);
+    app.wait_for("id:bot-model")?;
+    app.press("id:bot-model")?;
+    app.wait_for("text:M Large")?;
+    for elsewhere in ["OpenCode", "Claude", "Fast · small", "Task executor"] {
+        assert!(!app.shows(elsewhere), "{elsewhere}");
+    }
+    app.wait_for("text:Effort · Default (High)")?;
+    app.press("id:bot-effort")?;
+    app.wait_for("text:Low")?;
+    app.press("text:ultra")?;
+    assert_eq!(
+        CHOSEN.lock().unwrap().pop(),
+        Some(BoardAction::Manage(Control::Effort {
+            bot: "boki".into(),
+            choice: Some(Effort {
+                provider: "agent:codex".into(),
+                level: "ultra".into(),
+            }),
+        }))
+    );
+    app.press("id:thinks")?;
+    app.wait_for("text:Codex · ultra")?;
+
+    // A model with a key says nothing of its levels, and the choice for another one is not its own.
+    app.press("id:moves")?;
+    app.wait_for_gone("text:Codex · ultra", Duration::from_secs(1))?;
+    app.press("id:bot-model")?;
+    app.wait_for("text:Fast · small")?;
+    assert!(!app.shows("M Large") && app.screen().id("bot-effort").is_err());
     Ok(())
 }
 

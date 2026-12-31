@@ -10,11 +10,11 @@ name = "boki-worker"
 path = "src/main.rs"
 
 [target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
-byok-worker = { git = "https://github.com/aimpact-inc/byok-rust", rev = "3c5378b101d9596b7102827c1e6bb1db59cc2b2c" }
+byok-worker = { git = "https://github.com/aimpact-inc/byok-rust", rev = "5289d0c8421b2b65ffc166544acfa64b86cda546" }
 
 [target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dev-dependencies]
-byok-device = { git = "https://github.com/aimpact-inc/byok-rust", rev = "3c5378b101d9596b7102827c1e6bb1db59cc2b2c" }
-byok-runtime = { git = "https://github.com/aimpact-inc/byok-rust", rev = "3c5378b101d9596b7102827c1e6bb1db59cc2b2c", features = ["testing"] }
+byok-device = { git = "https://github.com/aimpact-inc/byok-rust", rev = "5289d0c8421b2b65ffc166544acfa64b86cda546" }
+byok-runtime = { git = "https://github.com/aimpact-inc/byok-rust", rev = "5289d0c8421b2b65ffc166544acfa64b86cda546", features = ["testing"] }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 

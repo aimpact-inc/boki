@@ -18,6 +18,15 @@ pub struct LeadModel {
     pub provider: String,
     pub low_effort: bool,
 }
+const EFFORT: &str = "boki.effort";
+/// How long a bot thinks. It counts only with the model that it was chosen for, because the levels
+/// of another one can differ.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Effort {
+    /// What the bot calls that model, also when it uses it without a choice of the owner.
+    pub provider: String,
+    pub level: String,
+}
 const BRIEFING: &str = "boki.chief_provider";
 const MODEL: &str = "boki.preferred_provider";
 
@@ -41,6 +50,10 @@ pub enum Control {
     LeadModel {
         bot: String,
         choice: Option<LeadModel>,
+    },
+    Effort {
+        bot: String,
+        choice: Option<Effort>,
     },
     TaskModel {
         bot: String,
@@ -106,6 +119,7 @@ pub struct Automation {
     pub specialist_models: BTreeMap<String, String>,
     pub chief_models: BTreeMap<String, String>,
     pub models: BTreeMap<String, String>,
+    pub efforts: BTreeMap<String, Effort>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeliveryRow {
@@ -140,6 +154,9 @@ impl ChannelsStore {
         id: &BotId,
     ) -> Result<Option<Versioned<Option<String>>>, ChannelError> {
         load_json(&*self.store, &self.tenant, MODEL, id.as_str()).await
+    }
+    async fn effort(&self, id: &BotId) -> Result<Option<Versioned<Option<Effort>>>, ChannelError> {
+        load_json(&*self.store, &self.tenant, EFFORT, id.as_str()).await
     }
     pub async fn task_model(
         &self,
@@ -221,18 +238,20 @@ impl ChannelsStore {
             ],
         )))
     }
+    /// The model of the next turn, and how long it thinks where that is the bot's own model.
     pub async fn model_and_basis(
         &self,
         id: &BotId,
         is_main: bool,
         next: Option<(&TurnId, &TurnId)>,
-    ) -> Result<(Option<String>, Vec<RowCheck>), ChannelError> {
+    ) -> Result<(Option<String>, Option<Effort>, Vec<RowCheck>), ChannelError> {
         if !is_main
             && let Some(chosen) = self.task_model(id).await?
             && chosen.value.is_some()
         {
             return Ok((
                 chosen.value,
+                None,
                 vec![RowCheck {
                     area: TASK_MODEL.into(),
                     key: id.to_string(),
@@ -256,6 +275,7 @@ impl ChannelsStore {
                 {
                     return Ok((
                         selected.value,
+                        None,
                         vec![
                             RowCheck {
                                 area: BRIEFING.into(),
@@ -285,6 +305,7 @@ impl ChannelsStore {
         {
             return Ok((
                 selected.value,
+                None,
                 vec![
                     job,
                     RowCheck {
@@ -295,17 +316,23 @@ impl ChannelsStore {
                 ],
             ));
         }
-        Ok(match self.preferred(id).await? {
-            None => (None, vec![]),
-            Some(v) => (
-                v.value,
-                vec![RowCheck {
-                    area: MODEL.into(),
-                    key: id.to_string(),
-                    revision: v.revision,
-                }],
-            ),
-        })
+        let mut basis = Vec::new();
+        let mut check = |area: &str, revision| {
+            basis.push(RowCheck {
+                area: area.into(),
+                key: id.to_string(),
+                revision,
+            });
+        };
+        let preferred = self.preferred(id).await?.and_then(|row| {
+            check(MODEL, row.revision);
+            row.value
+        });
+        let effort = self.effort(id).await?.and_then(|row| {
+            check(EFFORT, row.revision);
+            row.value
+        });
+        Ok((preferred, effort, basis))
     }
 }
 
@@ -402,6 +429,9 @@ impl Coordinator<'_> {
             out.dreams.insert(id.clone(), dream);
             if let Some(v) = self.board.preferred(&id).await?.and_then(|row| row.value) {
                 out.models.insert(a.id.clone(), v);
+            }
+            if let Some(v) = self.board.effort(&id).await?.and_then(|row| row.value) {
+                out.efforts.insert(a.id.clone(), v);
             }
             if let Some(v) = self.board.lead_config(&id).await?.and_then(|r| r.value) {
                 out.lead_models.insert(a.id.clone(), v);
@@ -513,6 +543,21 @@ impl Coordinator<'_> {
                 }
                 let rev = self.board.lead_config(&id).await?.map(|r| r.revision);
                 let change = json_change(LEAD_MODEL, id.to_string(), rev, &choice, vec![])?;
+                write_rows(&*self.board.store, t, vec![], vec![change]).await?;
+                return Ok(id.to_string());
+            }
+            Control::Effort { bot, choice } => {
+                let id = BotId::new(bot).map_err(problem)?;
+                if self
+                    .turns
+                    .profile(t, &id)
+                    .await?
+                    .is_none_or(|p| p.owner != *owner)
+                {
+                    return Err(ChannelError::NotFound);
+                }
+                let revision = self.board.effort(&id).await?.map(|row| row.revision);
+                let change = json_change(EFFORT, id.to_string(), revision, &choice, vec![])?;
                 write_rows(&*self.board.store, t, vec![], vec![change]).await?;
                 return Ok(id.to_string());
             }

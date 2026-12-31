@@ -94,7 +94,7 @@
 | 代表好几个的一行，点开才逐个列出 | `line_fold`，里面放在 `collapsible` 里 | `nav.rs` |
 | Bot 头像 | `face` 按 Bot ID 分配[贴纸头像](brand/bots/README.md)，侧栏 `bot_face` 按待办、未读、安静的优先级切换，减少动态效果时保留静态标记 | `nav.rs` |
 | 手机底栏 | `tab_bar` | `nav.rs` |
-| 输入框 | `composer`：上面是要带的文件，左下是「+」，右下是模型、麦克风和发送 | `chat.rs` |
+| 输入框 | `composer`：上面是要带的文件，左下是「+」，右下是模型、麦克风和发送。模型这里只列现在这个 Agent 的模型和思考强度，换 Agent 在 Bot 资料里 | `chat.rs` |
 | 对话 | `owner_bubble` `remark` `composer` `turn_progress` `chat_empty` | `chat.rs` |
 | 机器人写的正文 | `prose`，滚动时复用同一行，只换文字 | `prose.rs` |
 | 后端传来的话 | `say`，`said.*` 里有译文；时刻换成当地时间 | `i18n.rs` |

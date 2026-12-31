@@ -89,7 +89,7 @@ use byok_store::{
 };
 use byok_wire::direct_channel::{HostKeys, PhoneId};
 use byok_wire::hpke::P256PrivateKey;
-use byok_wire::v9::common::{HarnessId, SkillId};
+use byok_wire::v9::common::{HarnessId, ReasoningEffort, SkillId};
 use byok_wire::v9::event::{
     AgentEvent, HARNESS_TODO_TOOLS, ReceivedEvent, ToolValue, is_readable_todo_result,
 };
@@ -1157,6 +1157,22 @@ struct Seat {
     runtime: String,
     selection: HarnessSelection,
     effort: bool,
+    /// The agent that brings the model, which knows how long that can think.
+    agent: Option<LocalAgent>,
+}
+
+impl Seat {
+    /// `chosen` for this seat, or why its model cannot do that.
+    fn effort(&self, chosen: &str) -> Result<ReasoningEffort, String> {
+        let model = LocalAgent::chosen(&self.provider).and_then(|choice| choice.model);
+        let takes = |agent: &LocalAgent| agent.takes_effort(model, chosen);
+        ReasoningEffort::new(chosen)
+            .ok()
+            .filter(|_| self.agent.as_ref().is_some_and(takes))
+            .ok_or_else(|| {
+                "This bot’s model doesn’t offer the chosen effort. Choose it again.".to_owned()
+            })
+    }
 }
 
 impl BokiSeat {
@@ -1237,13 +1253,14 @@ impl BokiSeat {
             provider: model
                 .as_ref()
                 .map_or_else(|| agent.choice(), |model| agent.choice_of(model.as_str())),
-            runtime: agent.id,
+            runtime: agent.id.clone(),
             selection: match model {
                 None => HarnessSelection::DeviceDefault {},
                 Some(model_id) if agent.subscribed => HarnessSelection::Subscription { model_id },
                 model_id => HarnessSelection::AdapterModel { model_id },
             },
             effort: agent.effort,
+            agent: Some(agent),
         };
         if let Some(AgentChoice { agent: id, model }) = wanted.and_then(LocalAgent::chosen) {
             if id == LocalAgent::RETIRED_CURSOR {
@@ -1291,6 +1308,7 @@ impl BokiSeat {
                     model_id: None,
                 },
                 effort: true,
+                agent: None,
             }));
         }
         if wanted.is_none_or(|name| name == DEVICE_DEFAULT)
@@ -1302,6 +1320,7 @@ impl BokiSeat {
                 runtime: target.harness_id.as_str().to_owned(),
                 selection: target.selection.clone(),
                 effort: true,
+                agent: None,
             }));
         }
         if let Some(name) = wanted {
@@ -1397,13 +1416,13 @@ impl TurnProduct for BokiSeat {
         } else {
             None
         };
-        let (preferred, mut basis, effort) = if let Some((profile, checks)) = lead {
+        let (preferred, mut basis, brief, chosen) = if let Some((profile, checks)) = lead {
             let effort = profile
                 .low_effort
-                .then(|| byok_wire::v9::common::ReasoningEffort::new("low").expect("known effort"));
-            (Some(profile.provider), checks, effort)
+                .then(|| ReasoningEffort::new("low").expect("known effort"));
+            (Some(profile.provider), checks, effort, None)
         } else {
-            let (preferred, checks) = self
+            let (preferred, chosen, checks) = self
                 .board
                 .model_and_basis(
                     thread.bot(),
@@ -1412,7 +1431,7 @@ impl TurnProduct for BokiSeat {
                 )
                 .await
                 .map_err(|e| StoreError::Backend(e.into()))?;
-            (preferred, checks, None)
+            (preferred, checks, None, chosen)
         };
         if let Some(selected) = self
             .board
@@ -1463,6 +1482,13 @@ impl TurnProduct for BokiSeat {
             Ok(seat) => seat,
             Err(reason) => return Ok(Placed::Nowhere { reason, basis }),
         };
+        // Whoever opened the thread with a model of its own has not chosen this for it.
+        let chosen =
+            chosen.filter(|it| thread.provider().is_none() && it.provider == seat.provider);
+        let effort = match chosen.map(|it| seat.effort(&it.level)).transpose() {
+            Ok(effort) => effort.or(brief.filter(|_| seat.effort)),
+            Err(reason) => return Ok(Placed::Nowhere { reason, basis }),
+        };
         let (account, wire_account) = match self.resolve_account_for_runtime(&seat.runtime, thread)
         {
             Ok(pair) => pair,
@@ -1472,7 +1498,7 @@ impl TurnProduct for BokiSeat {
             harness_id: HarnessId::new(&seat.runtime)
                 .map_err(|err| StoreError::Backend(Box::new(err)))?,
             selection: seat.selection,
-            effort: effort.filter(|_| seat.effort),
+            effort,
             service_tier: None,
             service_tier_fallback: None,
             account: wire_account,
@@ -5524,10 +5550,27 @@ impl PersonalHostBridge {
         {
             return Err(board::ChannelError::InvalidParams(reason));
         }
+        if let BoardAction::Manage(board::Control::Effort {
+            bot,
+            choice: Some(choice),
+        }) = &action
+        {
+            let id = BotId::new(bot).map_err(|_| board::ChannelError::NotFound)?;
+            let own = self.seat.preferred(&id).await?;
+            let refused = match self.seat.seat(own.as_deref())? {
+                Ok(seat) if seat.provider == choice.provider => seat.effort(&choice.level).err(),
+                Ok(_) => Some("This bot’s model has changed. Choose the effort again.".to_owned()),
+                Err(reason) => Some(reason),
+            };
+            if let Some(reason) = refused {
+                return Err(board::ChannelError::InvalidParams(reason));
+            }
+        }
         let retry = matches!(
             action,
             BoardAction::Manage(
                 board::Control::LeadModel { .. }
+                    | board::Control::Effort { .. }
                     | board::Control::TaskModel { .. }
                     | board::Control::SpecialistModel { .. }
                     | board::Control::ChiefModel { .. }

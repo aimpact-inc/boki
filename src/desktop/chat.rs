@@ -130,7 +130,7 @@ fn chat_view(
                                     ),
                                     view()
                                         .app_class("flex-row items-center gap-1")
-                                        .child(bots::model_pick(nav, "bot-model", true))
+                                        .child(bots::chat_model_pick(nav))
                                         .child(voice.controls(locked)),
                                     move || {
                                         next.set_aside();
