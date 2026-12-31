@@ -216,9 +216,11 @@ impl TaskStore {
         }
         let mut automatic = std::collections::BTreeMap::new();
         let mut starts = std::collections::BTreeMap::new();
+        let mut chief = std::collections::BTreeMap::new();
         for project in &projects {
             automatic.insert(project.id.clone(), self.automatic(project).await?);
             starts.insert(project.id.clone(), self.allowance(project).await?);
+            chief.insert(project.id.clone(), self.tells_chief(project).await?);
         }
         let bound: Vec<_> = projects
             .iter()
@@ -269,6 +271,7 @@ impl TaskStore {
             active: vec![],
             automatic,
             pause: self.paused().await?,
+            chief,
             starts,
             queued: BTreeSet::new(),
             approval_owners: Default::default(),
@@ -312,6 +315,7 @@ impl TaskStore {
             TaskAction::Create { project, .. }
             | TaskAction::Rules { project, .. }
             | TaskAction::Automatic { project, .. }
+            | TaskAction::TellChief { project, .. }
             | TaskAction::AllowStarts { project, .. } => project.clone(),
             TaskAction::Change { task, .. } | TaskAction::Queue { task, .. } => {
                 self.task(task).await?.project
@@ -379,6 +383,7 @@ impl TaskStore {
                 rules,
             } => self.set_rules(project, *revision, rules.clone()).await,
             TaskAction::Automatic { .. }
+            | TaskAction::TellChief { .. }
             | TaskAction::PauseAll { .. }
             | TaskAction::AllowStarts { .. }
             | TaskAction::Queue { .. } => self.switch(action).await,

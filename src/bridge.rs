@@ -2272,6 +2272,7 @@ impl HostRemoteHandler {
         message_key: Option<&str>,
         text: &str,
         now_ms: u64,
+        code: Option<&board::CodeNews>,
     ) -> Result<String, BridgeError> {
         let trimmed = text.trim();
         if trimmed.is_empty() {
@@ -2304,11 +2305,16 @@ impl HostRemoteHandler {
             .prepare_profile(&self.turns, &self.owner_id, tv.thread.bot(), false)
             .await
             .map_err(|e| BridgeError::Bootstrap(e.to_string()))?;
-        let delta = self
+        let mut delta = self
             .board
             .prepare_chief_delta(tv.thread.bot(), tv.thread.is_main(), &new, now_ms)
             .await
             .map_err(|e| BridgeError::Bootstrap(e.to_string()))?;
+        if let Some(news) = code
+            && self.board.may_hear(news).await
+        {
+            delta.quoted.push(news.block.clone());
+        }
         let message = BotMessage {
             id: msg_id,
             text: text.to_owned(),
@@ -2743,7 +2749,9 @@ impl RemoteBridgeHandler for HostRemoteHandler {
                         .unwrap_or_else(|| self.alloc_id("phone", now_ms));
                     let msg_key = params.get("messageKey").and_then(Value::as_str);
                     let turn_id = self
-                        .submit_owner_message_inner(thread_id, &req_key, msg_key, text, now_ms)
+                        .submit_owner_message_inner(
+                            thread_id, &req_key, msg_key, text, now_ms, None,
+                        )
                         .await
                         .map_err(|err| match err {
                             BridgeError::InvalidInput(_) => RemoteRpcError::new("invalid_params"),
@@ -5162,9 +5170,57 @@ impl PersonalHostBridge {
             ));
         }
         self.look_when_nothing_answers(thread_id).await?;
-        self.remote_handler
-            .submit_owner_message_inner(thread_id, request_key, message_key, text, now_ms)
-            .await
+        let news = self.code_news(thread_id).await;
+        let host = &self.remote_handler;
+        let code = news.as_ref();
+        let turn = host
+            .submit_owner_message_inner(thread_id, request_key, message_key, text, now_ms, code)
+            .await?;
+        if let Some(news) = news
+            && let Ok(of) = BotTurnId::new(turn.as_str())
+        {
+            let bots = host.turns.bots();
+            let kept = host.board.code_news_sent(bots, news, of, request_key).await;
+            if let Err(why) = kept {
+                log::warn!("The Chief will hear the numbers of Code again: {why}");
+            }
+        }
+        Ok(turn)
+    }
+
+    /// Nothing here may hold up the message or keep it from going.
+    #[cfg(target_os = "macos")]
+    async fn code_news(&self, thread_id: &str) -> Option<board::CodeNews> {
+        use std::time::Duration;
+        let host = &self.remote_handler;
+        let id = ThreadId::new(thread_id).ok()?;
+        let start = tokio::time::Instant::now();
+        let until = start + Duration::from_secs(3);
+        let chief = tokio::time::timeout_at(until, async {
+            let seen = host.views.thread(&host.tenant, &host.owner_id, &id);
+            let thread = seen.await.ok()?.thread;
+            let bot = thread.is_main().then(|| thread.bot().clone())?;
+            host.board.is_chief_of_all(&bot).await.ok()?.then_some(bot)
+        });
+        let bot = chief.await.ok()??;
+        let news = async {
+            // The rest of the time is for what the Chief has heard before.
+            let looked = start + Duration::from_millis(2500);
+            let code = self.managed.waits_for_chief(&self.app.runs, looked).await;
+            let Some(code) = code.map_err(|_| ())? else {
+                return Ok(None);
+            };
+            let news = host.board.code_news(host.turns.bots(), &bot, code).await;
+            news.map_err(|_| ())
+        };
+        let news = tokio::time::timeout_at(until, news).await;
+        let news: Result<_, ()> = news.map_err(|_| ()).flatten();
+        news.unwrap_or_else(|()| Some(board::CodeNews::unknown(&bot)))
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    async fn code_news(&self, _: &str) -> Option<board::CodeNews> {
+        None
     }
 
     /// Cancels an active or queued turn through `Intent::CancelTurn` and `Turns::advance`.
@@ -5529,6 +5585,14 @@ impl PersonalHostBridge {
     pub async fn active_code_tasks(&self) -> Result<Vec<crate::managed::Active>, TaskError> {
         #[cfg(target_os = "macos")]
         return self.managed.active().await;
+        #[cfg(not(target_os = "macos"))]
+        Ok(vec![])
+    }
+
+    /// What in Code is unknown or has failed and waits for the user, for the Inbox there.
+    pub async fn waiting_code_tasks(&self) -> Result<Vec<crate::managed::Waiting>, TaskError> {
+        #[cfg(target_os = "macos")]
+        return self.managed.waiting(&self.app.runs).await;
         #[cfg(not(target_os = "macos"))]
         Ok(vec![])
     }
@@ -6810,7 +6874,7 @@ impl CodeHost {
             b.criteria.join("\n")
         );
         self.remote
-            .submit_owner_message_inner(id, id, None, &prompt, now)
+            .submit_owner_message_inner(id, id, None, &prompt, now, None)
             .await
             .map_err(|e| TaskError::Execution(e.to_string()))?;
         Ok(())

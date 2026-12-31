@@ -71,6 +71,15 @@ pub struct Report {
     pub thread: String,
 }
 
+/// A task that waits for the user, for the Inbox of Code.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Waiting {
+    pub task: crate::tasks::Task,
+    /// The folder of its project.
+    pub root: String,
+    pub why: crate::board::CodeWait,
+}
+
 /// Only identifies the live batch. A replacement batch of the same task has another id.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReviewHandle {
@@ -333,6 +342,8 @@ pub(crate) mod identity;
 mod judge;
 #[cfg(target_os = "macos")]
 mod pull;
+#[cfg(target_os = "macos")]
+mod waits;
 #[cfg(target_os = "macos")]
 pub use pull::{Failed, Pending, Pull, PullWork, Words};
 #[cfg(target_os = "macos")]

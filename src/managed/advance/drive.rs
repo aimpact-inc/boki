@@ -275,12 +275,12 @@ impl Controller {
         })
     }
 
-    fn access(&self) -> CodeAccess {
+    pub(in crate::managed) fn access(&self) -> CodeAccess {
         self.tasks.dependencies().subscribe().borrow().clone()
     }
 
     /// Asks only when nobody has yet.
-    async fn reachable(&self) -> bool {
+    pub(in crate::managed) async fn reachable(&self) -> bool {
         match self.access() {
             CodeAccess::Ready(_) => true,
             CodeAccess::Unavailable(_) => false,
