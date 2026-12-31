@@ -1883,13 +1883,13 @@ use boki_app::delivery::{
 use boki_app::managed::advance::{
     AutoStep, Automation, Before, Ground, Idle, Intent, Need, Next, Waits,
 };
-use boki_app::managed::{Handover, Leftover, Merge, Pull, PullWork, Waiting};
+use boki_app::managed::{Handover, Leftover, Limit, Merge, Pull, PullWork, Waiting};
 use boki_app::tasks::{
     Acceptance, Agent, Allowance, Answer, Basis, Brief, By, Candidate, Carried, Check, Consent,
     Delivered, Entry, Evidence, Fact, Finding, Gap, GitHubBinding, Method, Opinion, Origin,
-    Outcome, Project, PullSeen, PullStatus, Record, Repository, Reviews, Round, Rules, Seat,
-    Sender, Shown, StoredRules, Switch, Task, TaskAction, TaskCommand, TaskDone, TaskError,
-    TaskQuery, TaskState, TaskTotals, TaskView, decide,
+    Outcome, Project, PullSeen, PullStatus, Record, Repository, ReviewProfile, Reviews, Round,
+    Rules, Seat, Sender, Shown, StoredRules, Switch, Task, TaskAction, TaskCommand, TaskDone,
+    TaskError, TaskQuery, TaskState, TaskTotals, TaskView, decide,
 };
 
 #[derive(Default)]
@@ -1922,6 +1922,8 @@ struct BoardFixture {
     paused: std::cell::Cell<Switch>,
     /// Why the task waits in the Inbox.
     problem: std::cell::Cell<Option<CodeWait>>,
+    /// Others that wait there.
+    limited: std::cell::RefCell<Vec<Waiting>>,
     /// Whether the Chief hears about the project.
     chief: std::cell::Cell<Switch>,
     /// What Boki may start, whether the task is queued, and what that waits for.
@@ -2344,8 +2346,10 @@ impl boki_app::store::StoreBackend for BoardFixture {
             root: "/tmp/widgets".into(),
             task,
             why,
+            limit: None,
         });
-        let _ = answer.send(Ok(all.into_iter().collect()));
+        let limited = self.limited.borrow().clone();
+        let _ = answer.send(Ok(all.into_iter().chain(limited).collect()));
     }
 
     fn may_begin(&self, answer: Answer<Option<Switch>>) {
@@ -3478,6 +3482,87 @@ fn a_task_that_failed_waits_in_the_inbox_and_opens_from_there() -> Result<(), St
         .wait_for("id:code-task-problem >> text:/a check failed · widgets/")?;
     assert!(t.app.screen().id("code-clear").is_err());
     t.app.press("id:code-task-problem")?;
+    t.app.wait_for("id:task-detail")?;
+    Ok(())
+}
+
+/// As they wait for the user in `folder` since the service had no more.
+fn limited(id: &str, title: &str, folder: &str, limit: Option<(&str, u64)>) -> Waiting {
+    let brief = Brief {
+        title: title.into(),
+        ..Brief::default()
+    };
+    Waiting {
+        task: Task {
+            id: id.into(),
+            ..new_task("test-project".into(), brief)
+        },
+        root: folder.into(),
+        why: CodeWait::Failed,
+        limit: limit.map(|(service, resets_at)| Limit {
+            service: ReviewProfile {
+                name: service.into(),
+                hash: format!("sha256:{service}"),
+            },
+            scope: "account".into(),
+            resets_at,
+        }),
+    }
+}
+
+#[test]
+fn tasks_that_one_limit_stopped_share_a_row_and_an_approval_never_does() -> Result<(), String> {
+    let sessions = ["alpha", "beta"]
+        .map(|name| terminal_in(&format!("/work/{name}"), name, "working", "Session"));
+    let mut t = open(sessions.into(), |_| {
+        *BOARD.lock().unwrap() = Some(|board| {
+            board.put_up();
+            // It has begun again since, and asks.
+            let start = tokio::sync::oneshot::channel().0;
+            board.manage("task1".into(), 1, Action::Start, start);
+            // In 2100, and in 2001.
+            let (later, past) = (4_102_444_800_000, 1_000_000_000_000);
+            board.limited.replace(vec![
+                limited("task1", "Export dates", "/tmp/widgets", Some(("go", later))),
+                limited("a", "First", "/work/alpha", Some(("go", later))),
+                limited("b", "Second", "/work/alpha", Some(("go", later))),
+                limited("c", "Third", "/work/beta", Some(("go", later))),
+                limited("d", "Alone", "/work/beta", Some(("go", past))),
+                limited("e", "Other", "/work/beta", Some(("other", later))),
+                limited("f", "Unsaid", "/work/beta", None),
+                limited("g", "Untold", "/work/beta", None),
+            ]);
+        });
+    });
+    // The approval, the limit of three, and four of their own.
+    t.app.wait_for_within("id:mode-code >> text:6", SOON)?;
+    t.enter_code()?;
+    t.app
+        .wait_for("id:code-task-inbox-row >> text:Export dates")?;
+    t.app
+        .wait_for("id:code-task-limit >> text:go: limit used up")?;
+    t.app
+        .wait_for("id:code-task-limit >> text:/3 tasks stopped · Resets /")?;
+    assert_eq!(t.app.screen().count("id:code-task-limit")?, 1);
+    assert_eq!(t.app.screen().count("id:code-task-problem")?, 4);
+    t.app
+        .wait_for("id:code-task-problem >> text:/Limit used up · Reset .* · beta/")?;
+
+    // What is seen in one project isn't counted for the others too.
+    t.app.press("id:code-projects >> text:alpha")?;
+    t.app
+        .wait_for("id:code-task-limit >> text:/2 tasks stopped/")?;
+    t.app.wait_for("5 waiting for you in other projects")?;
+    t.app.press("id:code-projects >> text:beta")?;
+    // One of them is left, so it says its name.
+    t.app.wait_for("id:code-task-problem >> text:Third")?;
+    assert_eq!(t.app.screen().count("id:code-task-limit")?, 0);
+    t.app.press("id:code-projects >> text:All")?;
+
+    t.app.press("id:code-task-limit")?;
+    t.app.wait_for("id:code-task-problem >> text:Second")?;
+    assert_eq!(t.app.screen().count("id:code-task-problem")?, 7);
+    t.app.press("id:code-task-problem >> text:Second")?;
     t.app.wait_for("id:task-detail")?;
     Ok(())
 }

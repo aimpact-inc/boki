@@ -71,6 +71,16 @@ pub struct Report {
     pub thread: String,
 }
 
+/// What a service said when it had no more for a run. A run has this only when all of it is known.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Limit {
+    /// The profile that the run worked with. A new key alone doesn't change it.
+    pub service: crate::tasks::ReviewProfile,
+    /// In the words of the wire: the account or the model.
+    pub scope: String,
+    pub resets_at: u64,
+}
+
 /// A task that waits for the user, for the Inbox of Code.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Waiting {
@@ -78,6 +88,8 @@ pub struct Waiting {
     /// The folder of its project.
     pub root: String,
     pub why: crate::board::CodeWait,
+    /// Tasks that the same limit keeps from going on have an equal one.
+    pub limit: Option<Limit>,
 }
 
 /// Only identifies the live batch. A replacement batch of the same task has another id.

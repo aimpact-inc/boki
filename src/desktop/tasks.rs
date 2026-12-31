@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use nsh_core::prelude::*;
+use nsh_core::time::unix_ms;
 use nsh_design::{ButtonVariant, spinner, toast_error, toast_info};
 use tokio::sync::oneshot;
 
@@ -21,7 +22,7 @@ mod work;
 use super::nav::{Nav, new_id, sidebar_btn};
 use crate::code::CodeStore;
 use crate::managed::advance::{Next, Waits};
-use crate::managed::{AGENTS_MAX, Action, Active, Phase, Report, Waiting, Work, WorkAction};
+use crate::managed::{AGENTS_MAX, Action, Active, Limit, Phase, Report, Waiting, Work, WorkAction};
 use crate::store::{BokiStore, DesktopTab};
 use crate::tasks::{
     Answer, ApprovalOwner, Brief, Column, GitHubNumber, GitHubType, Project, Source, Step, Task,
@@ -115,6 +116,10 @@ pub struct Desk {
     approval_projects: Signal<BTreeMap<String, String>>,
     /// The tasks that are unknown or have failed, as this window last heard, and for whom.
     waits: Signal<(Option<u64>, Vec<Waiting>)>,
+    /// The time of the last look: a limit resets while its tasks still wait.
+    looked_at: Signal<u64>,
+    /// The limits whose tasks the Inbox shows one by one.
+    unfolded: Signal<Vec<Limit>>,
     inspected: Signal<bool>,
     generation: Stored<u64>,
     opening: Stored<u64>,
@@ -196,6 +201,8 @@ impl Desk {
             active: signal(vec![]),
             approval_owners: signal(BTreeMap::new()),
             waits: signal((None, vec![])),
+            looked_at: signal(unix_ms() as u64),
+            unfolded: signal(vec![]),
             approval_projects: signal(BTreeMap::new()),
             inspected: signal(false),
             generation: stored(0),
@@ -904,7 +911,7 @@ impl Desk {
             .into_values()
             .filter(|(task, _, _)| !self.waiting_project(task, project.as_deref()))
             .count()
-            + (self.problem_count(None)).saturating_sub(self.problem_count(project.as_deref()))
+            + self.problems_elsewhere(project.as_deref())
     }
 
     pub(super) fn inbox_rows(self, code: CodeStore) -> impl IntoElement {

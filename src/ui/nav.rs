@@ -118,6 +118,7 @@ pub fn line_fold(
     test_id: &'static str,
     line: Line,
     open: Memo<bool>,
+    lead: impl IntoElement,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
     let arrow = collapsible_trigger_style();
@@ -125,7 +126,7 @@ pub fn line_fold(
         .name(arrow.chevron_icon_name())
         .size(14.0)
         .icon_class(move || Some(arrow.open(open.get()).chevron_class().into()));
-    line_item(test_id, line, false, Some(open), view(), arrow, on_press)
+    line_item(test_id, line, false, Some(open), lead, arrow, on_press)
 }
 
 fn line_item(

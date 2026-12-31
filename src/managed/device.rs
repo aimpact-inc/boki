@@ -6,9 +6,10 @@ use async_trait::async_trait;
 use byok_bot_collaboration::views::Known;
 use byok_device::admission::TaskAdmission;
 use byok_device::executions::{Declined, Refusal, Work};
-use byok_device::providers::Providers;
+use byok_device::tasks::TaskOutbox;
 use byok_device::workspaces::{Admission, HomeUse, Place};
 use byok_kernel::device::Offer;
+use byok_wire::v9::offer::{ExecutionTarget, HarnessSelection};
 use std::{path::PathBuf, sync::Arc};
 use tokio::sync::MutexGuard;
 
@@ -16,22 +17,22 @@ pub(crate) struct ProjectAdmission {
     pub inner: TaskAdmission,
     pub controller: Arc<Controller>,
     pub worker: Option<PathBuf>,
-    pub providers: Arc<Providers>,
+    pub outbox: Arc<TaskOutbox>,
 }
 
-impl ProjectAdmission {
-    /// Whether the agent gets exactly the service that the user has allowed. Its name can lead
-    /// elsewhere since the run was made.
-    fn is_allowed(&self, only: &ReviewProfile, work: &Work) -> bool {
-        let Ok(all) = self.providers.list() else {
-            return false;
-        };
-        let mut all = all.into_iter().flatten();
-        all.any(|it| {
-            it.binding.profile_ref.as_str() == only.name
-                && it.binding.profile_hash.as_str() == only.hash
-                && work.launch.provider.as_ref() == Some(&it.provider)
-        })
+/// The service that the Host has named for the work.
+fn named(target: ExecutionTarget) -> Option<ReviewProfile> {
+    let ExecutionTarget::Harness(target) = target else {
+        return None;
+    };
+    match target.into_inner().selection {
+        HarnessSelection::ByokProfile {
+            provider_profile, ..
+        } => Some(ReviewProfile {
+            name: provider_profile.profile_ref.as_str().to_owned(),
+            hash: provider_profile.profile_hash.as_str().to_owned(),
+        }),
+        _ => None,
     }
 }
 
@@ -87,9 +88,10 @@ impl Admission for ProjectAdmission {
         let mut scope = place.clone();
         scope.home = launch.checkout.clone();
         let mut work = self.inner.admit(offer, content, &scope).await?;
-        if let Some(only) = &run.service
-            && !self.is_allowed(only, &work)
-        {
+        // Exactly the one that the user has allowed: its name can lead elsewhere since the run was
+        // made, and another one can be like it but for the key.
+        run.used = named(self.outbox.assignment(content).await?.target);
+        if run.service.is_some() && run.service != run.used {
             return Err(refused(OTHER_SERVICE));
         }
         execution::bind(&mut work, &launch, worker, c.clone(), thread).map_err(refused)?;
