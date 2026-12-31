@@ -3760,7 +3760,7 @@ impl PersonalHostBridge {
             inner: admission,
             controller: self.managed.clone(),
             worker: code_worker,
-            providers: self.providers.clone(),
+            outbox: outbox.clone(),
         };
         let workspaces = Arc::new(AgentWorkspaces::new(&homes, Arc::new(admission)));
         let executions =

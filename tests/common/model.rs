@@ -10,6 +10,10 @@ use serde_json::{Value, json};
 /// What a turn asks the Host for, as [`Model`] gets it in a list of calls.
 pub const SUBMIT: &str = "submit_result";
 
+/// In the last message of the owner: the service has no more, for as many seconds as follow. It
+/// says nothing of the time without them.
+pub const LIMIT: &str = "[[limit]] ";
+
 /// A chat model that calls what the last message of the owner lists after `[[calls]]`, and then
 /// answers with everything that the tools said. Whoever asks without any tool gets what the test has
 /// for it, and waits until there is something.
@@ -95,6 +99,20 @@ impl Model {
         let last = messages.iter().rposition(|it| it["role"] == "user");
         let turn = &messages[last.unwrap()..];
         let asked = text(&turn[0]["content"]);
+        let limit = asked.rsplit_once(LIMIT);
+        if let Some(after) = limit.and_then(|(_, rest)| rest.lines().next()) {
+            self.0.lock().unwrap().push(body);
+            let refusal = json!({"type": "error",
+                "error": {"type": "GoUsageLimitError", "message": "used up"},
+                "metadata": {"workspace": "wrk_test", "limitName": "5 hour"}});
+            let answer = axum::http::Response::builder().status(429);
+            let answer = answer.header("content-type", "application/json");
+            let answer = match after {
+                "" => answer,
+                seconds => answer.header("retry-after", seconds),
+            };
+            return answer.body(refusal.to_string()).unwrap();
+        }
         let calls: Vec<(String, Value)> = asked
             .rsplit_once("[[calls]] ")
             .and_then(|(_, rest)| serde_json::from_str(rest.lines().next()?).ok())

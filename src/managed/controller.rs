@@ -1,6 +1,6 @@
 use super::advance::{self, AutoStep};
 use super::candidate::Made;
-use super::{Action, Phase, Report, candidate, checkout};
+use super::{Action, Limit, Phase, Report, candidate, checkout};
 use crate::bridge::CodeHost;
 use crate::command::Tools;
 use crate::delivery::inspect::is_commit;
@@ -10,7 +10,7 @@ use crate::tasks::{
     Agent, By, Project, ReviewProfile, Step, Task, TaskAction, TaskChange, TaskError, TaskState,
     TaskStore, decide,
 };
-use byok_bot_collaboration::rules::{Ending, Source};
+use byok_bot_collaboration::rules::{Ending, Failure, Quota, Source};
 use byok_bot_collaboration::views::{PAGE_MAX, TurnView, Views, Which};
 use byok_bot_collaboration::{PersonId, ThreadId, TurnId};
 use byok_kernel::TenantId;
@@ -29,7 +29,7 @@ const ARCHIVE: &str = "boki.code_previous";
 const ACTIVE: &str = "active";
 const THREAD: &str = "thread";
 /// Any other shape of a [`Run`] needs the next number.
-const FORMAT: u32 = 4;
+const FORMAT: u32 = 5;
 /// The first one whose [`Run::owner`] counts.
 const WITH_OWNER: u32 = 3;
 
@@ -56,6 +56,11 @@ pub(super) struct Run {
     /// Boki has started it by itself, and may only do so with this one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub service: Option<ReviewProfile>,
+    /// What the offer named, whoever has started it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub used: Option<ReviewProfile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<Limit>,
     /// The attempt in the record of the task, how far that was read for the prompt, and the version
     /// that was there then.
     pub attempt: u32,
@@ -141,6 +146,16 @@ impl Drop for Live {
         let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         all.remove(&self.1);
     }
+}
+
+/// None when the service left anything out.
+fn limit_of(service: Option<&ReviewProfile>, quota: &Quota) -> Option<Limit> {
+    let at = chrono::DateTime::parse_from_rfc3339(quota.resets_at.as_ref()?).ok()?;
+    Some(Limit {
+        service: service?.clone(),
+        scope: quota.scope.clone()?,
+        resets_at: u64::try_from(at.timestamp_millis()).ok()?,
+    })
 }
 
 pub(super) async fn blocking<T: Send + 'static>(
@@ -574,6 +589,8 @@ impl Controller {
             launch: None,
             receipt: None,
             service: service.clone(),
+            used: None,
+            limit: None,
             attempt: basis.record.attempt(),
             brief: facts.brief(),
             told: basis.record.revision(),
@@ -771,10 +788,18 @@ impl Controller {
             Ending::Cancelled => {
                 run.set(Phase::Stopped, "Stopped. The working copy is retained.");
             }
-            _ => run.set(
-                Phase::Failed,
-                "The attempt did not succeed. Inspect the working copy.",
-            ),
+            ending => {
+                if let Ending::Failed {
+                    failure: Failure::Quota(quota),
+                } = ending
+                {
+                    run.limit = limit_of(run.used.as_ref(), quota);
+                }
+                run.set(
+                    Phase::Failed,
+                    "The attempt did not succeed. Inspect the working copy.",
+                );
+            }
         }
         Ok(())
     }

@@ -429,7 +429,7 @@ fn copy_row(code: CodeStore, path: String, inside: Memo<Vec<Session>>) -> impl I
     };
     collapsible()
         .open(move || CollapsibleOpen::Controlled(open.get()))
-        .trigger(line_fold("code-copy", line, open, move || {
+        .trigger(line_fold("code-copy", line, open, view(), move || {
             flip(code.open, &path);
         }))
         .child(view().app_class("gap-0.5 pt-0.5 pl-4").child(each(

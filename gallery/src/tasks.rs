@@ -9,7 +9,7 @@ use boki_app::managed::advance::{
     AutoStep, Automation, Before, Ground, Intent, Place, Queue, Snapshot, Stop, Waits,
 };
 use boki_app::managed::{
-    Action, Checking, OnNewBase, Phase, Picture, REVIEWER, Report, Reviewing, UnkeptReview,
+    Action, Checking, Limit, OnNewBase, Phase, Picture, REVIEWER, Report, Reviewing, UnkeptReview,
     Waiting, Work, WorkAction,
 };
 use boki_app::store::StoreBackend;
@@ -102,7 +102,7 @@ fn rules(id: &str) -> Rules {
     }
 }
 
-const TASKS: [(&str, &str, Option<Phase>); 50] = [
+const TASKS: [(&str, &str, Option<Phase>); 52] = [
     ("new", "Show prices with tax", None),
     (
         "running",
@@ -245,6 +245,16 @@ const TASKS: [(&str, &str, Option<Phase>); 50] = [
     ("queue-behind", "Send the day’s report by mail", None),
     ("queue-failed", "把退款单独列在日报里", Some(Phase::Failed)),
     ("queue-spent", "Colour the product groups", None),
+    (
+        "limited",
+        "Show the price for each kilogram",
+        Some(Phase::Failed),
+    ),
+    (
+        "limited-too",
+        "库存不足时在购物车里提示，并给出相近的商品",
+        Some(Phase::Failed),
+    ),
 ];
 
 /// Those that wait for Boki to start them. The last one is in the project where it may start none.
@@ -924,15 +934,30 @@ impl StoreBackend for Tasks {
     }
 
     fn waiting_code_tasks(&self, answer: Answer<Vec<Waiting>>) {
+        let limit = |hours: u64| {
+            Some(Limit {
+                service: ReviewProfile {
+                    name: "work".into(),
+                    hash: "gallery-work".into(),
+                },
+                scope: "account".into(),
+                resets_at: now() + hours * 60 * 60 * 1000,
+            })
+        };
+        let week = limit(60);
         let all = [
-            ("failed", CodeWait::Failed),
-            ("conflict", CodeWait::Failed),
-            ("unknown", CodeWait::StateUnknown),
+            ("failed", CodeWait::Failed, None),
+            ("limited", CodeWait::Failed, limit(2)),
+            ("conflict", CodeWait::Failed, week),
+            ("limited-too", CodeWait::Failed, limit(2)),
+            ("queue-failed", CodeWait::Failed, limit(2)),
+            ("unknown", CodeWait::StateUnknown, None),
         ];
-        let all = all.map(|(id, why)| Waiting {
+        let all = all.map(|(id, why, limit)| Waiting {
             task: (0..TASKS.len()).map(task).find(|it| it.id == id).unwrap(),
-            root: project().root,
+            root: project_of(id).root,
             why,
+            limit,
         });
         let _ = answer.send(Ok(all.into()));
     }
