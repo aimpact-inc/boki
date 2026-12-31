@@ -66,6 +66,10 @@ impl Admission for ProjectAdmission {
             .as_ref()
             .ok_or_else(|| refused("No packaged Worker."))?;
         let _guard = c.gate.lock().await;
+        let turns = c.turns(&located.thread).await.map_err(refused)?;
+        if turns.first().is_none_or(|own| own.turn.id != located.turn) {
+            return Err(refused("Only the task itself is worked on here."));
+        }
         let mut run = c.by_thread(thread).await.map_err(refused)?;
         if place.reads.is_none() || run.report.phase != Phase::Preparing || run.launch.is_some() {
             return Err(refused("This attempt does not hold the checkout."));

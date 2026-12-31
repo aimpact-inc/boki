@@ -7,6 +7,9 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+/// What a turn asks the Host for, as [`Model`] gets it in a list of calls.
+pub const SUBMIT: &str = "submit_result";
+
 /// A chat model that calls what the last message of the owner lists after `[[calls]]`, and then
 /// answers with everything that the tools said. Whoever asks without any tool gets what the test has
 /// for it, and waits until there is something.
@@ -100,10 +103,15 @@ impl Model {
         let said: Vec<_> = said.map(|it| text(&it["content"])).collect();
         let submit = body["tools"].as_array().into_iter().flatten();
         let mut submit = submit.filter_map(|tool| tool["function"]["name"].as_str());
-        let submit = submit.find(|name| name.ends_with("submit_result"));
-        let next = calls.get(said.len()).cloned();
+        let submit = submit.find(|name| name.ends_with(SUBMIT));
+        let does_submit = calls.iter().any(|(name, _)| name == SUBMIT);
+        let next = calls.get(said.len()).cloned().map(|(name, arguments)| {
+            // Its full name also has that of its server.
+            let full = submit.filter(|_| name == SUBMIT).map(str::to_owned);
+            (full.unwrap_or(name), arguments)
+        });
         let next = next.or_else(|| {
-            let is_first = said.len() == calls.len();
+            let is_first = said.len() == calls.len() && !does_submit;
             submit
                 .filter(|_| is_first)
                 .map(|name| (name.to_owned(), json!({})))
