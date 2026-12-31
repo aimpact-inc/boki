@@ -4,15 +4,16 @@
 
 mod common;
 
-use boki_app::board::{BoardAction, CodeWait};
+use boki_app::board::{BoardAction, CodeWait, Control};
 use boki_app::bridge::PersonalHostBridge;
-use boki_app::managed::{Action, Phase};
-use boki_app::tasks::{Stage, TaskAction, TaskDone, TaskQuery};
+use boki_app::managed::{Action, Limit, Phase};
+use boki_app::store::ProviderDraft;
+use boki_app::tasks::{Brief, Stage, TaskAction, TaskDone, TaskQuery};
 use byok_remote::{PhoneClient, RemoteEndpoint, pair_with_host};
 use byok_store::SqliteStore;
 use byok_wire::direct_channel::QrPayload;
 use common::host::generate_phone_keys;
-use common::model::text;
+use common::model::{LIMIT, text};
 use common::shop::*;
 use serde_json::{Value, json};
 
@@ -165,6 +166,96 @@ async fn the_chief_hears_numbers_alone_and_each_change_once() {
         panic!("{inbox:?}")
     };
     assert_eq!((&it.task.id, it.why), (&task.id, CodeWait::Failed));
+    host.shutdown().await;
+}
+
+/// Runs a task for which the service has no more, and says what the Inbox knows of the limit then.
+async fn limited(host: &PersonalHostBridge, project: &str, title: &str, after: &str) -> Limited {
+    let action = TaskAction::Create {
+        project: project.into(),
+        brief: Brief {
+            title: title.into(),
+            goal: format!("{LIMIT}{after}"),
+            ..Brief::default()
+        },
+        source: None,
+        parent: None,
+    };
+    let task = command(host, title, action).await.unwrap();
+    let began = byok_remote::now_unix_ms();
+    assert_eq!(
+        attempt(host, &task, Action::Start).await.phase,
+        Phase::Failed
+    );
+    Limited {
+        id: task.id,
+        ran: began..=byok_remote::now_unix_ms(),
+    }
+}
+
+struct Limited {
+    id: String,
+    ran: std::ops::RangeInclusive<u64>,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_tasks_that_the_same_limit_stopped_have_an_equal_one() {
+    const HOURS: u64 = 9_000;
+    let shop = Shop::new().await;
+    let host = shop.open().await;
+    let project = shop.project(&host).await;
+    // They are alike but for the key, so they are two accounts.
+    for (name, key) in [("local", "sk-first-account"), ("twin", "sk-other-account")] {
+        let service = ProviderDraft {
+            name: name.into(),
+            vendor: Some("opencode-go".into()),
+            protocol: "openai-chat".into(),
+            base_url: shop.url.clone(),
+            model: "test".into(),
+            ..ProviderDraft::default()
+        };
+        host.save_provider_draft(&service, key).unwrap();
+    }
+    let works_with = async |name: &str| {
+        host.board_action(BoardAction::Manage(Control::TaskModel {
+            bot: "boki".into(),
+            provider: Some(name.into()),
+        }))
+        .await
+        .unwrap();
+    };
+    tell_chief(&host, &project, 0, true).await;
+    chief(&host, None, Some("boki")).await;
+
+    works_with("local").await;
+    let one = limited(&host, &project, "One", "9000").await;
+    let two = limited(&host, &project, "Two", "9000").await;
+    let week = limited(&host, &project, "Week", "90000").await;
+    let untold = limited(&host, &project, "Untold", "").await;
+    works_with("twin").await;
+    let twin = limited(&host, &project, "Twin", "9000").await;
+
+    let inbox = host.waiting_code_tasks().await.unwrap();
+    assert_eq!(inbox.len(), 5);
+    let of = |task: &Limited| -> Option<Limit> {
+        let it = inbox.iter().find(|it| it.task.id == task.id).unwrap();
+        assert_eq!(it.why, CodeWait::Failed);
+        it.limit.clone()
+    };
+    let first = of(&one).unwrap();
+    assert_eq!(
+        (first.service.name.as_str(), first.scope.as_str()),
+        ("local", "account")
+    );
+    // The service tells whole seconds.
+    let resets = one.ran.start() / 1000 * 1000 + HOURS * 1000..=one.ran.end() + HOURS * 1000 + 1000;
+    assert!(resets.contains(&first.resets_at), "{first:?} {resets:?}");
+    assert_eq!(of(&two), Some(first.clone()));
+    assert!(of(&week).unwrap().resets_at > first.resets_at + HOURS * 1000);
+    assert_eq!(of(&untold), None);
+    assert_eq!(of(&twin).unwrap().service.name, "twin");
+    // Each of them has failed.
+    assert_eq!(counts(&asks(&shop, &host, "one").await), ["failed 5/5"]);
     host.shutdown().await;
 }
 

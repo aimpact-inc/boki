@@ -852,6 +852,8 @@
   "code.agents": "%{count} agents",
   "code.taskProblems": "Tasks to look at",
   "code.taskFailed": "The task didn’t finish, or a check failed",
+  "code.limitOf": "%{service}: limit used up",
+  "code.limitTasks": "%{count} tasks stopped",
   "code.unknown": "Status unknown",
   "code.unknownCount": "%{count} may need you",
   "code.nothing": "No coding agent is running",

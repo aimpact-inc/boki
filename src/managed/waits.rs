@@ -8,9 +8,31 @@ use crate::tasks::{
 use super::advance::{Idle, Next};
 use super::controller::{Controller, error};
 use super::judge::Tips;
-use super::{Phase, Waiting};
+use super::{Limit, Phase, Waiting};
 use byok_bot_collaboration::ThreadId;
 use byok_host::runs::Runs;
+
+/// A service says in how many seconds its limit resets, and each run adds that to its own clock. So
+/// the runs that the same limit has stopped are this close, and other limits hardly ever.
+const SAME_RESET_MS: u64 = 60_000;
+
+/// Gives those that the same limit keeps from going on the first of their times.
+fn join_limits(all: &mut [Waiting]) {
+    let mut limits: Vec<_> = all.iter_mut().filter_map(|it| it.limit.as_mut()).collect();
+    limits.sort_by_key(|limit| limit.resets_at);
+    let mut firsts: Vec<Limit> = vec![];
+    for limit in limits {
+        let same = firsts.iter().find(|first| {
+            first.service == limit.service
+                && first.scope == limit.scope
+                && limit.resets_at - first.resets_at <= SAME_RESET_MS
+        });
+        match same {
+            Some(first) => limit.resets_at = first.resets_at,
+            None => firsts.push(limit.clone()),
+        }
+    }
+}
 
 impl Controller {
     /// For the Chief. None: the user lets it hear about no project. While `hc` or GitHub is away nobody
@@ -53,9 +75,19 @@ impl Controller {
             if let Some((_, why @ (CodeWait::StateUnknown | CodeWait::Failed))) =
                 self.wait_of(&task, runs, &mut tips).await?
             {
-                all.push(Waiting { task, root, why });
+                let limit = match why {
+                    CodeWait::Failed => self.load(&task.id).await?.and_then(|run| run.limit),
+                    _ => None,
+                };
+                all.push(Waiting {
+                    task,
+                    root,
+                    why,
+                    limit,
+                });
             }
         }
+        join_limits(&mut all);
         self.tasks.dependencies().still_current(&ready)?;
         Ok(all)
     }
