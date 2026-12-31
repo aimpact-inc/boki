@@ -315,6 +315,7 @@ fn open(terminals: Vec<Value>, prepare: impl FnOnce(&mut Core)) -> Test {
 
 fn open_with_task(terminals: Vec<Value>, prepare: impl FnOnce(&mut Core), cold: bool) -> Test {
     let turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    LIMITED.lock().unwrap().clear();
     // The path of a socket has to be short.
     let dir = tempfile::tempdir_in("/tmp").expect("a directory");
     let socket = dir.path().join("hc.sock");
@@ -1922,8 +1923,6 @@ struct BoardFixture {
     paused: std::cell::Cell<Switch>,
     /// Why the task waits in the Inbox.
     problem: std::cell::Cell<Option<CodeWait>>,
-    /// Others that wait there.
-    limited: std::cell::RefCell<Vec<Waiting>>,
     /// Whether the Chief hears about the project.
     chief: std::cell::Cell<Switch>,
     /// What Boki may start, whether the task is queued, and what that waits for.
@@ -1938,6 +1937,9 @@ struct BoardFixture {
     /// The ids of the presses that accept or merge.
     pressed: std::cell::RefCell<Vec<String>>,
 }
+
+/// Others that wait in the Inbox.
+static LIMITED: Mutex<Vec<Waiting>> = Mutex::new(vec![]);
 
 /// Given to the next window that opens.
 static BOARD: Mutex<Option<fn(&BoardFixture)>> = Mutex::new(None);
@@ -2348,7 +2350,7 @@ impl boki_app::store::StoreBackend for BoardFixture {
             why,
             limit: None,
         });
-        let limited = self.limited.borrow().clone();
+        let limited = LIMITED.lock().unwrap().clone();
         let _ = answer.send(Ok(all.into_iter().chain(limited).collect()));
     }
 
@@ -3514,24 +3516,24 @@ fn limited(id: &str, title: &str, folder: &str, limit: Option<(&str, u64)>) -> W
 fn tasks_that_one_limit_stopped_share_a_row_and_an_approval_never_does() -> Result<(), String> {
     let sessions = ["alpha", "beta"]
         .map(|name| terminal_in(&format!("/work/{name}"), name, "working", "Session"));
+    // In 2100, and in 2001.
+    let (later, past) = (4_102_444_800_000, 1_000_000_000_000);
     let mut t = open(sessions.into(), |_| {
+        *LIMITED.lock().unwrap() = vec![
+            limited("task1", "Export dates", "/tmp/widgets", Some(("go", later))),
+            limited("a", "First", "/work/alpha", Some(("go", later))),
+            limited("b", "Second", "/work/alpha", Some(("go", later))),
+            limited("c", "Third", "/work/beta", Some(("go", later))),
+            limited("d", "Alone", "/work/beta", Some(("go", past))),
+            limited("e", "Other", "/work/beta", Some(("other", later))),
+            limited("f", "Unsaid", "/work/beta", None),
+            limited("g", "Untold", "/work/beta", None),
+        ];
         *BOARD.lock().unwrap() = Some(|board| {
             board.put_up();
             // It has begun again since, and asks.
             let start = tokio::sync::oneshot::channel().0;
             board.manage("task1".into(), 1, Action::Start, start);
-            // In 2100, and in 2001.
-            let (later, past) = (4_102_444_800_000, 1_000_000_000_000);
-            board.limited.replace(vec![
-                limited("task1", "Export dates", "/tmp/widgets", Some(("go", later))),
-                limited("a", "First", "/work/alpha", Some(("go", later))),
-                limited("b", "Second", "/work/alpha", Some(("go", later))),
-                limited("c", "Third", "/work/beta", Some(("go", later))),
-                limited("d", "Alone", "/work/beta", Some(("go", past))),
-                limited("e", "Other", "/work/beta", Some(("other", later))),
-                limited("f", "Unsaid", "/work/beta", None),
-                limited("g", "Untold", "/work/beta", None),
-            ]);
         });
     });
     // The approval, the limit of three, and four of their own.
@@ -3564,6 +3566,21 @@ fn tasks_that_one_limit_stopped_share_a_row_and_an_approval_never_does() -> Resu
     assert_eq!(t.app.screen().count("id:code-task-problem")?, 7);
     t.app.press("id:code-task-problem >> text:Second")?;
     t.app.wait_for("id:task-detail")?;
+
+    // The first of them goes on, so the limit has the time of the next one. It stays open.
+    let mut left = LIMITED.lock().unwrap().clone();
+    left.retain(|it| it.task.id != "a");
+    for it in &mut left[1..3] {
+        it.limit.as_mut().unwrap().resets_at += 4_000;
+    }
+    *LIMITED.lock().unwrap() = left;
+    t.app.press("id:code-inbox")?;
+    t.app
+        .wait_for("id:code-task-limit >> text:/2 tasks stopped/")?;
+    t.app.wait_for("id:code-task-problem >> text:Second")?;
+    t.app.press("id:code-task-limit")?;
+    t.app
+        .wait_for_gone("id:code-task-problem >> text:Second", SOON)?;
     Ok(())
 }
 

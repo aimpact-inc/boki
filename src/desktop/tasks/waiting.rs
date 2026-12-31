@@ -112,8 +112,12 @@ impl Desk {
     fn limit_row(self, code: CodeStore, limit: Limit, those: Vec<Waiting>) -> impl IntoElement {
         let title = trf!("code.limitOf", service = limit.service.name.clone());
         let (count, resets_at) = (those.len(), limit.resets_at);
-        let of_this = limit.clone();
-        let open = computed(move || self.unfolded.with(|all| all.contains(&of_this)));
+        let tasks: Vec<_> = those.iter().map(|it| it.task.id.clone()).collect();
+        let of_this = tasks.clone();
+        let open = computed(move || {
+            self.unfolded
+                .with(|all| of_this.iter().any(|it| all.contains(it)))
+        });
         let line = Line {
             title: computed(move || title.clone()),
             detail: computed(move || {
@@ -136,11 +140,14 @@ impl Desk {
                 open,
                 icon_tile("gauge"),
                 move || {
+                    let is_open = open.get_untracked();
                     self.unfolded.update(|all| {
-                        let there = all.len();
-                        all.retain(|it| *it != limit);
-                        if all.len() == there {
-                            all.push(limit.clone());
+                        for task in &tasks {
+                            if is_open {
+                                all.remove(task);
+                            } else {
+                                all.insert(task.clone());
+                            }
                         }
                     });
                 },

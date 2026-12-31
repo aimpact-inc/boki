@@ -22,7 +22,7 @@ mod work;
 use super::nav::{Nav, new_id, sidebar_btn};
 use crate::code::CodeStore;
 use crate::managed::advance::{Next, Waits};
-use crate::managed::{AGENTS_MAX, Action, Active, Limit, Phase, Report, Waiting, Work, WorkAction};
+use crate::managed::{AGENTS_MAX, Action, Active, Phase, Report, Waiting, Work, WorkAction};
 use crate::store::{BokiStore, DesktopTab};
 use crate::tasks::{
     Answer, ApprovalOwner, Brief, Column, GitHubNumber, GitHubType, Project, Source, Step, Task,
@@ -118,8 +118,9 @@ pub struct Desk {
     waits: Signal<(Option<u64>, Vec<Waiting>)>,
     /// The time of the last look: a limit resets while its tasks still wait.
     looked_at: Signal<u64>,
-    /// The limits whose tasks the Inbox shows one by one.
-    unfolded: Signal<Vec<Limit>>,
+    /// The tasks that the Inbox shows one by one under their limit. The time of a limit can change by
+    /// seconds when one of its tasks goes on, and that must not close it.
+    unfolded: Signal<BTreeSet<String>>,
     inspected: Signal<bool>,
     generation: Stored<u64>,
     opening: Stored<u64>,
@@ -202,7 +203,7 @@ impl Desk {
             approval_owners: signal(BTreeMap::new()),
             waits: signal((None, vec![])),
             looked_at: signal(unix_ms() as u64),
-            unfolded: signal(vec![]),
+            unfolded: signal(BTreeSet::new()),
             approval_projects: signal(BTreeMap::new()),
             inspected: signal(false),
             generation: stored(0),
