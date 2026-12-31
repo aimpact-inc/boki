@@ -1329,6 +1329,11 @@ impl TurnProduct for BokiSeat {
         true
     }
 
+    /// Phones read what the main conversation answers, and nothing of Code may get there.
+    fn main_hears_of(&self, thread: &ThreadId) -> bool {
+        !crate::managed::owns(thread.as_str())
+    }
+
     async fn lead_answer(
         &self,
         ended: byok_bot_collaboration::store::Ended<'_>,
@@ -1484,7 +1489,9 @@ impl TurnProduct for BokiSeat {
             target: ExecutionTarget::Harness(target),
             toolsets,
             skills: self.pinned_skills(),
-            tools_version: "1".to_owned(),
+            // The sessions of main conversations under "1" were told of Code runs, and a session
+            // sends the model all that it was told.
+            tools_version: if thread.is_main() { "2" } else { "1" }.to_owned(),
             actions,
             egress: default_egress_policy(),
             limits: Limits::DEFAULT,
