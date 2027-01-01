@@ -6354,11 +6354,30 @@ async fn packaged_messenger_guides_local_delivery_reconnect_and_revoke() {
         assert!(!menu.contains("Room only"));
         assert_eq!(state["local"].bot, "boki");
     }
-    assert!(service.send(App::Local, Command::Post("/switch 2".into())));
-    wait!(service, App::Local, |s| s.bot == "ada"
-        && s.answer.as_deref().is_some_and(
-            |a| a.contains("Ada") && !a.contains("[Main]")
-        ));
+    // An added Bot sorts ahead of Ada, but the numbers already delivered to the owner
+    // must continue to name the same targets until the next menu.
+    bridge
+        .board_action(boki_app::board::BoardAction::Bot {
+            id: "aaron".into(),
+            name: "Aaron".into(),
+            instructions: String::new(),
+            edit: false,
+        })
+        .await
+        .unwrap();
+    for (choice, target, name) in [
+        ("/switch 2", "ada", "Ada"),
+        ("/switch 1", "boki", "Boki"),
+        ("/switch 2", "ada", "Ada"),
+    ] {
+        assert!(service.send(App::Local, Command::Post(choice.into())));
+        wait!(service, App::Local, |s| {
+            s.bot == target
+                && s.answer
+                    .as_deref()
+                    .is_some_and(|a| a.contains(name) && !a.contains("[Main]"))
+        });
+    }
     service.stop().await;
     let mut reopened = start();
     wait!(reopened, App::Local, |state| state.owner.is_some()
