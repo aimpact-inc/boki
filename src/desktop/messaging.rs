@@ -417,10 +417,16 @@ pub(super) fn delivery_row(
 /// The old personal connection can only send notes. It must release the WeChat account before Bot onboarding.
 pub(super) fn personal_connection(store: BokiStore, state: Wechat) -> impl IntoElement {
     let (detail, action, command): (_, _, fn() -> Command) = match state {
+        #[cfg(target_os = "macos")]
         Wechat::Locked => ("messaging.locked", "chatLink.permission", || {
             Command::Authorize
         }),
+        #[cfg(target_os = "macos")]
         Wechat::Removing => ("messaging.removing", "action.retry", || Command::Authorize),
+        #[cfg(not(target_os = "macos"))]
+        Wechat::Locked => ("messaging.locked", "action.retry", || Command::Retry),
+        #[cfg(not(target_os = "macos"))]
+        Wechat::Removing => ("messaging.removing", "action.retry", || Command::Retry),
         Wechat::Starting | Wechat::Challenge(_) | Wechat::Scanned => {
             ("chatLink.connecting", "action.cancel", || Command::Cancel)
         }
