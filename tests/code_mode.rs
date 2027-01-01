@@ -81,6 +81,7 @@ struct Core {
     after_credit: Option<Vec<u8>>,
     /// The terminals that were opened, one after the other.
     opened: Vec<String>,
+    inspected: bool,
     resumed: Vec<bool>,
     /// The kind and the payload of every frame that came for a terminal.
     heard: Vec<(u8, Vec<u8>)>,
@@ -150,6 +151,18 @@ impl Fake {
             core.listeners.push(stream);
             return Some(());
         }
+        let (_, asked) = read_frame(&mut from)?;
+        let asked: Value = serde_json::from_slice(&asked).ok()?;
+        assert_eq!(asked["method"], "terminal.get");
+        self.lock().inspected = true;
+        let current = self
+            .lock()
+            .terminals
+            .iter()
+            .find(|t| t["address"] == asked["params"]["terminal"])?
+            .clone();
+        let reply = json!({"jsonrpc":"2.0","id":1,"result":current}).to_string();
+        stream.write_all(&frame(0, DATA, reply.as_bytes())).ok()?;
         let (_, asked) = read_frame(&mut from)?;
         let asked: Value = serde_json::from_slice(&asked).ok()?;
         assert_eq!(asked["method"], "terminal.attach");
@@ -997,6 +1010,9 @@ fn the_way_back_leads_to_the_same_project() -> Result<(), String> {
 
     t.app.press("id:code-inbox-row")?;
     t.app.wait_for("id:terminal")?;
+    // A mounted view can still be checking the instance before its second attach.
+    t.app
+        .wait_until("the second attach", SOON, |_| core.opened() == ["t1", "t1"])?;
     t.core.lock().terminals.remove(0);
     t.core
         .tell(&json!({"seq": 4, "terminal": "t1", "type": "removed", "data": {}}));
@@ -1577,8 +1593,9 @@ fn a_terminal_of_another_core_at_the_same_socket_is_not_opened() -> Result<(), S
         app.wait_for("id:code-lost")?;
         app.type_text("label:OldTalk", "yes")?;
         app.wait_until("another try", FIRST_RUN, |_| second.lock().met > 2)?;
-        // Even the request would give the other core's terminal the size of this window.
-        assert_eq!(!second.opened().is_empty(), asked, "{core}");
+        // Only the expected core can see a lookup. An attach would resize the recycled PTY.
+        assert_eq!(second.lock().inspected, asked, "{core}");
+        assert!(second.opened().is_empty(), "{core}");
         assert_eq!(second.heard(DATA), b"");
         assert!(first.opened().is_empty());
     }

@@ -10,11 +10,10 @@ use nsh_design::{
     tabs_trigger, toggle, toggle_group,
 };
 use std::time::Duration;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 
 use super::nav::{Nav, sidebar_btn};
 use super::terminals;
-use crate::code::hc::{self, Input, Viewer};
 use crate::code::install::{HcState, HcStore};
 use crate::code::{Class, CodeState, CodeStore, Id, Link, Row, Session, last};
 use crate::store::{DesktopTab, ThreadStatus};
@@ -25,6 +24,8 @@ use crate::ui::{
     line_fold, line_row, nav_item, notice, open_btn, quiet_btn, search_row, section, section_with,
     status_glyph, terminal_colors, terminal_screen, thread_look, tr, waiting_count, when_at,
 };
+use herdr_client::{self as hc, Input, Viewer};
+use nsh_herdr_terminal::Surface;
 
 /// Between two tries to open a terminal that is there.
 const RETRY: Duration = Duration::from_secs(1);
@@ -912,16 +913,20 @@ fn sessions_page(nav: Nav, code: CodeStore) -> impl IntoElement {
 /// The terminal of `id`, open for as long as it shows.
 fn session_terminal(code: CodeStore, session: Memo<Option<Session>>, id: Id) -> impl IntoElement {
     let screen = component_ref::<Terminal>();
-    let input = stored(None::<mpsc::UnboundedSender<Input>>);
+    let surface = Surface::new(false);
+    let renderer = surface.clone();
+    let lost = signal(false);
+    let input = stored(None::<hc::InputSender>);
     let send = move |next: Input| {
         input.with(|to| {
             // What is typed while the connection is away goes nowhere, and the page says so.
             if let Some(to) = to {
-                let _ = to.send(next);
+                if to.send(next).is_err() {
+                    lost.set(true);
+                }
             }
         });
     };
-    let lost = signal(false);
     let (tell_size, mut size) = watch::channel(None::<(u16, u16)>);
     let (tell_result, mut result) = watch::channel(None);
     effect({
@@ -1014,21 +1019,10 @@ fn session_terminal(code: CodeStore, session: Memo<Option<Session>>, id: Id) -> 
                                 stream = next;
                             }
                         }
-                        received = stream.output.recv() => {
-                            let Some(mut bytes) = received else {
-                                break;
-                            };
-                            // hc sends the attach paint as the first DATA frame on this
-                            // channel. Keep it separate even when live bytes are queued.
+                        received = stream.recv() => {
+                            let Some(output) = received else { break };
                             let paint = std::mem::take(&mut first_paint);
-                            if !paint {
-                                while let Ok(more) = stream.output.try_recv() {
-                                    bytes.extend(more);
-                                }
-                            }
-                            api.write_bytes(&bytes);
-                            let count = u32::try_from(bytes.len()).expect("no more than the credit");
-                            let _ = stream.input.send(Input::Drawn(count));
+                            renderer.render(&api,output);
 
                             if paint
                                 && let Some(version) = stream.result_at_attach
@@ -1073,6 +1067,7 @@ fn session_terminal(code: CodeStore, session: Memo<Option<Session>>, id: Id) -> 
             },
         ))
         .child(terminal_screen(
+            surface,
             &screen,
             move || {
                 session.with(|s| {
@@ -1082,8 +1077,7 @@ fn session_terminal(code: CodeStore, session: Memo<Option<Session>>, id: Id) -> 
                         .into()
                 })
             },
-            move |typed| send(Input::Typed(typed.as_bytes().to_vec())),
-            move |answer| send(Input::Automatic(answer)),
+            send,
             move |cols, rows| {
                 tell_size.send_replace(Some((cols, rows)));
                 send(Input::Size(cols, rows));
@@ -1096,9 +1090,21 @@ async fn background_attach(
     core: String,
     id: Id,
     viewer: Viewer,
-) -> Option<hc::Stream> {
-    background(async move { hc::attach(&socket, &core, &id, &viewer).await.ok() })
-        .await
-        .ok()
-        .flatten()
+) -> Option<hc::InteractiveStream> {
+    background(async move {
+        let target = hc::Target {
+            core,
+            address: id.address,
+            created_ms: id.created,
+        };
+        hc::Client::connect_existing(&socket, target, None)
+            .await
+            .ok()?
+            .interactive(viewer)
+            .await
+            .ok()
+    })
+    .await
+    .ok()
+    .flatten()
 }

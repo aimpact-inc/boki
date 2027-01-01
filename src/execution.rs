@@ -20,8 +20,8 @@ use tokio::net::UnixListener;
 use tokio::sync::{MutexGuard, watch};
 use tokio::time::{sleep, timeout};
 
-use crate::code::hc::{CoreCall, Fault, call_on};
 use crate::managed::Controller;
+use herdr_client::{CoreCall, Fault, call_on};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Launch {
