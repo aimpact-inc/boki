@@ -6318,9 +6318,10 @@ async fn packaged_messenger_guides_local_delivery_reconnect_and_revoke() {
         }};
     }
     for app in App::ALL.into_iter().filter(|app| app.supported()) {
-        assert!(service.send(app, Command::Guide("boki".into())));
+        assert!(service.send(app, Command::Guide));
         wait!(service, app, |state| state.status == "guide"
             && state.guide["method"]["kind"].is_string());
+        assert_eq!(service.state.borrow()[app.platform()].bot, "boki");
         if app != App::Local {
             assert!(service.send(app, Command::Disconnect));
             wait!(service, app, |state| state.status.is_empty());
@@ -6427,7 +6428,7 @@ import {createInterface} from 'node:readline';
 import {appendFileSync} from 'node:fs';
 const emit=(kind,data)=>console.log(JSON.stringify({kind,data}));
 const msg=(kind,id,user='owner')=>emit('message',{id,chat:{kind,platformId:kind+'-A'},forwarded:false,user,name:'A',text:id});
-emit('guide',{method:{kind:'credentials',fields:[]}});
+emit('guide',{method:{kind:'qr'}});
 for await(const line of createInterface({input:process.stdin})){
  const {kind,data}=JSON.parse(line);
  if(kind==='start'){
@@ -6507,9 +6508,8 @@ for await(const line of createInterface({input:process.stdin})){
         }};
     }
     if child {
-        send!(ChatCommand::Guide("boki".into()));
-        let _ = see!(|s| s.status == "guide");
-        send!(ChatCommand::Start(None));
+        // QR onboarding starts from one Connect action, with no Bot selection.
+        send!(ChatCommand::Connect);
         let denied = see!(|s| !s.pending.is_empty());
         let room = denied.pending.keys().next().unwrap().clone();
         assert!(denied.rooms.is_empty());

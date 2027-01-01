@@ -1,8 +1,6 @@
-//! Settings → Messaging: the owner's own WeChat, and a bot's answers sent on to where the owner
-//! reads messages. Each service has a tab of its own.
-
+//! Connect chat accounts here. Forwarding is a separate automation.
 use nsh_core::prelude::*;
-use nsh_design::{ButtonVariant, TabsValue, spinner, tabs, tabs_content, tabs_list, tabs_trigger};
+use nsh_design::{TabsValue, tabs, tabs_content, tabs_list, tabs_trigger};
 
 use super::bots::{bot_at_hand, bot_pick};
 use super::nav::board_busy;
@@ -12,9 +10,8 @@ use crate::board::{Agent, BoardAction, Control, DeliveryRow};
 use crate::connectors::{Provider, State as Link};
 use crate::store::{BokiStore, DesktopTab};
 use crate::ui::{
-    StatusLook, btn, centered_panel, field_row, icon_tile, label, page, primary_btn, qr_code,
-    quiet_btn, row, row_state, row_text, rows, say, say_each, secret_input, section, text_input,
-    tr, when_at,
+    StatusLook, field_row, icon_tile, page, primary_btn, quiet_btn, row, row_state, row_text, rows,
+    say, say_each, secret_input, section, text_input, tr, when_at,
 };
 use crate::wechat::{Command, State as Wechat};
 
@@ -51,9 +48,9 @@ impl To {
 
     const fn tab_id(self) -> &'static str {
         match self {
-            Self::Feishu => "messaging-tab-feishu",
-            Self::DingTalk => "messaging-tab-dingtalk",
-            Self::WeCom => "messaging-tab-wecom",
+            Self::Feishu => "forward-tab-feishu",
+            Self::DingTalk => "forward-tab-dingtalk",
+            Self::WeCom => "forward-tab-wecom",
         }
     }
 
@@ -68,8 +65,6 @@ impl To {
         }
     }
 }
-
-const WECHAT: &str = "wechat";
 
 /// Where the answers of the bot at hand go now.
 #[derive(Clone, PartialEq)]
@@ -108,6 +103,15 @@ impl Fields {
 }
 
 pub fn messaging_page(store: BokiStore) -> impl IntoElement {
+    page(
+        "settings-page-messaging",
+        "nav.messaging",
+        view(),
+        super::messenger::panel(store),
+    )
+}
+
+pub(super) fn forwarding(store: BokiStore) -> impl IntoElement {
     let picked = signal(None);
     let bot = bot_at_hand(store, picked);
     let route = computed(move || {
@@ -134,7 +138,7 @@ pub fn messaging_page(store: BokiStore) -> impl IntoElement {
     let tab = signal(SharedString::from(
         route
             .with_untracked(|r| r.as_ref().and_then(|r| r.to))
-            .map_or(WECHAT, To::id),
+            .map_or(To::Feishu.id(), To::id),
     ));
     effect(move || untracked(|| store.check_connections([Provider::Feishu])));
     let trigger = |id: &'static str, test_id: &'static str, title: &'static str| {
@@ -151,10 +155,8 @@ pub fn messaging_page(store: BokiStore) -> impl IntoElement {
             tabs_list()
                 .app_class("w-full")
                 .accessibility_label(move || Some(tr("accounts.service")))
-                .child(trigger(WECHAT, "messaging-tab-wechat", "messaging.wechat"))
                 .children(To::ALL.map(|to| trigger(to.id(), to.tab_id(), to.title()))),
-        )
-        .child(tabs_content().value(WECHAT).child(wechat(store)));
+        );
     for to in To::ALL {
         services = services.child(tabs_content().value(to.id()).child(forward(
             at,
@@ -162,27 +164,21 @@ pub fn messaging_page(store: BokiStore) -> impl IntoElement {
             Fields::new(),
         )));
     }
-    page(
-        "settings-page-messaging",
-        "nav.messaging",
-        view(),
-        view()
-            .app_class("gap-8")
-            .child(super::messenger::panel(store))
-            .child(services)
-            .child(when(
-                move || tab.with(|t| t != WECHAT) && sent.with(|s| !s.is_empty()),
-                move || {
-                    section(
-                        "messaging.sent",
-                        list_or_empty(
-                            sent,
-                            move |d| delivery_row(store, d, route.with_untracked(Option::is_some)),
-                            view,
-                        ),
-                    )
-                },
-            )),
+    section(
+        "messaging.forward",
+        view().app_class("gap-4").child(services).child(when(
+            move || sent.with(|s| !s.is_empty()),
+            move || {
+                section(
+                    "messaging.sent",
+                    list_or_empty(
+                        sent,
+                        move |d| delivery_row(store, d, route.with_untracked(Option::is_some)),
+                        view,
+                    ),
+                )
+            },
+        )),
     )
 }
 
@@ -418,165 +414,28 @@ pub(super) fn delivery_row(
         }))
 }
 
-/// The owner's own WeChat: sign in by phone, then send notes to oneself.
-fn wechat(store: BokiStore) -> impl IntoElement {
-    let note = signal(SharedString::default());
-    let state = computed(move || store.read(|s| s.wechat.clone()));
-    // A sign-in nobody looks at any more ends.
-    cleanup(move || {
-        if store.read_untracked(|s| {
-            matches!(
-                s.wechat,
-                Wechat::Starting | Wechat::Challenge(_) | Wechat::Scanned
-            )
-        }) {
-            store.wechat(Command::Cancel);
+/// The old personal connection can only send notes. It must release the WeChat account before Bot onboarding.
+pub(super) fn personal_connection(store: BokiStore, state: Wechat) -> impl IntoElement {
+    let (detail, action, command): (_, _, fn() -> Command) = match state {
+        Wechat::Locked => ("messaging.locked", "chatLink.permission", || {
+            Command::Authorize
+        }),
+        Wechat::Removing => ("messaging.removing", "action.retry", || Command::Authorize),
+        Wechat::Starting | Wechat::Challenge(_) | Wechat::Scanned => {
+            ("chatLink.connecting", "action.cancel", || Command::Cancel)
         }
-    });
-    let locked = computed(move || store.read(|s| s.maintenance_lock.blocks_mutations()));
-    let ask = move |id: &'static str, key: &'static str, command: fn() -> Command| {
-        btn(
-            id,
-            move || tr(key),
-            ButtonVariant::Outline,
-            locked,
-            move || store.wechat(command()),
-        )
+        _ => ("chatLink.personal", "mcp.remove", || Command::Disconnect),
     };
-    let line = |look: StatusLook, detail: Reactive<SharedString>, action: AnyElement| {
-        rows().child(
-            row()
-                .child(icon_tile("message-circle"))
-                .child(row_state(
-                    move || tr("messaging.wechat"),
-                    move || look,
-                    detail,
-                ))
-                .child(action),
-        )
-    };
-    let word = |key: &'static str| (move || tr(key)).into_reactive();
-    let leave = move || {
-        quiet_btn(
+    row()
+        .child(row_state(
+            move || tr("messaging.wechat"),
+            || StatusLook::ATTENTION,
+            move || tr(detail),
+        ))
+        .child(quiet_btn(
             "wechat-disconnect",
-            move || tr("mcp.remove"),
-            locked,
-            move || {
-                note.set(SharedString::default());
-                store.wechat(Command::Disconnect);
-            },
-        )
-    };
-    view().test_id("wechat-section").child(dynamic(move || {
-        let state = state.get();
-        untracked(move || match state {
-            Wechat::Off => line(
-                StatusLook::QUIET,
-                word("messaging.wechatOff"),
-                ask("wechat-connect", "apps.connect", || Command::Connect).into_element(),
-            )
-            .into_element(),
-            Wechat::Expired => line(
-                StatusLook::ATTENTION,
-                word("accounts.signInNeeded"),
-                ask("wechat-connect", "accounts.signIn", || Command::Connect).into_element(),
-            )
-            .into_element(),
-            Wechat::Starting | Wechat::Challenge(_) | Wechat::Scanned => {
-                centered_panel("wechat-signin")
-                    .child(match state {
-                        Wechat::Challenge(code) => view()
-                            .app_class("items-center gap-3")
-                            .child(label(move || tr("messaging.scan")))
-                            .child(qr_code(
-                                "wechat-signin-qr",
-                                computed(move || Some(SharedString::from(code.clone()))),
-                                180.0,
-                            ))
-                            .into_element(),
-                        Wechat::Scanned => label(move || tr("messaging.confirm")).into_element(),
-                        _ => view()
-                            .test_id("wechat-loading")
-                            .child(spinner())
-                            .into_element(),
-                    })
-                    .child(ask("wechat-signin-cancel", "action.cancel", || {
-                        Command::Cancel
-                    }))
-                    .into_element()
-            }
-            Wechat::WaitingHello => line(
-                StatusLook::ATTENTION,
-                word("messaging.hello"),
-                leave().into_element(),
-            )
-            .into_element(),
-            Wechat::Locked | Wechat::Removing => {
-                let actions = view().app_class("flex-row items-center gap-3");
-                #[cfg(target_os = "macos")]
-                let actions = actions.child(ask("wechat-authorize", "stopped.allow", || {
-                    Command::Authorize
-                }));
-                line(
-                    StatusLook::ATTENTION,
-                    word(if matches!(state, Wechat::Removing) {
-                        "messaging.removing"
-                    } else {
-                        "messaging.locked"
-                    }),
-                    actions
-                        .child(ask("wechat-unlock-retry", "action.retry", || {
-                            Command::Retry
-                        }))
-                        .into_element(),
-                )
-                .into_element()
-            }
-            Wechat::Problem(reason) => line(
-                StatusLook::ATTENTION,
-                (move || say(reason)).into_reactive(),
-                view()
-                    .app_class("flex-row items-center gap-3")
-                    .child(leave())
-                    .child(ask("wechat-retry", "action.retry", || Command::Retry))
-                    .into_element(),
-            )
-            .into_element(),
-            Wechat::Connected | Wechat::Sent | Wechat::Sending => {
-                let sending = matches!(state, Wechat::Sending);
-                line(
-                    if sending {
-                        StatusLook::BUSY
-                    } else {
-                        StatusLook::GOOD
-                    },
-                    word(match state {
-                        Wechat::Sent => "messaging.wechatSent",
-                        _ => "phones.connected",
-                    }),
-                    leave().into_element(),
-                )
-                .child(
-                    row()
-                        .child(view().app_class("min-w-0 flex-1").child(text_input(
-                            "wechat-message",
-                            "messaging.note",
-                            "messaging.note",
-                            false,
-                            note,
-                        )))
-                        .child(btn(
-                            "wechat-send",
-                            move || tr("chat.send"),
-                            ButtonVariant::Outline,
-                            move || sending || locked.get() || blank(note),
-                            move || {
-                                store.wechat(Command::Send(note.get_untracked().trim().to_owned()));
-                            },
-                        )),
-                )
-                .into_element()
-            }
-        })
-    }))
+            move || tr(action),
+            move || board_busy(store),
+            move || store.wechat(command()),
+        ))
 }

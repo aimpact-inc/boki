@@ -65,6 +65,8 @@ pub fn automation_page(nav: Nav) -> impl IntoElement {
                 move || crate::ui::surface::resting_empty("schedule.empty", add()),
             ))
             .child(dreaming(nav))
+            .child(super::messaging::forwarding(nav.store))
+            .child(super::messenger::access(nav.store))
             .child(task_form(nav, adding)),
     )
 }
