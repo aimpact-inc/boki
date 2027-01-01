@@ -4067,6 +4067,29 @@ fn desktop_grants_the_main_role_only_after_confirmation() -> Result<(), String> 
     static ALLOWED: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
     struct Allows(BokiStore);
     impl StoreBackend for Allows {
+        fn brain_maintenance(&self, request: boki_app::store::BrainRequest) {
+            use boki_app::store::{BrainOffer, BrainRequest};
+            self.0.update(|s| {
+                s.checking_brains = false;
+                s.brain_pending = None;
+                match request {
+                    BrainRequest::Check => {
+                        s.brain_offers.insert("dsh".into(), BrainOffer::Install);
+                        s.brain_offers
+                            .insert("claude".into(), BrainOffer::Update("2.3.4".into()));
+                    }
+                    BrainRequest::Install(id) => {
+                        assert_eq!(id, "dsh");
+                        s.brain_offers.remove(&id);
+                    }
+                    BrainRequest::Update(id) => {
+                        assert_eq!(id, "claude");
+                        s.brain_offers.remove(&id);
+                    }
+                }
+            });
+        }
+
         fn allow_agent(&self, id: &str, may: bool) {
             ALLOWED.lock().expect("allowed").push((id.to_owned(), may));
             self.0.update(|s| {
@@ -4118,6 +4141,11 @@ fn desktop_grants_the_main_role_only_after_confirmation() -> Result<(), String> 
     app.wait_for("Signed out")?;
     app.wait_for("Grok Build")?;
     app.wait_for("Signed in · Uses its own permissions")?;
+    app.wait_for("Update to 2.3.4")?;
+    app.wait_for("DeepSeek Harness")?;
+    app.press("id:desktop-agent-update")?;
+    app.press("id:desktop-agent-install")?;
+    assert!(app.press("id:desktop-agent-install").is_err());
     assert!(app.press("id:desktop-agent-allow >> nth=1").is_err());
     app.on_dialog(|_| DialogAnswer::Press("Cancel".into()));
     app.press("id:desktop-agent-allow")?;

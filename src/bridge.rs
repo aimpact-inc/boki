@@ -3373,6 +3373,19 @@ impl PersonalHostBridge {
         Ok(())
     }
 
+    pub(crate) fn local_brain_installers(&self) -> Option<(Workers, Vec<String>)> {
+        let workers = self.workers.lock().ok()?.clone()?;
+        let ids = self
+            .account_candidates
+            .lock()
+            .ok()?
+            .iter()
+            .filter(|c| c.executable.is_none() && !c.brain.descriptor().provider)
+            .map(|c| c.brain.descriptor().id.as_str().to_owned())
+            .collect();
+        Some((workers, ids))
+    }
+
     /// Looks for the agents of this computer, beside all other work. Somebody can install one, or sign
     /// in to it, while Boki runs.
     pub fn look_for_agents(&self) -> Result<(), BridgeError> {
