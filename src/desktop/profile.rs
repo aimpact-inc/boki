@@ -217,7 +217,7 @@ fn persona(
                             move || tr("profile.model"),
                             SharedString::default(),
                         ))
-                        .child(bots::model_pick(nav, "profile-model", false)),
+                        .child(bots::model_pick(nav)),
                 )
                 .child(
                     row()

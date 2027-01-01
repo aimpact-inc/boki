@@ -7,7 +7,7 @@ publish = false
 description = "Zero-knowledge encrypted WebSocket relay server for Boki"
 
 [dependencies]
-byok-relay-wire = { git = "https://github.com/aimpact-inc/byok-rust", rev = "3c840832f444bf89f66135369dc4b6ceb1936c23" }
+byok-relay-wire = { git = "https://github.com/aimpact-inc/byok-rust", rev = "e3007ad5252b8bb86dd34821e238f9547656efce" }
 base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

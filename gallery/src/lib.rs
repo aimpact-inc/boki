@@ -506,6 +506,11 @@ fn full() -> BokiState {
             .map(|name| AgentModel {
                 id: name.to_lowercase().replace(' ', "-"),
                 name: (*name).into(),
+                efforts: ["low", "medium", "high", "xhigh", "max"]
+                    .map(Into::into)
+                    .to_vec(),
+                default_effort: None,
+                is_default: *name == "Opus 5.6",
             })
             .collect(),
         })

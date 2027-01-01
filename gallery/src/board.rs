@@ -291,6 +291,17 @@ pub fn full() -> Board {
         {"plugin": "Sheets", "digest": "1", "server": "sheets", "url": sheets, "tool": "prices"},
         {"plugin": "Sheets", "digest": "1", "server": "sheets", "url": sheets, "tool": "sales"},
     ]));
+    // The other bots go by the model that the owner has added.
+    let writer = board.agents[0].id.clone();
+    let opus = "agent:claude:opus-5.6".to_owned();
+    board.automation.efforts.insert(
+        writer.clone(),
+        boki_app::board::Effort {
+            provider: opus.clone(),
+            level: "high".into(),
+        },
+    );
+    board.automation.models.insert(writer, opus);
     board.automation.tools.insert(
         "bot-research".into(),
         [("sheets".to_owned(), sheets.to_owned())].into(),

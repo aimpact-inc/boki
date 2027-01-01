@@ -34,6 +34,7 @@ use tokio::sync::{mpsc, oneshot};
 /// - `[[delegate]]`: use the Host result tool to open work with the selected executor.
 /// - `[[who]]`: names this runtime and the agents that its prompt offers for tasks.
 /// - `[[model]]`: names this runtime and the model that it was started with.
+/// - `[[effort]]`: names how long this runtime was told to think.
 /// - anything else: emits `"Scripted reply."` and completes.
 #[derive(Debug)]
 pub struct GatedRuntime {
@@ -105,6 +106,7 @@ pub fn agent_with_sign_in(
     runtime.descriptor.only_without_asking = never_asks;
     if !never_asks {
         runtime.descriptor.subscription = true;
+        runtime.descriptor.effort = true;
         runtime.descriptor.accounts = Some(AccountConfig {
             config_dir_env: "GATED_HOME".into(),
             keychain_service_prefix: None,
@@ -192,6 +194,7 @@ struct GatedControlState {
     tool_gate: Option<Arc<dyn ToolGate>>,
     id: String,
     model: Option<String>,
+    effort: Option<String>,
 }
 
 impl GatedControlState {
@@ -290,6 +293,9 @@ impl GatedControlState {
             let agents = ["claude", "codex", "grok", "opencode"];
             let sees: Vec<_> = agents.into_iter().filter(sees).collect();
             format!("{} sees {}", self.id, sees.join(" "))
+        } else if text.contains("[[effort]]") {
+            let effort = self.effort.as_deref().unwrap_or("its own");
+            format!("{} thinks: {effort}", self.id)
         } else if text.contains("[[model]]") {
             let model = self.model.as_deref().unwrap_or("its own model");
             format!("{} on {model}", self.id)
@@ -337,7 +343,10 @@ impl Runtime for GatedRuntime {
         if self.status.is_none() {
             return Err(OpenError::Unsupported("models".into()));
         }
-        let models = json!([{"id": "large", "name": "Large"}, {"id": "vendor/small:1"}]);
+        let models = json!([
+            {"id": "large", "name": "Large", "effortLevels": ["low", "ultra"], "isDefault": true},
+            {"id": "vendor/small:1"},
+        ]);
         Ok(serde_json::from_value(models).expect("models"))
     }
 
@@ -352,6 +361,7 @@ impl Runtime for GatedRuntime {
             tool_gate: launch.tool_gate,
             id: self.descriptor.id.as_str().to_owned(),
             model: launch.model,
+            effort: launch.effort,
         });
         Ok(Session {
             control: Arc::new(GatedControl(state)),

@@ -232,6 +232,9 @@ impl LocalAgents {
                 let models = models.map(|m| AgentModel {
                     name: m.name.unwrap_or_else(|| m.id.clone()).into(),
                     id: m.id,
+                    efforts: m.effort_levels,
+                    default_effort: m.default_effort,
+                    is_default: m.is_default,
                 });
                 let models = models.collect();
                 let mut state = self.state();
