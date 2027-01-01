@@ -290,11 +290,18 @@ fi
 # Sign sidecars and outer bundle inside-out with Hardened Runtime (and
 # --timestamp for non-ad-hoc identities). byok-worker verifies pi-runtime via
 # its signing-invariant `codeSha256` manifest digest.
+messenger="${app_bundle}/Contents/Resources/messenger"
+messenger_args=("$messenger" "$rust_target")
+if [[ "$offline" -eq 1 ]]; then
+  messenger_args+=(--offline)
+fi
+"${BOKI_NODE_BIN:-node}" "$repo_root/scripts/package-messenger.mjs" "${messenger_args[@]}"
 xattr -cr "$app_bundle"
 sign_flags=(--force --options runtime)
 if [[ "$sign_id" != "-" ]]; then
   sign_flags+=(--timestamp)
 fi
+codesign "${sign_flags[@]}" --entitlements "$repo_root/scripts/messenger-node.entitlements" --sign "$sign_id" "$messenger/node"
 codesign "${sign_flags[@]}" --sign "$sign_id" "${macos_dir}/pi-runtime"
 codesign "${sign_flags[@]}" --sign "$sign_id" "${macos_dir}/boki-worker"
 
@@ -310,6 +317,7 @@ install -m 0644 "$scratch/hc/LICENSE" "$scratch/hc/THIRD-PARTY-NOTICES" "$hc_tex
 # computer the copy would look damaged. A signature does not cover modes.
 chmod -R a+rX "$app_bundle"
 plist="$app_bundle/Contents/Info.plist"
+plutil -replace NSAppleEventsUsageDescription -string 'Boki controls Messages only when you connect iMessage.' "$plist"
 plutil -replace NSMicrophoneUsageDescription -string 'Boki listens while you dictate a message draft.' "$plist"
 plutil -replace NSSpeechRecognitionUsageDescription -string 'Boki uses system dictation to transcribe your draft.' "$plist"
 codesign "${sign_flags[@]}" --entitlements "$repo_root/scripts/desktop.entitlements" --sign "$sign_id" "$app_bundle"
@@ -331,6 +339,8 @@ for file in "$bundle_exe_name" boki-worker pi-runtime; do
   test -x "$readback/Contents/MacOS/$file"
   cmp "$macos_dir/$file" "$readback/Contents/MacOS/$file"
 done
+diff -r "$messenger" "$readback/Contents/Resources/messenger"
+codesign --verify --strict "$readback/Contents/Resources/messenger/node"
 verify_hc "$readback/Contents/Helpers/Herdr Core.app"
 diff -r "$hc_app" "$readback/Contents/Helpers/Herdr Core.app"
 test -x "$readback/Contents/Helpers/Herdr Core.app/Contents/MacOS/herdr-core"

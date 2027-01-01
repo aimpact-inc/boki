@@ -469,7 +469,21 @@ fn the_chat_shows_the_face_of_the_bot_it_is_with() -> Result<(), String> {
     fn BotsHarness() -> impl IntoElement {
         ensure_boki_theme();
         let bots = [("boki", "Boki"), ("ada", "Ada"), ("ben", "Ben")];
+        let mut slack = boki_app::messenger::State::default();
+        slack.bot = "ada".into();
+        slack.owner = Some("owner".into());
+        slack.status = "connected".into();
+        slack.saved = true;
+        let mut locked = boki_app::messenger::State::default();
+        locked.status = "key_store_locked".into();
+        let mut unavailable = boki_app::messenger::State::default();
+        unavailable.status = "key_store".into();
         let store = BokiStore::new_with_state(BokiState {
+            messengers: std::collections::BTreeMap::from([
+                ("slack", slack),
+                ("wechat", locked),
+                ("feishu", unavailable),
+            ]),
             tray_ready: true,
             active_thread_id: "main-boki".into(),
             threads: bots
@@ -553,6 +567,33 @@ fn the_chat_shows_the_face_of_the_bot_it_is_with() -> Result<(), String> {
     app.press("id:open-boki")?;
     app.wait_for("id:boki-corgi-image")?;
     assert!(shown(&app).is_empty());
+    app.press("id:open-ada")?;
+    app.press("id:open-settings")?;
+    app.press("id:nav-tab-messaging")?;
+    // Connecting always starts on Main. The platform remembers a private /switch choice.
+    app.wait_for("id:messaging-tab-wechat")?;
+    app.wait_for("id:messenger-retry")?;
+    assert!(app.screen().id("messenger-remove").is_err());
+    assert_eq!(
+        app.screen().id("messenger-authorize").is_ok(),
+        cfg!(target_os = "macos")
+    );
+    app.press("id:messaging-tab-feishu")?;
+    app.wait_for("id:messenger-retry")?;
+    assert!(app.screen().id("messenger-authorize").is_err());
+    assert!(app.screen().id("messenger-remove").is_err());
+    assert!(app.screen().id("messenger-connect").is_err());
+    assert!(app.screen().id("messenger-bot").is_err());
+    assert!(app.screen().id("messenger-platform").is_err());
+    app.press("id:messaging-tab-slack")?;
+    app.wait_for("id:messenger-bound >> text:Slack · Ada")?;
+    app.wait_for("id:messenger-remove")?;
+    assert!(app.screen().id("messenger-retry").is_err());
+    assert!(app.screen().id("messenger-post").is_err());
+    app.press("id:messaging-tab-telegram")?;
+    app.wait_for("id:messenger-connect")?;
+    app.press("id:messaging-tab-slack")?;
+    app.wait_for("id:messenger-bound >> text:Slack · Ada")?;
     Ok(())
 }
 
@@ -1793,8 +1834,8 @@ fn device_subsystems_round_trip_and_restart_persistence() -> Result<(), String> 
         load_or_generate_host_keys,
     };
     use boki_app::store::ProviderKeyState;
+    use byok_brain::{AccountConfig, AccountIdentity, Descriptor};
     use byok_kernel::{Executor, TenantId};
-    use byok_runtime::{AccountConfig, AccountIdentity, Descriptor};
     use std::sync::Arc;
 
     let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
@@ -2301,23 +2342,48 @@ fn desktop_workbench_device_panels_end_to_end() -> Result<(), String> {
     app.press("id:theme-dark")?;
     app.press("id:theme-system")?;
 
-    // Messaging: Feishu needs its account first, and there is a way to it.
     app.press("id:nav-tab-messaging")?;
-    app.press("id:messaging-tab-dingtalk")?;
+    app.wait_for("id:messenger-panel")?;
+    for tab in [
+        "wechat", "feishu", "dingtalk", "wecom", "qq", "slack", "discord", "telegram",
+    ] {
+        app.wait_for(&format!("id:messaging-tab-{tab}"))?;
+    }
+    assert_eq!(
+        app.screen().id("messaging-tab-imessage").is_ok(),
+        cfg!(target_os = "macos")
+    );
+    for retired in [
+        "messenger-platform",
+        "messenger-bot",
+        "messenger-post",
+        "wechat-message",
+        "messaging-bot",
+    ] {
+        assert!(app.screen().id(retired).is_err());
+    }
+    assert!(!app.screen().shows("Local chat"));
+    app.press("id:messaging-tab-telegram")?;
+    app.wait_for("id:messenger-bound >> text:Telegram")?;
+    app.wait_for("id:messenger-connect")?;
+
+    // Forwarding a Bot's replies is an automation, independent of account setup.
+    app.press("id:nav-tab-automation")?;
+    app.press("id:forward-tab-dingtalk")?;
     app.wait_for("id:messaging-enable")?;
     assert!(!app.screen().enabled("id:messaging-enable")?);
     app.type_text("id:messaging-account", "ding-app")?;
     app.type_text("id:messaging-secret", "ding-secret")?;
     app.type_text("id:messaging-address", "staff-1")?;
     assert!(app.screen().enabled("id:messaging-enable")?);
-    app.press("id:messaging-tab-feishu")?;
+    app.press("id:forward-tab-feishu")?;
     app.wait_for("id:messaging-needs-account")?;
     assert!(app.screen().id("messaging-enable").is_err());
     // A look at another service loses nothing.
-    app.press("id:messaging-tab-dingtalk")?;
+    app.press("id:forward-tab-dingtalk")?;
     app.wait_for("id:messaging-enable")?;
     assert!(app.screen().enabled("id:messaging-enable")?);
-    app.press("id:messaging-tab-feishu")?;
+    app.press("id:forward-tab-feishu")?;
     app.press("id:messaging-connect-account")?;
     app.wait_for("id:connector-services")?;
 

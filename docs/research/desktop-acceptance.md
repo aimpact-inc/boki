@@ -34,6 +34,17 @@ export BOKI_WORKER_BIN="$BOKI_TEST_ADHOC_APP/Contents/MacOS/boki-worker"
 cargo test --locked -p boki-app --test e2e_bridge -- bbs_ killed_personal real_boki_worker_pi_provider --test-threads=1
 ```
 
+### 归档内的聊天连接
+
+用本机隔离目录解压包。macOS 指向 `Boki.app/Contents/Resources/messenger`，Linux 和 Windows 指向 `Boki/messenger`。先核对安装包签名与摘要，再运行下列验收。仅给测试进程设置变量，产品固定从安装目录定位子进程。
+
+```sh
+export BOKI_TEST_MESSENGER_DIR="/absolute/path/to/messenger"
+cargo test --locked -p boki-app --test e2e_bridge -- packaged_messenger --ignored --test-threads=1
+```
+
+第一项在真实 Node 子进程中加载全部受支持适配器，并让 Local 通过 Boki Host、模拟模型和持久投递队列往返，重连后撤销。第二项使用独立模拟 Telegram 传输，拒绝陌生人，检查群授权前后和撤销后的投递，强杀宿主并回放消息，核对收件去重和原路回复。真实外部账号、群、iMessage 授权另验。
+
 ## P2　原生桌面产品
 
 打包入口见 [README](../../README.md)。每个平台在新目录里验证归档，不能把开发目录的副本手工补入。Windows 另安装最终的 Setup，并将安装文件与 ZIP 内的三个可执行文件逐个核对。macOS 的临时签名只证明文件完整性，不能保证重签后旧 Keychain 条目可读。

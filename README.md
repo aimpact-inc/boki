@@ -14,6 +14,14 @@ Grok Build 使用本机的 `grok` 命令。Boki 通过 Worker 查询它报告的
 
 输入框右下角的模型菜单为当前 Bot 选择默认模型，能列出模型的 Agent 可以再选具体模型，左下角的 **+** 可以添加文件：文件会复制到这个 Bot 的工作目录，单个最大 100 MB。线程菜单的 **编辑机器人** 在右侧打开它的资料，分人设、工具和记忆三页。设置中的 **Routines** 管理定时任务和夜间记忆整理。按 Cmd/Ctrl + K 可搜索 Bot、频道、话题及线程。见[原版页面与 Rust 对照](docs/research/desktop-parity.md)。
 
+## 桌面聊天连接
+
+在 **设置 → 消息 → 聊天连接** 选平台和接收私信的 Bot。新连接默认绑定 Main，与桌面正在看的聊天无关。私聊发送 `/switch` 查看编号，再发送 `/switch 2` 选择第二个 Bot。切换只改变这条私聊连接的目标，重启后保留选择，不改群聊绑定。Local 在本机收发，无需平台账号。微信、企业微信、飞书、钉钉、QQ、Slack、Discord、Telegram 和 macOS 的 iMessage 按引导扫码、填写凭据或授权。需要认领时，把桌面显示的一次性验证码私发给机器人。不要在群里发送验证码。个人微信的旧登录入口与微信 Bot 连接不能并用。
+
+群和话题默认不收消息。经验证的主人第一次点名或回复 Bot 后，在桌面批准该房间。Boki 为它新建独立 Bot 和主线程，再次点名才会执行。审批需回到 Boki。未确认送达的回复先到原会话核实，避免重复发送。平台可能在交给 Host 前确认消息，此时强杀可能丢失尚未入库的输入。当前只接入文字，外部账号需要逐平台实测。
+
+本试用版要求 Host、设备和 Worker 同时使用 Brain、wire v10。升级前先在 v9 完成或取消待办并退出旧应用。v10 使用独立的 `wire-v10/personal-host` 数据目录、系统钥匙串命名空间和更新快照，不导入旧消息。回退时退出试用版，重新打开原 v9 应用，保留两份目录。
+
 ## 架构与工作区
 
 - **`boki-app`（根目录）**：共享 UI、状态存储、四种任务动效和六种波奇贴纸、`PersonalHostBridge`（桌面端进程内 SQLite Host，默认 `0` TCP 端口）与移动远程客户端。
@@ -47,7 +55,9 @@ nsh run gallery   # every screen with made-up data
 
 ## 三端完整打包
 
-使用目标平台的 NSH 0.12.0、Rust 和 Cargo。Windows x64 和 Linux x86_64 还需要 Python 3.11 以上，Windows 需要 Inno Setup 6 的 `ISCC.exe` 在 PATH 中。按 [Pi 清单](scripts/pi-runtime-manifest.json) 取得对应平台的原始可执行文件。输出目录必须是新路径。
+使用目标平台的 NSH 0.12.0、Rust、Cargo 和官方 Node 24 以上发行包（含 npm 和 LICENSE）。`BOKI_NODE_BIN` 可指定对应架构的 Node 可执行文件。打包时从 Cargo 锁定的 byok-channels 构建独立聊天子进程，安装后无需系统 Node。离线构建需将 `BOKI_MINGLE_CHECKOUT` 指向含 SDK 指定提交的仓库，并预热 npm 缓存。
+
+Linux x86_64 需满足所选 Node 发行包的动态库要求（例如 Debian Bookworm 上的 Node 26 需要 libatomic1）。Windows x64 和 Linux x86_64 还需要 Python 3.11 以上，Windows 需要 Inno Setup 6 的 `ISCC.exe` 在 PATH 中。按 [Pi 清单](scripts/pi-runtime-manifest.json) 取得对应平台的原始可执行文件。输出目录必须是新路径。
 
 ```sh
 # Linux

@@ -9,7 +9,7 @@ use byok_device::executions::{Declined, Refusal, Work};
 use byok_device::tasks::TaskOutbox;
 use byok_device::workspaces::{Admission, HomeUse, Place};
 use byok_kernel::device::Offer;
-use byok_wire::v9::offer::{ExecutionTarget, HarnessSelection};
+use byok_wire::v10::offer::{ExecutionTarget, HarnessSelection};
 use std::{path::PathBuf, sync::Arc};
 use tokio::sync::MutexGuard;
 
@@ -114,9 +114,9 @@ impl Controller {
         _turn: MutexGuard<'_, ()>,
         thread: &str,
         launch: &Launch,
-        send: impl Future<Output = Result<execution::Receipt, byok_runtime::OpenError>> + Send,
-    ) -> Result<execution::Receipt, byok_runtime::OpenError> {
-        use byok_runtime::{OpenError, StillRunning};
+        send: impl Future<Output = Result<execution::Receipt, byok_brain::OpenError>> + Send,
+    ) -> Result<execution::Receipt, byok_brain::OpenError> {
+        use byok_brain::{OpenError, StillRunning};
         let failed = |e: crate::tasks::TaskError| OpenError::Failed(e.to_string());
         let mut run = self.by_thread(thread).await.map_err(failed)?;
         if run.report.phase != Phase::Running

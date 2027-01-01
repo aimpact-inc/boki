@@ -39,15 +39,19 @@ impl StartupKeys {
         self.asking.store(false, Ordering::Release);
     }
 }
+fn service(name: &str) -> String {
+    format!("boki.v10.{name}")
+}
 impl Secrets for StartupKeys {
     fn read(&self, name: &str) -> Result<Option<Vec<u8>>, KeyStoreError> {
-        let refused = match self.inner.read(name) {
+        let slot = service(name);
+        let refused = match self.inner.read(&slot) {
             Err(KeyStoreError::NeedsUser) => KeyStoreError::NeedsUser,
             result => return result,
         };
         if self.asking.load(Ordering::Acquire) && (self.ask)(name).is_ok() {
             // Allowing it once is not enough: Boki starts again without anyone there to ask.
-            if let Ok(Some(secret)) = self.inner.read(name) {
+            if let Ok(Some(secret)) = self.inner.read(&slot) {
                 return Ok(Some(secret));
             }
         }
@@ -55,10 +59,10 @@ impl Secrets for StartupKeys {
         Err(refused)
     }
     fn write(&self, name: &str, value: &[u8]) -> Result<(), KeyStoreError> {
-        self.inner.write(name, value)
+        self.inner.write(&service(name), value)
     }
     fn delete(&self, name: &str) -> Result<(), KeyStoreError> {
-        self.inner.delete(name)
+        self.inner.delete(&service(name))
     }
     fn file(&self) -> Option<&Path> {
         self.inner.file()
@@ -66,11 +70,11 @@ impl Secrets for StartupKeys {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn request_access(service: &str) -> Result<(), KeyStoreError> {
+pub(crate) fn request_access(name: &str) -> Result<(), KeyStoreError> {
     use security_framework::os::macos::keychain::SecKeychain;
     let keychain = SecKeychain::default().map_err(|_| KeyStoreError::NeedsUser)?;
     let item = keychain
-        .find_generic_password(service, "byok")
+        .find_generic_password(&service(name), "byok")
         .map_err(|_| KeyStoreError::NeedsUser)?;
     drop(item);
     Ok(())

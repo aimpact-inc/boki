@@ -27,6 +27,8 @@ pub(crate) mod execution;
 pub mod git;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod managed;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub mod messenger;
 pub mod mobile;
 pub mod quota;
 pub mod remote_client;

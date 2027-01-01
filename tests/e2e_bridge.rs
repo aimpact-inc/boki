@@ -41,7 +41,7 @@ use byok_remote::{PhoneClient, RemoteEndpoint, pair_with_host, revocations_path}
 use byok_store::Applied;
 use byok_wire::direct_channel::{HostKeys, QrPayload};
 use byok_wire::hpke::P256PrivateKey;
-use byok_wire::v9::{MessageType, Payload};
+use byok_wire::v10::{MessageType, Payload};
 use bytes::Bytes;
 use http::{Method, Request, StatusCode, header};
 use http_body_util::{BodyExt as _, Full};
@@ -102,7 +102,7 @@ async fn poll_events_inproc(bridge: &PersonalHostBridge, bearer: &str, after: u6
 
 fn env_msg(num: u8, kind: &str, task_id: &str, payload: Value) -> Value {
     json!({
-        "v": 9,
+        "v": 10,
         "type": kind,
         "id": format!("00000000-0000-4000-8000-{num:012}"),
         "ts": "2027-01-15T08:00:00.000Z",
@@ -3313,7 +3313,7 @@ async fn macos_app_bundle_sidecars_discovered_by_auto_worker_without_env_or_cach
         std::fs::set_permissions(bin, perms).expect("chmod 0755");
     }
 
-    // Sign pi-runtime, boki-worker, and outer .app inside-out with Hardened Runtime
+    // Sign pi-runtime, boki-worker, and outer .app inside-out with Hardened Brain
     // (plus --timestamp for non-ad-hoc identities, matching scripts/package-macos.sh).
     // Raw Mach-O bytes on disk change; byok-worker verifies pi-runtime via codeSha256.
     let sign_id = std::env::var("BOKI_TEST_CODESIGN_ID")
@@ -3349,7 +3349,7 @@ async fn macos_app_bundle_sidecars_discovered_by_auto_worker_without_env_or_cach
     assert_ne!(
         sha256_file_hex(&bundle_pi),
         expected_pi_sha,
-        "expected Hardened Runtime codesign to mutate bundled pi-runtime Mach-O bytes"
+        "expected Hardened Brain codesign to mutate bundled pi-runtime Mach-O bytes"
     );
 
     let output = Command::new(&bundle_exe)
@@ -3398,12 +3398,12 @@ async fn m4_13_interactive_account_login_and_quota_probe_end_to_end() {
     use std::path::PathBuf;
 
     use boki_app::bridge::{HostAccountLoginSnapshot, PersonalHostBridge};
-    use byok_device::runtimes::Candidate;
-    use byok_kernel::Executor;
-    use byok_runtime::{
-        AccountConfig, AccountIdentity, AccountStatus, AccountUsage, AccountUsageWindow,
-        Descriptor, Found, Launch, OpenError, Runtime, Session,
+    use byok_brain::{
+        AccountConfig, AccountIdentity, AccountStatus, AccountUsage, AccountUsageWindow, Brain,
+        Descriptor, Found, Launch, OpenError, Session,
     };
+    use byok_device::brains::Candidate;
+    use byok_kernel::Executor;
 
     struct DemoAccountRuntime {
         descriptor: Descriptor,
@@ -3411,7 +3411,7 @@ async fn m4_13_interactive_account_login_and_quota_probe_end_to_end() {
     }
 
     #[async_trait::async_trait]
-    impl Runtime for DemoAccountRuntime {
+    impl Brain for DemoAccountRuntime {
         fn descriptor(&self) -> &Descriptor {
             &self.descriptor
         }
@@ -3553,7 +3553,7 @@ exit 1
     let cfg = PersonalHostConfig::new(root.clone(), "boki-desktop", tenant)
         .with_account_descriptors(vec![descriptor.clone()])
         .with_runtime_source(RuntimeSource::Candidates(vec![Candidate {
-            runtime: Arc::new(DemoAccountRuntime {
+            brain: Arc::new(DemoAccountRuntime {
                 descriptor,
                 cli_path: cli_path.clone(),
             }),
@@ -5972,9 +5972,9 @@ async fn attach_tables(host: &PersonalHostBridge, root: &std::path::Path) -> Moc
 const TASK_DRIVERS: [&str; 6] = ["dsh", "hermes", "omp", "grok", "opencode", "agy"];
 
 #[cfg(unix)]
-async fn local_drivers(root: &std::path::Path) -> Vec<byok_device::runtimes::Candidate> {
-    use byok_device::{runtimes::Candidate, worker::Workers};
-    use byok_runtime::Runtime;
+async fn local_drivers(root: &std::path::Path) -> Vec<byok_device::brains::Candidate> {
+    use byok_brain::Brain;
+    use byok_device::{brains::Candidate, worker::Workers};
     use std::os::unix::fs::PermissionsExt;
 
     let records = root.join("records");
@@ -5983,14 +5983,14 @@ async fn local_drivers(root: &std::path::Path) -> Vec<byok_device::runtimes::Can
     let env = byok_device::environment::of_agents(std::env::vars_os());
     let mut candidates = Vec::new();
     let ids = TASK_DRIVERS;
-    for runtime in workers.runtimes(env).await.unwrap() {
+    for runtime in workers.brains(env).await.unwrap() {
         let id = runtime.descriptor().id.as_str();
         if ids.contains(&id) {
             let executable = root.join(id);
             std::fs::write(&executable, include_bytes!("fixtures/task-acp.py")).unwrap();
             std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
             candidates.push(Candidate {
-                runtime: Arc::new(runtime),
+                brain: Arc::new(runtime),
                 executable: Some(executable),
             });
         }
@@ -6013,7 +6013,7 @@ async fn grok_build_requires_verified_login_on_discovery_and_rescan() {
     )
     .unwrap();
     let mut runtimes = local_drivers(&root).await;
-    runtimes.retain(|candidate| candidate.runtime.descriptor().id.as_str() == "grok");
+    runtimes.retain(|candidate| candidate.brain.descriptor().id.as_str() == "grok");
     let host = open_real_host(
         PersonalHostConfig::new(
             &root,
@@ -6278,5 +6278,365 @@ async fn a_real_installed_agent_waits_for_the_owner_before_it_uses_a_connected_t
     let reply = reply.await;
     assert!(reply.contains("73"), "{reply}");
     assert_eq!(mock.requests.lock().unwrap().len(), 1);
+    host.shutdown().await;
+}
+
+/// A real adapter child and durable Host, without signing into any external service.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "Set BOKI_TEST_MESSENGER_DIR to the packaged messenger directory"]
+async fn packaged_messenger_guides_local_delivery_reconnect_and_revoke() {
+    use boki_app::bridge::SharedSecrets;
+    use boki_app::messenger::{Command, Service};
+    use byok_channels::chat::App;
+    use byok_device::identity::Secrets;
+    let folder = std::path::PathBuf::from(std::env::var_os("BOKI_TEST_MESSENGER_DIR").unwrap());
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let config = PersonalHostConfig::new(root, "boki-desktop", TenantId::new("trial").unwrap())
+        .with_runtime_source(RuntimeSource::Candidates(vec![common::gated_candidate(
+            "pi",
+        )]))
+        .with_fallback_selection(common::device_default_target("pi"));
+    let (sign_key, host_keys) = generate_host_keys();
+    use byok_platform::key_store::KeyStoreError;
+    use std::sync::atomic::{AtomicU8, Ordering};
+    #[derive(Default)]
+    struct TrialVault {
+        keys: MemorySecrets,
+        lock: AtomicU8,
+    }
+    impl Secrets for TrialVault {
+        fn read(&self, key: &str) -> Result<Option<Vec<u8>>, KeyStoreError> {
+            if key == "boki.chat.trial.local" {
+                match self.lock.load(Ordering::SeqCst) {
+                    1 => return Err(KeyStoreError::NeedsUser),
+                    2 => return Err(KeyStoreError::Unavailable("test")),
+                    _ => {}
+                }
+            }
+            self.keys.read(key)
+        }
+        fn write(&self, key: &str, bytes: &[u8]) -> Result<(), KeyStoreError> {
+            self.keys.write(key, bytes)
+        }
+        fn delete(&self, key: &str) -> Result<(), KeyStoreError> {
+            self.keys.delete(key)
+        }
+    }
+    let trial = Arc::new(TrialVault::default());
+    let vault = SharedSecrets::new(trial.clone());
+    let bridge = Arc::new(
+        PersonalHostBridge::open(config, host_keys, sign_key, Box::new(vault.clone())).unwrap(),
+    );
+    bridge.bootstrap_host().await.unwrap();
+    let start = || Service::start(&bridge, vault.clone(), &folder);
+    let mut service = start();
+    macro_rules! wait {
+        ($svc:ident,$app:expr,$condition:expr) => {{
+            tokio::time::timeout(
+                Duration::from_secs(20),
+                $svc.state
+                    .wait_for(|states| states.get($app.platform()).is_some_and($condition)),
+            )
+            .await
+            .expect($app.platform())
+            .unwrap();
+        }};
+    }
+    for app in App::ALL.into_iter().filter(|app| app.supported()) {
+        assert!(service.send(app, Command::Guide));
+        wait!(service, app, |state| state.status == "guide"
+            && state.guide["method"]["kind"].is_string());
+        assert_eq!(service.state.borrow()[app.platform()].bot, "boki");
+        if app != App::Local {
+            assert!(service.send(app, Command::Cancel));
+            wait!(service, app, |state| state.status.is_empty());
+        }
+    }
+    assert!(service.send(App::Local, Command::Start(None)));
+    wait!(service, App::Local, |state| state.owner.is_some());
+    assert!(service.send(App::Local, Command::Post("Hello from Local".into())));
+    wait!(service, App::Local, |state| state.answer.as_deref()
+        == Some("Scripted reply."));
+    for (id, name) in [("ada", "Ada"), ("chat-room-private", "Room only")] {
+        bridge
+            .board_action(boki_app::board::BoardAction::Bot {
+                id: id.into(),
+                name: name.into(),
+                instructions: String::new(),
+                edit: false,
+            })
+            .await
+            .unwrap();
+    }
+    let initial = service.state.borrow()["local"].account.clone();
+    assert!(service.send(App::Local, Command::Post("/switch".into())));
+    wait!(service, App::Local, |s| s
+        .answer
+        .as_deref()
+        .is_some_and(|a| a.contains("Ada") && a.contains("[Main]")));
+    {
+        let state = service.state.borrow();
+        let menu = state["local"].answer.as_deref().unwrap();
+        assert!(!menu.contains("Room only"));
+        assert_eq!(state["local"].bot, "boki");
+    }
+    // An added Bot sorts ahead of Ada, but the numbers already delivered to the owner
+    // must continue to name the same targets until the next menu.
+    bridge
+        .board_action(boki_app::board::BoardAction::Bot {
+            id: "aaron".into(),
+            name: "Aaron".into(),
+            instructions: String::new(),
+            edit: false,
+        })
+        .await
+        .unwrap();
+    for (choice, target, name) in [
+        ("/switch 2", "ada", "Ada"),
+        ("/switch 1", "boki", "Boki"),
+        ("/switch 2", "ada", "Ada"),
+    ] {
+        assert!(service.send(App::Local, Command::Post(choice.into())));
+        wait!(service, App::Local, |s| {
+            s.bot == target
+                && s.answer
+                    .as_deref()
+                    .is_some_and(|a| a.contains(name) && !a.contains("[Main]"))
+        });
+    }
+    service.stop().await;
+    let original = trial.keys.read("boki.chat.trial.local").unwrap();
+    assert!(original.is_some());
+    trial.lock.store(1, Ordering::SeqCst);
+    let mut reopened = start();
+    wait!(reopened, App::Local, |state| state.status
+        == "key_store_locked");
+    trial.lock.store(2, Ordering::SeqCst);
+    assert!(reopened.send(App::Local, Command::Cancel));
+    assert!(reopened.send(App::Local, Command::Retry));
+    wait!(reopened, App::Local, |state| state.status == "key_store");
+    assert!(trial.keys.read("boki.chat.trial.local").unwrap() == original);
+    trial.lock.store(0, Ordering::SeqCst);
+    assert!(reopened.send(App::Local, Command::Cancel));
+    assert!(reopened.send(App::Local, Command::Retry));
+    wait!(reopened, App::Local, |state| state.owner.is_some()
+        && state.bot == "ada"
+        && state.account == initial);
+    assert!(trial.keys.read("boki.chat.trial.local").unwrap() == original);
+    assert!(reopened.send(App::Local, Command::Post("After switch".into())));
+    wait!(reopened, App::Local, |s| s.answer.as_deref()
+        == Some("Scripted reply."));
+    let messages = bridge.snapshot().await.unwrap().messages;
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.thread_id == "main-ada" && m.text == "After switch")
+    );
+    assert!(messages.iter().all(|m| !m.text.starts_with("/switch")));
+    assert!(reopened.send(App::Local, Command::Disconnect));
+    wait!(reopened, App::Local, |state| state.status.is_empty());
+    reopened.stop().await;
+    assert!(vault.read("boki.chat.trial.local").unwrap().is_none());
+    bridge.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "Set BOKI_TEST_MESSENGER_DIR to the packaged messenger directory"]
+async fn packaged_messenger_survives_a_host_kill_and_a_replayed_room_event() {
+    use boki_app::bridge::{FileSecrets, SharedSecrets};
+    use boki_app::messenger::{Command as ChatCommand, Service};
+    use byok_channels::chat::App;
+    use std::fs;
+    const CHILD: &str = "BOKI_TEST_MESSENGER_CRASH";
+    let child = std::env::var_os(CHILD).is_some();
+    let tmp = TempDir::new().unwrap();
+    let root = if child {
+        std::env::current_dir().unwrap()
+    } else {
+        tmp.path().canonicalize().unwrap()
+    };
+    let folder = root.join("transport");
+    let real = std::path::PathBuf::from(std::env::var_os("BOKI_TEST_MESSENGER_DIR").unwrap());
+    if !child {
+        fs::create_dir(&folder).unwrap();
+        let node = format!("node{}", std::env::consts::EXE_SUFFIX);
+        fs::copy(real.join(&node), folder.join(&node)).unwrap();
+        // Simulate Telegram on the adapter boundary. Every reconnect replays the same provider IDs.
+        fs::write(folder.join("main.mjs"),r#"
+import {createInterface} from 'node:readline';
+import {appendFileSync} from 'node:fs';
+const emit=(kind,data)=>console.log(JSON.stringify({kind,data}));
+const msg=(kind,id,user='owner')=>emit('message',{id,chat:{kind,platformId:kind+'-A'},forwarded:false,user,name:'A',text:id});
+emit('guide',{method:{kind:'qr'}});
+for await(const line of createInterface({input:process.stdin})){
+ const {kind,data}=JSON.parse(line);
+ if(kind==='start'){
+    if(!data.saved)emit('save',{credentials:{},platform:'telegram',ownerId:'owner'});
+    emit('ready',{bot:{id:'bot'},capabilities:{maxTextLength:1000}});
+    emit('owner','owner');
+    msg('dm','stranger','other');
+    msg('dm','private-message');
+    msg('group','room-message');
+    emit('setup',{replayed:true});
+ }else if(kind==='send'){
+    appendFileSync(new URL('./out',import.meta.url),JSON.stringify(data)+'\n');
+    emit('sent',data.replyTo==='uncertain'?{kind:'uncertain'}:{kind:'sent',platformId:data.replyTo+'-reply'});
+ }else if(kind==='setup'){
+    msg(data==='uncertain'?'dm':'group',data);
+ }
+}
+"#).unwrap();
+        let mut process = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "packaged_messenger_survives_a_host_kill_and_a_replayed_room_event",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .current_dir(&root)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        while !root.join("ready").exists() {
+            assert!(
+                process.try_wait().unwrap().is_none(),
+                "trial child exited early"
+            );
+            if tokio::time::Instant::now() > deadline {
+                let _ = process.kill();
+                let _ = process.wait();
+                panic!("trial chat did not finish");
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        process.kill().unwrap();
+        process.wait().unwrap();
+    }
+    let config = PersonalHostConfig::new(
+        root.clone(),
+        "boki-desktop",
+        TenantId::new("trial").unwrap(),
+    )
+    .with_runtime_source(RuntimeSource::Candidates(vec![common::gated_candidate(
+        "pi",
+    )]))
+    .with_fallback_selection(common::device_default_target("pi"));
+    let host = Arc::new(open_real_host(config));
+    host.bootstrap_host().await.unwrap();
+    let keys = SharedSecrets::new(Arc::new(FileSecrets::open(&root.join("grants")).unwrap()));
+    let mut service = Service::start(&host, keys, &folder);
+    macro_rules! send {
+        ($cmd:expr) => {
+            assert!(service.send(App::Telegram, $cmd))
+        };
+    }
+    macro_rules! see {
+        ($condition:expr) => {{
+            let state = tokio::time::timeout(
+                Duration::from_secs(15),
+                service
+                    .state
+                    .wait_for(|s| s.get("telegram").is_some_and($condition)),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            state["telegram"].clone()
+        }};
+    }
+    if child {
+        // QR onboarding starts from one Connect action, with no Bot selection.
+        send!(ChatCommand::Connect);
+        let denied = see!(|s| !s.pending.is_empty());
+        let room = denied.pending.keys().next().unwrap().clone();
+        assert!(denied.rooms.is_empty());
+        assert!(
+            host.snapshot()
+                .await
+                .unwrap()
+                .messages
+                .iter()
+                .all(|m| m.text != "room-message" && m.text != "stranger")
+        );
+        send!(ChatCommand::Room(room, true));
+        let _ = see!(|s| !s.rooms.is_empty());
+        send!(ChatCommand::Setup(Some("room-message".into())));
+        until(&host, 20, |snap| {
+            let rooms = &snap.board.automation.deliveries;
+            (rooms.len() == 2
+                && rooms
+                    .values()
+                    .all(|rows| rows.first().is_some_and(|r| r.state == "Delivered")))
+            .then_some(())
+        })
+        .await;
+        fs::write(root.join("ready"), []).unwrap();
+        std::io::stdin().read_line(&mut String::new()).unwrap();
+        panic!("the trial parent disconnected");
+    }
+    let replay = see!(|s| s.last.is_some() && !s.rooms.is_empty() && s.setup["replayed"] == true);
+    let address = replay.rooms.keys().next().unwrap().clone();
+    send!(ChatCommand::Room(address, false));
+    let _ = see!(|s| s.rooms.is_empty());
+    send!(ChatCommand::Setup(Some("after-revoke".into())));
+    let _ = see!(|s| !s.pending.is_empty());
+    let snapshot = host.snapshot().await.unwrap();
+    let inputs = |body: &str| {
+        snapshot
+            .messages
+            .iter()
+            .filter(|m| m.text == body)
+            .map(|m| m.thread_id.as_str())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(inputs("private-message"), ["thread-main"]);
+    let rooms = inputs("room-message");
+    assert_eq!(rooms.len(), 1);
+    assert_ne!(rooms[0], "thread-main");
+    assert!(inputs("stranger").is_empty() && inputs("after-revoke").is_empty());
+    let out = fs::read_to_string(folder.join("out")).unwrap();
+    let replies: Vec<Value> = out
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 2);
+    assert!(
+        replies
+            .iter()
+            .any(|r| r["replyTo"] == "room-message" && r["chat"]["platformId"] == "group-A")
+    );
+    assert!(
+        replies
+            .iter()
+            .any(|r| r["replyTo"] == "private-message" && r["chat"]["platformId"] == "dm-A")
+    );
+    send!(ChatCommand::Setup(Some("uncertain".into())));
+    until(&host, 20, |snap| {
+        let rows = snap.board.automation.deliveries.get("boki")?;
+        (rows.len() == 2 && rows.iter().any(|row| row.resend)).then_some(())
+    })
+    .await;
+    let delivered = host
+        .messaging()
+        .deliveries(host.tenant_id(), &BotId::new("boki").unwrap(), 12)
+        .await
+        .unwrap();
+    assert!(delivered.iter().any(|d| matches!(
+        d.shown(byok_remote::now_unix_ms()),
+        byok_bot_collaboration::messaging::Shown::Unknown
+    )));
+    send!(ChatCommand::Disconnect);
+    let _ = see!(|s| s.status.is_empty());
+    assert_eq!(
+        fs::read_to_string(folder.join("out"))
+            .unwrap()
+            .lines()
+            .count(),
+        3
+    );
+    service.stop().await;
     host.shutdown().await;
 }

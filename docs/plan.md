@@ -33,7 +33,7 @@ flowchart LR
   Worker --> Agent[用户的 Agent]
 ```
 
-Host 与 Device 仍说 wire v9。手机与 Host 用 direct-channel v1 建立加密会话，业务请求受手机 RPC 合约约束。Relay 只处理路由、连接与转发。分片、心跳、直连地址的选择和连接中继由 SDK 的 `byok-remote` 负责，不改 wire major。用哪个中继、怎样部署由应用决定。
+Host 与 Device 使用 wire v10，Worker 使用 Brain 握手。手机与 Host 用 direct-channel v1 建立加密会话，业务请求受手机 RPC 合约约束。Relay 只处理路由、连接与转发。分片、心跳、直连地址的选择和连接中继由 SDK 的 `byok-remote` 负责，不改 wire major。用哪个中继、怎样部署由应用决定。
 
 ## 六阶段验收
 

@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use byok_runtime::{
+use byok_brain::{
     AccountCredits, AccountIdentity, AccountStatus, AccountUsage, AccountUsageScope,
     AccountUsageWindow,
 };

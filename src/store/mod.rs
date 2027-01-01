@@ -85,6 +85,8 @@ pub type KeptFiles = tokio::sync::oneshot::Sender<Result<Vec<String>, String>>;
 pub trait StoreBackend: 'static {
     fn maintenance(&self, _next: MaintenanceLockState) {}
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    fn messenger(&self, _app: byok_channels::chat::App, _cmd: crate::messenger::Command) {}
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     fn wechat(&self, _command: crate::wechat::Command) {}
     fn set_suggestions(&self, _enabled: bool) {}
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -284,6 +286,8 @@ pub struct BokiState {
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     pub board_busy: bool,
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    pub messengers: crate::messenger::States,
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     pub wechat: crate::wechat::State,
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     pub connections:
@@ -353,6 +357,8 @@ impl Default for BokiState {
             board_reply: None,
             #[cfg(not(any(target_os = "ios", target_os = "android")))]
             board_busy: false,
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            messengers: Default::default(),
             #[cfg(not(any(target_os = "ios", target_os = "android")))]
             wechat: Default::default(),
             #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -1030,6 +1036,14 @@ impl BokiStore {
             b.maintenance(next.clone())
         }
         self.state.update(|s| s.maintenance_lock = next);
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    pub fn messenger(&self, app: byok_channels::chat::App, cmd: crate::messenger::Command) {
+        if !self.read_untracked(|s| s.maintenance_lock.blocks_mutations())
+            && let Some(b) = self.backend.with(|b| b.clone())
+        {
+            b.messenger(app, cmd);
+        }
     }
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     pub fn wechat(&self, cmd: crate::wechat::Command) {

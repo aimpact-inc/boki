@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use byok_runtime::{
-    Event, FailureClass, Launch, PrepareInput, PreparedLaunch, Runtime, TurnEnd, open_unless,
+use byok_brain::{
+    Brain, Event, FailureClass, Launch, PrepareInput, PreparedLaunch, TurnEnd, open_unless,
 };
 use tokio::sync::mpsc::Receiver;
 use tokio::sync::watch;
@@ -28,7 +28,7 @@ const INPUT_MAX: usize = 512 * 1024;
 #[derive(Clone)]
 pub(crate) struct Model {
     /// Pi, see [`crate::bridge::PersonalHostBridge::code_model`].
-    pub runtime: Arc<dyn Runtime>,
+    pub runtime: Arc<dyn Brain>,
     /// Its folders are of no use any more.
     pub launch: Launch,
     /// Where the worker notes its processes.

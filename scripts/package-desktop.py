@@ -97,6 +97,11 @@ def main():
                 raise ValueError(f"Bundle checksum mismatch: {dest.name}")
             expected[f"{name}/{dest.name}"] = wanted
 
+        messenger = app / "messenger"
+        subprocess.run([os.getenv("BOKI_NODE_BIN", "node"), str(ROOT / "scripts/package-messenger.mjs"),
+                        str(messenger), target, *flags], check=True, cwd=ROOT)
+        node = messenger / ("node" + suffix)
+        expected[f"{name}/messenger/{node.name}"] = file_hash(node)
         archive = Path(shutil.make_archive(str(stage / name), "zip" if windows else "gztar",
                                            root_dir=stage, base_dir=name))
         verify_archive(archive, expected, windows)

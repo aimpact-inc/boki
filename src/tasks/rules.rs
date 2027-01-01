@@ -30,8 +30,8 @@ pub struct ReviewProfile {
 
 impl ReviewProfile {
     pub(super) fn is_well_formed(&self) -> bool {
-        byok_wire::v9::common::ProviderProfileRef::new(&self.name).is_ok()
-            && byok_wire::v9::common::ContentHash::new(&self.hash).is_ok()
+        byok_wire::v10::common::ProviderProfileRef::new(&self.name).is_ok()
+            && byok_wire::v10::common::ContentHash::new(&self.hash).is_ok()
     }
 }
 

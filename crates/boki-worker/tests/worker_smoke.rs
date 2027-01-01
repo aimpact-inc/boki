@@ -1,7 +1,7 @@
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 mod smoke {
+    use byok_brain::Brain;
     use byok_device::home::DeviceRoot;
-    use byok_runtime::Runtime;
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
 
@@ -39,7 +39,7 @@ mod smoke {
         let env = byok_device::environment::of_agents(std::env::vars_os());
         let runtimes = homes
             .workers(program.clone())
-            .runtimes(env)
+            .brains(env)
             .await
             .expect("discover worker runtimes");
 
@@ -70,8 +70,8 @@ mod smoke {
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn acp_tasks_obey_the_worker_lifecycle() {
+        use byok_brain::testing::{Prompts, check_brain};
         use byok_device::workspaces::Place;
-        use byok_runtime::testing::{Prompts, check_runtime};
         use std::os::unix::fs::PermissionsExt;
 
         let tmp = tempfile::tempdir().unwrap();
@@ -102,7 +102,7 @@ mod smoke {
         let env = byok_device::environment::of_agents(std::env::vars_os());
         for runtime in root
             .workers(program.clone())
-            .runtimes(env.clone())
+            .brains(env.clone())
             .await
             .unwrap()
         {
@@ -112,11 +112,11 @@ mod smoke {
             let mut launch = place.launch(env.clone());
             launch.executable = Some(executable.clone());
             assert!(matches!(
-                byok_runtime::open(&runtime, launch.clone()).await,
-                Err(byok_runtime::OpenError::Missing(_))
+                byok_brain::open(&runtime, launch.clone()).await,
+                Err(byok_brain::OpenError::Missing(_))
             ));
             launch.without_asking = true;
-            check_runtime(
+            check_brain(
                 &runtime,
                 launch,
                 Prompts {
@@ -175,7 +175,7 @@ mod smoke {
                     .unwrap()
             };
             let (answer, child) = timeout(Duration::from_secs(30), async {
-                tokio::join!(workers.runtimes(env), begin)
+                tokio::join!(workers.brains(env), begin)
             })
             .await
             .expect("both ends must close");

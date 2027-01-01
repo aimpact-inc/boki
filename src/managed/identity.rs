@@ -4,14 +4,14 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use byok_brain::ResponseModel;
 use byok_host::http::{Failure, Results};
 use byok_kernel::{AttemptId, Digest, TenantId, attempt::Outcome};
-use byok_runtime::ResponseModel;
 use byok_store::{
     AttemptStore, SqliteStore, StoreError,
     runs::{RunStore as _, write_rows},
 };
-use byok_wire::v9::{MessageType, Payload, terminal::Complete};
+use byok_wire::v10::{MessageType, Payload, terminal::Complete};
 use serde::{Deserialize, Serialize};
 
 use super::controller::{AREA, Controller, Run};
@@ -165,7 +165,7 @@ async fn managed_completions_keep_the_payload_with_or_without_a_model() {
         });
         if let Some(id) = model {
             payload["usage"] = serde_json::json!({
-                "runtime":"pi", "model":id, "clientVersion":"0.1.5",
+                "brain":"pi", "model":id, "clientVersion":"0.1.5",
                 "reportedAt":"2026-01-02T00:05:00.000Z"
             });
         }
