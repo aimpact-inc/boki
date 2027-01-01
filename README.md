@@ -1,5 +1,7 @@
 # Boki
 
+本分支的项目代码采用 [AGPL-3.0-only](LICENSE)。另见[商业授权](COMMERCIAL.md)和[贡献协议](CONTRIBUTING.md)。
+
 Boki（波奇）是基于 [byok-rust](https://github.com/aimpact-inc/byok-rust) 的公版个人 AI Agent 客户端，采用纯 Rust **NSH `0.12.0`** 与 **`nsh-design` `0.8.0`**，在同一仓库交付 Desktop（macOS / Windows / Linux）与 Mobile Remote（iOS / Android）。
 
 ![波奇趴卧待机、小跑、歪头提问和递交报告](brand/boki/Preview.gif)

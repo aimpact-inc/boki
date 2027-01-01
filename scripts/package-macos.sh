@@ -308,6 +308,7 @@ codesign "${sign_flags[@]}" --sign "$sign_id" "${macos_dir}/boki-worker"
 # Never signed again: its signature and its notarization ticket are Herdr's. The texts stand in
 # Resources because Helpers may only hold code.
 bundled_hc="${app_bundle}/Contents/Helpers/Herdr Core.app"
+install -m 0644 "$repo_root/LICENSE" "$app_bundle/Contents/Resources/LICENSE"
 hc_texts="${app_bundle}/Contents/Resources/licenses/herdr-core"
 rm -rf -- "$bundled_hc" "$hc_texts"
 mkdir -p "$(dirname "$bundled_hc")" "$hc_texts"
@@ -339,6 +340,7 @@ for file in "$bundle_exe_name" boki-worker pi-runtime; do
   test -x "$readback/Contents/MacOS/$file"
   cmp "$macos_dir/$file" "$readback/Contents/MacOS/$file"
 done
+cmp "$repo_root/LICENSE" "$readback/Contents/Resources/LICENSE"
 diff -r "$messenger" "$readback/Contents/Resources/messenger"
 codesign --verify --strict "$readback/Contents/Resources/messenger/node"
 verify_hc "$readback/Contents/Helpers/Herdr Core.app"
