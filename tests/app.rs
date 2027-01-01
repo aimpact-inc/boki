@@ -2318,10 +2318,7 @@ fn desktop_workbench_device_panels_end_to_end() -> Result<(), String> {
     ] {
         app.wait_for(&format!("text:{service}"))?;
     }
-    assert_eq!(
-        app.screen().shows("text:iMessage"),
-        cfg!(target_os = "macos")
-    );
+    assert_eq!(app.screen().shows("iMessage"), cfg!(target_os = "macos"));
     app.press("text:Telegram")?;
     app.wait_for("id:messenger-platform >> text:Telegram")?;
     app.wait_for("id:messenger-bind")?;

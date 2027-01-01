@@ -2392,6 +2392,56 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    #[ignore = "BOKI_TEST_V9_TRIAL must point at an isolated FileSecrets test fixture"]
+    fn wire_ten_desktop_restarts_beside_the_previous_trial() {
+        let base = PathBuf::from(std::env::var_os("BOKI_TEST_V9_TRIAL").unwrap())
+            .canonicalize()
+            .unwrap();
+        let old = base.join("personal-host");
+        let vault = old.join("secrets");
+        let db = old.join("host/byok.sqlite");
+        let before = std::fs::read(&db).unwrap();
+        let previous = || {
+            desktop_identity(&FileSecrets::open(&vault).unwrap(), &old)
+                .unwrap()
+                .1
+                .identity()
+                .id()
+        };
+        let original = previous();
+        let root = base.join("wire-v10/personal-host");
+        std::fs::create_dir_all(&root).unwrap();
+        let place = |root| Place {
+            root,
+            keys: Box::new({
+                let vault = vault.clone();
+                move || FileSecrets::open(&vault).map(|keys| Box::new(keys) as Box<dyn Secrets>)
+            }),
+            ask: Arc::new(|_| panic!("must not ask for keychain access")),
+            runtimes: RuntimeSource::Disabled,
+            installed: false,
+            _temp: None,
+        };
+        let boot = |root| {
+            // Each restart drops the Tokio runtime and all of its background tasks.
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let running = start_host(&place(root), false, None).await?;
+                let id = running.bridge.host_keys().identity().id();
+                running.bridge.shutdown().await;
+                Ok::<_, HostStopped>(id)
+            })
+        };
+        assert!(boot(old.clone()).is_err());
+        let first = boot(root.clone()).unwrap();
+        assert!(root.join("host/byok.sqlite").is_file());
+        assert_ne!(first, original);
+        assert_eq!(first, boot(root).unwrap());
+        assert!(boot(old.clone()).is_err());
+        assert_eq!(previous(), original);
+        assert_eq!(std::fs::read(&db).unwrap(), before);
+    }
+
     static TASKS: Mutex<Option<(Fixture, String, Option<crate::tasks::CoreSocket>)>> =
         Mutex::new(None);
     static HEARD: Mutex<Option<(Result<TaskView, TaskError>, TaskError)>> = Mutex::new(None);

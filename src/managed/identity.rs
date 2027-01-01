@@ -165,7 +165,7 @@ async fn managed_completions_keep_the_payload_with_or_without_a_model() {
         });
         if let Some(id) = model {
             payload["usage"] = serde_json::json!({
-                "runtime":"pi", "model":id, "clientVersion":"0.1.5",
+                "brain":"pi", "model":id, "clientVersion":"0.1.5",
                 "reportedAt":"2026-01-02T00:05:00.000Z"
             });
         }
