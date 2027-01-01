@@ -33,7 +33,9 @@ fn status(s: &State) -> (StatusLook, SharedString) {
         "connected" if s.owner.is_some() => (StatusLook::GOOD, "phones.connected"),
         "connected" | "claim" => (StatusLook::ATTENTION, "chatLink.claim"),
         "awaiting_approval" => (StatusLook::ATTENTION, "chatLink.wait"),
-        "key_store" => (StatusLook::ATTENTION, "messaging.locked"),
+        crate::messenger::VAULT | crate::messenger::LOCKED => {
+            (StatusLook::ATTENTION, "messaging.locked")
+        }
         "bridge_unavailable" => (StatusLook::ATTENTION, "chatLink.install"),
         "bot_unavailable" => (StatusLook::ATTENTION, "chatLink.unavailable"),
         _ => (StatusLook::ATTENTION, "chatLink.failed"),
@@ -124,27 +126,48 @@ fn connection(store: BokiStore, app: App) -> impl IntoElement {
                 ))
                 .into_element();
         }
-        let retry = saved
-            && look == StatusLook::ATTENTION
-            && s.claim.is_none()
-            && s.status != "awaiting_approval";
-        let mut card = view().child(
-            main.child(retry.then(|| {
-                quiet_btn(
-                    "messenger-retry",
-                    move || tr("action.retry"),
+        let retry = s.needs_vault()
+            || (saved
+                && look == StatusLook::ATTENTION
+                && s.claim.is_none()
+                && s.status != "awaiting_approval");
+        let main = main.child(retry.then(|| {
+            quiet_btn(
+                "messenger-retry",
+                move || tr("action.retry"),
+                false,
+                move || store.messenger(app, Command::Retry),
+            )
+            .into_element()
+        }));
+        if s.needs_vault() {
+            #[cfg(target_os = "macos")]
+            let main = main.child((s.status == crate::messenger::LOCKED).then(|| {
+                primary_btn(
+                    "messenger-authorize",
+                    move || tr("stopped.allow"),
                     false,
-                    move || store.messenger(app, Command::Retry),
+                    move || store.messenger(app, Command::Authorize),
                 )
                 .into_element()
-            }))
-            .child(quiet_btn(
-                "messenger-remove",
-                move || tr(if saved { "mcp.remove" } else { "action.cancel" }),
-                false,
-                move || store.messenger(app, Command::Disconnect),
-            )),
-        );
+            }));
+            return main.into_element();
+        }
+        let mut card = view().child(main.child(quiet_btn(
+            "messenger-remove",
+            move || tr(if saved { "mcp.remove" } else { "action.cancel" }),
+            false,
+            move || {
+                store.messenger(
+                    app,
+                    if saved {
+                        Command::Disconnect
+                    } else {
+                        Command::Cancel
+                    },
+                )
+            },
+        )));
         if s.status == "guide" {
             card = card.child(guide(store, app, &s));
         }

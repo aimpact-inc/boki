@@ -474,8 +474,16 @@ fn the_chat_shows_the_face_of_the_bot_it_is_with() -> Result<(), String> {
         slack.owner = Some("owner".into());
         slack.status = "connected".into();
         slack.saved = true;
+        let mut locked = boki_app::messenger::State::default();
+        locked.status = "key_store_locked".into();
+        let mut unavailable = boki_app::messenger::State::default();
+        unavailable.status = "key_store".into();
         let store = BokiStore::new_with_state(BokiState {
-            messengers: std::collections::BTreeMap::from([("slack", slack)]),
+            messengers: std::collections::BTreeMap::from([
+                ("slack", slack),
+                ("wechat", locked),
+                ("feishu", unavailable),
+            ]),
             tray_ready: true,
             active_thread_id: "main-boki".into(),
             threads: bots
@@ -564,6 +572,17 @@ fn the_chat_shows_the_face_of_the_bot_it_is_with() -> Result<(), String> {
     app.press("id:nav-tab-messaging")?;
     // Connecting always starts on Main. The platform remembers a private /switch choice.
     app.wait_for("id:messaging-tab-wechat")?;
+    app.wait_for("id:messenger-retry")?;
+    assert!(app.screen().id("messenger-remove").is_err());
+    assert_eq!(
+        app.screen().id("messenger-authorize").is_ok(),
+        cfg!(target_os = "macos")
+    );
+    app.press("id:messaging-tab-feishu")?;
+    app.wait_for("id:messenger-retry")?;
+    assert!(app.screen().id("messenger-authorize").is_err());
+    assert!(app.screen().id("messenger-remove").is_err());
+    assert!(app.screen().id("messenger-connect").is_err());
     assert!(app.screen().id("messenger-bot").is_err());
     assert!(app.screen().id("messenger-platform").is_err());
     app.press("id:messaging-tab-slack")?;

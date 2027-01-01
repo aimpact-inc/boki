@@ -6298,7 +6298,33 @@ async fn packaged_messenger_guides_local_delivery_reconnect_and_revoke() {
         )]))
         .with_fallback_selection(common::device_default_target("pi"));
     let (sign_key, host_keys) = generate_host_keys();
-    let vault = SharedSecrets::new(Arc::new(MemorySecrets::default()));
+    use byok_platform::key_store::KeyStoreError;
+    use std::sync::atomic::{AtomicU8, Ordering};
+    #[derive(Default)]
+    struct TrialVault {
+        keys: MemorySecrets,
+        lock: AtomicU8,
+    }
+    impl Secrets for TrialVault {
+        fn read(&self, key: &str) -> Result<Option<Vec<u8>>, KeyStoreError> {
+            if key == "boki.chat.trial.local" {
+                match self.lock.load(Ordering::SeqCst) {
+                    1 => return Err(KeyStoreError::NeedsUser),
+                    2 => return Err(KeyStoreError::Unavailable("test")),
+                    _ => {}
+                }
+            }
+            self.keys.read(key)
+        }
+        fn write(&self, key: &str, bytes: &[u8]) -> Result<(), KeyStoreError> {
+            self.keys.write(key, bytes)
+        }
+        fn delete(&self, key: &str) -> Result<(), KeyStoreError> {
+            self.keys.delete(key)
+        }
+    }
+    let trial = Arc::new(TrialVault::default());
+    let vault = SharedSecrets::new(trial.clone());
     let bridge = Arc::new(
         PersonalHostBridge::open(config, host_keys, sign_key, Box::new(vault.clone())).unwrap(),
     );
@@ -6323,7 +6349,7 @@ async fn packaged_messenger_guides_local_delivery_reconnect_and_revoke() {
             && state.guide["method"]["kind"].is_string());
         assert_eq!(service.state.borrow()[app.platform()].bot, "boki");
         if app != App::Local {
-            assert!(service.send(app, Command::Disconnect));
+            assert!(service.send(app, Command::Cancel));
             wait!(service, app, |state| state.status.is_empty());
         }
     }
@@ -6380,10 +6406,24 @@ async fn packaged_messenger_guides_local_delivery_reconnect_and_revoke() {
         });
     }
     service.stop().await;
+    let original = trial.keys.read("boki.chat.trial.local").unwrap();
+    assert!(original.is_some());
+    trial.lock.store(1, Ordering::SeqCst);
     let mut reopened = start();
+    wait!(reopened, App::Local, |state| state.status
+        == "key_store_locked");
+    trial.lock.store(2, Ordering::SeqCst);
+    assert!(reopened.send(App::Local, Command::Cancel));
+    assert!(reopened.send(App::Local, Command::Retry));
+    wait!(reopened, App::Local, |state| state.status == "key_store");
+    assert!(trial.keys.read("boki.chat.trial.local").unwrap() == original);
+    trial.lock.store(0, Ordering::SeqCst);
+    assert!(reopened.send(App::Local, Command::Cancel));
+    assert!(reopened.send(App::Local, Command::Retry));
     wait!(reopened, App::Local, |state| state.owner.is_some()
         && state.bot == "ada"
         && state.account == initial);
+    assert!(trial.keys.read("boki.chat.trial.local").unwrap() == original);
     assert!(reopened.send(App::Local, Command::Post("After switch".into())));
     wait!(reopened, App::Local, |s| s.answer.as_deref()
         == Some("Scripted reply."));

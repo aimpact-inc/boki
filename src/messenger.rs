@@ -128,6 +128,9 @@ pub enum Command {
     Post(String),
     Room(String, bool),
     Retry,
+    #[cfg(target_os = "macos")]
+    Authorize,
+    Cancel,
     Disconnect,
 }
 
@@ -216,7 +219,19 @@ struct Listener {
     saved: Option<Saved>,
 }
 type ResultOf<T> = Result<T, &'static str>;
-const VAULT: &str = "key_store";
+pub(crate) const VAULT: &str = "key_store";
+pub(crate) const LOCKED: &str = "key_store_locked";
+impl State {
+    pub(crate) fn needs_vault(&self) -> bool {
+        matches!(self.status.as_str(), VAULT | LOCKED)
+    }
+}
+fn vault_error(error: byok_platform::key_store::KeyStoreError) -> &'static str {
+    match error {
+        byok_platform::key_store::KeyStoreError::NeedsUser => LOCKED,
+        _ => VAULT,
+    }
+}
 const CLOSED: &str = "disconnected";
 impl Listener {
     async fn assign(&mut self, tenant: &TenantId, from: &Account, group: bool) -> Lookup {
@@ -358,7 +373,7 @@ impl Listener {
             }
             Err(_) => return Err(VAULT),
         }
-        self.keys.delete(&self.slot).map_err(|_| VAULT)?;
+        self.keys.delete(&self.slot).map_err(vault_error)?;
         dir.remove_file(&marker).map_err(|_| VAULT)?;
         self.saved = None;
         self.desk.update(|s| *s = State::default());
@@ -374,7 +389,9 @@ impl Listener {
         {
             return self.forget();
         }
-        let Some(bytes) = self.keys.read(&self.slot).map_err(|_| VAULT)? else {
+        let Some(bytes) = self.keys.read(&self.slot).map_err(vault_error)? else {
+            self.saved = None;
+            self.desk.update(|s| *s = State::default());
             return Ok(());
         };
         let saved: Saved = serde_json::from_slice(&Zeroizing::new(bytes)).map_err(|_| VAULT)?;
@@ -435,7 +452,25 @@ impl Listener {
 
     async fn command(&mut self, cmd: Command) -> ResultOf<()> {
         match cmd {
-            Command::Disconnect => {
+            // A save may have crossed a Cancel from a still-visible onboarding screen.
+            // Neither a stale Cancel nor an unread vault grants permission to delete.
+            Command::Cancel => {
+                if self.saved.is_none() && !self.state().needs_vault() {
+                    self.close().await?;
+                    self.desk.update(|s| *s = State::default());
+                }
+                Ok(())
+            }
+            #[cfg(target_os = "macos")]
+            Command::Authorize => {
+                if self.state().status == LOCKED && self.keys.file().is_none() {
+                    crate::startup_keys::request_access(&self.slot).map_err(vault_error)?;
+                    self.close().await?;
+                    self.restore().await?;
+                }
+                Ok(())
+            }
+            Command::Disconnect if self.saved.is_some() && !self.state().needs_vault() => {
                 let closed = self.close().await;
                 self.forget()?;
                 closed
@@ -444,6 +479,7 @@ impl Listener {
                 self.close().await?;
                 self.restore().await
             }
+            _ if self.state().needs_vault() => Ok(()),
             Command::Guide | Command::Connect if self.saved.is_none() => {
                 if self.chat.is_some() {
                     if !matches!(cmd, Command::Guide) || !self.begin_qr {
