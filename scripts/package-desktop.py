@@ -88,6 +88,8 @@ def main():
         app = stage / name
         launcher = app / (name + suffix)
         expected = {f"{name}/{launcher.name}": file_hash(launcher)}
+        shutil.copyfile(ROOT / "LICENSE", app / "LICENSE")
+        expected[f"{name}/LICENSE"] = file_hash(ROOT / "LICENSE")
         for src, stem, wanted in [(worker, "boki-worker", file_hash(worker)),
                                   (pi, "pi-runtime", pin["executableSha256"])]:
             dest = app / (stem + suffix)
