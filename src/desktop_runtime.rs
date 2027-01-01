@@ -1388,7 +1388,7 @@ fn attach_backend(store: BokiStore, ask: bool) {
                                 continue;
                             }
                             DesktopCmd::Messenger(app,cmd)=>{
-                                if app==byok_channels::chat::App::WeChat && matches!(cmd,crate::messenger::Command::Guide(_)) && !matches!(*wechat.state.borrow(),crate::wechat::State::Off){
+                                if app==byok_channels::chat::App::WeChat && matches!(cmd,crate::messenger::Command::Guide|crate::messenger::Command::Connect) && !matches!(*wechat.state.borrow(),crate::wechat::State::Off){
                                     let _=worker_upd.send(DesktopUpdate::Notice(Some("Disconnect your personal WeChat first.".into())));
                                 }else if !messenger.send(app,cmd){
                                     let _=worker_upd.send(DesktopUpdate::Notice(Some("Messaging is busy. Try again.".into())));

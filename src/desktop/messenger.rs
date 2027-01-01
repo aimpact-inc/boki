@@ -1,13 +1,14 @@
 use super::settings::blank;
-use crate::bridge::DEFAULT_BOT_ID;
-use crate::messenger::{Command, State, roster};
+use crate::messenger::{Command, State};
 use crate::store::BokiStore;
 use crate::ui::{
-    Pick, StatusLook, copy_btn, label, may_open, mono, open_link, pick_btn, primary_btn, qr_code,
-    quiet_btn, row, row_state, row_text, rows, secret_input, section, text_input, tr,
+    StatusLook, copy_btn, label, may_open, mono, open_link, primary_btn, qr_code, quiet_btn, row,
+    row_state, row_text, rows, secret_input, text_input, tr,
 };
+use crate::wechat::State as Wechat;
 use byok_channels::chat::App;
 use nsh_core::prelude::*;
+use nsh_design::{TabsValue, tabs, tabs_content, tabs_list, tabs_trigger};
 use serde_json::Value;
 
 fn name(app: App) -> SharedString {
@@ -41,262 +42,258 @@ fn status(s: &State) -> (StatusLook, SharedString) {
 }
 
 pub(super) fn panel(store: BokiStore) -> impl IntoElement {
-    let selected = signal(App::Local);
-    let picked = signal(std::collections::BTreeMap::<&'static str, String>::new());
-    let bots = computed(move || store.read(|s| roster(&s.board.agents)));
+    let selected = signal(SharedString::from(App::WeChat.platform()));
+    let apps = [
+        App::WeChat,
+        App::Feishu,
+        App::DingTalk,
+        App::WeCom,
+        App::Qq,
+        App::Slack,
+        App::Discord,
+        App::Telegram,
+        App::IMessage,
+    ];
+    let supported = || apps.into_iter().filter(|app| app.supported());
+    let strip = tabs_list()
+        .accessibility_label(move || Some(tr("chatLink.title")))
+        .children(supported().map(|app| {
+            tabs_trigger()
+                .test_id(&format!("messaging-tab-{}", app.platform()))
+                .value(app.platform())
+                .child(text(move || name(app)))
+        }));
+    tabs()
+        .test_id("messenger-panel")
+        .app_class("gap-4")
+        .value(move || TabsValue::from(selected.get()))
+        .on_value_change(move |next: &SharedString| selected.set(next.clone()))
+        .child(scroll().horizontal().app_class("w-full").child(strip))
+        .children(supported().map(|app| {
+            tabs_content()
+                .value(app.platform())
+                .child(connection(store, app))
+        }))
+}
+
+fn connection(store: BokiStore, app: App) -> impl IntoElement {
     let current = computed(move || {
-        store.read(|s| {
-            s.messengers
-                .get(selected.get().platform())
+        store.read(|st| {
+            st.messengers
+                .get(app.platform())
                 .cloned()
                 .unwrap_or_default()
         })
     });
-    section(
-        "chatLink.title",
-        rows()
-            .test_id("messenger-panel")
-            .child(dynamic(move || {
-                let app = selected.get();
-                let choices = App::ALL
-                    .into_iter()
-                    .filter(|a| a.supported())
-                    .map(|a| Pick::choice(name(a), a == app, move || selected.set(a)))
-                    .collect();
-                let s = current.get();
-                let (look, detail) = status(&s);
-                row()
-                    .child(row_state(
-                        move || tr("accounts.service"),
-                        move || look,
-                        detail,
-                    ))
-                    .child(pick_btn("messenger-platform", false, name(app), choices))
+    rows().child(dynamic(move || {
+        let s = current.get();
+        if app == App::WeChat && s.status.is_empty() {
+            let old = store.read(|st| st.wechat.clone());
+            if old != Wechat::Off {
+                return super::messaging::personal_connection(store, old).into_element();
+            }
+        }
+        let (look, detail) = status(&s);
+        let connected = s.owner.is_some() && s.status == "connected";
+        let saved = s.saved;
+        let title = if connected {
+            let bot = store.read(|st| {
+                st.board
+                    .agents
+                    .iter()
+                    .find(|a| a.id == s.bot)
+                    .map(|a| a.name.clone())
+            });
+            bot.map_or_else(
+                || name(app),
+                |bot| SharedString::from(format!("{} · {}", name(app), bot)),
+            )
+        } else {
+            name(app)
+        };
+        let main = row()
+            .test_id("messenger-bound")
+            .child(row_state(title, move || look, detail));
+        if s.status.is_empty() {
+            return main
+                .child(primary_btn(
+                    "messenger-connect",
+                    move || tr("apps.connect"),
+                    false,
+                    move || store.messenger(app, Command::Connect),
+                ))
+                .into_element();
+        }
+        let retry = saved
+            && look == StatusLook::ATTENTION
+            && s.claim.is_none()
+            && s.status != "awaiting_approval";
+        let mut card = view().child(
+            main.child(retry.then(|| {
+                quiet_btn(
+                    "messenger-retry",
+                    move || tr("action.retry"),
+                    false,
+                    move || store.messenger(app, Command::Retry),
+                )
+                .into_element()
             }))
-            .child(dynamic(move || {
-                let app = selected.get();
-                let s = current.get();
-                if s.status.is_empty() {
-                    let id = picked
-                        .with(|by_app| by_app.get(app.platform()).cloned())
-                        .unwrap_or_else(|| DEFAULT_BOT_ID.into());
-                    let available = bots.get();
-                    let binding = available.iter().find(|(bot, _)| bot == &id).cloned();
-                    let label = binding.as_ref().map_or_else(
-                        || tr("bots.choose"),
-                        |(_, name)| SharedString::from(name.clone()),
-                    );
-                    let choices = available
-                        .into_iter()
-                        .map(|(bot, name)| {
-                            Pick::choice(name, bot == id, move || {
-                                picked.update(|by_app| {
-                                    by_app.insert(app.platform(), bot.clone());
-                                })
-                            })
-                        })
-                        .collect();
-                    return row()
-                        .child(row_text(
-                            move || tr("chatLink.bot"),
-                            move || tr("chatLink.private"),
-                        ))
-                        .child(pick_btn("messenger-bot", false, label, choices))
-                        .child(primary_btn(
-                            "messenger-bind",
-                            move || tr("chatLink.setup"),
-                            binding.is_none(),
-                            move || store.messenger(app, Command::Guide(id.clone())),
-                        ))
-                        .into_element();
-                }
-                let saved = s.saved;
-                let binding = store
-                    .read(|st| {
-                        st.board
-                            .agents
-                            .iter()
-                            .find(|a| a.id == s.bot)
-                            .map(|a| a.name.clone())
-                    })
-                    .unwrap_or_else(|| s.bot.clone());
-                let identity = s.account.clone().unwrap_or_default();
-                let mut card = view().child(
-                    row()
-                        .test_id("messenger-bound")
-                        .child(row_text(
-                            SharedString::from(binding),
-                            SharedString::from(identity),
-                        ))
-                        .child(saved.then(|| {
-                            quiet_btn(
-                                "messenger-retry",
-                                move || tr("action.retry"),
-                                false,
-                                move || store.messenger(app, Command::Retry),
-                            )
-                            .into_element()
-                        }))
-                        .child(quiet_btn(
-                            "messenger-remove",
-                            move || {
-                                tr(if saved {
-                                    "chatLink.disconnect"
-                                } else {
-                                    "action.cancel"
-                                })
-                            },
-                            false,
-                            move || {
-                                store.messenger(app, Command::Disconnect);
-                                picked.update(|by_app| {
-                                    by_app.remove(app.platform());
-                                });
-                            },
-                        )),
-                );
-                if s.status == "guide" {
-                    card = card.child(guide(store, app, &s));
-                }
-                if let Some(value) = s.progress["qrContent"].as_str() {
-                    let value = SharedString::from(value.to_owned());
-                    card = card.child(row().child(label(move || tr("messaging.scan"))).child(
-                        qr_code("messenger-qr", computed(move || Some(value.clone())), 180.),
-                    ));
-                }
-                match s.progress["kind"].as_str() {
-                    Some("scanned") => {
-                        card = card.child(row().child(label(move || tr("messaging.confirm"))))
-                    }
-                    Some("awaiting_approval") => {
-                        card = card.child(row().child(label(move || tr("chatLink.wait"))))
-                    }
-                    Some("needs_code") => card = card.child(compose(store, app, true)),
-                    _ => {}
-                }
-                if let Some(code) = s.claim {
-                    card = card.child(
-                        row()
-                            .child(row_text(
-                                move || tr("chatLink.claim"),
-                                move || tr("chatLink.expires"),
-                            ))
-                            .child(mono(SharedString::from(code))),
-                    );
-                }
-                if s.owner.is_some() && s.status == "connected" {
-                    card = card.child(row().child(label(|| tr("chatLink.switch"))));
-                    if app == App::Local {
-                        card = card.child(compose(store, app, false));
-                    }
-                    for delivery in store.read(|st| {
-                        std::iter::once(&s.bot)
-                            .chain(s.rooms.values())
-                            .flat_map(|bot| {
-                                st.board
-                                    .automation
-                                    .deliveries
-                                    .get(bot)
-                                    .into_iter()
-                                    .flatten()
-                            })
-                            .filter(|row| row.platform == app.platform())
-                            .take(4)
-                            .cloned()
-                            .collect::<Vec<_>>()
-                    }) {
-                        // A reply with unknown status needs explicit review. Do not reroute it to a push target.
-                        card = card.child(super::messaging::delivery_row(store, delivery, false));
-                    }
-                    if let Some(last) = s.last {
-                        let key = if last == "not_received" {
-                            "chatLink.failed"
-                        } else {
-                            "chatLink.received"
-                        };
-                        card = card.child(row().child(label(move || tr(key))));
-                    }
-                    if let Some(text) = s.answer {
-                        card = card.child(row().child(label(SharedString::from(text))));
-                    }
-                    for (address, room) in s.pending {
-                        card = card.child(
-                            row()
-                                .child(row_text(SharedString::from(room), move || {
-                                    tr("chatLink.groupInfo")
-                                }))
-                                .child(quiet_btn(
-                                    "messenger-allow-room",
-                                    move || tr("chatLink.allow"),
-                                    false,
-                                    move || {
-                                        store.messenger(app, Command::Room(address.clone(), true))
-                                    },
-                                )),
-                        );
-                    }
-                    for (address, bot) in s.rooms {
-                        let title = store
-                            .read(|st| {
-                                st.board
-                                    .agents
-                                    .iter()
-                                    .find(|a| a.id == bot)
-                                    .map(|a| a.name.clone())
-                            })
-                            .unwrap_or(bot);
-                        card = card.child(
-                            row()
-                                .child(row_text(SharedString::from(title), move || {
-                                    tr("chatLink.group")
-                                }))
-                                .child(quiet_btn(
-                                    "messenger-revoke-room",
-                                    move || tr("chatLink.revoke"),
-                                    false,
-                                    move || {
-                                        store.messenger(app, Command::Room(address.clone(), false))
-                                    },
-                                )),
-                        );
-                    }
-                }
-                card.into_element()
-            })),
-    )
+            .child(quiet_btn(
+                "messenger-remove",
+                move || tr(if saved { "mcp.remove" } else { "action.cancel" }),
+                false,
+                move || store.messenger(app, Command::Disconnect),
+            )),
+        );
+        if s.status == "guide" {
+            card = card.child(guide(store, app, &s));
+        }
+        if let Some(value) = s.progress["qrContent"].as_str() {
+            let value = SharedString::from(value.to_owned());
+            card = card.child(
+                row()
+                    .child(label(move || tr("messaging.scan")))
+                    .child(qr_code(
+                        "messenger-qr",
+                        computed(move || Some(value.clone())),
+                        180.,
+                    )),
+            );
+        }
+        if !saved
+            && s.status != "guide"
+            && s.guide["manual"]
+                .as_array()
+                .is_some_and(|fields| !fields.is_empty())
+        {
+            card = card.child(row().child(quiet_btn(
+                "messenger-manual",
+                move || tr("chatLink.manual"),
+                false,
+                move || store.messenger(app, Command::Guide),
+            )));
+        }
+        match s.progress["kind"].as_str() {
+            Some("scanned") => {
+                card = card.child(row().child(label(move || tr("messaging.confirm"))))
+            }
+            Some("awaiting_approval") => {
+                card = card.child(row().child(label(move || tr("chatLink.wait"))))
+            }
+            Some("needs_code") => card = card.child(code_input(store, app)),
+            _ => {}
+        }
+        if let Some(code) = s.claim {
+            card = card.child(
+                row()
+                    .child(row_text(
+                        move || tr("chatLink.claim"),
+                        move || tr("chatLink.expires"),
+                    ))
+                    .child(mono(SharedString::from(code))),
+            );
+        }
+        if connected {
+            card = card.child(row().child(label(|| tr("chatLink.switch"))));
+        }
+        card.into_element()
+    }))
 }
 
-fn compose(store: BokiStore, app: App, code: bool) -> impl IntoElement {
+pub(super) fn access(store: BokiStore) -> impl IntoElement {
+    let selected = computed(move || store.read(|st| st.messengers.clone()));
+    dynamic(move || {
+        let states = selected.get();
+        let mut sections = view().app_class("gap-4");
+        for app in App::ALL {
+            if let Some(s) = states.get(app.platform()).cloned()
+                && s.owner.is_some()
+                && s.status == "connected"
+            {
+                let mut card = rows();
+                let mut visible = !s.rooms.is_empty() || !s.pending.is_empty();
+                for delivery in store.read(|st| {
+                    std::iter::once(&s.bot)
+                        .chain(s.rooms.values())
+                        .flat_map(|bot| {
+                            st.board
+                                .automation
+                                .deliveries
+                                .get(bot)
+                                .into_iter()
+                                .flatten()
+                        })
+                        .filter(|row| row.platform == app.platform())
+                        .take(4)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                }) {
+                    // A reply with unknown status needs explicit review. Do not reroute it to a push target.
+                    visible = true;
+                    card = card.child(super::messaging::delivery_row(store, delivery, false));
+                }
+                for (address, room) in s.pending {
+                    card = card.child(
+                        row()
+                            .child(row_text(SharedString::from(room), move || {
+                                tr("chatLink.groupInfo")
+                            }))
+                            .child(quiet_btn(
+                                "messenger-allow-room",
+                                move || tr("chatLink.allow"),
+                                false,
+                                move || store.messenger(app, Command::Room(address.clone(), true)),
+                            )),
+                    );
+                }
+                for (address, bot) in s.rooms {
+                    let title = store
+                        .read(|st| {
+                            st.board
+                                .agents
+                                .iter()
+                                .find(|a| a.id == bot)
+                                .map(|a| a.name.clone())
+                        })
+                        .unwrap_or(bot);
+                    card = card.child(
+                        row()
+                            .child(row_text(SharedString::from(title), move || {
+                                tr("chatLink.group")
+                            }))
+                            .child(quiet_btn(
+                                "messenger-revoke-room",
+                                move || tr("chatLink.revoke"),
+                                false,
+                                move || store.messenger(app, Command::Room(address.clone(), false)),
+                            )),
+                    );
+                }
+                if visible {
+                    sections = sections.child(view().child(label(move || name(app))).child(card));
+                }
+            }
+        }
+        sections
+    })
+}
+
+fn code_input(store: BokiStore, app: App) -> impl IntoElement {
     let text = signal(SharedString::default());
-    let field = if code {
-        secret_input("messenger-code", "chatLink.code", text).into_element()
-    } else {
-        text_input(
-            "messenger-post",
-            "chatLink.test",
-            "chatLink.test",
-            false,
-            text,
-        )
-        .into_element()
-    };
     row()
-        .child(view().app_class("min-w-0 flex-1").child(field))
-        .child(quiet_btn(
-            "messenger-send",
-            move || tr("chat.send"),
+        .child(view().app_class("min-w-0 flex-1").child(secret_input(
+            "messenger-code",
+            "chatLink.code",
+            text,
+        )))
+        .child(primary_btn(
+            "messenger-confirm",
+            move || tr("apps.connect"),
             move || blank(text),
             move || {
                 let value = text.get_untracked().trim().to_owned();
                 text.set(SharedString::default());
-                store.messenger(
-                    app,
-                    if code {
-                        Command::Code(value)
-                    } else {
-                        Command::Post(value)
-                    },
-                );
+                store.messenger(app, Command::Code(value));
             },
         ))
 }
@@ -305,14 +302,6 @@ fn guide(store: BokiStore, app: App, s: &State) -> impl IntoElement {
     let method = &s.guide["method"];
     let qr = method["kind"] == "qr";
     let mut form = view();
-    if qr {
-        form = form.child(row().child(primary_btn(
-            "messenger-scan",
-            move || tr("messaging.scan"),
-            false,
-            move || store.messenger(app, Command::Start(None)),
-        )));
-    }
     let fields = if qr {
         &s.guide["manual"]
     } else {

@@ -80,7 +80,7 @@ pub(crate) fn is_room(bot: &str) -> bool {
     bot.starts_with(GROUP)
 }
 
-/// The setup menu and the authenticated /switch command use the same eligible targets.
+/// The authenticated /switch menu lists Main first and never offers a group Bot.
 pub(crate) fn roster(agents: &[crate::board::Agent]) -> Vec<(String, String)> {
     let mut bots: Vec<_> = agents
         .iter()
@@ -120,7 +120,8 @@ impl std::fmt::Debug for State {
 pub type States = BTreeMap<&'static str, State>;
 
 pub enum Command {
-    Guide(String),
+    Guide,
+    Connect,
     Start(Option<BTreeMap<String, String>>),
     Setup(Option<String>),
     Code(String),
@@ -211,6 +212,7 @@ struct Listener {
     slot: String,
     folder: PathBuf,
     chat: Option<Chat>,
+    begin_qr: bool,
     saved: Option<Saved>,
 }
 type ResultOf<T> = Result<T, &'static str>;
@@ -442,8 +444,16 @@ impl Listener {
                 self.close().await?;
                 self.restore().await
             }
-            Command::Guide(bot) if self.chat.is_none() && self.saved.is_none() => {
-                self.open(bot).await
+            Command::Guide | Command::Connect if self.saved.is_none() => {
+                if self.chat.is_some() {
+                    if !matches!(cmd, Command::Guide) || !self.begin_qr {
+                        return Ok(());
+                    }
+                    // Choosing credentials cancels the outstanding scan before a new guide starts.
+                    self.close().await?;
+                }
+                self.begin_qr = matches!(cmd, Command::Connect);
+                self.open(DEFAULT_BOT_ID.into()).await
             }
             Command::Room(addr, enable) => self.room(addr, enable).await,
             Command::Start(fields) => {
@@ -495,6 +505,7 @@ impl Listener {
     async fn event(&mut self, evt: Event) -> ResultOf<()> {
         match evt {
             Event::Guide(guide) => {
+                let scan = self.begin_qr && guide["method"]["kind"] == "qr";
                 self.desk.update(|s| s.guide = guide);
                 if let Some(saved) = &self.saved {
                     let chat = self.chat.as_ref().ok_or(CLOSED)?;
@@ -507,6 +518,9 @@ impl Listener {
                     .map_err(|_| VAULT)?;
                 } else {
                     self.desk.update(|s| s.status = "guide".into());
+                    if scan {
+                        self.command(Command::Start(None)).await?;
+                    }
                 }
             }
             Event::Save(grant) => {
@@ -638,6 +652,7 @@ impl Service {
                 slot: format!("boki.chat.{}.{}", host.tenant_id().as_str(), app.platform()),
                 folder: folder.to_owned(),
                 chat: None,
+                begin_qr: false,
                 saved: None,
             };
             tasks.spawn(listener.run(rx));

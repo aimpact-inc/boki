@@ -562,21 +562,19 @@ fn the_chat_shows_the_face_of_the_bot_it_is_with() -> Result<(), String> {
     app.press("id:open-ada")?;
     app.press("id:open-settings")?;
     app.press("id:nav-tab-messaging")?;
-    // An unrelated chat must not become the default destination of a new connection.
-    app.wait_for("id:messenger-bot >> text:Boki")?;
-    app.press("id:messenger-bot")?;
-    app.press("text:Ben")?;
-    app.wait_for("id:messenger-bot >> text:Ben")?;
-    app.press("id:messenger-platform")?;
-    app.press("text:Telegram")?;
-    app.wait_for("id:messenger-bot >> text:Boki")?;
-    app.press("id:messenger-platform")?;
-    app.press("text:Local chat")?;
-    app.wait_for("id:messenger-bot >> text:Ben")?;
-    app.press("id:messenger-platform")?;
-    app.press("text:Slack")?;
-    app.wait_for("id:messenger-bound >> text:Ada")?;
+    // Connecting always starts on Main. The platform remembers a private /switch choice.
+    app.wait_for("id:messaging-tab-wechat")?;
+    assert!(app.screen().id("messenger-bot").is_err());
+    assert!(app.screen().id("messenger-platform").is_err());
+    app.press("id:messaging-tab-slack")?;
+    app.wait_for("id:messenger-bound >> text:Slack · Ada")?;
     app.wait_for("id:messenger-remove")?;
+    assert!(app.screen().id("messenger-retry").is_err());
+    assert!(app.screen().id("messenger-post").is_err());
+    app.press("id:messaging-tab-telegram")?;
+    app.wait_for("id:messenger-connect")?;
+    app.press("id:messaging-tab-slack")?;
+    app.wait_for("id:messenger-bound >> text:Slack · Ada")?;
     Ok(())
 }
 
@@ -2325,42 +2323,48 @@ fn desktop_workbench_device_panels_end_to_end() -> Result<(), String> {
     app.press("id:theme-dark")?;
     app.press("id:theme-system")?;
 
-    // Messaging: Feishu needs its account first, and there is a way to it.
     app.press("id:nav-tab-messaging")?;
     app.wait_for("id:messenger-panel")?;
-    app.press("id:messenger-platform")?;
-    for service in [
-        "Telegram",
-        "Discord",
-        "QQ",
-        "Slack",
-        "Local chat",
-        "WeCom",
-        "DingTalk",
-        "Feishu",
-        "WeChat",
+    for tab in [
+        "wechat", "feishu", "dingtalk", "wecom", "qq", "slack", "discord", "telegram",
     ] {
-        app.wait_for(&format!("text:{service}"))?;
+        app.wait_for(&format!("id:messaging-tab-{tab}"))?;
     }
-    assert_eq!(app.screen().shows("iMessage"), cfg!(target_os = "macos"));
-    app.press("text:Telegram")?;
-    app.wait_for("id:messenger-platform >> text:Telegram")?;
-    app.wait_for("id:messenger-bind")?;
-    app.press("id:messaging-tab-dingtalk")?;
+    assert_eq!(
+        app.screen().id("messaging-tab-imessage").is_ok(),
+        cfg!(target_os = "macos")
+    );
+    for retired in [
+        "messenger-platform",
+        "messenger-bot",
+        "messenger-post",
+        "wechat-message",
+        "messaging-bot",
+    ] {
+        assert!(app.screen().id(retired).is_err());
+    }
+    assert!(!app.screen().shows("Local chat"));
+    app.press("id:messaging-tab-telegram")?;
+    app.wait_for("id:messenger-bound >> text:Telegram")?;
+    app.wait_for("id:messenger-connect")?;
+
+    // Forwarding a Bot's replies is an automation, independent of account setup.
+    app.press("id:nav-tab-automation")?;
+    app.press("id:forward-tab-dingtalk")?;
     app.wait_for("id:messaging-enable")?;
     assert!(!app.screen().enabled("id:messaging-enable")?);
     app.type_text("id:messaging-account", "ding-app")?;
     app.type_text("id:messaging-secret", "ding-secret")?;
     app.type_text("id:messaging-address", "staff-1")?;
     assert!(app.screen().enabled("id:messaging-enable")?);
-    app.press("id:messaging-tab-feishu")?;
+    app.press("id:forward-tab-feishu")?;
     app.wait_for("id:messaging-needs-account")?;
     assert!(app.screen().id("messaging-enable").is_err());
     // A look at another service loses nothing.
-    app.press("id:messaging-tab-dingtalk")?;
+    app.press("id:forward-tab-dingtalk")?;
     app.wait_for("id:messaging-enable")?;
     assert!(app.screen().enabled("id:messaging-enable")?);
-    app.press("id:messaging-tab-feishu")?;
+    app.press("id:forward-tab-feishu")?;
     app.press("id:messaging-connect-account")?;
     app.wait_for("id:connector-services")?;
 
