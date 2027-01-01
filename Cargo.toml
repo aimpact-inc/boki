@@ -74,6 +74,8 @@ boki-relay = { path = "crates/boki-relay" }
 byok-relay-wire = { git = "https://github.com/aimpact-inc/byok-rust", rev = "176bc9c4e1bd9b04b96d08f79220f3d7c8433be2" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+herdr-client = { git = "https://github.com/aimpact-inc/herdr-rs", rev = "cbd475e71a325f7b8a92f76a882ad785ee0068fb" }
+nsh-herdr-terminal = { git = "https://github.com/aimpact-inc/herdr-rs", rev = "cbd475e71a325f7b8a92f76a882ad785ee0068fb" }
 nsh-base = { version = "0.12.0", default-features = false, features = ["term"] }
 security-framework = "3.7"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }

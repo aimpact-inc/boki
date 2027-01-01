@@ -3,7 +3,7 @@
 //! Nothing here is Boki's: it keeps no copy, writes no record of it, and never passes it on to a
 //! phone. See `docs/adr/0005-code-mode-boundary.md`.
 
-pub mod hc;
+use herdr_client as hc;
 pub mod install;
 mod place;
 
@@ -75,7 +75,7 @@ impl Class {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Id {
     pub address: String,
-    created: u64,
+    pub(crate) created: u64,
 }
 
 /// One coding agent at work in a terminal on this computer.

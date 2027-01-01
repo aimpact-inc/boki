@@ -504,7 +504,7 @@ impl Dependencies {
 
 #[cfg(target_os = "macos")]
 async fn core_id(socket: &Path) -> Result<String, DependencyError> {
-    use crate::code::hc;
+    use herdr_client as hc;
     let (_, events) = hc::subscribe(socket).await.map_err(|error| match error {
         hc::Fault::Outdated => DependencyError::CoreOutdated,
         _ => DependencyError::CoreUnavailable,
