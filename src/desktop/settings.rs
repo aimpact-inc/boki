@@ -10,8 +10,9 @@ use super::tools::tools_page;
 use crate::corgi::{CORGI_DISPLAY_PT, Scene, corgi_portrait, pet_boki};
 use crate::quota::SignIn;
 use crate::store::{
-    AccountLoginUiState, AccountRecord, AgentState, BokiStore, DesktopTab, LocalAgent,
-    MaintenanceLockState, PluginRecord, ProviderKeyState, ProviderRecord, SkillRecord,
+    AccountLoginUiState, AccountRecord, AgentState, BokiStore, BrainOffer, BrainRequest,
+    DesktopTab, LocalAgent, MaintenanceLockState, PluginRecord, ProviderKeyState, ProviderRecord,
+    SkillRecord,
 };
 use crate::trf;
 use crate::ui::{
@@ -563,6 +564,7 @@ fn login_panel(store: BokiStore) -> impl IntoElement {
 // Models
 
 fn providers_page(store: BokiStore) -> impl IntoElement {
+    store.brain_maintenance(BrainRequest::Check);
     store.look_for_agents();
     let adding = signal(false);
     dynamic(move || {
@@ -580,7 +582,7 @@ fn providers_page(store: BokiStore) -> impl IntoElement {
 /// Two ways to a model: an agent that is signed in on this computer, or a service and its key.
 fn models_page(store: BokiStore, adding: Signal<bool>) -> impl IntoElement {
     let providers = computed(move || store.read(|s| s.providers.clone()));
-    let agents = computed(move || store.read(|s| s.agents.clone()));
+    let agents = computed(move || store.read(|s| (s.agents.clone(), s.brain_offers.clone())));
     page(
         "desktop-providers-panel",
         "nav.providers",
@@ -593,16 +595,30 @@ fn models_page(store: BokiStore, adding: Signal<bool>) -> impl IntoElement {
                 quiet_btn(
                     "agents-refresh",
                     || tr("agents.refresh"),
-                    move || store.read(|s| s.looking_for_agents),
-                    move || store.look_for_agents(),
+                    move || {
+                        store.read(|s| {
+                            s.looking_for_agents || s.checking_brains || s.brain_pending.is_some()
+                        })
+                    },
+                    move || {
+                        store.look_for_agents();
+                        store.brain_maintenance(BrainRequest::Check);
+                    },
                 ),
                 view()
                     .app_class("gap-3")
                     .child(caption(|| tr("agents.note")))
                     .child(dynamic(move || {
-                        let agents = agents.get();
-                        if agents.is_empty() {
-                            let key = if store.read(|s| s.looking_for_agents) {
+                        if store.read(|s| s.brain_failed) {
+                            caption(|| tr("agents.maintenanceFailed")).into_element()
+                        } else {
+                            view().into_element()
+                        }
+                    }))
+                    .child(dynamic(move || {
+                        let (agents, mut offers) = agents.get();
+                        if agents.is_empty() && offers.is_empty() {
+                            let key = if store.read(|s| s.looking_for_agents || s.checking_brains) {
                                 "agents.scanning"
                             } else {
                                 "agents.empty"
@@ -610,9 +626,24 @@ fn models_page(store: BokiStore, adding: Signal<bool>) -> impl IntoElement {
                             return caption(move || tr(key)).into_element();
                         }
                         untracked(move || {
-                            rows()
-                                .children(agents.into_iter().map(|a| agent_row(store, a)))
-                                .into_element()
+                            let mut list = rows();
+                            for agent in agents {
+                                let offer = offers.remove(&agent.id);
+                                list = list.child(agent_row(store, agent, offer));
+                            }
+                            for (id, offer) in offers {
+                                if !matches!(offer, BrainOffer::Install) {
+                                    continue;
+                                }
+                                list = list.child(
+                                    row()
+                                        .test_id("desktop-agent-missing")
+                                        .child(icon_tile("square-terminal"))
+                                        .child(row_text(service_name(&id), tr("agents.missing")))
+                                        .child(brain_button(store, id, offer)),
+                                );
+                            }
+                            list.into_element()
                         })
                     })),
             ))
@@ -652,7 +683,29 @@ fn agent_label(agent: &LocalAgent) -> &'static str {
     }
 }
 
-fn agent_row(store: BokiStore, agent: LocalAgent) -> impl IntoElement {
+fn brain_button(store: BokiStore, id: String, offer: BrainOffer) -> impl IntoElement {
+    let (test, request) = match &offer {
+        BrainOffer::Install => ("desktop-agent-install", BrainRequest::Install(id)),
+        BrainOffer::Update(_) => ("desktop-agent-update", BrainRequest::Update(id)),
+    };
+    let active = request.clone();
+    quiet_btn(
+        test,
+        move || {
+            if store.read(|s| s.brain_pending.as_ref() == Some(&active)) {
+                return tr("agents.working");
+            }
+            match &offer {
+                BrainOffer::Install => tr("agents.install"),
+                BrainOffer::Update(version) => trf!("agents.update", version = version),
+            }
+        },
+        move || store.read(|s| s.brain_pending.is_some() || s.looking_for_agents),
+        move || store.brain_maintenance(request.clone()),
+    )
+}
+
+fn agent_row(store: BokiStore, agent: LocalAgent, offer: Option<BrainOffer>) -> impl IntoElement {
     let name = service_name(&agent.id);
     let label = agent_label(&agent);
     let version = agent.version.unwrap_or_default();
@@ -663,6 +716,10 @@ fn agent_row(store: BokiStore, agent: LocalAgent) -> impl IntoElement {
         .test_id("desktop-agent-row")
         .child(icon_tile("square-terminal"))
         .child(row_text(name, version))
+        .child(match offer {
+            Some(offer) => brain_button(store, id.clone(), offer).into_element(),
+            None => view().into_element(),
+        })
         .child(badge_text(
             "desktop-agent-state",
             if matches!(state, AgentState::Ready | AgentState::DetectedOnly) {

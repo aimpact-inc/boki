@@ -1,6 +1,8 @@
 //! Live desktop runtime binding [`crate::bridge::PersonalHostBridge`] to [`crate::store::BokiStore`]
 //! on a single FIFO background worker thread.
 
+use crate::store::{BrainOffer, BrainRequest};
+use byok_device::worker::{BrainAction, BrainStatus};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -127,6 +129,7 @@ enum DesktopCmd {
     ListProviderModels(ProviderDraft, Zeroizing<String>, u64),
     RemoveProvider(String),
     LookForAgents,
+    BrainMaintenance(BrainRequest),
     ReadChats(Vec<String>),
     AllowAgent {
         id: String,
@@ -190,6 +193,9 @@ enum DesktopUpdate {
     Inbox(Vec<byok_bot_collaboration::rules::OutboxItem>),
     Receipt(HostReceipt),
     Notice(Option<String>),
+    BrainOffer(String, BrainOffer),
+    BrainChecked(bool),
+    BrainChanged(Result<String, ()>),
     ProviderPresets(Lookup<Vec<ProviderPreset>>),
     ProviderModels(u64, Lookup<Vec<ProviderModel>>),
     McpTools(u64, McpState),
@@ -929,6 +935,10 @@ impl StoreBackend for DesktopHostBackend {
         let _ = self.tx.send(DesktopCmd::ReadChats(threads));
     }
 
+    fn brain_maintenance(&self, request: BrainRequest) {
+        let _ = self.tx.send(DesktopCmd::BrainMaintenance(request));
+    }
+
     fn look_for_agents(&self) {
         let _ = self.tx.send(DesktopCmd::LookForAgents);
     }
@@ -1310,6 +1320,8 @@ fn attach_backend(store: BokiStore, ask: bool) {
                             }
                             let notice="Boki is updating. Try again in a moment.";
                             let response=match cmd{
+                                DesktopCmd::BrainMaintenance(BrainRequest::Check)=>DesktopUpdate::BrainChecked(false),
+                                DesktopCmd::BrainMaintenance(_)=>DesktopUpdate::BrainChanged(Err(())),
                                 DesktopCmd::Board(_)=>DesktopUpdate::Board(Err(notice.to_owned())),
                                 DesktopCmd::SendMessage{request_key,..}=>DesktopUpdate::Receipt(HostReceipt{request_key,reply:ReceiptReply::Rejected{reason:notice.into()}}),
                                 DesktopCmd::Memory(bot,query)=>DesktopUpdate::Memory(crate::store::MemoryView{bot,query,result:Some(Err(notice.into()))}),
@@ -1733,6 +1745,13 @@ fn attach_backend(store: BokiStore, ask: bool) {
                                     }
                                 }
                                 // What changed comes as any change of the Host's data does.
+                                continue;
+                            }
+                            DesktopCmd::BrainMaintenance(request) => {
+                                let (bridge, updates) = (Arc::clone(&bridge), worker_upd.clone());
+                                tokio::spawn(async move {
+                                    let _ = updates.send(maintain_brains(&bridge, request, &updates).await);
+                                });
                                 continue;
                             }
                             DesktopCmd::LookForAgents => {
@@ -2202,6 +2221,25 @@ fn attach_backend(store: BokiStore, ask: bool) {
                 DesktopUpdate::ProviderPresets(found) => {
                     store.update(|s| s.provider_presets = found);
                 }
+                DesktopUpdate::BrainOffer(id, offer) => store.update(|s| {
+                    s.brain_offers.insert(id, offer);
+                }),
+                DesktopUpdate::BrainChecked(ok) => store.update(|s| {
+                    s.checking_brains = false;
+                    s.brain_failed |= !ok;
+                }),
+                DesktopUpdate::BrainChanged(result) => {
+                    store.update(|s| {
+                        s.brain_pending = None;
+                        s.brain_failed = result.is_err();
+                        if let Ok(id) = &result {
+                            s.brain_offers.remove(id);
+                        }
+                    });
+                    if result.is_ok() {
+                        store.look_for_agents();
+                    }
+                }
                 DesktopUpdate::ProviderModels(ticket, found) => store.update(|s| {
                     if s.provider_models_ticket == ticket {
                         s.provider_models = found;
@@ -2227,6 +2265,56 @@ fn attach_backend(store: BokiStore, ask: bool) {
         drop(cmd_tx);
         task.cancel();
     });
+}
+
+async fn maintain_brains(
+    bridge: &crate::bridge::PersonalHostBridge,
+    request: BrainRequest,
+    updates: &mpsc::UnboundedSender<DesktopUpdate>,
+) -> DesktopUpdate {
+    let Some((workers, ids)) = bridge.local_brain_installers() else {
+        return match request {
+            BrainRequest::Check => DesktopUpdate::BrainChecked(false),
+            _ => DesktopUpdate::BrainChanged(Err(())),
+        };
+    };
+    let env = byok_device::environment::of_agents(std::env::vars_os());
+    let (id, action) = match request {
+        BrainRequest::Check => {
+            let checks = ids.into_iter().map(|id| {
+                let (workers, env) = (&workers, env.clone());
+                async move {
+                    let offer = match workers.maintain_brain(&id, BrainAction::Check, env).await {
+                        Ok(BrainStatus::Installable) => BrainOffer::Install,
+                        Ok(BrainStatus::Installed {
+                            latest: Some(version),
+                            update_available: Some(true),
+                            can_update: true,
+                            ..
+                        }) => BrainOffer::Update(version),
+                        Ok(_) => return true,
+                        Err(_) => return false,
+                    };
+                    let _ = updates.send(DesktopUpdate::BrainOffer(id, offer));
+                    true
+                }
+            });
+            return DesktopUpdate::BrainChecked(
+                futures_util::future::join_all(checks)
+                    .await
+                    .into_iter()
+                    .all(|ok| ok),
+            );
+        }
+        BrainRequest::Install(id) => (id, BrainAction::Install),
+        BrainRequest::Update(id) => (id, BrainAction::Update),
+    };
+    let done = ids.contains(&id)
+        && matches!(
+            workers.maintain_brain(&id, action, env).await,
+            Ok(BrainStatus::Installed { .. })
+        );
+    DesktopUpdate::BrainChanged(done.then_some(id).ok_or(()))
 }
 
 fn looked_up<T>(what: &str, found: Result<T, crate::bridge::BridgeError>) -> Lookup<T> {

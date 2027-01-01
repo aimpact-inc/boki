@@ -240,6 +240,7 @@ pub trait StoreBackend: 'static {
     fn allow_agent(&self, _id: &str, _may: bool) {}
 
     fn look_for_agents(&self) {}
+    fn brain_maintenance(&self, _request: BrainRequest) {}
 
     fn pin_skill(&self, _id: &str, _path: &str) {}
 
@@ -271,6 +272,19 @@ pub trait StoreBackend: 'static {
     fn unpair_mobile(&self) {}
 
     fn cancel_turn(&self, _thread_id: &str, _turn_id: &str) {}
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BrainRequest {
+    Check,
+    Install(String),
+    Update(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BrainOffer {
+    Install,
+    Update(String),
 }
 
 /// Plain Rust state snapshot driving both the reactive UI store and headless unit tests.
@@ -322,6 +336,10 @@ pub struct BokiState {
     pub provider_models_ticket: u64,
     pub agents: Vec<LocalAgent>,
     pub looking_for_agents: bool,
+    pub brain_offers: std::collections::BTreeMap<String, BrainOffer>,
+    pub checking_brains: bool,
+    pub brain_pending: Option<BrainRequest>,
+    pub brain_failed: bool,
     pub skills: Vec<SkillRecord>,
     pub plugins: Vec<PluginRecord>,
     pub mcp_servers: Vec<McpServerRecord>,
@@ -389,6 +407,10 @@ impl Default for BokiState {
             provider_models_ticket: 0,
             agents: Vec::new(),
             looking_for_agents: false,
+            brain_offers: Default::default(),
+            checking_brains: false,
+            brain_pending: None,
+            brain_failed: false,
             skills: Vec::new(),
             plugins: Vec::new(),
             mcp_servers: Vec::new(),
@@ -1277,6 +1299,26 @@ impl BokiStore {
     pub fn look_for_agents(&self) {
         if let Some(backend) = self.backend.with(|b| b.clone()) {
             backend.look_for_agents();
+        }
+    }
+
+    pub fn brain_maintenance(&self, request: BrainRequest) {
+        if self.read_untracked(|s| {
+            s.brain_pending.is_some() || (s.checking_brains && request == BrainRequest::Check)
+        }) {
+            return;
+        }
+        if let Some(backend) = self.backend.with(|b| b.clone()) {
+            self.update(|s| {
+                if request == BrainRequest::Check {
+                    s.checking_brains = true;
+                    s.brain_offers.clear();
+                } else {
+                    s.brain_pending = Some(request.clone());
+                }
+                s.brain_failed = false;
+            });
+            backend.brain_maintenance(request);
         }
     }
 
