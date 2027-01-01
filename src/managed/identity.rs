@@ -4,14 +4,14 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use byok_brain::ResponseModel;
 use byok_host::http::{Failure, Results};
 use byok_kernel::{AttemptId, Digest, TenantId, attempt::Outcome};
-use byok_runtime::ResponseModel;
 use byok_store::{
     AttemptStore, SqliteStore, StoreError,
     runs::{RunStore as _, write_rows},
 };
-use byok_wire::v9::{MessageType, Payload, terminal::Complete};
+use byok_wire::v10::{MessageType, Payload, terminal::Complete};
 use serde::{Deserialize, Serialize};
 
 use super::controller::{AREA, Controller, Run};

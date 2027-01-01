@@ -39,10 +39,12 @@ use byok_bot_collaboration::turns::{
 };
 use byok_bot_collaboration::views::{Listed, PAGE_MAX, ThreadView, TurnView, Views, Which};
 use byok_bot_collaboration::{BotId, CardId, PersonId, QuestionId, ThreadId, TurnId as BotTurnId};
+use byok_brain::{AccountStatus, Brain as _, Descriptor, Launch, probe as probe_runtime};
 use byok_device::accounts::{
     AccountError, Accounts, LoginInteraction, LoginOutcome, LoginTarget, SignInChallenge,
 };
 use byok_device::admission::TaskAdmission;
+use byok_device::brains::{Brains, Candidate};
 use byok_device::connection::{HttpTransport, Introduction};
 use byok_device::environment as device_env;
 use byok_device::executions::Executions;
@@ -59,7 +61,6 @@ use byok_device::providers::{
     Capabilities, KeyChange, KeyState, Profile as StoredProviderProfile, Protocol, Provider,
     ProviderError, ProviderKey, ProviderProfileRef, Providers,
 };
-use byok_device::runtimes::{Candidate, Runtimes};
 use byok_device::skills::{SkillError, Skills};
 use byok_device::tasks::{TaskOutbox, Tasks};
 use byok_device::worker::Workers;
@@ -80,7 +81,6 @@ use byok_remote::{
     RelayConfig, RelayConnectionState, RemoteEventSender, RevocationRecord, RevocationStore,
     now_unix_ms,
 };
-use byok_runtime::{AccountStatus, Descriptor, Launch, Runtime as _, probe as probe_runtime};
 use byok_store::blobs::Limits as BlobLimits;
 use byok_store::runs::RunStore;
 use byok_store::{
@@ -89,15 +89,15 @@ use byok_store::{
 };
 use byok_wire::direct_channel::{HostKeys, PhoneId};
 use byok_wire::hpke::P256PrivateKey;
-use byok_wire::v9::common::{HarnessId, ReasoningEffort, SkillId};
-use byok_wire::v9::event::{
+use byok_wire::v10::common::{HarnessId, ReasoningEffort, SkillId};
+use byok_wire::v10::event::{
     AgentEvent, HARNESS_TODO_TOOLS, ReceivedEvent, ToolValue, is_readable_todo_result,
 };
-use byok_wire::v9::lifecycle::{AwaitApproval, Progress};
-use byok_wire::v9::offer::{
+use byok_wire::v10::lifecycle::{AwaitApproval, Progress};
+use byok_wire::v10::offer::{
     EgressPolicy, ExecutionTarget, HarnessSelection, HarnessTarget, ModelId,
 };
-use byok_wire::v9::{Checked, MessageType, Payload, UniqueList};
+use byok_wire::v10::{Checked, MessageType, Payload, UniqueList};
 use http::request::Parts;
 use serde_json::{Value, json};
 use tokio::sync::{Notify, oneshot, watch};
@@ -119,7 +119,7 @@ use byok_device::{
     gateway,
     toolsets::{Toolset, Toolsets},
 };
-use byok_wire::v9::common::ToolsetId;
+use byok_wire::v10::common::ToolsetId;
 use http_body_util::{Either, Full};
 
 const TOOL_AUDIENCE: &str = "boki-tools";
@@ -187,7 +187,7 @@ const MAILBOX_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
 const PUMP_MAX_WAIT: Duration = Duration::from_secs(5);
 const PUMP_MIN_WAIT: Duration = Duration::from_millis(10);
 const TURN_WAIT_MS: u64 = 60 * 60_000;
-const TURN_CONTEXT_BYTES: usize = 32_768;
+pub(crate) const TURN_CONTEXT_BYTES: usize = 32_768;
 const ACCOUNT_LOGIN_DEADLINE: Duration = Duration::from_secs(300);
 /// The worker has to start, and a CLI gets 25 seconds for each of the two questions.
 const QUOTA_WITHIN: Duration = Duration::from_secs(75);
@@ -749,9 +749,9 @@ pub enum RuntimeSource {
     AutoWorker,
     /// Uses an explicit worker binary path; fails closed if missing or unreadable.
     WorkerBinary(PathBuf),
-    /// Uses an explicit in-process candidate list (for example `ScriptedRuntime` tests).
+    /// Uses an explicit in-process candidate list (for example `ScriptedBrain` tests).
     Candidates(Vec<Candidate>),
-    /// Disables the embedded device loop (for low-level wire v9 protocol tests).
+    /// Disables the embedded device loop (for low-level wire v10 protocol tests).
     Disabled,
 }
 
@@ -860,7 +860,7 @@ impl PersonalHostConfig {
     }
 
     /// Configures a fallback `ExecutionTarget` (such as `device-default`) used when no ready
-    /// provider profile exists (intended for `ScriptedRuntime` tests).
+    /// provider profile exists (intended for `ScriptedBrain` tests).
     pub fn with_fallback_selection(mut self, target: ExecutionTarget) -> Self {
         self.fallback_selection = Some(target);
         self
@@ -1232,14 +1232,14 @@ impl BokiSeat {
         &self,
         runtime: &str,
         thread: &BotThread,
-    ) -> Result<(BotAccount, Option<byok_wire::v9::common::Uuid>), String> {
+    ) -> Result<(BotAccount, Option<byok_wire::v10::common::Uuid>), String> {
         match thread.account() {
             None | Some(BotAccount::Default) => Ok((BotAccount::Default, None)),
             Some(BotAccount::Named(id)) => {
                 self.accounts.resolve_for_launch(runtime, id).map_err(|e| {
                     format!("Account `{id}` for `{runtime}` {}.", e.public_reason())
                 })?;
-                let wire_id = byok_wire::v9::common::Uuid::new(id)
+                let wire_id = byok_wire::v10::common::Uuid::new(id)
                     .map_err(|e| format!("Invalid account id `{id}`: {e}"))?;
                 Ok((BotAccount::Named(id.clone()), Some(wire_id)))
             }
@@ -1358,7 +1358,7 @@ impl TurnProduct for BokiSeat {
         ended: byok_bot_collaboration::store::Ended<'_>,
         made: &[byok_bot_collaboration::rules::Row],
     ) -> Result<byok_bot_collaboration::store::LeadAnswer, StoreError> {
-        use byok_wire::v9::terminal::Complete;
+        use byok_wire::v10::terminal::Complete;
         let Some(Payload::TaskComplete(payload)) = ended.step.said else {
             return Ok(byok_bot_collaboration::store::LeadAnswer::EvidenceOnly);
         };
@@ -1509,7 +1509,7 @@ impl TurnProduct for BokiSeat {
             device_limit: DeviceLimit::new(crate::managed::AGENTS_MAX + 1)
                 .expect("at least one agent and a main thread"),
             provider: seat.provider,
-            runtime: seat.runtime,
+            brain: seat.runtime,
             account,
             can_resume: seat.can_resume,
             target: ExecutionTarget::Harness(target),
@@ -1609,7 +1609,7 @@ fn default_egress_policy() -> EgressPolicy {
         },
     });
     let Payload::TaskOffer(offer) = Payload::decode(MessageType::TaskOffer, &raw.to_string())
-        .expect("static egress policy template satisfies wire v9 schema")
+        .expect("static egress policy template satisfies wire v10 schema")
     else {
         unreachable!("TaskOffer decode always yields Payload::TaskOffer");
     };
@@ -1981,7 +1981,7 @@ impl HostRemoteHandler {
                     running.turn.as_str(),
                     bot_name,
                     thread.bot().as_str(),
-                    running.setup.runtime == self.default_harness_id,
+                    running.setup.brain == self.default_harness_id,
                 ));
             }
 
@@ -2002,7 +2002,7 @@ impl HostRemoteHandler {
                 .or_else(|| thread.next().map(|q| q.turn.as_str().to_owned()));
             let runtime_label = thread
                 .running()
-                .map(|r| r.setup.runtime.clone())
+                .map(|r| r.setup.brain.clone())
                 .unwrap_or_else(|| self.default_harness_id.clone());
 
             threads.push(ProjectedThread {
@@ -2972,6 +2972,8 @@ struct RuntimeHandles {
 /// SQLite-backed `Turns`/`Views`, and optional embedded `byok-device` runtime.
 pub struct PersonalHostBridge {
     messaging_keys: SharedSecrets,
+    pub(crate) channels: Arc<byok_channels::Channels>,
+    pub(crate) chats: watch::Sender<crate::messenger::States>,
     route_lock: tokio::sync::Mutex<()>,
     config: PersonalHostConfig,
     device_dir: PathBuf,
@@ -3080,7 +3082,7 @@ impl PersonalHostBridge {
         } else if let RuntimeSource::Candidates(candidates) = &config.runtime_source {
             candidates
                 .iter()
-                .map(|c| c.runtime.descriptor().clone())
+                .map(|c| c.brain.descriptor().clone())
                 .collect()
         } else {
             Vec::new()
@@ -3119,11 +3121,20 @@ impl PersonalHostBridge {
         let store = Arc::new(SqliteStore::open(&host_dir.join("byok.sqlite"))?);
         let mut board = ChannelsStore::new(store.clone(), config.tenant_id.clone());
         board.report_plugins = Some(plugins.clone());
+        let chats = watch::Sender::default();
+        let channels = Arc::new(byok_channels::Channels::new(Arc::new(
+            crate::messenger::Words,
+        )));
         let mut registry = ExtensionRegistry::default();
         registry
             .add_action(byok_bot_collaboration::messaging::send_action(
                 store.clone(),
-                platform,
+                Arc::new(crate::messenger::Router(
+                    channels.clone(),
+                    platform,
+                    config.tenant_id.clone(),
+                    chats.subscribe(),
+                )),
             ))
             .map_err(|e| BridgeError::Bootstrap(e.to_string()))?;
         registry
@@ -3295,6 +3306,8 @@ impl PersonalHostBridge {
             )),
             tasks,
             messaging_keys: shared_secrets,
+            chats,
+            channels,
             route_lock: tokio::sync::Mutex::new(()),
             config,
             device_dir,
@@ -3622,7 +3635,7 @@ impl PersonalHostBridge {
                 let workers = homes.workers(worker_bin.clone());
                 active_workers = Some(workers.clone());
                 let known = workers
-                    .runtimes(env.clone())
+                    .brains(env.clone())
                     .await
                     .map_err(|e| BridgeError::Bootstrap(format!("worker probe failed: {e}")))?;
                 known
@@ -3634,7 +3647,7 @@ impl PersonalHostBridge {
                             &worker_bin,
                         );
                         Candidate {
-                            runtime: Arc::new(rt),
+                            brain: Arc::new(rt),
                             executable,
                         }
                     })
@@ -3652,7 +3665,7 @@ impl PersonalHostBridge {
         // Host still approves the tools that Boki gives them.
         let own_rules = candidates
             .iter()
-            .map(|candidate| candidate.runtime.descriptor())
+            .map(|candidate| candidate.brain.descriptor())
             .filter(|can| !can.tool_gate)
             .map(|can| can.id.clone())
             .collect();
@@ -3660,7 +3673,7 @@ impl PersonalHostBridge {
             .into_iter()
             .map(crate::agents::for_execution)
             .collect();
-        let runtimes = Runtimes::new(candidates, Arc::clone(&self.providers))
+        let runtimes = Brains::new(candidates, Arc::clone(&self.providers))
             .with_consent(self.agents.consent())
             .with_own_rules(own_rules)
             .with_accounts(Arc::clone(&self.accounts));
@@ -4101,6 +4114,30 @@ impl PersonalHostBridge {
         &self.turns
     }
 
+    pub(crate) async fn messenger_seat(
+        &self,
+        bot: &str,
+    ) -> Result<byok_channels::Seat, board::ChannelError> {
+        let bot = BotId::new(bot).map_err(|_| board::ChannelError::NotFound)?;
+        let thread = Coordinator {
+            board: &self.seat.board,
+            turns: &self.turns,
+            owner: &self.owner_id,
+            now: self.app.environment.now(),
+        }
+        .active(&bot)
+        .await?;
+        Ok(byok_channels::Seat {
+            person: self.owner_id.clone(),
+            thread,
+        })
+    }
+
+    pub(crate) fn messenger_heard(&self) {
+        self.wake_tx.notify_one();
+        self.remote_handler.bump_and_notify();
+    }
+
     pub fn messaging(&self) -> byok_bot_collaboration::messaging::Messaging {
         byok_bot_collaboration::messaging::Messaging::new(
             self.store.clone(),
@@ -4187,7 +4224,7 @@ impl PersonalHostBridge {
         let mut guards = Vec::new();
         let cached = self.account_candidates.lock().ok().and_then(|list| {
             list.iter()
-                .find(|c| c.runtime.descriptor().id.as_str() == runtime_id)
+                .find(|c| c.brain.descriptor().id.as_str() == runtime_id)
                 .cloned()
         });
         let candidate = if let Some(found) = cached {
@@ -4196,7 +4233,7 @@ impl PersonalHostBridge {
             match &self.config.runtime_source {
                 RuntimeSource::Candidates(list) => list
                     .iter()
-                    .find(|c| c.runtime.descriptor().id.as_str() == runtime_id)
+                    .find(|c| c.brain.descriptor().id.as_str() == runtime_id)
                     .cloned()
                     .ok_or_else(|| {
                         BridgeError::Bootstrap(format!(
@@ -4235,7 +4272,7 @@ impl PersonalHostBridge {
                         })?;
                     let env = device_env::of_agents(std::env::vars_os());
                     let runtimes = workers
-                        .runtimes(env)
+                        .brains(env)
                         .await
                         .map_err(|e| BridgeError::Bootstrap(format!("worker probe failed: {e}")))?;
                     let rt = runtimes
@@ -4253,7 +4290,7 @@ impl PersonalHostBridge {
                     );
                     guards.push(records_guard);
                     Candidate {
-                        runtime: Arc::new(rt),
+                        brain: Arc::new(rt),
                         executable,
                     }
                 }
@@ -4336,7 +4373,7 @@ impl PersonalHostBridge {
         let executable = if let Some(exe) = candidate.executable.clone() {
             exe
         } else {
-            probe_runtime(&*candidate.runtime, base_launch.clone())
+            probe_runtime(&*candidate.brain, base_launch.clone())
                 .await
                 .map_err(|e| {
                     BridgeError::Bootstrap(format!(
@@ -4387,7 +4424,7 @@ impl PersonalHostBridge {
         let task = tokio::spawn(async move {
             let _guards = guards;
             let login_fut = accounts.run_login_interactive(
-                &*candidate.runtime,
+                &*candidate.brain,
                 &executable,
                 target,
                 base_launch,
@@ -4625,7 +4662,7 @@ impl PersonalHostBridge {
             let mut status = None;
             let asked = async {
                 let (candidate, launch, _guards) = self.resolve_account_runtime(runtime).await?;
-                let runtime = &*candidate.runtime;
+                let runtime = &*candidate.brain;
                 let said = self.accounts.probe_status(runtime, account, launch.clone());
                 status = Some(said.await?);
                 Ok::<_, BridgeError>(self.accounts.probe_usage(runtime, account, launch).await?)
@@ -4795,7 +4832,7 @@ impl PersonalHostBridge {
         let workers = self.workers.lock().ok().and_then(|guard| guard.clone());
         let pi = self.account_candidates.lock().ok().and_then(|candidates| {
             let mut candidates = candidates.iter();
-            let pi = candidates.find(|c| c.runtime.descriptor().id.as_str() == "pi")?;
+            let pi = candidates.find(|c| c.brain.descriptor().id.as_str() == "pi")?;
             pi.executable.clone()
         });
         workers
@@ -5471,6 +5508,19 @@ impl PersonalHostBridge {
         } else {
             None
         };
+        if let BoardAction::Manage(
+            board::Control::Feishu {
+                bot,
+                recipient: Some(_),
+            }
+            | board::Control::Robot { bot, .. },
+        ) = &action
+            && crate::messenger::is_room(bot)
+        {
+            return Err(board::ChannelError::Conflict(
+                "A chat room cannot forward to another address.".into(),
+            ));
+        }
         let _route = if matches!(
             action,
             BoardAction::Manage(board::Control::Feishu { .. } | board::Control::Robot { .. })
@@ -6096,20 +6146,20 @@ impl PersonalHostBridge {
             });
         }
         for acct in self.accounts.list_managed(None) {
-            let quota = self.account_quotas.state(&acct.runtime, &acct.id);
+            let quota = self.account_quotas.state(&acct.brain, &acct.id);
             let verification_required =
                 acct.verification_required || quota.last.as_ref().is_some_and(Quota::needs_sign_in);
             let identity = acct.identity.email.as_deref().unwrap_or("managed account");
             out.push(HostAccountSnapshot {
                 id: acct.id,
-                runtime: acct.runtime.clone(),
+                runtime: acct.brain.clone(),
                 display_name: acct.label,
                 active: !acct.paused && !verification_required,
                 paused: acct.paused,
                 verification_required,
                 look_again: false,
                 is_default: false,
-                host_state: format!("{} · {identity}", acct.runtime),
+                host_state: format!("{} · {identity}", acct.brain),
                 supports_login: true,
                 supports_quota_probe: true,
                 quota,
@@ -6405,7 +6455,7 @@ pub async fn discover_worker_descriptors(
         .map_err(|e| BridgeError::Bootstrap(format!("worker probe setup failed: {e}")))?;
     let env = device_env::of_agents(std::env::vars_os());
     let runtimes = workers
-        .runtimes(env)
+        .brains(env)
         .await
         .map_err(|e| BridgeError::Bootstrap(format!("worker probe failed: {e}")))?;
     Ok(runtimes
@@ -6806,12 +6856,12 @@ impl PersonalHostBridge {
             state: folder.0.clone(),
         };
         let launch = place.launch(device_env::of_agents(std::env::vars_os()));
-        let chosen = Runtimes::new(candidates, self.providers.clone())
+        let chosen = Brains::new(candidates, self.providers.clone())
             .choose(&ExecutionTarget::Harness(target), launch, false)
             .await
             .map_err(|refusal| failed(refusal.reason))?;
         Ok(crate::managed::review::Model {
-            runtime: chosen.runtime,
+            runtime: chosen.brain,
             launch: chosen.launch,
             records: self.device_dir.join("review-processes"),
         })

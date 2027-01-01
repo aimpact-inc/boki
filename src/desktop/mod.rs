@@ -14,6 +14,7 @@ mod code;
 mod general;
 mod home;
 mod messaging;
+mod messenger;
 mod models;
 mod nav;
 pub mod notices;
@@ -546,7 +547,7 @@ const PAGES: [&[Place]; 5] = [
             "nav-tab-messaging",
             "nav.messaging",
             "send",
-            "wechat wecom feishu lark dingtalk 微信 企业微信 飞书 钉钉 企業微信 飛書 釘釘",
+            "wechat wecom feishu lark dingtalk QQ Telegram Discord Slack iMessage Local 微信 企业微信 飞书 钉钉 企業微信 飛書 釘釘",
         ),
         place(
             DesktopTab::Remote,

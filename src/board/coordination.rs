@@ -400,7 +400,7 @@ impl Coordinator<'_> {
             }
         }
     }
-    pub(super) async fn active(&self, bot: &BotId) -> Result<ThreadId, ChannelError> {
+    pub(crate) async fn active(&self, bot: &BotId) -> Result<ThreadId, ChannelError> {
         let tenant = &self.board.tenant;
         if self
             .turns

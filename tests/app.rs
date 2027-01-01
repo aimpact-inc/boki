@@ -1793,8 +1793,8 @@ fn device_subsystems_round_trip_and_restart_persistence() -> Result<(), String> 
         load_or_generate_host_keys,
     };
     use boki_app::store::ProviderKeyState;
+    use byok_brain::{AccountConfig, AccountIdentity, Descriptor};
     use byok_kernel::{Executor, TenantId};
-    use byok_runtime::{AccountConfig, AccountIdentity, Descriptor};
     use std::sync::Arc;
 
     let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
@@ -2303,6 +2303,28 @@ fn desktop_workbench_device_panels_end_to_end() -> Result<(), String> {
 
     // Messaging: Feishu needs its account first, and there is a way to it.
     app.press("id:nav-tab-messaging")?;
+    app.wait_for("id:messenger-panel")?;
+    app.press("id:messenger-platform")?;
+    for service in [
+        "Telegram",
+        "Discord",
+        "QQ",
+        "Slack",
+        "Local chat",
+        "WeCom",
+        "DingTalk",
+        "Feishu",
+        "WeChat",
+    ] {
+        app.wait_for(&format!("text:{service}"))?;
+    }
+    assert_eq!(
+        app.screen().shows("text:iMessage"),
+        cfg!(target_os = "macos")
+    );
+    app.press("text:Telegram")?;
+    app.wait_for("id:messenger-platform >> text:Telegram")?;
+    app.wait_for("id:messenger-bind")?;
     app.press("id:messaging-tab-dingtalk")?;
     app.wait_for("id:messaging-enable")?;
     assert!(!app.screen().enabled("id:messaging-enable")?);

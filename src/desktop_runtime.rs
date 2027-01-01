@@ -42,6 +42,7 @@ impl Drop for TempRootGuard {
 
 enum DesktopCmd {
     Connection(crate::connectors::Provider, crate::connectors::Action),
+    Messenger(byok_channels::chat::App, crate::messenger::Command),
     Wechat(crate::wechat::Command),
     Maintenance(crate::store::MaintenanceLockState),
     Suggestions(bool),
@@ -177,6 +178,7 @@ enum DesktopCmd {
 
 enum DesktopUpdate {
     Connection(crate::connectors::Provider, crate::connectors::State, bool),
+    Messenger(crate::messenger::States),
     Wechat(crate::wechat::State),
     Progress(crate::bridge::HostProgress),
     Stopped(HostStopped),
@@ -203,7 +205,7 @@ pub(crate) fn installed_data_dir() -> Option<PathBuf> {
 
 fn allocate_storage_root() -> (PathBuf, Option<TempRootGuard>, bool) {
     if let Some(dir) = installed_data_dir() {
-        let path = dir.join("personal-host");
+        let path = dir.join("wire-v10").join("personal-host");
         let _ = std::fs::create_dir_all(&path);
         let canonical = path.canonicalize().unwrap_or(path);
         return (canonical, None, true);
@@ -596,6 +598,12 @@ impl StoreBackend for DesktopHostBackend {
     }
     fn connection(&self, p: crate::connectors::Provider, op: crate::connectors::Action) {
         if self.tx.send(DesktopCmd::Connection(p, op)).is_err() {
+            self.store
+                .set_notice(Some("Boki has stopped. Quit and open it again.".into()))
+        }
+    }
+    fn messenger(&self, app: byok_channels::chat::App, cmd: crate::messenger::Command) {
+        if self.tx.send(DesktopCmd::Messenger(app, cmd)).is_err() {
             self.store
                 .set_notice(Some("Boki has stopped. Quit and open it again.".into()))
         }
@@ -1254,6 +1262,12 @@ fn attach_backend(store: BokiStore, ask: bool) {
                     crate::store::MaintenanceLockState::Failed { message },
                 ));
             }
+            let mut messenger = crate::messenger::Service::start(
+                &bridge,
+                shared_secrets.clone(),
+                &crate::messenger::bundled(),
+            );
+            let mut messenger_open = true;
             let mut wechat = crate::wechat::Service::start(shared_secrets, root.clone());
             let mut wechat_open = true;
             let mut prepared = None::<crate::updates::Prepared>;
@@ -1285,6 +1299,7 @@ fn attach_backend(store: BokiStore, ask: bool) {
                 tokio::select! {
                     cmd = cmd_rx.recv() => {
                         let Some(cmd) = cmd else {
+                            messenger.stop().await;
                             tokio::join!(bridge.shutdown(), browsers.close());
                             break;
                         };
@@ -1372,7 +1387,19 @@ fn attach_backend(store: BokiStore, ask: bool) {
                                 if connectors.tx.try_send((p,op)).is_err(){let _=worker_upd.send(DesktopUpdate::Connection(p,crate::connectors::State::Failed(crate::connectors::Problem::Cli),false));}
                                 continue;
                             }
+                            DesktopCmd::Messenger(app,cmd)=>{
+                                if app==byok_channels::chat::App::WeChat && matches!(cmd,crate::messenger::Command::Guide(_)) && !matches!(*wechat.state.borrow(),crate::wechat::State::Off){
+                                    let _=worker_upd.send(DesktopUpdate::Notice(Some("Disconnect your personal WeChat first.".into())));
+                                }else if !messenger.send(app,cmd){
+                                    let _=worker_upd.send(DesktopUpdate::Notice(Some("Messaging is busy. Try again.".into())));
+                                }
+                                continue;
+                            }
                             DesktopCmd::Wechat(cmd)=>{
+                                if matches!(cmd,crate::wechat::Command::Connect) && messenger.state.borrow().get("wechat").is_some_and(|s|!s.status.is_empty()){
+                                    let _=worker_upd.send(DesktopUpdate::Notice(Some("Disconnect the WeChat bot first.".into())));
+                                    continue;
+                                }
                                 if wechat.tx.try_send(cmd).is_err(){
                                     let _=worker_upd.send(DesktopUpdate::Notice(Some("WeChat is busy. Try again.".into())));
                                 }
@@ -1408,6 +1435,7 @@ fn attach_backend(store: BokiStore, ask: bool) {
                                     continue;
                                 }
                                 nsh_core::restart::remember_program();
+                                messenger.stop().await;
                                 let next=match hand_over(bridge,connectors,wechat,update,&root).await{
                                     Ok(crate::updates::Outcome::Installed)=>DesktopUpdate::Restart,
                                     Ok(crate::updates::Outcome::Restored(reason))=>{
@@ -1426,6 +1454,7 @@ fn attach_backend(store: BokiStore, ask: bool) {
                                 }else{prepared=None;maintenance=None;}
                             }
                             DesktopCmd::Shutdown(done) => {
+                                messenger.stop().await;
                                 tokio::join!(bridge.shutdown(), browsers.close());
                                 let _ = done.send(());
                                 break;
@@ -2029,6 +2058,10 @@ fn attach_backend(store: BokiStore, ask: bool) {
                     Some((provider,state,saved))=connectors.rx.recv()=>{
                         let _=worker_upd.send(DesktopUpdate::Connection(provider,state,saved));
                     }
+                    changed=messenger.state.changed(),if messenger_open=>{
+                        messenger_open=changed.is_ok();
+                        let _=worker_upd.send(DesktopUpdate::Messenger(messenger.state.borrow_and_update().clone()));
+                    }
                     changed=wechat.state.changed(),if wechat_open=>{
                         wechat_open=changed.is_ok();
                         let _=worker_upd.send(DesktopUpdate::Wechat(wechat.state.borrow_and_update().clone()));
@@ -2146,6 +2179,7 @@ fn attach_backend(store: BokiStore, ask: bool) {
                         nsh_design::toast_info(crate::ui::tr("export.saved"));
                     }
                 }
+                DesktopUpdate::Messenger(v) => store.update(|s| s.messengers = v),
                 DesktopUpdate::Wechat(v) => store.update(|s| s.wechat = v),
                 DesktopUpdate::Progress(progress) => apply_progress(store, progress),
                 DesktopUpdate::Snapshot(snap) => {
@@ -2317,7 +2351,12 @@ mod tests {
         std::fs::create_dir(&root).unwrap();
         let vault = Arc::new(Vault::default());
         let id = |vault: &Arc<Vault>| {
-            let (_, keys) = desktop_identity(&Door(vault.clone()), &root).unwrap();
+            let door = StartupKeys::new(
+                Box::new(Door(vault.clone())),
+                Arc::new(request_access),
+                false,
+            );
+            let (_, keys) = desktop_identity(&door, &root).unwrap();
             keys.identity().id().to_string()
         };
         let original = id(&vault);

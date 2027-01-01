@@ -166,19 +166,23 @@ pub fn messaging_page(store: BokiStore) -> impl IntoElement {
         "settings-page-messaging",
         "nav.messaging",
         view(),
-        view().app_class("gap-8").child(services).child(when(
-            move || tab.with(|t| t != WECHAT) && sent.with(|s| !s.is_empty()),
-            move || {
-                section(
-                    "messaging.sent",
-                    list_or_empty(
-                        sent,
-                        move |d| delivery_row(store, d, route.with_untracked(Option::is_some)),
-                        view,
-                    ),
-                )
-            },
-        )),
+        view()
+            .app_class("gap-8")
+            .child(super::messenger::panel(store))
+            .child(services)
+            .child(when(
+                move || tab.with(|t| t != WECHAT) && sent.with(|s| !s.is_empty()),
+                move || {
+                    section(
+                        "messaging.sent",
+                        list_or_empty(
+                            sent,
+                            move |d| delivery_row(store, d, route.with_untracked(Option::is_some)),
+                            view,
+                        ),
+                    )
+                },
+            )),
     )
 }
 
@@ -394,7 +398,11 @@ fn needs(at: Page, to: To, fields: Fields, linked: Option<(String, String)>) -> 
     )
 }
 
-fn delivery_row(store: BokiStore, delivery: DeliveryRow, routed: bool) -> impl IntoElement {
+pub(super) fn delivery_row(
+    store: BokiStore,
+    delivery: DeliveryRow,
+    routed: bool,
+) -> impl IntoElement {
     let id = delivery.id;
     let (state, at) = (delivery.state, delivery.at);
     row()

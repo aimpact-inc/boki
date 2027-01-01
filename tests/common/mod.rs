@@ -1,4 +1,4 @@
-//! Shared deterministic `byok_runtime::Runtime` fixture for integration tests.
+//! Shared deterministic `byok_brain::Brain` fixture for integration tests.
 
 #[cfg(target_os = "macos")]
 pub mod code;
@@ -12,15 +12,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
-use byok_device::runtimes::Candidate;
-use byok_kernel::Executor;
-use byok_runtime::{
-    AccountConfig, AccountStatus, AccountUsage, Control, ControlError, Descriptor, DiscoveredModel,
-    Event, Found, Launch, OpenError, Runtime, Session, SessionRef, StillRunning, ToolCall,
+use byok_brain::{
+    AccountConfig, AccountStatus, AccountUsage, Brain, Control, ControlError, Descriptor,
+    DiscoveredModel, Event, Found, Launch, OpenError, Session, SessionRef, StillRunning, ToolCall,
     ToolGate, ToolText, TurnEnd, UserInput, Verdict,
 };
-use byok_wire::v9::offer::ExecutionTarget;
-use byok_wire::v9::{MessageType, Payload};
+use byok_device::brains::Candidate;
+use byok_kernel::Executor;
+use byok_wire::v10::offer::ExecutionTarget;
+use byok_wire::v10::{MessageType, Payload};
 use serde_json::json;
 use tokio::sync::{mpsc, oneshot};
 
@@ -88,7 +88,7 @@ pub fn task_agent(harness_id: &str) -> Candidate {
     runtime.descriptor.read_only = false;
     runtime.status = Some(Arc::new(true.into()));
     Candidate {
-        runtime: Arc::new(runtime),
+        brain: Arc::new(runtime),
         executable: None,
     }
 }
@@ -117,7 +117,7 @@ pub fn agent_with_sign_in(
         runtime.status = Some(signed_in);
     }
     Candidate {
-        runtime: Arc::new(runtime),
+        brain: Arc::new(runtime),
         executable: None,
     }
 }
@@ -125,7 +125,7 @@ pub fn agent_with_sign_in(
 #[allow(dead_code)]
 pub fn gated_candidate(harness_id: &str) -> Candidate {
     Candidate {
-        runtime: Arc::new(GatedRuntime::new(harness_id)),
+        brain: Arc::new(GatedRuntime::new(harness_id)),
         executable: None,
     }
 }
@@ -137,7 +137,7 @@ pub fn keyed_candidate(harness_id: &str) -> Candidate {
     runtime.descriptor.provider = true;
     runtime.descriptor.provider_key = true;
     Candidate {
-        runtime: Arc::new(runtime),
+        brain: Arc::new(runtime),
         executable: None,
     }
 }
@@ -189,7 +189,7 @@ enum TurnState {
 
 #[derive(Debug)]
 struct GatedControlState {
-    servers: Vec<byok_runtime::McpServer>,
+    servers: Vec<byok_brain::McpServer>,
     turn: Mutex<TurnState>,
     tool_gate: Option<Arc<dyn ToolGate>>,
     id: String,
@@ -308,7 +308,7 @@ impl GatedControlState {
 }
 
 #[async_trait]
-impl Runtime for GatedRuntime {
+impl Brain for GatedRuntime {
     fn descriptor(&self) -> &Descriptor {
         &self.descriptor
     }

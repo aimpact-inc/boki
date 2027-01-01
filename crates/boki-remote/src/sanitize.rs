@@ -890,7 +890,7 @@ fn project_bot_view(raw: &Value) -> Option<Value> {
     let state = obj.get("state")?.as_str()?;
     if !matches!(
         state,
-        "archived" | "runtime_unavailable" | "profile_updating" | "waiting" | "working" | "idle"
+        "archived" | "brain_unavailable" | "profile_updating" | "waiting" | "working" | "idle"
     ) {
         return None;
     }

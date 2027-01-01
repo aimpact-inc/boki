@@ -19,26 +19,26 @@ use boki_app::bridge::{
 };
 use byok_bot_collaboration::views::{Known, Views};
 use byok_bot_collaboration::{PersonId, ThreadId};
+use byok_brain::{
+    Brain, Control, ControlError, Descriptor, Found, Launch, OpenError, Session, SessionRef,
+    StillRunning, UserInput,
+};
 use byok_device::admission::TaskAdmission;
 use byok_device::assertions::Assertions;
+use byok_device::brains::{Brains, Candidate};
 use byok_device::connection::{HttpTransport, Introduction};
 use byok_device::executions::{Declined, Executions, MemoryEvidence, Refusal, Work, Workspaces};
 use byok_device::gateway::{Definition, Listed};
 use byok_device::home::DeviceRoot;
 use byok_device::mailbox::Connection;
 use byok_device::providers::{Capabilities, KeyChange, ProviderKey, Providers};
-use byok_device::runtimes::{Candidate, Runtimes};
 use byok_device::tasks::{TaskOutbox, Tasks};
 use byok_device::toolsets::{Toolset, Toolsets};
 use byok_device::workspaces::{Admission, AgentWorkspaces, HomeUse, Place};
 use byok_kernel::device::Offer;
 use byok_kernel::{AttemptId, TenantId};
-use byok_runtime::{
-    Control, ControlError, Descriptor, Found, Launch, OpenError, Runtime, Session, SessionRef,
-    StillRunning, UserInput,
-};
 use byok_store::{SqliteJournal, SqliteMailbox, SqliteProfileStore};
-use byok_wire::v9::common::ToolsetId;
+use byok_wire::v10::common::ToolsetId;
 use common::host::{
     find_boki_worker_binary, find_pi_runtime_binary, open_real_host, until as until_host,
 };
@@ -272,13 +272,13 @@ impl Workspaces for Leased {
 // --- The device ---------------------------------------------------------------------------------
 
 /// A real runtime whose processes end only when a test lets them.
-struct EndsLate(Arc<dyn Runtime>, Arc<Semaphore>);
+struct EndsLate(Arc<dyn Brain>, Arc<Semaphore>);
 
 #[derive(Debug)]
 struct EndsLateControl(Arc<dyn Control>, Arc<Semaphore>);
 
 #[async_trait]
-impl Runtime for EndsLate {
+impl Brain for EndsLate {
     fn descriptor(&self) -> &Descriptor {
         self.0.descriptor()
     }
@@ -360,19 +360,19 @@ impl Device {
         let homes = root.recover().await;
         let env = byok_device::environment::of_agents(std::env::vars_os());
         let workers = homes.workers(find_boki_worker_binary());
-        let known = workers.runtimes(env.clone()).await.unwrap();
+        let known = workers.brains(env.clone()).await.unwrap();
         let runtime = known
             .into_iter()
             .find(|it| it.descriptor().id.as_str() == agent);
-        let runtime: Arc<dyn Runtime> = Arc::new(runtime.unwrap());
+        let runtime: Arc<dyn Brain> = Arc::new(runtime.unwrap());
         let can = runtime.descriptor();
         let own_rules = (!can.tool_gate).then(|| can.id.clone());
         let candidate = Candidate {
-            runtime: Arc::new(EndsLate(runtime, may_end)),
+            brain: Arc::new(EndsLate(runtime, may_end)),
             executable: Some(executable),
         };
-        let runtimes = Runtimes::new(vec![candidate], providers)
-            .with_own_rules(own_rules.into_iter().collect());
+        let runtimes =
+            Brains::new(vec![candidate], providers).with_own_rules(own_rules.into_iter().collect());
         let scan = runtimes.scan(&homes, env.clone(), true).await.unwrap();
         assert_eq!(scan.usable.len(), 1, "{scan:?}");
 

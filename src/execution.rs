@@ -8,11 +8,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use byok_device::executions::Work;
-use byok_runtime::{
-    Control, ControlError, Descriptor, Found, Launch as AgentLaunch, OpenError, Runtime, Session,
+use byok_brain::{
+    Brain, Control, ControlError, Descriptor, Found, Launch as AgentLaunch, OpenError, Session,
     SessionRef, StillRunning, UserInput,
 };
+use byok_device::executions::Work;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
@@ -177,7 +177,7 @@ pub fn bind(
     owner: Arc<Controller>,
     thread: &str,
 ) -> Result<(), String> {
-    let can = work.runtime.descriptor();
+    let can = work.brain.descriptor();
     let mut writers = work
         .launch
         .file_scope
@@ -197,8 +197,8 @@ pub fn bind(
     {
         return Err("Managed tasks require Pi with tool approval and a bound worktree.".into());
     }
-    work.runtime = Arc::new(Managed {
-        inner: work.runtime.clone(),
+    work.brain = Arc::new(Managed {
+        inner: work.brain.clone(),
         launch: launch.clone(),
         program: worker.to_owned(),
         owner,
@@ -208,7 +208,7 @@ pub fn bind(
 }
 
 struct Managed {
-    inner: Arc<dyn Runtime>,
+    inner: Arc<dyn Brain>,
     launch: Launch,
     program: PathBuf,
     owner: Arc<Controller>,
@@ -251,7 +251,7 @@ impl Managed {
 }
 
 #[async_trait]
-impl Runtime for Managed {
+impl Brain for Managed {
     fn descriptor(&self) -> &Descriptor {
         self.inner.descriptor()
     }

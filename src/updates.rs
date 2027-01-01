@@ -1,7 +1,7 @@
 //! Whole-directory desktop updates. NSH owns version selection, signature verification,
 //! archive verification, platform extraction and directory replacement.
 use byok_device::http::Client;
-use byok_wire::v9::http::SecretText;
+use byok_wire::v10::http::SecretText;
 use nsh_updater::{
     Available, Config, Download,
     install::{Installation, Staged},

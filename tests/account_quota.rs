@@ -14,12 +14,12 @@ use std::time::Duration;
 use async_trait::async_trait;
 use boki_app::bridge::{BridgeError, PersonalHostBridge, PersonalHostConfig, RuntimeSource};
 use boki_app::quota::{Answer, CheckFailure, QuotaState, Scope, SignIn, Usage, Used, Who, Window};
-use byok_device::runtimes::Candidate;
-use byok_kernel::{Executor, TenantId};
-use byok_runtime::{
+use byok_brain::{
     AccountConfig, AccountIdentity, AccountStatus, AccountUsage, AccountUsageScope,
-    AccountUsageWindow, Descriptor, Found, Launch, OpenError, Runtime, Session,
+    AccountUsageWindow, Brain, Descriptor, Found, Launch, OpenError, Session,
 };
+use byok_device::brains::Candidate;
+use byok_kernel::{Executor, TenantId};
 use common::host::open_real_host;
 use tempfile::TempDir;
 use tokio::sync::Semaphore;
@@ -48,7 +48,7 @@ struct Demo {
 }
 
 #[async_trait]
-impl Runtime for Demo {
+impl Brain for Demo {
     fn descriptor(&self) -> &Descriptor {
         &self.descriptor
     }
@@ -132,7 +132,7 @@ fn host(root: &Path) -> (PersonalHostBridge, Arc<Service>) {
     .unwrap();
     std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
     let candidate = common::installed_agent(RUNTIME, true, false);
-    let mut descriptor = candidate.runtime.descriptor().clone();
+    let mut descriptor = candidate.brain.descriptor().clone();
     descriptor.id = Executor::new(RUNTIME).unwrap();
     descriptor.accounts = Some(AccountConfig {
         config_dir_env: "DEMO_RT_HOME".into(),
@@ -158,7 +158,7 @@ fn host(root: &Path) -> (PersonalHostBridge, Arc<Service>) {
     let config = PersonalHostConfig::new(root, "boki-desktop", tenant)
         .with_account_descriptors(vec![descriptor])
         .with_runtime_source(RuntimeSource::Candidates(vec![Candidate {
-            runtime: Arc::new(runtime),
+            brain: Arc::new(runtime),
             executable: Some(cli),
         }]));
     (open_real_host(config), service)

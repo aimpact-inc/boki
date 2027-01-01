@@ -41,6 +41,8 @@ impl StartupKeys {
 }
 impl Secrets for StartupKeys {
     fn read(&self, name: &str) -> Result<Option<Vec<u8>>, KeyStoreError> {
+        let slot = format!("boki.v10.{name}");
+        let name = slot.as_str();
         let refused = match self.inner.read(name) {
             Err(KeyStoreError::NeedsUser) => KeyStoreError::NeedsUser,
             result => return result,
@@ -55,10 +57,10 @@ impl Secrets for StartupKeys {
         Err(refused)
     }
     fn write(&self, name: &str, value: &[u8]) -> Result<(), KeyStoreError> {
-        self.inner.write(name, value)
+        self.inner.write(&format!("boki.v10.{name}"), value)
     }
     fn delete(&self, name: &str) -> Result<(), KeyStoreError> {
-        self.inner.delete(name)
+        self.inner.delete(&format!("boki.v10.{name}"))
     }
     fn file(&self) -> Option<&Path> {
         self.inner.file()

@@ -9,15 +9,15 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use byok_device::accounts::Accounts;
-use byok_device::runtimes::{Candidate, Consent};
-use byok_kernel::Executor;
-use byok_platform::directory::Directory;
-use byok_runtime::{
-    AccountStatus, Descriptor, DetectedAgent, Found, Launch, OpenError, Runtime, Session,
+use byok_brain::{
+    AccountStatus, Brain, Descriptor, DetectedAgent, Found, Launch, OpenError, Session,
     UnavailableCause, probe,
 };
-use byok_wire::v9::offer::ModelId;
+use byok_device::accounts::Accounts;
+use byok_device::brains::{Candidate, Consent};
+use byok_kernel::Executor;
+use byok_platform::directory::Directory;
+use byok_wire::v10::offer::ModelId;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tokio::time::timeout;
@@ -166,7 +166,7 @@ impl LocalAgents {
         let looks = candidates
             .into_iter()
             .filter(|candidate| {
-                let driver = candidate.runtime.descriptor();
+                let driver = candidate.brain.descriptor();
                 !driver.provider && driver.id.as_str() != LocalAgent::RETIRED_CURSOR
             })
             .map(|candidate| look_at(candidate, accounts, launch.clone(), &said));
@@ -215,13 +215,13 @@ impl LocalAgents {
         let lists = candidates.into_iter().map(|candidate| {
             let (ready, changed) = (&ready, &changed);
             async move {
-                let id = candidate.runtime.descriptor().id.as_str();
+                let id = candidate.brain.descriptor().id.as_str();
                 if !ready.contains(id) {
                     return;
                 }
                 let mut launch = launch.clone();
                 launch.executable = candidate.executable;
-                let models = match candidate.runtime.models(launch).await {
+                let models = match candidate.brain.models(launch).await {
                     Ok(models) => models,
                     Err(why) => {
                         log::info!("{id} lists no models: {why}");
@@ -261,7 +261,7 @@ async fn look_at(
     mut launch: Launch,
     said: &impl Fn(&str, &AccountStatus),
 ) -> Option<LocalAgent> {
-    let can = candidate.runtime.descriptor().clone();
+    let can = candidate.brain.descriptor().clone();
     launch.executable = candidate.executable;
     // It only starts to say its version.
     launch.without_asking = can.only_without_asking;
@@ -277,7 +277,7 @@ async fn look_at(
         can_resume: can.resume,
         models: Vec::new(),
     };
-    match timeout(LOOK_WITHIN, probe(&*candidate.runtime, launch.clone())).await {
+    match timeout(LOOK_WITHIN, probe(&*candidate.brain, launch.clone())).await {
         Ok(Ok(found)) => {
             agent.version = found.version;
             launch.executable = Some(found.executable);
@@ -297,7 +297,7 @@ async fn look_at(
     }
     // Grok Build verifies its own sign-in but does not support managed accounts.
     if can.accounts.is_some() || agent.id == LocalAgent::GROK_BUILD {
-        let status = accounts.probe_status(&*candidate.runtime, None, launch);
+        let status = accounts.probe_status(&*candidate.brain, None, launch);
         match timeout(LOOK_WITHIN, status).await {
             Ok(Ok(status)) => {
                 said(&agent.id, &status);
@@ -354,18 +354,18 @@ fn set_status(agent: &mut LocalAgent, status: &AccountStatus) {
 
 // DeviceDefault preserves the CLI's own model. The worker must still recheck the
 // subscription at session start, even if the account changed since discovery.
-struct SubscriptionRuntime(Arc<dyn Runtime>);
+struct SubscriptionRuntime(Arc<dyn Brain>);
 
 pub(crate) fn for_execution(mut candidate: Candidate) -> Candidate {
-    let descriptor = candidate.runtime.descriptor();
+    let descriptor = candidate.brain.descriptor();
     if descriptor.subscription && !descriptor.provider {
-        candidate.runtime = Arc::new(SubscriptionRuntime(candidate.runtime));
+        candidate.brain = Arc::new(SubscriptionRuntime(candidate.brain));
     }
     candidate
 }
 
 #[async_trait::async_trait]
-impl Runtime for SubscriptionRuntime {
+impl Brain for SubscriptionRuntime {
     fn descriptor(&self) -> &Descriptor {
         self.0.descriptor()
     }
@@ -384,7 +384,7 @@ impl Runtime for SubscriptionRuntime {
         launch: Launch,
         ended: watch::Receiver<bool>,
     ) -> Result<Session, OpenError> {
-        byok_runtime::open_unless(
+        byok_brain::open_unless(
             &*self.0,
             Launch {
                 subscription: true,

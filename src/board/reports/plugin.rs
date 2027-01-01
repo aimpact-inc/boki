@@ -1,11 +1,11 @@
 //! Host-owned references for data_table. Model-facing tools only see the
 //! widget projection. Replaying a request never takes new arguments from a report.
 use super::*;
+use byok_brain::ToolCall;
 use byok_device::{
     gateway::{self, Permission, RemotePermission, Tools},
     plugins::Plugins,
 };
-use byok_runtime::ToolCall;
 use serde_json::Map;
 use std::time::Duration;
 
