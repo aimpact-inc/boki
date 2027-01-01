@@ -419,6 +419,7 @@
   "browser.noViewer": "这台电脑暂时无法显示网页，请更新系统后再试。",
   "browser.noViewerLinux": "安装 libwebkitgtk-6.0-4 并重新打开 Boki 后就能看网页",
   "browser.notAllowed": "这个版本的 Boki 没有浏览器",
+  "chatLink.switch": "私聊发送 /switch 查看 Bot 列表，再发送 /switch 2 选择第 2 个。",
   "chatLink.title": "聊天连接",
   "chatLink.local": "本机聊天",
   "chatLink.off": "未连接",

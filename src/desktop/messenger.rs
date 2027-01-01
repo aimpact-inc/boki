@@ -1,6 +1,6 @@
-use super::bots::{bot_at_hand, bot_pick};
 use super::settings::blank;
-use crate::messenger::{Command, State, is_room};
+use crate::bridge::DEFAULT_BOT_ID;
+use crate::messenger::{Command, State, roster};
 use crate::store::BokiStore;
 use crate::ui::{
     Pick, StatusLook, copy_btn, label, may_open, mono, open_link, pick_btn, primary_btn, qr_code,
@@ -42,8 +42,8 @@ fn status(s: &State) -> (StatusLook, SharedString) {
 
 pub(super) fn panel(store: BokiStore) -> impl IntoElement {
     let selected = signal(App::Local);
-    let picked = signal(None);
-    let bot = bot_at_hand(store, picked);
+    let picked = signal(std::collections::BTreeMap::<&'static str, String>::new());
+    let bots = computed(move || store.read(|s| roster(&s.board.agents)));
     let current = computed(move || {
         store.read(|s| {
             s.messengers
@@ -77,21 +77,36 @@ pub(super) fn panel(store: BokiStore) -> impl IntoElement {
                 let app = selected.get();
                 let s = current.get();
                 if s.status.is_empty() {
+                    let id = picked
+                        .with(|by_app| by_app.get(app.platform()).cloned())
+                        .unwrap_or_else(|| DEFAULT_BOT_ID.into());
+                    let available = bots.get();
+                    let binding = available.iter().find(|(bot, _)| bot == &id).cloned();
+                    let label = binding.as_ref().map_or_else(
+                        || tr("bots.choose"),
+                        |(_, name)| SharedString::from(name.clone()),
+                    );
+                    let choices = available
+                        .into_iter()
+                        .map(|(bot, name)| {
+                            Pick::choice(name, bot == id, move || {
+                                picked.update(|by_app| {
+                                    by_app.insert(app.platform(), bot.clone());
+                                })
+                            })
+                        })
+                        .collect();
                     return row()
                         .child(row_text(
                             move || tr("chatLink.bot"),
                             move || tr("chatLink.private"),
                         ))
-                        .child(bot_pick("messenger-bot", store, bot, picked))
+                        .child(pick_btn("messenger-bot", false, label, choices))
                         .child(primary_btn(
                             "messenger-bind",
                             move || tr("chatLink.setup"),
-                            move || bot.with(|b| b.as_ref().is_none_or(|b| is_room(&b.id))),
-                            move || {
-                                if let Some(b) = bot.get_untracked() {
-                                    store.messenger(app, Command::Guide(b.id))
-                                }
-                            },
+                            binding.is_none(),
+                            move || store.messenger(app, Command::Guide(id.clone())),
                         ))
                         .into_element();
                 }
@@ -108,6 +123,7 @@ pub(super) fn panel(store: BokiStore) -> impl IntoElement {
                 let identity = s.account.clone().unwrap_or_default();
                 let mut card = view().child(
                     row()
+                        .test_id("messenger-bound")
                         .child(row_text(
                             SharedString::from(binding),
                             SharedString::from(identity),
@@ -131,7 +147,12 @@ pub(super) fn panel(store: BokiStore) -> impl IntoElement {
                                 })
                             },
                             false,
-                            move || store.messenger(app, Command::Disconnect),
+                            move || {
+                                store.messenger(app, Command::Disconnect);
+                                picked.update(|by_app| {
+                                    by_app.remove(app.platform());
+                                });
+                            },
                         )),
                 );
                 if s.status == "guide" {
@@ -164,6 +185,7 @@ pub(super) fn panel(store: BokiStore) -> impl IntoElement {
                     );
                 }
                 if s.owner.is_some() && s.status == "connected" {
+                    card = card.child(row().child(label(|| tr("chatLink.switch"))));
                     if app == App::Local {
                         card = card.child(compose(store, app, false));
                     }

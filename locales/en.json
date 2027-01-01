@@ -419,6 +419,7 @@
   "browser.noViewer": "This computer can’t show web pages yet. Update the system and try again.",
   "browser.noViewerLinux": "Install libwebkitgtk-6.0-4 and open Boki again to see web pages",
   "browser.notAllowed": "The browser isn’t part of this version of Boki",
+  "chatLink.switch": "Send /switch in a private chat to list bots, then /switch 2 to choose number 2.",
   "chatLink.title": "Chat connections",
   "chatLink.local": "Local chat",
   "chatLink.off": "Not connected",

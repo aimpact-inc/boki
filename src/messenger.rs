@@ -1,5 +1,5 @@
 //! One listener per platform. Only the desktop receives the pairing and admission controls.
-use crate::bridge::{PersonalHostBridge, SharedSecrets, TURN_CONTEXT_BYTES};
+use crate::bridge::{DEFAULT_BOT_ID, PersonalHostBridge, SharedSecrets, TURN_CONTEXT_BYTES};
 use async_trait::async_trait;
 use byok_bot_collaboration::{
     messaging::{Content, Found, Heard, Outgoing, Platform, Sent, To},
@@ -80,6 +80,21 @@ pub(crate) fn is_room(bot: &str) -> bool {
     bot.starts_with(GROUP)
 }
 
+/// The setup menu and the authenticated /switch command use the same eligible targets.
+pub(crate) fn roster(agents: &[crate::board::Agent]) -> Vec<(String, String)> {
+    let mut bots: Vec<_> = agents
+        .iter()
+        .filter(|a| {
+            a.standing == byok_bot_collaboration::rules::Standing::Active && !is_room(&a.id)
+        })
+        .map(|a| (a.id.clone(), a.name.clone()))
+        .collect();
+    bots.sort_by(|a, b| {
+        (a.0 != DEFAULT_BOT_ID, &a.1, &a.0).cmp(&(b.0 != DEFAULT_BOT_ID, &b.1, &b.0))
+    });
+    bots
+}
+
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct State {
     pub bot: String,
@@ -115,9 +130,12 @@ pub enum Command {
     Disconnect,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Saved {
     bot: String,
+    // Local starts with the initial Bot ID as its transport address. A switch changes only
+    // the destination thread. Reopen the same transport even after later switches.
+    local_origin: Option<String>,
     grant: Value,
     direct: Option<String>,
     rooms: BTreeMap<String, String>,
@@ -238,11 +256,11 @@ impl Listener {
                 if bound.direct.is_some() {
                     return Ok(None);
                 }
-                let Some(saved) = self.saved.as_mut() else {
+                let Some(mut saved) = self.saved.clone() else {
                     return Ok(None);
                 };
                 saved.direct = Some(from.address.clone());
-                if self.write_saved().is_err() {
+                if self.persist(saved).is_err() {
                     self.desk.update(|s| s.status = VAULT.into());
                     return Ok(None);
                 }
@@ -258,18 +276,19 @@ impl Listener {
         }
     }
     fn persist(&mut self, saved: Saved) -> ResultOf<()> {
-        self.saved = Some(saved);
-        self.write_saved()
-    }
-    fn write_saved(&self) -> ResultOf<()> {
-        let saved = self.saved.as_ref().ok_or(VAULT)?;
-        let bytes = Zeroizing::new(serde_json::to_vec(saved).map_err(|_| VAULT)?);
+        let bytes = Zeroizing::new(serde_json::to_vec(&saved).map_err(|_| VAULT)?);
         self.keys.write(&self.slot, &bytes).map_err(|_| VAULT)?;
         self.desk.update(|s| {
+            if s.bot != saved.bot {
+                s.last = None;
+                s.answer = None;
+                s.bot.clone_from(&saved.bot);
+            }
             s.saved = true;
             s.rooms = saved.rooms.clone();
             s.direct = saved.direct.clone();
         });
+        self.saved = Some(saved);
         Ok(())
     }
     async fn close(&mut self) -> ResultOf<()> {
@@ -403,10 +422,8 @@ impl Listener {
         }
         let current = self.saved.as_ref().ok_or(VAULT)?;
         self.persist(Saved {
-            bot: current.bot.clone(),
-            grant: current.grant.clone(),
-            direct: current.direct.clone(),
             rooms,
+            ..current.clone()
         })?;
         self.desk.update(|s| {
             s.pending.remove(&address);
@@ -437,6 +454,7 @@ impl Listener {
                 if self.desk.app == App::Local {
                     self.persist(Saved {
                         bot: state.bot.clone(),
+                        local_origin: None,
                         grant: Value::Null,
                         direct: None,
                         rooms: BTreeMap::new(),
@@ -481,7 +499,8 @@ impl Listener {
                 if let Some(saved) = &self.saved {
                     let chat = self.chat.as_ref().ok_or(CLOSED)?;
                     if self.desk.app == App::Local {
-                        chat.start(&saved.bot, None).await
+                        chat.start(saved.local_origin.as_deref().unwrap_or(&saved.bot), None)
+                            .await
                     } else {
                         chat.resume(saved.grant.clone()).await
                     }
@@ -494,6 +513,7 @@ impl Listener {
                 let state = self.state();
                 self.persist(Saved {
                     bot: state.bot,
+                    local_origin: None,
                     grant,
                     direct: state.direct,
                     rooms: state.rooms,
@@ -525,6 +545,39 @@ impl Listener {
             Event::Failed(code) => {
                 self.close().await.ok();
                 self.desk.update(|s| s.status = code);
+            }
+            Event::Switch(request) => {
+                let Some(host) = self.desk.bridge.upgrade() else {
+                    return Ok(());
+                };
+                let Some(mut saved) = self.saved.clone() else {
+                    return Ok(());
+                };
+                let state = self.state();
+                if state.owner.is_none() || state.account.is_none() {
+                    return Ok(());
+                }
+                let Ok(bots) = host.messenger_bots().await else {
+                    return Ok(());
+                };
+                // The SDK labels slot one as Main. Never promote another Bot when Main is inactive.
+                if bots.first().is_none_or(|(bot, _)| bot != DEFAULT_BOT_ID) {
+                    return Ok(());
+                }
+                if let Some(id) = request.target()
+                    && id != saved.bot
+                    && bots.iter().any(|(bot, _)| bot == id)
+                    && host.messenger_seat(id).await.is_ok()
+                {
+                    if self.desk.app == App::Local && saved.local_origin.is_none() {
+                        saved.local_origin = Some(saved.bot.clone());
+                    }
+                    saved.bot = id.to_owned();
+                    if self.persist(saved).is_err() {
+                        self.desk.update(|s| s.status = VAULT.into());
+                    }
+                }
+                request.respond(&self.state().bot, bots);
             }
             Event::Membership(_) => {}
         }

@@ -469,7 +469,13 @@ fn the_chat_shows_the_face_of_the_bot_it_is_with() -> Result<(), String> {
     fn BotsHarness() -> impl IntoElement {
         ensure_boki_theme();
         let bots = [("boki", "Boki"), ("ada", "Ada"), ("ben", "Ben")];
+        let mut slack = boki_app::messenger::State::default();
+        slack.bot = "ada".into();
+        slack.owner = Some("owner".into());
+        slack.status = "connected".into();
+        slack.saved = true;
         let store = BokiStore::new_with_state(BokiState {
+            messengers: std::collections::BTreeMap::from([("slack", slack)]),
             tray_ready: true,
             active_thread_id: "main-boki".into(),
             threads: bots
@@ -553,6 +559,24 @@ fn the_chat_shows_the_face_of_the_bot_it_is_with() -> Result<(), String> {
     app.press("id:open-boki")?;
     app.wait_for("id:boki-corgi-image")?;
     assert!(shown(&app).is_empty());
+    app.press("id:open-ada")?;
+    app.press("id:open-settings")?;
+    app.press("id:nav-tab-messaging")?;
+    // An unrelated chat must not become the default destination of a new connection.
+    app.wait_for("id:messenger-bot >> text:Boki")?;
+    app.press("id:messenger-bot")?;
+    app.press("text:Ben")?;
+    app.wait_for("id:messenger-bot >> text:Ben")?;
+    app.press("id:messenger-platform")?;
+    app.press("text:Telegram")?;
+    app.wait_for("id:messenger-bot >> text:Boki")?;
+    app.press("id:messenger-platform")?;
+    app.press("text:Local chat")?;
+    app.wait_for("id:messenger-bot >> text:Ben")?;
+    app.press("id:messenger-platform")?;
+    app.press("text:Slack")?;
+    app.wait_for("id:messenger-bound >> text:Ada")?;
+    app.wait_for("id:messenger-remove")?;
     Ok(())
 }
 

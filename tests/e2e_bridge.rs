@@ -6331,10 +6331,49 @@ async fn packaged_messenger_guides_local_delivery_reconnect_and_revoke() {
     assert!(service.send(App::Local, Command::Post("Hello from Local".into())));
     wait!(service, App::Local, |state| state.answer.as_deref()
         == Some("Scripted reply."));
+    for (id, name) in [("ada", "Ada"), ("chat-room-private", "Room only")] {
+        bridge
+            .board_action(boki_app::board::BoardAction::Bot {
+                id: id.into(),
+                name: name.into(),
+                instructions: String::new(),
+                edit: false,
+            })
+            .await
+            .unwrap();
+    }
+    let initial = service.state.borrow()["local"].account.clone();
+    assert!(service.send(App::Local, Command::Post("/switch".into())));
+    wait!(service, App::Local, |s| s
+        .answer
+        .as_deref()
+        .is_some_and(|a| a.contains("Ada") && a.contains("[Main]")));
+    {
+        let state = service.state.borrow();
+        let menu = state["local"].answer.as_deref().unwrap();
+        assert!(!menu.contains("Room only"));
+        assert_eq!(state["local"].bot, "boki");
+    }
+    assert!(service.send(App::Local, Command::Post("/switch 2".into())));
+    wait!(service, App::Local, |s| s.bot == "ada"
+        && s.answer.as_deref().is_some_and(
+            |a| a.contains("Ada") && !a.contains("[Main]")
+        ));
     service.stop().await;
     let mut reopened = start();
     wait!(reopened, App::Local, |state| state.owner.is_some()
-        && state.bot == "boki");
+        && state.bot == "ada"
+        && state.account == initial);
+    assert!(reopened.send(App::Local, Command::Post("After switch".into())));
+    wait!(reopened, App::Local, |s| s.answer.as_deref()
+        == Some("Scripted reply."));
+    let messages = bridge.snapshot().await.unwrap().messages;
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.thread_id == "main-ada" && m.text == "After switch")
+    );
+    assert!(messages.iter().all(|m| !m.text.starts_with("/switch")));
     assert!(reopened.send(App::Local, Command::Disconnect));
     wait!(reopened, App::Local, |state| state.status.is_empty());
     reopened.stop().await;

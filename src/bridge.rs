@@ -4114,6 +4114,20 @@ impl PersonalHostBridge {
         &self.turns
     }
 
+    pub(crate) async fn messenger_bots(
+        &self,
+    ) -> Result<Vec<(String, String)>, board::ChannelError> {
+        let agents = Coordinator {
+            board: &self.seat.board,
+            turns: &self.turns,
+            owner: &self.owner_id,
+            now: self.app.environment.now(),
+        }
+        .roster()
+        .await?;
+        Ok(crate::messenger::roster(&agents))
+    }
+
     pub(crate) async fn messenger_seat(
         &self,
         bot: &str,
