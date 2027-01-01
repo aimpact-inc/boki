@@ -1905,7 +1905,7 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 [[package]]
 name = "herdr-client"
 version = "0.1.0"
-source = "git+https://github.com/aimpact-inc/herdr-rs?rev=42646682de2b211d50551295470288a0a171a16a#42646682de2b211d50551295470288a0a171a16a"
+source = "git+https://github.com/aimpact-inc/herdr-rs?rev=e6d317b91a045dcb7e25d985a702f90970208c56#e6d317b91a045dcb7e25d985a702f90970208c56"
 dependencies = [
  "libc",
  "semver",
@@ -2915,7 +2915,7 @@ dependencies = [
 [[package]]
 name = "nsh-herdr-terminal"
 version = "0.1.0"
-source = "git+https://github.com/aimpact-inc/herdr-rs?rev=42646682de2b211d50551295470288a0a171a16a#42646682de2b211d50551295470288a0a171a16a"
+source = "git+https://github.com/aimpact-inc/herdr-rs?rev=e6d317b91a045dcb7e25d985a702f90970208c56#e6d317b91a045dcb7e25d985a702f90970208c56"
 dependencies = [
  "herdr-client",
  "nsh-base",
