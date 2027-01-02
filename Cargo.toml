@@ -12,6 +12,7 @@ getrandom = "0.4"
 nsh-core = "0.12.0"
 nsh-base = { version = "0.12.0", default-features = false, features = ["rich-editor"] }
 nsh-design = { git = "https://github.com/aimpact-inc/nsh-design", rev = "29083233e3aa17da718c07be90164c94fa7a80c4", features = ["kubai"] }
+dev-ui = { git = "https://github.com/aimpact-inc/nsh-dev-ui", rev = "406ed7ee4f95fbcb2c01fbcbc28f7f4e5fe2875b", default-features = false }
 byok-remote = { git = "https://github.com/aimpact-inc/byok-rust", rev = "176bc9c4e1bd9b04b96d08f79220f3d7c8433be2" }
 byok-wire = { git = "https://github.com/aimpact-inc/byok-rust", rev = "176bc9c4e1bd9b04b96d08f79220f3d7c8433be2" }
 qrcodegen = "1.8"

@@ -1,6 +1,7 @@
 //! The conversation: bubbles, the message box, the question Boki stops to ask, and what an empty
 //! thread offers.
 
+use dev_ui::composer_core::{ComposerPolicy, ComposerState};
 use nsh_core::prelude::*;
 use nsh_design::{
     ButtonSize, ButtonVariant, CardSize, CardVariant, ProgressSize, button, card, card_content,
@@ -65,6 +66,14 @@ pub struct Composer<S, C> {
     pub on_key: Box<dyn Fn(&KeyEvent)>,
 }
 
+// Boki admits attachment-only and queued messages. Its host owns the attachment
+// copy, thread and execution lifecycle (including mobile dictation).
+const COMPOSER_POLICY: ComposerPolicy = ComposerPolicy {
+    attachment_only: true,
+    send_while_running: true,
+    stop_when_blocked: false,
+};
+
 /// The message box: a wide rounded field under `along`, what goes with it; `lead` at its left foot, `tools` and the round button
 /// that sends at its right. While Boki works, Stop stands beside it.
 pub fn composer<S, C>(
@@ -90,8 +99,17 @@ where
         on_key,
     } = composer;
     let compact = untracked(is_compact_layout);
-    let can_send =
-        computed(move || !disabled.get() && (loaded.get() || draft.with(|d| !d.trim().is_empty())));
+    let eligibility = computed(move || ComposerState {
+        has_text: draft.with(|d| !d.trim().is_empty()),
+        has_ready_attachment: loaded.get(),
+        // The host already blocks while copying/admitting attachments.
+        all_attachments_ready: true,
+        running: running.get(),
+        blocked: disabled.get(),
+        listening: false,
+    });
+    let can_send = computed(move || eligibility.get().can_send(COMPOSER_POLICY));
+    let can_stop = computed(move || eligibility.get().can_stop(COMPOSER_POLICY));
     let submit = on_send.clone();
     let on_stop = std::rc::Rc::new(on_stop);
     let round = if compact {
@@ -147,8 +165,12 @@ where
                             .size(ButtonSize::IconSm)
                             .app_class(round)
                             .accessibility_label(move || Some(tr("chat.stop")))
-                            .disabled(disabled)
-                            .on_press(move |_: &()| stop())
+                            .disabled(move || !can_stop.get())
+                            .on_press(move |_: &()| {
+                                if can_stop.get_untracked() {
+                                    stop();
+                                }
+                            })
                             .child(icon().name("square").size(12.0))
                     },
                 ))
@@ -159,7 +181,11 @@ where
                         .app_class(round)
                         .accessibility_label(move || Some(tr("chat.send")))
                         .disabled(move || !can_send.get())
-                        .on_press(move |_: &()| on_send())
+                        .on_press(move |_: &()| {
+                            if can_send.get_untracked() {
+                                on_send();
+                            }
+                        })
                         .child(icon().name("arrow-up").size(16.0)),
                 ),
         )
