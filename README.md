@@ -104,3 +104,23 @@ python3 scripts/update-manifest.py --key keys/boki.secret --out dist/feed \
 ```
 
 更新地址要能直接返回文件，不能是跳转，因此不能用 GitHub Releases 的下载链接。
+
+Boki 的界面是编译进原生二进制的纯 Rust NSH 代码，不是可独立发布的 TSX；
+NSH 的 `.nshpkg` OTA 不适用。应用内更新可使用 NSH 0.12 的整应用
+二进制增量下载，仍然经过同一条签名、验包、停 Host、数据快照和整目录替换链。
+保留每个平台上一次**实际公开的完整归档**，发布时传入同平台、明确版本的原始归档
+（不能用临时 NSH shell 包，也不能用改过的本地应用）：
+
+```sh
+python3 scripts/update-manifest.py --key keys/boki.secret --out dist/feed \
+  --previous linux-x86_64=0.1.0=previous/linux/Boki.tar.gz \
+  linux-x86_64=dist/linux/Boki.tar.gz
+```
+
+`--previous` 可重复，NSH 只生成有价值的补丁，并把基线、补丁和重建结果的
+SHA-256 及补丁大小写入签名清单。先上传不可变的版本化整包和补丁，再更新清单与签名；
+旧版本没有匹配补丁时使用完整归档。已安装应用与补丁基线不符、或在进入 NSH
+暂存之前下载、校验、重建失败时，只有重新取得安装锁并确认原应用完整、没有未决
+暂存和更新日志，才下载完整归档。正在更新、暂存失败或结果不明时停止，不重复下载。
+增量只减少网络下载，不意味着更换 Rust 代码时无需重启；原生 Worker、Host、
+权限与 wire 变更仍须以整应用版本的方式验收。
