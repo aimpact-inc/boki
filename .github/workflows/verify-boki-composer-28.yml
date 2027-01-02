@@ -1,0 +1,60 @@
+name: Boki Composer one-shot downstream verification
+on:
+  push:
+    branches: [verify/boki-composer-28-rehearsal]
+permissions:
+  contents: read
+jobs:
+  composer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+      CARGO_BUILD_JOBS: '2'
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ad6dea4831dfcece3273197cca3d76d9dd137011
+          persist-credentials: false
+      - name: Verify immutable source, locked dependency, and toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = ad6dea4831dfcece3273197cca3d76d9dd137011
+          test -z "$(git status --porcelain)"
+          git rev-parse HEAD
+          sha256sum Cargo.lock
+          grep -F 'source = "git+https://github.com/aimpact-inc/nsh-dev-ui?rev=406ed7ee4f95fbcb2c01fbcbc28f7f4e5fe2875b#406ed7ee4f95fbcb2c01fbcbc28f7f4e5fe2875b"' Cargo.lock
+          rustup toolchain install 1.101.0 --profile minimal
+          cargo +1.101.0 --version
+          cargo +1.101.0 metadata --locked --no-deps --format-version 1 > "$RUNNER_TEMP/boki-composer-metadata.json"
+          python3 - "$RUNNER_TEMP/boki-composer-metadata.json" <<'PY'
+          import json
+          import sys
+          with open(sys.argv[1]) as f:
+              package = next(p for p in json.load(f)["packages"] if p["name"] == "boki-app")
+          dependency = next(d for d in package["dependencies"] if d["name"] == "dev-ui")
+          assert not dependency["uses_default_features"], dependency
+          assert dependency["features"] == [], dependency
+          assert dependency["target"] is None, dependency
+          assert "rev=406ed7ee4f95fbcb2c01fbcbc28f7f4e5fe2875b" in dependency["source"], dependency
+          print("Locked pure Rust dev-ui consumer verified")
+          PY
+      - name: Run the three actual headless Composer regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          for test_name in \
+            composer_keeps_attachment_only_and_queued_send_and_disabled_stop \
+            files_go_along_with_a_message_and_stay_when_they_cannot \
+            message_boxes_are_as_high_with_a_microphone_as_without; do
+            cargo +1.101.0 test --locked -p boki-app --test app "$test_name" -- --exact --nocapture --test-threads=1 \
+              2>&1 | tee "$RUNNER_TEMP/$test_name.log"
+            grep -F "test $test_name ... ok" "$RUNNER_TEMP/$test_name.log"
+            grep -F '1 passed; 0 failed' "$RUNNER_TEMP/$test_name.log"
+          done
+          git diff --exit-code -- Cargo.lock
