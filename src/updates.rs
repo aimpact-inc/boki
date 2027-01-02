@@ -1,9 +1,9 @@
-//! Whole-directory desktop updates. NSH owns version selection, signature verification,
-//! archive verification, platform extraction and directory replacement.
+//! Whole-directory desktop updates, with signed incremental downloads. NSH owns version
+//! selection, signature verification, archive verification, platform extraction and replacement.
 use byok_device::http::Client;
 use byok_wire::v10::http::SecretText;
 use nsh_updater::{
-    Available, Config, Download,
+    Available, Config, Delta, Download,
     install::{Installation, Staged},
 };
 use serde::{Deserialize, Serialize};
@@ -20,6 +20,8 @@ pub const VERSION: &str = env!("BOKI_APP_VERSION");
 /// Left when an update was given up, so that the next start can say so.
 const KEPT: &str = "kept-version";
 const MAX_ARCHIVE: usize = 512 * 1024 * 1024;
+// NSH's zstd reference is in memory. Larger installations still take the ordinary archive.
+const MAX_DELTA_BASE: usize = MAX_ARCHIVE;
 
 // What people read; the cause goes to the log. `said.*` has the same words in each language.
 const UNREACHABLE: &str = "Boki couldn’t get the update. Check your connection and try again.";
@@ -126,15 +128,143 @@ pub async fn check(data: PathBuf, downloading: impl Fn(&str)) -> io::Result<Opti
         return Ok(None);
     };
     downloading(&update.version);
+    let root = installed().map_err(plain(ELSEWHERE))?;
+    let updates = data.join("updates");
+    if let Some(delta) = update
+        .delta
+        .as_ref()
+        .filter(|delta| usable_delta(&update, delta, VERSION))
+    {
+        match prepare_delta(&updates, &root, &update, delta).await {
+            Ok(prepared) => return Ok(Some(prepared)),
+            Err(DeltaFailure::Blocked(error)) => return Err(error),
+            Err(DeltaFailure::UseFull(error)) => {
+                // Only an unsuccessful delta operation before NSH staging can
+                // reach here. Reacquire the lock and prove the current install
+                // is still whole and there is no pending stage or journal
+                // before even requesting the full archive.
+                let (retry_updates, retry_root) = (updates.clone(), root.clone());
+                tokio::task::spawn_blocking(move || {
+                    prepare_for_stage(&retry_updates, &retry_root, VERSION).map(drop)
+                })
+                .await
+                .map_err(plain(UNPREPARED))??;
+                log::warn!("Update: incremental download not usable: {error}");
+            }
+        }
+    }
     let size = update.size.unwrap_or_default() as usize;
     let bytes = fetch(update.url.clone(), size, Duration::from_secs(30 * 60))
         .await
         .map_err(plain(UNREACHABLE))?;
-    let root = installed().map_err(plain(ELSEWHERE))?;
-    let updates = data.join("updates");
     tokio::task::spawn_blocking(move || stage(&updates, &root, VERSION, update, &bytes).map(Some))
         .await
         .map_err(plain(UNPREPARED))?
+}
+
+fn valid_digest(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn usable_delta(update: &Available, delta: &Delta, version: &str) -> bool {
+    delta.from == version
+        && delta.size > 0
+        && update
+            .size
+            .is_some_and(|full| delta.size < full && full <= MAX_ARCHIVE as u64)
+        && [&delta.base, &delta.sha256, &delta.result]
+            .into_iter()
+            .all(|digest| valid_digest(digest))
+        && url::Url::parse(&delta.url).is_ok_and(|url| {
+            url.scheme() == "https"
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.fragment().is_none()
+        })
+}
+
+// Bound the reference that NSH will read into memory. No private updater
+// format: the canonical reference and reconstructed tar both come from NSH.
+struct Bounded<W> {
+    inner: W,
+    left: usize,
+}
+
+impl<W: Write> Write for Bounded<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > self.left {
+            return Err(bad("Installed application exceeds the delta reference limit"));
+        }
+        let written = self.inner.write(bytes)?;
+        self.left -= written;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn delta_base(
+    installation: &Installation,
+    expected: &str,
+    output: impl Write,
+) -> io::Result<()> {
+    let actual = installation
+        .delta_base(Bounded {
+            inner: output,
+            left: MAX_DELTA_BASE,
+        })
+        .map_err(bad)?;
+    if !actual.eq_ignore_ascii_case(expected) {
+        return Err(bad(
+            "Installed application differs from the released delta base",
+        ));
+    }
+    Ok(())
+}
+
+/// Only a known pre-stage delta failure can go back to the full archive.
+#[derive(Debug)]
+enum DeltaFailure {
+    UseFull(io::Error),
+    Blocked(io::Error),
+}
+
+impl From<io::Error> for DeltaFailure {
+    fn from(error: io::Error) -> Self {
+        Self::Blocked(error)
+    }
+}
+
+async fn prepare_delta(
+    updates: &Path,
+    root: &Path,
+    update: &Available,
+    delta: &Delta,
+) -> Result<Prepared, DeltaFailure> {
+    // Do not request a patch while another operation is underway, or for a
+    // modified or oversized installation. Do this read under the update lock.
+    let (base_updates, base_root) = (updates.to_owned(), root.to_owned());
+    let base_hash = delta.base.clone();
+    tokio::task::spawn_blocking(move || {
+        let context = prepare_for_stage(&base_updates, &base_root, VERSION)?;
+        delta_base(&context.installation, &base_hash, io::sink())
+            .map_err(DeltaFailure::UseFull)
+    })
+    .await
+    .map_err(plain(UNPREPARED))??;
+    let bytes = fetch(
+        delta.url.clone(),
+        delta.size as usize,
+        Duration::from_secs(30 * 60),
+    )
+    .await
+    .map_err(DeltaFailure::UseFull)?;
+    let (updates, root, update) = (updates.to_owned(), root.to_owned(), update.clone());
+    tokio::task::spawn_blocking(move || stage_delta(&updates, &root, VERSION, update, &bytes))
+        .await
+        .map_err(|error| DeltaFailure::Blocked(plain(UNPREPARED)(error)))?
 }
 
 /// The directory of the application that is running.
@@ -325,15 +455,6 @@ fn stage(
     update: Available,
     bytes: &[u8],
 ) -> io::Result<Prepared> {
-    let root = root.canonicalize().map_err(plain(ELSEWHERE))?;
-    if root
-        .components()
-        .any(|part| part.as_os_str() == "AppTranslocation")
-        || (cfg!(target_os = "linux")
-            && (root.starts_with("/usr") || std::env::var_os("APPIMAGE").is_some()))
-    {
-        return Err(bad(ELSEWHERE));
-    }
     let mut digest = Download::new(
         update
             .sha256
@@ -343,6 +464,69 @@ fn stage(
     );
     digest.update(bytes).map_err(plain(UNTRUSTED))?;
     digest.finish().map_err(plain(UNTRUSTED))?;
+    let context = prepare_for_stage(updates, root, version)?;
+    let mut file = tempfile::NamedTempFile::new_in(updates).map_err(plain(UNPREPARED))?;
+    file.write_all(bytes).map_err(plain(UNPREPARED))?;
+    file.as_file().sync_all().map_err(plain(UNPREPARED))?;
+    stage_verified_archive(updates, version, update, context, file.path())
+}
+
+fn stage_delta(
+    updates: &Path,
+    root: &Path,
+    version: &str,
+    update: Available,
+    bytes: &[u8],
+) -> Result<Prepared, DeltaFailure> {
+    let delta = update
+        .delta
+        .as_ref()
+        .filter(|delta| usable_delta(&update, delta, version))
+        .cloned()
+        .ok_or_else(|| DeltaFailure::UseFull(bad("Unusable signed delta")))?;
+    let mut digest = Download::new(&delta.sha256, Some(delta.size));
+    digest
+        .update(bytes)
+        .map_err(|error| DeltaFailure::UseFull(plain(UNTRUSTED)(error)))?;
+    digest
+        .finish()
+        .map_err(|error| DeltaFailure::UseFull(plain(UNTRUSTED)(error)))?;
+    let context = prepare_for_stage(updates, root, version)?;
+    // Repeat the exact base verification under the same installation lock
+    // used by the full path. The application may have changed meanwhile.
+    let mut base = Vec::new();
+    delta_base(&context.installation, &delta.base, &mut base)
+        .map_err(DeltaFailure::UseFull)?;
+    let mut archive = tempfile::NamedTempFile::new_in(updates).map_err(plain(UNPREPARED))?;
+    // The signed result is the canonical tar, not the compressed archive
+    // digest. NSH bounds the decompression and checks that result exactly.
+    nsh_updater::delta::apply(&base, bytes, archive.as_file_mut(), &delta.result)
+        .map_err(|error| DeltaFailure::UseFull(plain(UNTRUSTED)(error)))?;
+    archive.as_file().sync_all().map_err(plain(UNPREPARED))?;
+    drop(base);
+    // From this point onward, any refusal or unknown staging result stops
+    // the update instead of attempting a second download.
+    stage_verified_archive(updates, version, update, context, archive.path())
+        .map_err(DeltaFailure::Blocked)
+}
+
+struct StageContext {
+    root: PathBuf,
+    guard: Lock,
+    original: String,
+    installation: Installation,
+}
+
+fn prepare_for_stage(updates: &Path, root: &Path, version: &str) -> io::Result<StageContext> {
+    let root = root.canonicalize().map_err(plain(ELSEWHERE))?;
+    if root
+        .components()
+        .any(|part| part.as_os_str() == "AppTranslocation")
+        || (cfg!(target_os = "linux")
+            && (root.starts_with("/usr") || std::env::var_os("APPIMAGE").is_some()))
+    {
+        return Err(bad(ELSEWHERE));
+    }
     let guard = lock(updates, &root).map_err(plain(UNDER_WAY))?;
     if journal_path(updates, &root).try_exists()? || staged_root(&root)?.is_some() {
         return Err(bad(UNDER_WAY));
@@ -351,13 +535,28 @@ fn stage(
     let installation = Installation::directory(&root, &executable(&root))
         .filter(Installation::can_install)
         .ok_or_else(|| bad(ELSEWHERE))?;
-    let unpack = || {
-        let mut file = tempfile::NamedTempFile::new_in(updates)?;
-        file.write_all(bytes)?;
-        file.as_file().sync_all()?;
-        installation.stage(file.path()).map_err(bad)
-    };
-    let staged = unpack().map_err(plain(UNPREPARED))?;
+    Ok(StageContext {
+        root,
+        guard,
+        original,
+        installation,
+    })
+}
+
+fn stage_verified_archive(
+    updates: &Path,
+    version: &str,
+    update: Available,
+    context: StageContext,
+    archive: &Path,
+) -> io::Result<Prepared> {
+    let StageContext {
+        root,
+        guard,
+        original,
+        installation,
+    } = context;
+    let staged = installation.stage(archive).map_err(plain(UNPREPARED))?;
     let unpacked = staged_root(&root)?
         .ok_or_else(|| plain(UNPREPARED)("The staged application is missing"))?;
     let replacement = identity(&unpacked, &update.version).map_err(plain(UNTRUSTED))?;
@@ -511,12 +710,16 @@ pub(crate) mod tests {
     use ed25519_dalek::SigningKey;
 
     fn signed(bytes: &[u8]) -> (Config, Vec<u8>, String) {
+        signed_with_delta(bytes, None)
+    }
+
+    fn signed_with_delta(bytes: &[u8], delta: Option<&Delta>) -> (Config, Vec<u8>, String) {
         let mut seed = [0; 32];
         getrandom::fill(&mut seed).unwrap();
         let key = SigningKey::from_bytes(&seed);
         let public = STANDARD.encode(key.verifying_key().to_bytes());
         let cfg = config("0.0.9", "https://fixture.invalid/boki/latest.json", &public).unwrap();
-        let m=serde_json::to_vec(&json!({"id":ID,"version":VERSION,"platforms":{(nsh_updater::platform()):{"url":"https://fixture.invalid/Boki","sha256":nsh_updater::sha256(bytes),"size":bytes.len()}}})).unwrap();
+        let m=serde_json::to_vec(&json!({"id":ID,"version":VERSION,"platforms":{(nsh_updater::platform()):{"url":"https://fixture.invalid/Boki","sha256":nsh_updater::sha256(bytes),"size":bytes.len(),"deltas":delta.into_iter().collect::<Vec<_>>()}}})).unwrap();
         let sig = nsh_updater::sign(&STANDARD.encode(seed), &m).unwrap();
         (cfg, m, sig)
     }
@@ -639,6 +842,146 @@ pub(crate) mod tests {
         let parent = tmp.path().canonicalize().unwrap();
         let (root, archive) = small_application(&parent);
         update_whole_application(&parent, &root, &archive);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn signed_delta_reconstructs_the_application_or_leaves_it_untouched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().canonicalize().unwrap();
+        let (root, _) = small_application(&parent);
+        let updates = parent.join("updates");
+        let host = parent.join("personal-host");
+        fs::create_dir(&host).unwrap();
+        fs::write(host.join("fixture"), b"preserve").unwrap();
+        // A shared, incompressible asset makes the real full archive larger
+        // than the patch, even in such a small fixture.
+        let release = parent.join("release");
+        let mut asset = vec![0; 8192];
+        getrandom::fill(&mut asset).unwrap();
+        fs::write(root.join("asset"), &asset).unwrap();
+        fs::write(release.join("Boki/asset"), &asset).unwrap();
+        assert!(
+            std::process::Command::new("tar")
+                .args(["-czf", "Boki.tar.gz", "Boki"])
+                .current_dir(&release)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let archive = fs::read(release.join("Boki.tar.gz")).unwrap();
+        let before = identity(&root, "0.0.9").unwrap();
+
+        let mut base = Vec::new();
+        let base_digest = nsh_updater::delta::base(&root, &mut base).unwrap();
+        let mut result = Vec::new();
+        let target = nsh_updater::delta::tree(&parent.join("release/Boki"), &mut result).unwrap();
+        let mut patch = Vec::new();
+        nsh_updater::delta::make(&base, &result, &mut patch).unwrap();
+
+        assert!(patch.len() < archive.len());
+        let mut delta = Delta::default();
+        delta.from = "0.0.9".to_owned();
+        delta.url = "https://fixture.invalid/Boki.patch".to_owned();
+        delta.base = base_digest;
+        delta.result = target.clone();
+        delta.sha256 = nsh_updater::sha256(&patch);
+        delta.size = patch.len() as u64;
+
+        let offer = |delta: &Delta| {
+            let (cfg, manifest, sig) = signed_with_delta(&archive, Some(delta));
+            checked(&cfg, &manifest, sig.as_bytes()).unwrap().unwrap()
+        };
+        let assert_unchanged = || {
+            assert_eq!(identity(&root, "0.0.9").unwrap(), before);
+            assert!(!journal_path(&updates, &root).exists());
+            assert!(staged_root(&root).unwrap().is_none());
+        };
+        let mut wrong = delta.clone();
+        wrong.base = "0".repeat(64);
+        assert!(matches!(
+            stage_delta(&updates, &root, "0.0.9", offer(&wrong), &patch),
+            Err(DeltaFailure::UseFull(_))
+        ));
+        assert_unchanged();
+        prepare_for_stage(&updates, &root, "0.0.9").unwrap();
+        let mut wrong = delta.clone();
+        wrong.result = "0".repeat(64);
+        assert!(matches!(
+            stage_delta(&updates, &root, "0.0.9", offer(&wrong), &patch),
+            Err(DeltaFailure::UseFull(_))
+        ));
+        assert_unchanged();
+        prepare_for_stage(&updates, &root, "0.0.9").unwrap();
+        let mut corrupted = patch.clone();
+        corrupted[0] ^= 1;
+        assert!(matches!(
+            stage_delta(&updates, &root, "0.0.9", offer(&delta), &corrupted),
+            Err(DeltaFailure::UseFull(_))
+        ));
+        assert_unchanged();
+        prepare_for_stage(&updates, &root, "0.0.9").unwrap();
+
+        // A running stage, or its unsettled journal, is not a reason to
+        // download another version. The full fallback guard must also stop.
+        let held = ready(&updates, &root, &archive);
+        assert!(matches!(
+            stage_delta(&updates, &root, "0.0.9", offer(&delta), &patch),
+            Err(DeltaFailure::Blocked(_))
+        ));
+        assert!(prepare_for_stage(&updates, &root, "0.0.9").is_err());
+        save(&held.journal, &updates, &host).unwrap();
+        drop(held);
+        assert!(matches!(
+            stage_delta(&updates, &root, "0.0.9", offer(&delta), &patch),
+            Err(DeltaFailure::Blocked(_))
+        ));
+        assert!(prepare_for_stage(&updates, &root, "0.0.9").is_err());
+        assert!(settle(&updates, &root, "0.0.9").unwrap());
+        assert_unchanged();
+
+        // A signed patch reconstructing a tar with the wrong app version
+        // can pass its digest. The existing staged identity check refuses
+        // it, and the caller must not request the full archive again.
+        let wrong_tree = parent.join("release/Boki");
+        let metadata = metadata_path(&wrong_tree);
+        let correct_metadata = fs::read(&metadata).unwrap();
+        fs::write(
+            &metadata,
+            serde_json::to_vec(&json!({"id": ID, "version": "999.0.0"})).unwrap(),
+        )
+        .unwrap();
+        let mut wrong_result = Vec::new();
+        let mut wrong = delta.clone();
+        wrong.result = nsh_updater::delta::tree(&wrong_tree, &mut wrong_result).unwrap();
+        fs::write(metadata, correct_metadata).unwrap();
+        let mut wrong_patch = Vec::new();
+        nsh_updater::delta::make(&base, &wrong_result, &mut wrong_patch).unwrap();
+        assert!(wrong_patch.len() < archive.len());
+        wrong.sha256 = nsh_updater::sha256(&wrong_patch);
+        wrong.size = wrong_patch.len() as u64;
+        assert!(matches!(
+            stage_delta(&updates, &root, "0.0.9", offer(&wrong), &wrong_patch),
+            Err(DeltaFailure::Blocked(_))
+        ));
+        assert_unchanged();
+
+        // The full path remains ready after a bad delta. Give up without a swap,
+        // then install the exact signed output of a good delta.
+        assert!(matches!(
+            ready(&updates, &root, &archive).give_up("fixture"),
+            Outcome::Restored(_)
+        ));
+        assert_unchanged();
+        assert!(settle(&updates, &root, "0.0.9").unwrap());
+        let offered = offer(&delta);
+        assert!(usable_delta(&offered, offered.delta.as_ref().unwrap(), "0.0.9"));
+        let prepared = stage_delta(&updates, &root, "0.0.9", offered, &patch).unwrap();
+        assert_eq!(identity(&root, "0.0.9").unwrap(), before);
+        assert_eq!(prepared.journal.replacement, target);
+        assert!(matches!(prepared.finish(&host).unwrap(), Outcome::Installed));
+        assert_eq!(identity(&root, VERSION).unwrap(), target);
+        assert_eq!(fs::read(host.join("fixture")).unwrap(), b"preserve");
     }
 
     #[cfg(not(target_os = "macos"))]
