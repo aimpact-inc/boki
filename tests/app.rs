@@ -4002,6 +4002,94 @@ fn the_bars_over_the_chat_and_the_pane_beside_it_stand_on_one_line() -> Result<(
 }
 
 #[test]
+fn composer_keeps_attachment_only_and_queued_send_and_disabled_stop() -> Result<(), String> {
+    use boki_app::ui::{Composer, ComposerIds, composer};
+
+    #[component]
+    fn ComposerHarness() -> impl IntoElement {
+        ensure_boki_theme();
+        let draft = signal(SharedString::default());
+        let loaded = signal(false);
+        let running = signal(false);
+        let disabled = signal(false);
+        let sent = signal(0u32);
+        let stopped = signal(0u32);
+        harness_window(move || {
+            view()
+                .child(composer(
+                    Composer {
+                        ids: ComposerIds {
+                            input: "policy-input",
+                            send: "policy-send",
+                            stop: "policy-stop",
+                        },
+                        placeholder: computed(|| "Message".into()),
+                        draft: computed(move || draft.get()),
+                        loaded: computed(move || loaded.get()),
+                        disabled: computed(move || disabled.get()),
+                        running: computed(move || running.get()),
+                        on_change: move |next| draft.set(next),
+                        on_send: move || sent.set(sent.get_untracked() + 1),
+                        on_stop: Box::new(move || stopped.set(stopped.get_untracked() + 1)),
+                        on_key: Box::new(|_| {}),
+                    },
+                    view(),
+                    view(),
+                    view(),
+                ))
+                .child(
+                    nsh_base::button()
+                        .test_id("policy-attach")
+                        .child(text("Toggle attachment"))
+                        .on_press(move || loaded.set(!loaded.get_untracked())),
+                )
+                .child(
+                    nsh_base::button()
+                        .test_id("policy-running")
+                        .child(text("Toggle running"))
+                        .on_press(move || running.set(!running.get_untracked())),
+                )
+                .child(
+                    nsh_base::button()
+                        .test_id("policy-block")
+                        .child(text("Toggle blocked"))
+                        .on_press(move || disabled.set(!disabled.get_untracked())),
+                )
+                .child(text(move || {
+                    SharedString::from(format!("Sent {} / stopped {}", sent.get(), stopped.get()))
+                }))
+                .into_element()
+        })
+    }
+
+    let mut app = start_harness::<ComposerHarness>(desktop_os(), 1280.0);
+    app.wait_for("id:policy-input")?;
+    assert!(!app.screen().enabled("id:policy-send")?);
+    app.press("id:policy-attach")?;
+    assert!(app.screen().enabled("id:policy-send")?);
+    app.press("id:policy-send")?;
+    app.wait_for("Sent 1 / stopped 0")?;
+    app.press("id:policy-running")?;
+    app.wait_for("id:policy-stop")?;
+    assert!(app.screen().enabled("id:policy-send")?);
+    assert!(app.screen().enabled("id:policy-stop")?);
+    app.press("id:policy-send")?;
+    app.press("id:policy-stop")?;
+    app.wait_for("Sent 2 / stopped 1")?;
+    app.press("id:policy-block")?;
+    assert!(!app.screen().enabled("id:policy-send")?);
+    assert!(!app.screen().enabled("id:policy-stop")?);
+    app.press("id:policy-block")?;
+    app.press("id:policy-attach")?;
+    assert!(!app.screen().enabled("id:policy-send")?);
+    app.type_text("id:policy-input", "next")?;
+    assert!(app.screen().enabled("id:policy-send")?);
+    app.press_key("Enter")?;
+    app.wait_for("Sent 3 / stopped 1")?;
+    Ok(())
+}
+
+#[test]
 fn message_boxes_are_as_high_with_a_microphone_as_without() -> Result<(), String> {
     use boki_app::ui::{Composer, ComposerIds, composer, icon_btn};
 
