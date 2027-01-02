@@ -1,0 +1,36 @@
+name: Boki 126 one-shot updater verification
+on:
+  push:
+    branches: [verify/boki-126-c036a450]
+permissions:
+  contents: read
+jobs:
+  updater:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+      CARGO_BUILD_JOBS: '2'
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: c036a450fd6e37c1dfba15c9b4c10c38d3e66ea0
+          persist-credentials: false
+      - name: Verify immutable source and toolchain
+        run: |
+          test "$(git rev-parse HEAD)" = c036a450fd6e37c1dfba15c9b4c10c38d3e66ea0
+          test -z "$(git status --porcelain)"
+          git rev-parse HEAD
+          sha256sum Cargo.lock
+          rustup toolchain install 1.101.0 --profile minimal
+          cargo +1.101.0 --version
+      - name: Run updater regression tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +1.101.0 test --locked -p boki-app --lib updates::tests -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/boki-updater.log"
+          grep -F 'signed_delta_reconstructs_the_application_or_leaves_it_untouched ... ok' "$RUNNER_TEMP/boki-updater.log"
